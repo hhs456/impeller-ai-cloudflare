@@ -1,0 +1,44 @@
+{
+  "name": "workspace-notes-chat-pwa",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "scripts": {
+    "dev": "vite --host 0.0.0.0",
+    "dev:worker": "wrangler dev --local --ip 127.0.0.1 --port 8787",
+    "build": "tsc -b && vite build",
+    "preview": "vite preview --host 0.0.0.0",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "deploy": "npm run build && wrangler deploy",
+    "db:migrate:local": "wrangler d1 migrations apply workspace-notes --local",
+    "db:migrate:remote": "wrangler d1 migrations apply workspace-notes --remote",
+    "cf-typegen": "wrangler types"
+  },
+  "dependencies": {
+    "jose": "^6.1.0",
+    "jszip": "^3.10.1",
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0",
+    "react-markdown": "^10.1.0",
+    "remark-gfm": "^4.0.1"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261203.1",
+    "@types/react": "^19.2.0",
+    "@types/react-dom": "^19.2.0",
+    "@vitejs/plugin-react": "^4.7.0",
+    "typescript": "~5.9.3",
+    "vite": "^6.4.6",
+    "vite-plugin-pwa": "^0.21.2",
+    "vitest": "^5.1.2",
+    "wrangler": "^4.171.0"
+  },
+  "overrides": {
+    "glob": "^14.0.6",
+    "minimatch": "^11.0.10"
+  }
+}

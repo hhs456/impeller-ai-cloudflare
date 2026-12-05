@@ -1,0 +1,29 @@
+name = "workspace-notes-chat"
+main = "worker/index.ts"
+compatibility_date = "2026-12-05"
+compatibility_flags = ["nodejs_compat"]
+
+[assets]
+directory = "./dist"
+binding = "ASSETS"
+run_worker_first = ["/api/*"]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "workspace-notes"
+database_id = "00000000-0000-0000-0000-000000000001"
+migrations_dir = "migrations"
+
+[ai]
+binding = "AI"
+
+[[vectorize]]
+binding = "NOTE_INDEX"
+index_name = "workspace-note-embeddings"
+
+[vars]
+ACCESS_TEAM_DOMAIN = "https://REPLACE_WITH_TEAM.cloudflareaccess.com"
+ACCESS_AUD = "REPLACE_WITH_ACCESS_APPLICATION_AUD"
+ACCESS_ALLOWED_EMAIL = "REPLACE_WITH_ALLOWED_EMAIL"
+MODEL_ALLOWLIST = "openai/gpt-4o-mini,anthropic/claude-3.5-haiku"
+APP_ENV = "production"

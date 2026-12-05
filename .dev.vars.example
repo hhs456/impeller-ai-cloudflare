@@ -1,0 +1,7 @@
+APP_ENV=development
+ACCESS_ALLOWED_EMAIL=you@example.com
+DEV_AUTH_EMAIL=you@example.com
+MODEL_ALLOWLIST=openai/gpt-4o-mini,anthropic/claude-3.5-haiku
+# Optional for local AI features:
+# OPENROUTER_API_KEY=
+# TAVILY_API_KEY=
