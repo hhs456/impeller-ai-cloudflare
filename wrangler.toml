@@ -25,7 +25,6 @@ index_name = "workspace-note-embeddings"
 ACCESS_TEAM_DOMAIN = "https://REPLACE_WITH_TEAM.cloudflareaccess.com"
 ACCESS_AUD = "REPLACE_WITH_ACCESS_APPLICATION_AUD"
 ACCESS_ALLOWED_EMAIL = "REPLACE_WITH_ALLOWED_EMAIL"
-MODEL_ALLOWLIST = "openai/gpt-4o-mini,anthropic/claude-3.5-haiku"
 APP_ENV = "production"
 
 [env.staging]
@@ -49,5 +48,4 @@ index_name = "workspace-note-embeddings-staging"
 ACCESS_TEAM_DOMAIN = "https://wandering-feather-9ef8.cloudflareaccess.com"
 ACCESS_AUD = "a48b48e42c31d1c2e8fd8861d079dd3a952cc27470951df658ab8834f59a4d5a"
 ACCESS_ALLOWED_EMAIL = "hhs456@yahoo.com.tw"
-MODEL_ALLOWLIST = "openai/gpt-4o-mini,anthropic/claude-3.5-haiku"
 APP_ENV = "production"

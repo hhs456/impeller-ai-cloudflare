@@ -9,10 +9,8 @@ export interface Env {
   ACCESS_JWKS_URL?: string;
   APP_ENV?: string;
   DEV_AUTH_EMAIL?: string;
-  MODEL_ALLOWLIST?: string;
-  OPENROUTER_API_KEY?: string;
+  USER_SETTINGS_ENCRYPTION_KEY?: string;
   OPENROUTER_REFERER?: string;
-  TAVILY_API_KEY?: string;
 }
 
 export interface Identity {
