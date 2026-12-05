@@ -10,8 +10,18 @@ type Message = { id: string; role: "user" | "assistant"; content: string; source
 type ImportItem = { path: string; content: string; conflict: boolean };
 type Bootstrap = { identity: { email: string }; workspaces: Workspace[]; conversations: Conversation[]; models: string[] };
 
+function redirectToAccess() {
+  const returnTo = `${window.location.pathname}${window.location.search}${window.location.hash}` || "/";
+  window.location.assign(`/api/auth/start?returnTo=${encodeURIComponent(returnTo)}`);
+}
+
 async function api<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(path, { ...init, headers: { ...(init?.body instanceof FormData ? {} : { "content-type": "application/json" }), ...init?.headers } });
+  let response: Response;
+  try {
+    response = await fetch(path, { ...init, headers: { ...(init?.body instanceof FormData ? {} : { "content-type": "application/json" }), ...init?.headers } });
+  } catch {
+    throw new Error("無法連線到伺服器。請檢查網路連線，以及瀏覽器是否封鎖此網站的請求。");
+  }
   if (!response.ok) {
     const payload = await response.json().catch(() => ({})) as { error?: string; current?: Note };
     const message = response.status === 401 ? "Access 驗證失敗，請重新登入。" : payload.error ?? `請求失敗 (${response.status})`;
@@ -208,6 +218,7 @@ function App() {
   async function createWorkspace() {
     const name = window.prompt("工作區名稱");
     if (!name?.trim()) return;
+    setErrorText("");
     setCreatingWorkspace(true);
     try {
       const result = await api<{ workspace: Workspace }>("/api/workspaces", { method: "POST", body: JSON.stringify({ name }) });
@@ -301,6 +312,7 @@ function App() {
         ? { ...conversation, title: content.slice(0, 32) } : conversation));
     } catch (cause) {
       setMessages((current) => current.filter((message) => message.id !== `${optimisticId}-assistant`));
+      if (cause instanceof TypeError && navigator.onLine) { redirectToAccess(); return; }
       const message = cause instanceof Error && cause.name === "AbortError" ? "已停止產生回覆。原始訊息仍保留。" : cause instanceof Error ? cause.message : "AI 回覆失敗";
       if (message.includes("Access")) setErrorText(message);
       else setChatError(message);
@@ -477,7 +489,7 @@ function App() {
   const workspaceConversations = conversations.filter((conversation) => conversation.workspace_id === workspaceId);
 
   if (loading) return <main className="loading-screen"><div className="loading-mark">W</div><span>正在整理你的工作區</span></main>;
-  if (errorText.includes("Access") || errorText.includes("401")) return <main className="auth-screen"><span className="eyebrow">PRIVATE WORKSPACE</span><h1>請透過 Cloudflare Access 登入</h1><p>此工作區只允許已設定的信箱使用。重新整理頁面以再次驗證工作階段。</p><button className="primary-button" onClick={() => location.reload()}>重新驗證</button></main>;
+  if (errorText.includes("Access") || errorText.includes("401")) return <main className="auth-screen"><span className="eyebrow">PRIVATE WORKSPACE</span><h1>請透過 Cloudflare Access 登入</h1><p>此工作區只允許已設定的信箱使用。使用 Access 重新驗證後即可繼續。</p><button className="primary-button" onClick={redirectToAccess}>前往 Access 登入</button></main>;
 
   return (
     <main className="app-shell">
@@ -499,7 +511,7 @@ function App() {
 
       {!workspaceId ? (
         <section className="welcome-screen">
-          <div className="welcome-copy"><span className="eyebrow">A QUIETER PLACE TO THINK</span><h1>讓想法有個<br /><em>安放的地方。</em></h1><p>以 Markdown 保存專案知識，並在同一個工作區延續 AI 對話。內容私有，隨裝置重新整理同步。</p><button className="primary-button" disabled={creatingWorkspace} onClick={() => void createWorkspace()}>建立第一個工作區 <span>↗</span></button></div>
+          <div className="welcome-copy"><span className="eyebrow">A QUIETER PLACE TO THINK</span><h1>讓想法有個<br /><em>安放的地方。</em></h1><p>以 Markdown 保存專案知識，並在同一個工作區延續 AI 對話。內容私有，隨裝置重新整理同步。</p>{errorText && <div className="notice" role="alert">{errorText}</div>}<button className="primary-button" disabled={creatingWorkspace} onClick={() => void createWorkspace()}>{creatingWorkspace ? "建立中…" : "建立第一個工作區"} <span>↗</span></button></div>
           <div className="welcome-art" aria-hidden="true"><div className="paper paper-back">01 / NOTES</div><div className="paper paper-front"><span>WORKSPACE</span><b>Ideas<br />become<br /><i>visible.</i></b><small>MARKDOWN · MEMORY · CHAT</small></div><div className="art-stamp">01</div></div>
           <footer className="welcome-footer">私人工作區 <span>·</span> Markdown 優先 <span>·</span> 由你掌握脈絡</footer>
         </section>

@@ -369,6 +369,14 @@ async function routeApi(request: Request, env: Env, context: AppContext, identit
   const path = url.pathname;
   const method = request.method;
 
+  if (path === "/api/auth/start" && method === "GET") {
+    const returnTo = url.searchParams.get("returnTo") ?? "/";
+    if (!returnTo.startsWith("/") || returnTo.startsWith("//") || returnTo.includes("\\")) return error("登入返回路徑無效。");
+    const target = new URL(returnTo, url.origin);
+    if (target.origin !== url.origin) return error("登入返回路徑無效。");
+    return new Response(null, { status: 302, headers: { location: target.toString(), "cache-control": "no-store" } });
+  }
+
   if (path === "/api/bootstrap" && method === "GET") {
     const [workspaces, conversations] = await Promise.all([
       env.DB.prepare(`SELECT w.*, (SELECT count(*) FROM notes n WHERE n.workspace_id = w.id AND n.owner_id = w.owner_id) AS note_count

@@ -14,8 +14,10 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "deploy": "npm run build && wrangler deploy",
+    "deploy:staging": "npm run build && wrangler deploy --env staging",
     "db:migrate:local": "wrangler d1 migrations apply workspace-notes --local",
     "db:migrate:remote": "wrangler d1 migrations apply workspace-notes --remote",
+    "db:migrate:staging": "wrangler d1 migrations apply workspace-notes-staging --remote --env staging",
     "cf-typegen": "wrangler types"
   },
   "dependencies": {
