@@ -1,0 +1,57 @@
+import type { Note } from "./types";
+
+export class ApiError extends Error {
+  status?: number;
+  current?: Note;
+
+  constructor(message: string, status?: number, current?: Note) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+    this.current = current;
+  }
+}
+
+export function redirectToAccess() {
+  const returnTo = `${window.location.pathname}${window.location.search}${window.location.hash}` || "/";
+  window.location.assign(`/api/auth/start?returnTo=${encodeURIComponent(returnTo)}`);
+}
+
+export function isAccessFailure(message: string) {
+  return message.includes("Access") || message.includes("401");
+}
+
+export async function api<T>(path: string, init?: RequestInit): Promise<T> {
+  let response: Response;
+  try {
+    response = await fetch(path, {
+      ...init,
+      headers: { ...(init?.body instanceof FormData ? {} : { "content-type": "application/json" }), ...init?.headers }
+    });
+  } catch {
+    throw new ApiError("無法連線到伺服器。請檢查網路連線，以及瀏覽器是否封鎖此網站的請求。");
+  }
+
+  if (!response.ok) {
+    const payload = await response.json().catch(() => ({})) as { error?: string; current?: Note };
+    const message = response.status === 401 ? "Access 驗證失敗，請重新登入。" : payload.error ?? `請求失敗 (${response.status})`;
+    throw new ApiError(message, response.status, payload.current);
+  }
+
+  if (!response.headers.get("content-type")?.includes("application/json")) {
+    throw new ApiError("Access 工作階段可能已過期，請重新驗證。");
+  }
+
+  return response.json() as Promise<T>;
+}
+
+export async function downloadFile(path: string, fallbackName: string) {
+  const response = await fetch(path);
+  if (!response.ok) throw new ApiError("匯出失敗，請稍後重試。", response.status);
+  const blob = await response.blob();
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(blob);
+  link.download = response.headers.get("content-disposition")?.match(/filename="([^"]+)/)?.[1] ?? fallbackName;
+  link.click();
+  URL.revokeObjectURL(link.href);
+}

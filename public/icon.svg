@@ -1,5 +1,17 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 128 128">
-  <rect width="128" height="128" rx="30" fill="#18211e"/>
-  <path d="M35 31h40l19 19v47H35z" fill="#f4f3ef"/>
-  <path d="M75 31v20h19M48 67h33M48 81h25" fill="none" stroke="#b65f42" stroke-linecap="round" stroke-linejoin="round" stroke-width="6"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" role="img" aria-label="Impeller AI">
+  <defs>
+    <linearGradient id="plate" x1="0" y1="0" x2="0.8" y2="1">
+      <stop offset="0" stop-color="#1a2822"/>
+      <stop offset="1" stop-color="#080e0c"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" fill="url(#plate)"/>
+  <circle cx="256" cy="256" r="169.6" fill="none" stroke="#e8efea" stroke-opacity="0.26" stroke-width="24" stroke-dasharray="800 272" transform="rotate(-38 256 256)"/>
+  <g fill="none" stroke="#e28860" stroke-width="30.4" stroke-linecap="round">
+    <path d="M256 256C256 185.6 286.4 137.6 347.2 118.4"/>
+    <path d="M256 256C326.4 256 374.4 286.4 393.6 347.2"/>
+    <path d="M256 256C256 326.4 225.6 374.4 164.8 393.6"/>
+    <path d="M256 256C185.6 256 137.6 225.6 118.4 164.8"/>
+  </g>
+  <circle cx="256" cy="256" r="40" fill="#f2f5f0"/>
 </svg>

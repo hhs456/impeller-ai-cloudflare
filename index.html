@@ -1,12 +1,30 @@
 <!doctype html>
-<html lang="zh-Hant">
+<html lang="zh-Hant" data-theme="dark">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-    <meta name="theme-color" content="#18211e" />
-    <meta name="description" content="私人 Markdown 工作區與 AI 聊天" />
+    <meta name="theme-color" content="#0a100e" />
+    <meta name="description" content="Impeller AI：私人 Markdown 工作區與 AI 對話。筆記存在自己的 D1，寫下、檢索、生成、再寫回，持續推進。" />
+    <meta name="color-scheme" content="dark light" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-title" content="Impeller AI" />
     <link rel="icon" type="image/svg+xml" href="/icon.svg" />
-    <title>Workspace Notes</title>
+    <link rel="apple-touch-icon" href="/icon.svg" />
+    <title>Impeller AI</title>
+    <script>
+      (function () {
+        var theme = "dark";
+        try {
+          var stored = localStorage.getItem("impeller.theme");
+          if (stored === "light" || stored === "dark") theme = stored;
+        } catch (error) {
+          theme = "dark";
+        }
+        document.documentElement.dataset.theme = theme;
+        var meta = document.querySelector('meta[name="theme-color"]');
+        if (meta) meta.setAttribute("content", theme === "dark" ? "#0a100e" : "#f1f0ea");
+      })();
+    </script>
   </head>
   <body>
     <div id="root"></div>

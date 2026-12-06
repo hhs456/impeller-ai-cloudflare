@@ -357,7 +357,7 @@ async function handleChat(request: Request, env: Env, context: AppContext, ident
       authorization: `Bearer ${openRouterKey}`,
       "content-type": "application/json",
       ...(env.OPENROUTER_REFERER ? { "HTTP-Referer": env.OPENROUTER_REFERER } : {}),
-      "X-Title": "Workspace Notes"
+      "X-Title": "Impeller AI"
     },
     body: JSON.stringify({ model: conversation.model, messages, stream: true, max_tokens: maxTokens, temperature: preferences.temperature }),
     signal: AbortSignal.any([request.signal, AbortSignal.timeout(90000)])
@@ -758,7 +758,7 @@ async function routeApi(request: Request, env: Env, context: AppContext, identit
     if (!isModelId(proposalModel)) return error("提案模型 ID 無效，請前往 AI 設定頁選擇模型。", 400);
     const response = await fetch("https://openrouter.ai/api/v1/chat/completions", {
       method: "POST",
-      headers: { authorization: `Bearer ${openRouterKey}`, "content-type": "application/json", "X-Title": "Workspace Notes" },
+      headers: { authorization: `Bearer ${openRouterKey}`, "content-type": "application/json", "X-Title": "Impeller AI" },
       body: JSON.stringify({
         model: proposalModel,
         max_tokens: 4096,

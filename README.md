@@ -1,6 +1,6 @@
-# Workspace Notes
+# Impeller AI
 
-私人、多裝置同步的 Markdown 工作區與 AI 對話 PWA。前端由 Vite、React、TypeScript 建置；Cloudflare Worker 提供 API 與靜態資產，D1 保存工作區、筆記和對話，Workers AI／Vectorize 提供可選的筆記檢索。
+私人、多裝置同步的 Markdown 工作區與 AI 對話 PWA。名字取自葉輪：筆記與 AI 在同一個迴路裡持續推進——寫下、檢索、生成、檢視差異、再寫回。前端由 Vite、React、TypeScript 建置；Cloudflare Worker 提供 API 與靜態資產，D1 保存工作區、筆記和對話，Workers AI／Vectorize 提供可選的筆記檢索。
 
 ## 功能
 

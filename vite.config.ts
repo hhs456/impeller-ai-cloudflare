@@ -1,9 +1,14 @@
-import { defineConfig } from "vite";
+﻿import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
 import { VitePWA } from "vite-plugin-pwa";
 
 export default defineConfig({
   server: {
+    proxy: {
+      "/api": { target: "http://127.0.0.1:8787", changeOrigin: true }
+    }
+  },
+  preview: {
     proxy: {
       "/api": { target: "http://127.0.0.1:8787", changeOrigin: true }
     }
@@ -14,23 +19,52 @@ export default defineConfig({
       registerType: "autoUpdate",
       includeAssets: ["icon.svg"],
       manifest: {
-        name: "Workspace Notes",
-        short_name: "Workspace",
-        description: "Private Markdown workspaces and AI chat",
-        theme_color: "#18211e",
-        background_color: "#f4f3ef",
+        id: "/",
+        name: "Impeller AI",
+        short_name: "Impeller AI",
+        description: "私人 Markdown 工作區與 AI 對話：寫下、檢索、生成、再寫回。",
+        lang: "zh-Hant",
+        theme_color: "#0a100e",
+        background_color: "#0a100e",
         display: "standalone",
         start_url: "/",
+        scope: "/",
         icons: [
           { src: "/icon.svg", sizes: "192x192", type: "image/svg+xml", purpose: "any" },
+          { src: "/icon.svg", sizes: "512x512", type: "image/svg+xml", purpose: "any" },
           { src: "/icon.svg", sizes: "512x512", type: "image/svg+xml", purpose: "maskable" }
         ]
       },
       workbox: {
+        globPatterns: ["**/*.{js,css,html,svg,json,webmanifest}"],
         navigateFallbackDenylist: [/^\/api\//],
-        runtimeCaching: []
+        cleanupOutdatedCaches: true,
+        runtimeCaching: [
+          {
+            urlPattern: ({ request }) => request.destination === "font",
+            handler: "CacheFirst",
+            options: {
+              cacheName: "impeller-fonts",
+              expiration: { maxEntries: 24, maxAgeSeconds: 60 * 60 * 24 * 365 },
+              cacheableResponse: { statuses: [0, 200] }
+            }
+          }
+        ]
       }
     })
   ],
-  build: { outDir: "dist", sourcemap: true }
+  build: {
+    outDir: "dist",
+    sourcemap: true,
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (!id.includes("node_modules")) return;
+          if (/node_modules[\\/](react|react-dom|scheduler)[\\/]/.test(id)) return "react";
+          if (/node_modules[\\/](react-markdown|remark-|micromark|mdast-|hast-|unified|vfile|bail|trough|comma-separated-tokens|space-separated-tokens|property-information|decode-named-character-reference|character-entities|escape-string-regexp|html-url-attributes|parse5|ccount|longest-streak|zwitch|devlop|is-plain-obj|unist-)/.test(id)) return "markdown";
+        }
+      }
+    },
+    chunkSizeWarningLimit: 420
+  }
 });
