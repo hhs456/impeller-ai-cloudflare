@@ -3,6 +3,7 @@ import { useState } from "react";
 import { Badge, Button } from "../../ui/primitives";
 import { Dialog } from "../../ui/overlay";
 import { diffPreview, diffStats, importConflicts } from "../../lib/utils";
+import { proposalApplicationState } from "../../lib/chat-state";
 import type { AppController } from "../../lib/useApp";
 
 export function ProposalDialog({ app }: { app: AppController }) {
@@ -14,8 +15,9 @@ export function ProposalDialog({ app }: { app: AppController }) {
   const stats = diffStats(proposal.base, proposal.body);
   const shown = onlyChanged ? lines.filter((line) => line.kind !== "same") : lines;
   const target = app.notes.find((note) => note.id === (proposal.noteId ?? app.selectedNote?.id));
-  const superseded = !!target && target.version > proposal.version;
-  const applied = superseded && target!.body === proposal.body;
+  const applicationState = proposalApplicationState(target, proposal);
+  const superseded = applicationState !== "current";
+  const applied = applicationState === "applied";
 
   return (
     <Dialog
@@ -61,6 +63,8 @@ export function ProposalDialog({ app }: { app: AppController }) {
         </details>
       )}
       {proposal.retrievalUnavailable && <p className="review-note is-warning">語意檢索目前不可用；此提案僅使用錨定筆記及仍可取得的結構化 metadata。</p>}
+      {proposal.webSearchPerformed && !proposal.sources?.some((source) => source.type === "web")
+        && <p className="review-note is-warning">已執行網路搜尋，但沒有找到可供提案引用的網頁來源。</p>}
       <pre className="diff-view"><code>
         {shown.map((line, index) => (
           <span className={`diff-line diff-${line.kind}`} key={`${index}-${line.kind}`}>

@@ -21,6 +21,32 @@ export function extractWikiLinks(markdown: string): string[] {
   return [...links];
 }
 
+export function findMentionedNotes<T extends { id: string; path: string; title: string }>(notes: T[], text: string, limit = 10): T[] {
+  const query = text.toLocaleLowerCase();
+  const wikiTargets = new Set(extractWikiLinks(text).map((target) => target.toLocaleLowerCase()));
+  return notes.map((note) => {
+    const names = [note.title, note.path, note.path.replace(/\.md$/i, "")].map((name) => name.trim().toLocaleLowerCase());
+    const matches = names.filter((name) => name.length >= 2 && (query.includes(name) || wikiTargets.has(name)));
+    return { note, matchLength: matches.reduce((length, name) => Math.max(length, name.length), 0) };
+  }).filter((item) => item.matchLength > 0)
+    .sort((a, b) => b.matchLength - a.matchLength || a.note.path.localeCompare(b.note.path))
+    .slice(0, limit).map((item) => item.note);
+}
+
+export function prioritizeNoteSources<T extends { noteId: string }>(groups: T[][], limit: number): T[] {
+  const unique = new Map<string, T>();
+  for (const group of groups) {
+    for (const source of group) {
+      if (!unique.has(source.noteId)) unique.set(source.noteId, source);
+    }
+  }
+  return [...unique.values()].slice(0, Math.max(0, limit));
+}
+
+export function resolveProposalWebEnabled(requested: unknown, conversationEnabled?: boolean | number) {
+  return typeof requested === "boolean" ? requested : Boolean(conversationEnabled);
+}
+
 export function extractTags(markdown: string): string[] {
   const tags = new Set<string>();
   for (const match of markdown.matchAll(/(?:^|[\s([{])#([\p{L}\p{N}_-]+)/gu)) {

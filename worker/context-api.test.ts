@@ -77,24 +77,27 @@ describe("note-bound conversation APIs", () => {
     expect(response.status).toBe(404);
   });
 
-  it("revokes a pending consent and exposes its cancellation result only to its owner", async () => {
+  it("keeps legacy consent notifications hidden and rejects consent cancellation", async () => {
     const { DB, env, context } = setup();
     const response = await worker.fetch(new Request("http://localhost/api/context-consents/token-1", { method: "DELETE" }), env, context);
-    expect(response.status).toBe(200);
-    expect(DB.messages.get("assistant-1")).toEqual({ content: "已取消擴大筆記檢索；原問題未使用額外筆記脈絡。", is_control: 0 });
+    expect(response.status).toBe(410);
+    expect(DB.messages.get("assistant-1")).toEqual({ content: "waiting", is_control: 1 });
 
     const second = setup();
     second.DB.consents.get("token-1")!.owner_id = "email:other@example.com";
     const denied = await worker.fetch(new Request("http://localhost/api/context-consents/token-1", { method: "DELETE" }), second.env, second.context);
-    expect(denied.status).toBe(200);
+    expect(denied.status).toBe(410);
+    expect(second.DB.consents.has("token-1")).toBe(true);
     expect(second.DB.messages.get("assistant-1")?.is_control).toBe(1);
   });
 
-  it("does not report cancellation after another request already consumed the token", async () => {
+  it("rejects stale consent tokens before checking model credentials", async () => {
     const { DB, env, context } = setup();
     DB.consents.get("token-1")!.used_at = "2026-12-06 09:00:00";
-    const response = await worker.fetch(new Request("http://localhost/api/context-consents/token-1", { method: "DELETE" }), env, context);
-    expect(await response.json()).toMatchObject({ revoked: false, status: "used" });
-    expect(DB.messages.get("assistant-1")).toEqual({ content: "筆記範圍授權已送出，無法撤回此次請求。", is_control: 0 });
+    const response = await worker.fetch(new Request("http://localhost/api/chat", { method: "POST",
+      headers: { "content-type": "application/json" }, body: JSON.stringify({ conversationId: "conversation-1", content: "question", consentToken: "token-1" }) }), env, context);
+    expect(response.status).toBe(410);
+    expect(await response.json()).toMatchObject({ error: expect.stringContaining("已停用") });
+    expect(DB.messages.get("assistant-1")).toEqual({ content: "waiting", is_control: 1 });
   });
 });

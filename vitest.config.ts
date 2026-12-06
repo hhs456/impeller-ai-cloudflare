@@ -1,5 +1,5 @@
 import { defineConfig } from "vitest/config";
 
 export default defineConfig({
-  test: { environment: "node", include: ["worker/**/*.test.ts"] }
+  test: { environment: "node", include: ["worker/**/*.test.{ts,mjs}", "src/**/*.test.{ts,mjs}"] }
 });

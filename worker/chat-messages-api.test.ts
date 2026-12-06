@@ -22,6 +22,8 @@ class ChatMessagesDb {
   readonly messages = new Map<string, TestMessage>();
   readonly claims: Array<{ owner_id: string; conversation_id: string; message_id: string; state: string; lease_until: number }> = [];
   readonly aiCalls = new Map<string, { message_id: string | null; cost_usd: number }>();
+  claimAtBatch = false;
+  lastBatchSql: string[] = [];
 
   constructor() {
     const add = (id: string, role: string, created_at: string, reply_to_message_id: string | null = null, is_control = 0) => {
@@ -73,6 +75,11 @@ class ChatMessagesDb {
   }
 
   async batch(statements: BoundStatement[]) {
+    this.lastBatchSql = statements.map((statement) => statement.sql);
+    if (this.claimAtBatch) {
+      this.claims.push({ owner_id: this.owner, conversation_id: this.conversationId, message_id: "user-1", state: "processing", lease_until: Date.now() + 60000 });
+      return statements.map(() => ({ meta: { changes: 0 } }));
+    }
     for (const statement of statements) {
       const { sql, values } = statement;
       if (sql.includes("DELETE FROM messages WHERE owner_id = ?")) {
@@ -93,6 +100,7 @@ class ChatMessagesDb {
         if (row) row.selected_reply_id = null;
       }
     }
+    return statements.map(() => ({ meta: { changes: 1 } }));
   }
 }
 
@@ -146,5 +154,14 @@ describe("conversation message actions", () => {
     expect((await worker.fetch(actionRequest("user-1", "variant", "PATCH", JSON.stringify({ replyId: "answer-1a" })), env, context)).status).toBe(200);
     expect(DB.messages.get("user-1")?.selected_reply_id).toBe("answer-1a");
     expect((await worker.fetch(actionRequest("user-1", "variant", "PATCH", JSON.stringify({ replyId: "answer-2" })), env, context)).status).toBe(404);
+  });
+
+  it("rechecks active claims inside the atomic rollback batch", async () => {
+    const { DB, env, context } = setup();
+    DB.claimAtBatch = true;
+    const response = await worker.fetch(actionRequest("user-1", "rollback"), env, context);
+    expect(response.status).toBe(409);
+    expect(DB.lastBatchSql[0]).toContain("NOT EXISTS (SELECT 1 FROM chat_request_claims");
+    expect([...DB.messages.keys()]).toEqual(["user-1", "answer-1a", "answer-1b", "user-2", "answer-2", "control-1"]);
   });
 });

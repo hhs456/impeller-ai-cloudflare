@@ -88,10 +88,3 @@ export function rankGraphNodes<T extends { depth: number; relation: Set<string>;
     || Number(b.relation.has("正向連結") || b.relation.has("反向連結")) - Number(a.relation.has("正向連結") || a.relation.has("反向連結"))
     || b.sharedTags.size - a.sharedTags.size).slice(0, Math.max(0, limit));
 }
-
-export function isWithinConsentLimits(layers: unknown, noteLimit: unknown, maxLayers: number, maxNoteLimit: number, hasAnchor: boolean): boolean {
-  return typeof layers === "number" && Number.isInteger(layers)
-    && typeof noteLimit === "number" && Number.isInteger(noteLimit)
-    && layers >= (hasAnchor ? 1 : 0) && layers <= maxLayers
-    && noteLimit >= 5 && noteLimit <= maxNoteLimit;
-}

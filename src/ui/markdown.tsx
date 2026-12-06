@@ -1,9 +1,11 @@
 import { Check, Copy } from "lucide-react";
-import { useState } from "react";
+import { memo, useMemo, useState } from "react";
 import type { AnchorHTMLAttributes, ReactNode } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { safeMarkdownUrl } from "./markdown-url";
+
+const markdownPlugins = [remarkGfm];
 
 function rawText(node: ReactNode): string {
   if (typeof node === "string" || typeof node === "number") return String(node);
@@ -39,7 +41,7 @@ function CodeBlock({ code, language }: { code: string; language?: string }) {
   );
 }
 
-export function MarkdownBody({
+export const MarkdownBody = memo(function MarkdownBody({
   source,
   onWikiLink,
   className = ""
@@ -48,41 +50,43 @@ export function MarkdownBody({
   onWikiLink?: (target: string) => void;
   className?: string;
 }) {
+  const components = useMemo(() => ({
+    a: (props: AnchorHTMLAttributes<HTMLAnchorElement> & { href?: string }) => {
+      const { href, children, ...rest } = props;
+      if (href?.startsWith("wiki:")) {
+        return (
+          <a
+            {...rest}
+            href={href}
+            className="wiki-link"
+            onClick={(event) => { event.preventDefault(); onWikiLink?.(href.slice(5)); }}
+          >
+            {children}
+          </a>
+        );
+      }
+      return <a {...rest} href={href} target="_blank" rel="noreferrer">{children}</a>;
+    },
+    pre: ({ children }: { children?: ReactNode }) => {
+      const child = Array.isArray(children) ? children[0] : children;
+      if (child && typeof child === "object" && "props" in child) {
+        const inner = child as { props: { className?: string; children?: ReactNode } };
+        const language = /language-(\w+)/.exec(inner.props.className ?? "")?.[1];
+        return <CodeBlock language={language} code={rawText(inner.props.children).replace(/\n$/, "")} />;
+      }
+      return <pre>{children}</pre>;
+    }
+  }), [onWikiLink]);
+
   return (
     <div className={`prose ${className}`}>
       <ReactMarkdown
-        remarkPlugins={[remarkGfm]}
+        remarkPlugins={markdownPlugins}
         urlTransform={safeMarkdownUrl}
-        components={{
-          a: (props: AnchorHTMLAttributes<HTMLAnchorElement> & { href?: string }) => {
-            const { href, children, ...rest } = props;
-            if (href?.startsWith("wiki:")) {
-              return (
-                <a
-                  {...rest}
-                  href={href}
-                  className="wiki-link"
-                  onClick={(event) => { event.preventDefault(); onWikiLink?.(href.slice(5)); }}
-                >
-                  {children}
-                </a>
-              );
-            }
-            return <a {...rest} href={href} target="_blank" rel="noreferrer">{children}</a>;
-          },
-          pre: ({ children }) => {
-            const child = Array.isArray(children) ? children[0] : children;
-            if (child && typeof child === "object" && "props" in child) {
-              const inner = child as { props: { className?: string; children?: ReactNode } };
-              const language = /language-(\w+)/.exec(inner.props.className ?? "")?.[1];
-              return <CodeBlock language={language} code={rawText(inner.props.children).replace(/\n$/, "")} />;
-            }
-            return <pre>{children}</pre>;
-          }
-        }}
+        components={components}
       >
         {source}
       </ReactMarkdown>
     </div>
   );
-}
+});

@@ -158,6 +158,7 @@ function TreeNode({
             : null}
         </span>
         {node.note.embedding_status === "pending" && <span className="tree-flag" title="索引重建中" />}
+        {node.note.embedding_status === "failed" && <span className="tree-flag is-failed" title="索引建立失敗，儲存筆記可重新建立索引" />}
       </button>
     );
   }

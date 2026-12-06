@@ -39,6 +39,14 @@ export type Source = {
 
 export type ToolEvent = { name: string; label: string; status: string; detail?: string };
 
+export type MessageVariant = {
+  id: string;
+  created_at?: string;
+  summary: string;
+  length: number;
+  has_reasoning: boolean;
+};
+
 export type Message = {
   id: string;
   role: "user" | "assistant";
@@ -50,15 +58,18 @@ export type Message = {
   selected_reply_id?: string | null;
   variant_ids?: string[];
   variant_index?: number;
-  variants?: Message[];
+  variants?: MessageVariant[];
   activity?: string;
   reasoning?: string;
+  has_reasoning?: boolean;
   tools?: ToolEvent[];
   is_control?: boolean;
   context_summary?: { graphLayers: number; graphNodes: number; excerptCount: number; omitted: number; retrievalUnavailable?: boolean };
   usage?: AiCallUsage[];
   created_at?: string;
 };
+
+export type ConversationPage = { hasOlder: boolean; olderCursor: string | null };
 
 export type AiCallUsage = {
   id: string;

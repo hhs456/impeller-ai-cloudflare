@@ -2,11 +2,12 @@ import {
   ArrowUp, BookText, Brain, Check, ChevronLeft, ChevronRight, Copy, Globe, Layers, MessageSquarePlus,
   MoreHorizontal, PencilLine, Quote, RefreshCw, RotateCcw, Square, Trash2
 } from "lucide-react";
-import { Fragment, useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { Badge, Button, EmptyState, IconButton, Kbd } from "../../ui/primitives";
 import { Menu, MenuItem, MenuLabel, MenuSeparator, Select } from "../../ui/overlay";
 import { MarkdownBody } from "../../ui/markdown";
+import { shouldLoadReasoning } from "../../lib/chat-state";
 import { formatCount, formatMessageTime, modelShortName, parseSources } from "../../lib/utils";
 import type { AppController } from "../../lib/useApp";
 import type { Message, Source } from "../../lib/types";
@@ -24,6 +25,19 @@ export function ChatPanel({ app }: { app: AppController }) {
   const totalCost = app.conversationUsage.reduce((sum, call) => sum + (call.cost_usd ?? 0), 0);
   const costKnown = app.conversationUsage.some((call) => call.cost_usd !== null);
   const costEstimated = app.conversationUsage.some((call) => call.cost_source === "estimated");
+  const appRef = useRef(app);
+  appRef.current = app;
+  const openNote = useCallback((note: AppController["notes"][number]) => { void appRef.current.selectNote(note); }, []);
+  const openProposal = useCallback((message: Message) => appRef.current.openMessageProposal(message), []);
+  const regenerate = useCallback((message: Message) => {
+    const current = appRef.current;
+    const parent = message.role === "user" ? message : current.messages.find((item) => item.id === message.reply_to_message_id && item.role === "user");
+    if (parent) void current.sendMessage({ retry: parent.content, replyToMessageId: parent.id });
+  }, []);
+  const editMessage = useCallback((message: Message) => { void appRef.current.editMessage(message); }, []);
+  const rollbackMessage = useCallback((message: Message) => { void appRef.current.rollbackMessage(message); }, []);
+  const selectVariant = useCallback((message: Message, index: number) => { void appRef.current.selectAnswerVariant(message, index); }, []);
+  const loadReasoning = useCallback((messageId: string) => { void appRef.current.loadMessageReasoning(messageId); }, []);
 
   const modelOptions = [
     ...(conversation && !app.modelCatalog.some((model) => model.id === conversation.model)
@@ -109,7 +123,12 @@ export function ChatPanel({ app }: { app: AppController }) {
             )}
           </div>
 
-          <div className="message-list">
+          <div className="message-list" ref={app.messagesViewport}>
+            {app.conversationPage.hasOlder && (
+              <button type="button" className="load-older" onClick={() => void app.loadOlderMessages()} disabled={app.loadingOlder}>
+                {app.loadingOlder ? "正在載入較舊訊息…" : "載入較舊訊息"}
+              </button>
+            )}
             {app.messages.length === 0 && (
               <div className="chat-blank">
                 <span className="blank-mark"><Quote size={18} strokeWidth={1.8} aria-hidden="true" /></span>
@@ -118,26 +137,22 @@ export function ChatPanel({ app }: { app: AppController }) {
               </div>
             )}
             {app.messages.map((message) => (
-              <Fragment key={message.id}>
-                <MessageRow
-                  message={message}
-                  streaming={app.chatLoading && message.role === "assistant" && message.id.startsWith("pending-")}
-                  actionsDisabled={app.chatLoading}
-                  notes={app.notes}
-                  onOpenNote={(note) => void app.selectNote(note)}
-                  onOpenProposal={() => app.openMessageProposal(message)}
-                  onRegenerate={() => {
-                    const parent = message.role === "user" ? message : app.messages.find((item) => item.id === message.reply_to_message_id && item.role === "user");
-                    if (parent) void app.sendMessage({ retry: parent.content, replyToMessageId: parent.id });
-                  }}
-                  onEdit={() => void app.editMessage(message)}
-                  onRollback={() => void app.rollbackMessage(message)}
-                  onSelectVariant={(index) => void app.selectAnswerVariant(message, index)}
-                />
-                {app.pendingConsent && message.id === app.pendingConsent.requestId && (
-                  <ConsentCard app={app} />
-                )}
-              </Fragment>
+              <MessageRow
+                key={message.id}
+                message={message}
+                streaming={app.chatLoading && message.role === "assistant" && message.id.startsWith("pending-")}
+                actionsDisabled={app.chatLoading}
+                notes={app.notes}
+                onOpenNote={openNote}
+                onOpenProposal={openProposal}
+                onRegenerate={regenerate}
+                onEdit={editMessage}
+                onRollback={rollbackMessage}
+                onSelectVariant={selectVariant}
+                variantLoading={app.switchingVariant === message.reply_to_message_id}
+                reasoningState={app.reasoningState[message.id]}
+                onLoadReasoning={loadReasoning}
+              />
             ))}
             <div ref={app.messagesEnd} />
           </div>
@@ -189,45 +204,6 @@ function ChipToggle({
       {icon}
       <span>{label}</span>
     </button>
-  );
-}
-
-function ConsentCard({ app }: { app: AppController }) {
-  const consent = app.pendingConsent;
-  if (!consent) return null;
-  return (
-    <section className="context-consent is-inline" aria-label="一次性筆記脈絡授權">
-      <div className="context-consent-copy">
-        <b>擴大這一則訊息的筆記檢索範圍</b>
-        <p>{consent.reason}{consent.anchorTitle ? `；將包含錨定筆記「${consent.anchorTitle}」全文` : ""}。只對這則訊息生效，授權使用一次，5 分鐘後失效。</p>
-      </div>
-      <label>圖譜層數
-        <select value={consent.layers} onChange={(event) => app.setPendingConsent((current) => current ? { ...current, layers: Number(event.target.value) } : current)}>
-          {[consent.anchorTitle ? 1 : 0, 2].filter((value, index, values) => value <= consent.maxLayers && values.indexOf(value) === index)
-            .map((value) => <option key={value} value={value}>{value} 層</option>)}
-        </select>
-      </label>
-      <label>筆記摘錄篇數
-        <select value={consent.noteLimit} onChange={(event) => app.setPendingConsent((current) => current ? { ...current, noteLimit: Number(event.target.value) } : current)}>
-          {[5, 8, 10].filter((value) => value <= consent.maxNoteLimit).map((value) => <option key={value} value={value}>{value} 篇</option>)}
-        </select>
-      </label>
-      <label className="context-cost-limit">費用上限（USD，可留空）
-        <input type="number" min="0" step="0.000001" value={consent.costLimit}
-          onChange={(event) => app.setPendingConsent((current) => current ? { ...current, costLimit: event.target.value } : current)} />
-      </label>
-      <div className="context-estimate">
-        <span>預估約 {formatCount(consent.inputTokens)} 輸入 + {formatCount(consent.outputTokens)} 輸出 tokens</span>
-        <b>{consent.estimatedCostUsd === null ? "模型未提供價格" : `約 US$${consent.estimatedCostUsd.toFixed(6)}`}</b>
-        {consent.inputPricePerMillion !== null && <span>模型目錄單價：輸入 US${consent.inputPricePerMillion.toFixed(4)} / 百萬 tokens，輸出 US${consent.outputPricePerMillion?.toFixed(4) ?? "未提供"} / 百萬 tokens</span>}
-        <small>估算值，實際用量與供應商帳單可能不同</small>
-      </div>
-      {consent.error && <p className="context-consent-error" role="alert">{consent.error}</p>}
-      <div className="context-consent-actions">
-        <Button size="sm" variant="ghost" onClick={() => void app.cancelContextConsent()}>這次不擴大</Button>
-        <Button size="sm" variant="primary" loading={app.chatLoading} onClick={() => void app.sendMessage({ retry: consent.content, consent: true })}>授權一次並繼續</Button>
-      </div>
-    </section>
   );
 }
 
@@ -334,20 +310,23 @@ function Composer({ app }: { app: AppController }) {
   );
 }
 
-function MessageRow({
+const MessageRow = memo(function MessageRow({
   message, streaming, actionsDisabled, notes, onOpenNote, onOpenProposal, onRegenerate,
-  onEdit, onRollback, onSelectVariant
+  onEdit, onRollback, onSelectVariant, variantLoading, reasoningState, onLoadReasoning
 }: {
   message: Message;
   streaming: boolean;
   actionsDisabled: boolean;
   notes: AppController["notes"];
   onOpenNote: (note: AppController["notes"][number]) => void;
-  onOpenProposal: () => void;
-  onRegenerate: () => void;
-  onEdit: () => void;
-  onRollback: () => void;
-  onSelectVariant: (index: number) => void;
+  onOpenProposal: (message: Message) => void;
+  onRegenerate: (message: Message) => void;
+  onEdit: (message: Message) => void;
+  onRollback: (message: Message) => void;
+  onSelectVariant: (message: Message, index: number) => void;
+  variantLoading: boolean;
+  reasoningState?: AppController["reasoningState"][string];
+  onLoadReasoning: (messageId: string) => void;
 }) {
   const [copied, setCopied] = useState(false);
   const sources = parseSources(message.sources);
@@ -358,6 +337,7 @@ function MessageRow({
   const outputTokens = message.usage?.reduce((sum, item) => sum + (item.output_tokens ?? 0), 0) ?? 0;
   const cachedTokens = message.usage?.reduce((sum, item) => sum + (item.cached_tokens ?? 0), 0) ?? 0;
   const cost = message.usage?.reduce((sum, item) => sum + (item.cost_usd ?? 0), 0) ?? 0;
+  const variantIndex = message.variant_index ?? -1;
 
   const copy = async () => {
     try {
@@ -376,7 +356,7 @@ function MessageRow({
       </div>
 
       {hasProposal && (
-        <button type="button" className="proposal-card" onClick={onOpenProposal}>
+        <button type="button" className="proposal-card" onClick={() => onOpenProposal(message)}>
           <span className="proposal-card-mark"><PencilLine size={15} aria-hidden="true" /></span>
           <span><b>筆記修改提案</b><small>開啟差異檢視；確認前不會寫入筆記</small></span>
           <span className="proposal-card-action">檢視</span>
@@ -391,8 +371,9 @@ function MessageRow({
           </>}
       </div>
 
-      {!mine && (message.reasoning || message.tools?.length) ? (
-        <details className="msg-process">
+      {!mine && (message.has_reasoning || message.reasoning || message.tools?.length) ? (
+        <details className="msg-process" aria-busy={reasoningState?.status === "loading"}
+          onToggle={(event) => { if (shouldLoadReasoning(event.currentTarget.open, Boolean(message.has_reasoning), message.reasoning, reasoningState?.status)) onLoadReasoning(message.id); }}>
           <summary>
             <Brain size={12} strokeWidth={2} aria-hidden="true" />
             <span>思考與工具</span>
@@ -409,7 +390,12 @@ function MessageRow({
               ))}
             </ul>
           ) : null}
-          {message.reasoning ? <div className="msg-reasoning"><MarkdownBody source={message.reasoning} /></div> : null}
+          {reasoningState?.status === "loading" ? <p className="reasoning-state">正在載入思考內容…</p> : null}
+          {reasoningState?.status === "error" ? <div className="reasoning-state is-error" role="alert">
+            <span>{reasoningState.error ?? "載入思考內容失敗"}</span>
+            <button type="button" onClick={() => onLoadReasoning(message.id)}>重試</button>
+          </div> : null}
+          {(message.reasoning ?? reasoningState?.text) ? <div className="msg-reasoning"><MarkdownBody source={message.reasoning ?? reasoningState!.text!} /></div> : null}
         </details>
       ) : null}
 
@@ -446,11 +432,11 @@ function MessageRow({
       <div className="msg-foot">
         {!mine && !streaming && (message.variant_ids?.length ?? 0) > 1 && (
           <span className="msg-variants">
-            <button type="button" className="msg-copy" aria-label="上一個回答版本" disabled={actionsDisabled || (message.variant_index ?? 0) <= 0}
-              onClick={() => onSelectVariant((message.variant_index ?? 0) - 1)}><ChevronLeft size={13} strokeWidth={2.2} aria-hidden="true" /></button>
-            <span>{(message.variant_index ?? 0) + 1} / {message.variant_ids!.length}</span>
-            <button type="button" className="msg-copy" aria-label="下一個回答版本" disabled={actionsDisabled || (message.variant_index ?? 0) >= message.variant_ids!.length - 1}
-              onClick={() => onSelectVariant((message.variant_index ?? 0) + 1)}><ChevronRight size={13} strokeWidth={2.2} aria-hidden="true" /></button>
+            <button type="button" className="msg-copy" aria-label="上一個回答版本" disabled={actionsDisabled || variantLoading || variantIndex <= 0}
+              onClick={() => onSelectVariant(message, variantIndex - 1)}><ChevronLeft size={13} strokeWidth={2.2} aria-hidden="true" /></button>
+            <span>{variantIndex < 0 ? "未選擇" : variantIndex + 1} / {message.variant_ids!.length}</span>
+            <button type="button" className="msg-copy" aria-label="下一個回答版本" disabled={actionsDisabled || variantLoading || variantIndex >= message.variant_ids!.length - 1}
+              onClick={() => onSelectVariant(message, variantIndex + 1)}><ChevronRight size={13} strokeWidth={2.2} aria-hidden="true" /></button>
           </span>
         )}
         {message.content && (
@@ -460,16 +446,16 @@ function MessageRow({
           </button>
         )}
         {!streaming && !actionsDisabled && (
-          <button type="button" className="msg-copy" onClick={onRegenerate} aria-label="重新產生">
+          <button type="button" className="msg-copy" onClick={() => onRegenerate(message)} aria-label="重新產生">
             <RefreshCw size={12} strokeWidth={1.9} aria-hidden="true" /><span>重新產生</span>
           </button>
         )}
         {mine && !streaming && !actionsDisabled && (
           <>
-            <button type="button" className="msg-copy" onClick={onEdit} aria-label="編輯訊息">
+            <button type="button" className="msg-copy" onClick={() => onEdit(message)} aria-label="編輯訊息">
               <PencilLine size={12} strokeWidth={1.9} aria-hidden="true" /><span>編輯</span>
             </button>
-            <button type="button" className="msg-copy is-danger" onClick={onRollback} aria-label="回退到這裡">
+            <button type="button" className="msg-copy is-danger" onClick={() => onRollback(message)} aria-label="回退到這裡">
               <RotateCcw size={12} strokeWidth={1.9} aria-hidden="true" /><span>回退</span>
             </button>
           </>
@@ -477,7 +463,7 @@ function MessageRow({
       </div>
     </article>
   );
-}
+});
 
 function CiteRow({
   source, index, notes, onOpenNote

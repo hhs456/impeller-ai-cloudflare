@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { normalizeWikiTarget, wikiMarkdown } from "./utils";
+import { formatMessageTime, normalizeWikiTarget, wikiMarkdown } from "./utils";
 import { safeMarkdownUrl } from "../ui/markdown-url";
 
 describe("Wiki link targets", () => {
@@ -21,5 +21,11 @@ describe("Wiki link targets", () => {
     expect(safeMarkdownUrl("wiki:%2E%2E%2Fsecret.md")).toBe("");
     expect(safeMarkdownUrl("javascript:alert(1)")).toBe("");
     expect(safeMarkdownUrl("https://example.com")).toBe("https://example.com");
+  });
+});
+
+describe("message timestamps", () => {
+  it("interprets SQLite UTC timestamps as UTC before local formatting", () => {
+    expect(formatMessageTime("2026-01-02 03:04:05")).toBe(formatMessageTime("2026-01-02T03:04:05Z"));
   });
 });

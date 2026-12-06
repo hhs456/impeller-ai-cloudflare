@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { estimateUsage, fitContext, isWithinConsentLimits, parseProviderUsage, rankGraphNodes } from "./ai";
+import { estimateUsage, fitContext, parseProviderUsage, rankGraphNodes } from "./ai";
 
 describe("OpenRouter usage normalization", () => {
   it("reads provider token, cache and cost fields", () => {
@@ -32,11 +32,5 @@ describe("OpenRouter usage normalization", () => {
     expect(ranked).toHaveLength(40);
     expect(ranked[0]?.relation.has("正向連結")).toBe(true);
     expect(ranked.some((node) => node.depth === 2)).toBe(false);
-  });
-
-  it("enforces server-issued consent scope limits", () => {
-    expect(isWithinConsentLimits(1, 5, 1, 5, true)).toBe(true);
-    expect(isWithinConsentLimits(2, 10, 1, 5, true)).toBe(false);
-    expect(isWithinConsentLimits(0, 10, 0, 10, false)).toBe(true);
   });
 });

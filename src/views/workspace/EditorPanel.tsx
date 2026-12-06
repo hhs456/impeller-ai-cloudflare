@@ -141,8 +141,8 @@ export function EditorPanel({ app }: { app: AppController }) {
               V{note.version} · 更新 {relativeTime(note.updated_at) || "剛剛"}
             </span>
             <span className="foot-meta">
-              <Badge tone={note.embedding_status === "ready" ? "success" : "warning"} dot>
-                {note.embedding_status === "ready" ? "已索引" : "索引重建中"}
+              <Badge tone={note.embedding_status === "ready" ? "success" : note.embedding_status === "pending" ? "warning" : "danger"} dot>
+                {note.embedding_status === "ready" ? "已索引" : note.embedding_status === "pending" ? "索引重建中" : "索引失敗"}
               </Badge>
             </span>
             <label className="proposal-web-toggle" title={!app.bootstrap?.settings.credentials.tavily.configured ? "需先設定 Tavily Key" : "只影響下一次手動提案，不會改動對話設定"}>
