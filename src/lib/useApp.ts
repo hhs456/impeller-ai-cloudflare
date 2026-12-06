@@ -4,7 +4,7 @@ import { applyTheme, readStoredNumber, readTheme, writeStoredNumber } from "./th
 import type { Theme } from "./theme";
 import { parseSourceIds, titleFromPath } from "./utils";
 import type {
-  Bootstrap, Conversation, EditorMode, ImportItem, Message, MobilePanel, ModelInfo,
+  AiCallUsage, Bootstrap, Conversation, EditorMode, ImportItem, Message, MobilePanel, ModelInfo,
   Note, Preferences, Provider, SaveState, SearchHit, SettingsPayload, Source
 } from "./types";
 import { useToast } from "../ui/toast";
@@ -19,6 +19,13 @@ type DialogActions = {
   confirm: (options: {
     title: string; description?: string; confirmLabel?: string; cancelLabel?: string; tone?: "neutral" | "danger";
   }) => Promise<boolean>;
+};
+
+type PendingContextConsent = {
+  token: string; requestId: string; assistantMessageId: string; content: string; layers: number; maxLayers: number; noteLimit: number; maxNoteLimit: number; reason: string;
+  anchorTitle: string | null;
+  inputTokens: number; outputTokens: number; estimatedCostUsd: number | null;
+  inputPricePerMillion: number | null; outputPricePerMillion: number | null; costLimit: string; error?: string;
 };
 
 const SIDEBAR_KEY = "impeller.sidebarWidth";
@@ -45,6 +52,7 @@ export function useApp(dialogs: DialogActions) {
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [conversationId, setConversationId] = useState("");
   const [messages, setMessages] = useState<Message[]>([]);
+  const [conversationUsage, setConversationUsage] = useState<AiCallUsage[]>([]);
   const [chatInput, setChatInput] = useState("");
   const [chatLoading, setChatLoading] = useState(false);
   const [chatError, setChatError] = useState("");
@@ -56,8 +64,10 @@ export function useApp(dialogs: DialogActions) {
   const [importBusy, setImportBusy] = useState(false);
 
   const [backlinks, setBacklinks] = useState<Array<{ id: string; path: string; title: string }>>([]);
-  const [proposal, setProposal] = useState<{ base: string; body: string; version: number; instruction: string } | null>(null);
+  const [proposal, setProposal] = useState<{ base: string; body: string; version: number; instruction: string; noteId?: string; sources?: Source[]; retrievalUnavailable?: boolean } | null>(null);
   const [proposalBusy, setProposalBusy] = useState(false);
+  const [proposalWebEnabled, setProposalWebEnabled] = useState(false);
+  const [pendingConsent, setPendingConsent] = useState<PendingContextConsent | null>(null);
 
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<SettingsTab>("providers");
@@ -78,6 +88,16 @@ export function useApp(dialogs: DialogActions) {
   const [theme, setTheme] = useState<Theme>(() => readTheme());
 
   const saveTimer = useRef<number | undefined>(undefined);
+  const saveInFlight = useRef<Promise<boolean> | null>(null);
+  const draftRef = useRef(draft);
+  const savedBodyRef = useRef(savedBody);
+  const versionRef = useRef(version);
+  const selectedNoteRef = useRef<Note | undefined>(undefined);
+  const noteIdRef = useRef(noteId);
+  const conversationIdRef = useRef(conversationId);
+  const workspaceIdRef = useRef(workspaceId);
+  const activeChatRequest = useRef<string | null>(null);
+  const activeChatConversationId = useRef<string | null>(null);
   const chatAbort = useRef<AbortController | null>(null);
   const messagesEnd = useRef<HTMLDivElement>(null);
 
@@ -86,6 +106,15 @@ export function useApp(dialogs: DialogActions) {
   const selectedConversation = conversations.find((conversation) => conversation.id === conversationId);
   const dirty = Boolean(selectedNote && draft !== savedBody);
   const openrouterReady = Boolean(bootstrap?.settings.credentials.openrouter.configured);
+
+  useEffect(() => { draftRef.current = draft; savedBodyRef.current = savedBody; versionRef.current = version; selectedNoteRef.current = selectedNote; },
+    [draft, savedBody, version, selectedNote]);
+  useEffect(() => { noteIdRef.current = noteId; conversationIdRef.current = conversationId; workspaceIdRef.current = workspaceId; }, [noteId, conversationId, workspaceId]);
+
+  useEffect(() => {
+    const noteConversation = conversations.find((conversation) => conversation.note_id === selectedNote?.id);
+    setProposalWebEnabled(Boolean(noteConversation?.web_enabled));
+  }, [conversations, noteId]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const fail = useCallback((cause: unknown, fallback: string) => {
     const message = cause instanceof Error ? cause.message : fallback;
@@ -142,8 +171,11 @@ export function useApp(dialogs: DialogActions) {
 
   useEffect(() => {
     if (!workspaceId) { setNotes([]); setNoteId(""); return; }
+    const requestedWorkspaceId = workspaceId;
+    let active = true;
     void api<{ notes: Note[] }>(`/api/workspaces/${encodeURIComponent(workspaceId)}/notes`)
       .then(({ notes: next }) => {
+        if (!active || workspaceIdRef.current !== requestedWorkspaceId) return;
         setNotes(next);
         const current = next.find((note) => note.id === noteId);
         if (current) {
@@ -154,24 +186,61 @@ export function useApp(dialogs: DialogActions) {
           setNoteId(""); setDraft(""); setSavedBody(""); setVersion(0);
         }
       })
-      .catch((cause: unknown) => { void fail(cause, "載入筆記失敗"); });
+      .catch((cause: unknown) => { if (active && workspaceIdRef.current === requestedWorkspaceId) void fail(cause, "載入筆記失敗"); });
+    return () => { active = false; };
   }, [workspaceId]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
+    if (!selectedNote) return;
+    const currentNoteId = selectedNote.id;
+    let active = true;
+    const stillTargetingNote = () => {
+      if (!active || noteIdRef.current !== currentNoteId || activeChatRequest.current) return false;
+      const current = conversations.find((item) => item.id === conversationIdRef.current);
+      return !current || current.note_id === currentNoteId;
+    };
+    void api<{ conversation: Conversation | null }>(`/api/notes/${currentNoteId}/conversation`)
+      .then(({ conversation }) => { if (stillTargetingNote()) setConversationId(conversation?.id ?? ""); })
+      .catch(() => { if (stillTargetingNote()) setConversationId(""); });
+    return () => { active = false; };
+  }, [conversations, noteId]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
     if (!selectedNote) { setBacklinks([]); return; }
-    void api<{ backlinks: Array<{ id: string; path: string; title: string }> }>(`/api/notes/${selectedNote.id}/backlinks`)
-      .then(({ backlinks: result }) => setBacklinks(result))
-      .catch(() => setBacklinks([]));
+    const currentNoteId = selectedNote.id;
+    let active = true;
+    void api<{ backlinks: Array<{ id: string; path: string; title: string }> }>(`/api/notes/${currentNoteId}/backlinks`)
+      .then(({ backlinks: result }) => { if (active && noteIdRef.current === currentNoteId) setBacklinks(result); })
+      .catch(() => { if (active && noteIdRef.current === currentNoteId) setBacklinks([]); });
+    return () => { active = false; };
   }, [noteId, notes.length]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
-    if (!conversationId) { setMessages([]); return; }
-    void api<{ conversation: Conversation; messages: Message[] }>(`/api/conversations/${conversationId}`)
-      .then(({ conversation, messages: result }) => {
-        setMessages(result);
+    if (!conversationId) { setMessages([]); setConversationUsage([]); return; }
+    const currentConversationId = conversationId;
+    let active = true;
+    void api<{ conversation: Conversation; messages: Message[]; usage: AiCallUsage[]; pendingConsent: PendingContextConsent | null }>(`/api/conversations/${conversationId}`)
+      .then(({ conversation, messages: result, usage, pendingConsent: pending }) => {
+        if (!active || conversationIdRef.current !== currentConversationId) return;
+        if (activeChatRequest.current && activeChatConversationId.current === currentConversationId) return;
+        const calls = (usage ?? []) as AiCallUsage[];
+        const callsByMessage = new Map<string, AiCallUsage[]>();
+        for (const call of calls) {
+          if (call.message_id) callsByMessage.set(call.message_id, [...(callsByMessage.get(call.message_id) ?? []), call]);
+        }
+        setMessages(result.map((message) => {
+          let context_summary = message.context_summary;
+          if (!context_summary && typeof message.context_json === "string") {
+            try { context_summary = JSON.parse(message.context_json) as Message["context_summary"]; } catch { /* malformed metadata */ }
+          }
+          return { ...message, context_summary, usage: callsByMessage.get(message.id) ?? [] };
+        }));
+        setConversationUsage(calls);
+        setPendingConsent(pending ?? null);
         setSelectedSources(parseSourceIds(conversation.source_workspace_ids));
       })
-      .catch((cause: unknown) => setChatError(cause instanceof Error ? cause.message : "載入對話失敗"));
+      .catch((cause: unknown) => { if (active && conversationIdRef.current === currentConversationId) setChatError(cause instanceof Error ? cause.message : "載入對話失敗"); });
+    return () => { active = false; };
   }, [conversationId]);
 
   useEffect(() => {
@@ -179,34 +248,80 @@ export function useApp(dialogs: DialogActions) {
   }, [messages, chatLoading]);
 
   const saveNote = useCallback(async (): Promise<boolean> => {
-    if (!selectedNote || draft === savedBody) return true;
+    if (saveInFlight.current) {
+      const completed = await saveInFlight.current;
+      if (!completed) return false;
+      if (draftRef.current === savedBodyRef.current) return true;
+      return saveNote();
+    }
+    const note = selectedNoteRef.current;
+    const body = draftRef.current;
+    const currentVersion = versionRef.current;
+    if (!note || body === savedBodyRef.current) return true;
     setSaveState("saving");
-    try {
-      const result = await api<{ note: Note }>(`/api/notes/${selectedNote.id}`, {
-        method: "PUT", body: JSON.stringify({ body: draft, version })
-      });
-      setVersion(result.note.version);
-      setSavedBody(draft);
-      setNotes((current) => current.map((note) => (note.id === result.note.id ? result.note : note)));
-      setSaveState("saved");
-      setConflictMessage("");
-      return true;
-    } catch (cause) {
-      const error = cause instanceof ApiError ? cause : new ApiError(cause instanceof Error ? cause.message : "儲存失敗");
-      if (error.status === 409) {
-        if (error.current) {
-          const remote = error.current;
-          setNotes((current) => current.map((note) => (note.id === remote.id ? remote : note)));
+    const operation = (async () => {
+      try {
+        const result = await api<{ note: Note }>(`/api/notes/${note.id}`, {
+          method: "PUT", body: JSON.stringify({ body, version: currentVersion })
+        });
+        versionRef.current = result.note.version;
+        savedBodyRef.current = body;
+        setVersion(result.note.version);
+        setSavedBody(body);
+        setNotes((current) => current.map((item) => (item.id === result.note.id ? result.note : item)));
+        setSaveState("saved");
+        setConflictMessage("");
+        return true;
+      } catch (cause) {
+        const error = cause instanceof ApiError ? cause : new ApiError(cause instanceof Error ? cause.message : "儲存失敗");
+        if (error.status === 409) {
+          if (error.current) {
+            const remote = error.current;
+            setNotes((current) => current.map((item) => (item.id === remote.id ? remote : item)));
+          }
+          setSaveState("conflict");
+          setConflictMessage(error.message);
+          return false;
         }
-        setSaveState("conflict");
-        setConflictMessage(error.message);
+        setSaveState("error");
+        toast({ tone: "error", title: "儲存筆記失敗", detail: error.message });
         return false;
       }
-      setSaveState("error");
-      toast({ tone: "error", title: "儲存筆記失敗", detail: error.message });
+    })();
+    saveInFlight.current = operation;
+    const saved = await operation;
+    saveInFlight.current = null;
+    if (!saved) return false;
+    if (draftRef.current !== savedBodyRef.current) return saveNote();
+    return true;
+  }, [draft, savedBody, selectedNote, toast, version]);
+
+  const revokePendingConsent = useCallback(async (consent: PendingContextConsent | null = pendingConsent) => {
+    if (!consent) return true;
+    try {
+      const result = await api<{ ok: true; revoked: boolean; status: "revoked" | "used" | "expired" }>(`/api/context-consents/${encodeURIComponent(consent.token)}`, { method: "DELETE" });
+      const statusText = result.status === "revoked" ? "已取消擴大筆記檢索；原問題未使用額外筆記脈絡。"
+        : result.status === "used" ? "筆記範圍授權已送出，無法撤回此次請求。"
+          : "筆記範圍授權已逾時；原問題未使用額外筆記脈絡。";
+      setMessages((current) => current.map((message) => message.id === consent.assistantMessageId
+        ? { ...message, content: statusText } : message));
+      if (result.status === "used") setChatError(statusText);
+      setPendingConsent((current) => current?.token === consent.token ? null : current);
+      return true;
+    } catch (cause) {
+      setChatError(cause instanceof Error ? cause.message : "無法撤銷筆記範圍授權");
       return false;
     }
-  }, [draft, savedBody, selectedNote, toast, version]);
+  }, [pendingConsent]);
+
+  const abortActiveChat = useCallback(() => {
+    if (!activeChatRequest.current) return;
+    activeChatRequest.current = null;
+    activeChatConversationId.current = null;
+    chatAbort.current?.abort();
+    chatAbort.current = null;
+    setChatLoading(false);
+  }, []);
 
   useEffect(() => {
     if (!selectedNote || draft === savedBody || saveState === "conflict") return;
@@ -223,23 +338,38 @@ export function useApp(dialogs: DialogActions) {
   }, [dirty]);
 
   const selectNote = useCallback(async (note: Note) => {
-    if (note.id === noteId) return;
+    abortActiveChat();
+    if (!(await revokePendingConsent())) return;
+    if (note.id === noteId) {
+      const noteConversation = conversations.find((conversation) => conversation.note_id === note.id);
+      if (selectedConversation?.note_id !== note.id) setConversationId(noteConversation?.id ?? "");
+      setMobilePanel("edit");
+      return;
+    }
     if (dirty && !(await saveNote())) return;
     setNoteId(note.id); setDraft(note.body); setSavedBody(note.body); setVersion(note.version);
     setSaveState("saved"); setConflictMessage("");
-  }, [dirty, noteId, saveNote]);
+    const noteConversation = conversations.find((conversation) => conversation.note_id === note.id);
+    setConversationId(noteConversation?.id ?? "");
+    setMobilePanel("edit");
+  }, [abortActiveChat, conversations, dirty, noteId, revokePendingConsent, saveNote, selectedConversation]);
 
   const switchWorkspace = useCallback(async (next: string) => {
     if (next === workspaceId) return;
+    abortActiveChat();
+    if (!(await revokePendingConsent())) return;
     if (dirty && !(await saveNote())) return;
     setWorkspaceId(next);
     setConversationId("");
     setQuery("");
-  }, [dirty, saveNote, workspaceId]);
+  }, [abortActiveChat, dirty, revokePendingConsent, saveNote, workspaceId]);
 
   const createWorkspaceWithName = useCallback(async (name: string) => {
     const trimmed = name.trim();
     if (!trimmed) return false;
+    abortActiveChat();
+    if (!(await revokePendingConsent())) return false;
+    if (dirty && !(await saveNote())) return false;
     try {
       const result = await api<{ workspace: { id: string } }>("/api/workspaces", { method: "POST", body: JSON.stringify({ name: trimmed }) });
       await loadBootstrap();
@@ -250,7 +380,7 @@ export function useApp(dialogs: DialogActions) {
       void fail(cause, "建立工作區失敗");
       return false;
     }
-  }, [fail, loadBootstrap, toast]);
+  }, [abortActiveChat, dirty, fail, loadBootstrap, revokePendingConsent, saveNote, toast]);
 
   const createWorkspace = useCallback(async () => {
     const name = await dialogs.prompt({
@@ -296,13 +426,15 @@ export function useApp(dialogs: DialogActions) {
       confirmLabel: "刪除工作區", tone: "danger"
     });
     if (!ok) return;
+    abortActiveChat();
+    if (!(await revokePendingConsent())) return;
     try {
       await api<{ ok: true }>(`/api/workspaces/${encodeURIComponent(selectedWorkspace.id)}`, { method: "DELETE" });
       setWorkspaceId("");
       await loadBootstrap();
       toast({ tone: "success", title: "工作區已刪除" });
     } catch (cause) { void fail(cause, "刪除工作區失敗"); }
-  }, [dialogs, fail, loadBootstrap, notes.length, selectedWorkspace, toast]);
+  }, [abortActiveChat, dialogs, fail, loadBootstrap, notes.length, revokePendingConsent, selectedWorkspace, toast]);
 
   const createNote = useCallback(async () => {
     if (!workspaceId) return;
@@ -311,6 +443,9 @@ export function useApp(dialogs: DialogActions) {
       placeholder: "專案/想法.md", hint: "使用 / 建立資料夾，路徑需以 .md 結尾。", maxLength: 300
     });
     if (!path) return;
+    abortActiveChat();
+    if (!(await revokePendingConsent())) return;
+    if (dirty && !(await saveNote())) return;
     const title = titleFromPath(path);
     try {
       const result = await api<{ note: Note }>("/api/notes", {
@@ -322,7 +457,7 @@ export function useApp(dialogs: DialogActions) {
       setMobilePanel("edit");
       toast({ tone: "success", title: "筆記已建立", detail: result.note.path });
     } catch (cause) { void fail(cause, "建立筆記失敗"); }
-  }, [dialogs, fail, toast, workspaceId]);
+  }, [abortActiveChat, dialogs, dirty, fail, revokePendingConsent, saveNote, toast, workspaceId]);
 
   const renameOrMoveNote = useCallback(async () => {
     if (!selectedNote) return;
@@ -376,6 +511,8 @@ export function useApp(dialogs: DialogActions) {
       confirmLabel: "刪除筆記", tone: "danger"
     });
     if (!ok) return;
+    abortActiveChat();
+    if (!(await revokePendingConsent())) return;
     if (dirty && !(await saveNote())) return;
     try {
       await api<{ ok: true }>(`/api/notes/${selectedNote.id}`, { method: "DELETE" });
@@ -389,10 +526,12 @@ export function useApp(dialogs: DialogActions) {
       }
       toast({ tone: "success", title: "筆記已刪除" });
     } catch (cause) { void fail(cause, "刪除筆記失敗"); }
-  }, [dialogs, dirty, fail, notes, saveNote, selectedNote, toast]);
+  }, [abortActiveChat, dialogs, dirty, fail, notes, revokePendingConsent, saveNote, selectedNote, toast]);
 
   const newConversation = useCallback(async () => {
     if (!workspaceId) return;
+    abortActiveChat();
+    if (!(await revokePendingConsent())) return;
     try {
       const result = await api<{ conversation: Conversation }>("/api/conversations", { method: "POST", body: JSON.stringify({ workspaceId }) });
       setConversations((current) => [result.conversation, ...current]);
@@ -400,7 +539,18 @@ export function useApp(dialogs: DialogActions) {
       setChatError("");
       setSelectedSources(parseSourceIds(result.conversation.source_workspace_ids));
     } catch (cause) { void fail(cause, "建立對話失敗"); }
-  }, [fail, toast, workspaceId]);
+  }, [abortActiveChat, fail, revokePendingConsent, toast, workspaceId]);
+
+  const selectConversation = useCallback(async (next: string) => {
+    const target = conversations.find((item) => item.id === next);
+    if (target?.note_id) {
+      const note = notes.find((item) => item.id === target.note_id);
+      if (note) { await selectNote(note); return; }
+    }
+    if (next !== conversationId && !(await revokePendingConsent())) return;
+    abortActiveChat();
+    setConversationId(next);
+  }, [abortActiveChat, conversationId, conversations, notes, revokePendingConsent, selectNote]);
 
   const updateConversation = useCallback(async (patch: Record<string, unknown>) => {
     if (!selectedConversation) return;
@@ -427,33 +577,80 @@ export function useApp(dialogs: DialogActions) {
       confirmLabel: "刪除對話", tone: "danger"
     });
     if (!ok) return;
+    abortActiveChat();
+    if (!(await revokePendingConsent())) return;
     try {
       await api<{ ok: true }>(`/api/conversations/${selectedConversation.id}`, { method: "DELETE" });
       setConversations((current) => current.filter((conversation) => conversation.id !== selectedConversation.id));
       setConversationId("");
       toast({ tone: "success", title: "對話已刪除" });
     } catch (cause) { void fail(cause, "刪除對話失敗"); }
-  }, [dialogs, fail, selectedConversation, toast]);
+  }, [abortActiveChat, dialogs, fail, revokePendingConsent, selectedConversation, toast]);
 
-  const sendMessage = useCallback(async (options?: { retry?: string }) => {
+  const cancelContextConsent = useCallback(async () => {
+    return revokePendingConsent();
+  }, [revokePendingConsent]);
+
+  const sendMessage = useCallback(async (options?: { retry?: string; consent?: boolean; requestId?: string }) => {
     const content = (options?.retry ?? chatInput).trim();
-    if (!content || !selectedConversation || chatLoading) return;
+    if (!content || chatLoading) return;
+    if (!options?.consent && pendingConsent && !(await revokePendingConsent())) return;
+    let targetConversation = selectedConversation;
+    if (!targetConversation && selectedNote) {
+      if (dirty) {
+        window.clearTimeout(saveTimer.current);
+        if (!(await saveNote())) return;
+      }
+      try {
+        const result = await api<{ conversation: Conversation }>('/api/conversations', {
+          method: 'POST', body: JSON.stringify({ workspaceId, noteId: selectedNote.id })
+        });
+        targetConversation = result.conversation;
+        setConversations((current) => current.some((item) => item.id === result.conversation.id)
+          ? current : [result.conversation, ...current]);
+      } catch (cause) {
+        void fail(cause, '建立筆記對話失敗');
+        return;
+      }
+    }
+    if (!targetConversation) return;
+    if (targetConversation.note_id && dirty) {
+      window.clearTimeout(saveTimer.current);
+      if (!(await saveNote())) return;
+    }
     setChatInput(""); setChatLoading(true); setChatError("");
     chatAbort.current = new AbortController();
-    const optimisticId = `pending-${Date.now()}`;
-    setMessages((current) => [...current,
-      { id: optimisticId, role: "user", content },
-      { id: `${optimisticId}-assistant`, role: "assistant", content: "" }]);
+    const requestId = options?.requestId ?? (options?.consent ? pendingConsent?.requestId ?? '' : crypto.randomUUID());
+    if (!requestId) { setChatLoading(false); return; }
+    const optimisticAssistantId = `pending-${requestId}-assistant`;
+    const consentAttempt = options?.consent ? pendingConsent : null;
+    activeChatRequest.current = requestId;
+    activeChatConversationId.current = targetConversation.id;
+    if (options?.consent || options?.requestId) {
+      setMessages((current) => [...current, { id: optimisticAssistantId, role: "assistant", content: "" }]);
+    } else {
+      setMessages((current) => [...current,
+        { id: requestId, role: "user", content },
+        { id: optimisticAssistantId, role: "assistant", content: "" }]);
+    }
 
     try {
+      const consent = consentAttempt;
       const response = await fetch("/api/chat", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ conversationId, content }),
+        body: JSON.stringify({ conversationId: targetConversation.id, content, requestId,
+          ...(consent ? { consentToken: consent.token, expansion: {
+            layers: consent.layers, noteLimit: consent.noteLimit,
+            costLimitUsd: consent.costLimit.trim() ? Number(consent.costLimit) : null
+          } } : {}) }),
         signal: chatAbort.current.signal
       });
       if (!response.ok || !response.body) {
-        const payload = await response.json().catch(() => ({})) as { error?: string };
+        const payload = await response.json().catch(() => ({})) as { error?: string; estimate?: { costUsd?: number | null } };
+        if (consent && payload.estimate) setPendingConsent((current) => current ? {
+          ...current, error: payload.error, estimatedCostUsd: payload.estimate?.costUsd ?? current.estimatedCostUsd
+        } : current);
         throw new ApiError(payload.error ?? "AI 回覆失敗", response.status);
       }
       if (!response.headers.get("content-type")?.includes("text/event-stream")) {
@@ -465,6 +662,10 @@ export function useApp(dialogs: DialogActions) {
       let buffer = "";
       let answer = "";
       let sources: Source[] = [];
+      let proposalData: { base: string; body: string; version: number; instruction: string; sources?: Source[] } | null = null;
+      let consentData: Omit<PendingContextConsent, 'content' | 'costLimit' | 'error'> | null = null;
+      let contextSummary: Message['context_summary'] = undefined;
+      let callUsage: AiCallUsage[] = [];
       let eventName = "message";
 
       while (true) {
@@ -481,6 +682,32 @@ export function useApp(dialogs: DialogActions) {
             eventName = "message";
             continue;
           }
+          if (eventName === "usage") {
+            try {
+              const usage = JSON.parse(line.slice(6)) as AiCallUsage;
+              callUsage.push(usage);
+              if (activeChatRequest.current === requestId) {
+                setConversationUsage((current) => current.some((item) => item.id === usage.id) ? current : [...current, usage]);
+              }
+            } catch { /* Ignore malformed usage metadata. */ }
+            eventName = "message";
+            continue;
+          }
+          if (eventName === "consent") {
+            try { consentData = JSON.parse(line.slice(6)) as typeof consentData; } catch { consentData = null; }
+            eventName = "message";
+            continue;
+          }
+          if (eventName === "proposal") {
+            try { proposalData = JSON.parse(line.slice(6)) as typeof proposalData; } catch { proposalData = null; }
+            eventName = "message";
+            continue;
+          }
+          if (eventName === "context") {
+            try { contextSummary = JSON.parse(line.slice(6)) as Message['context_summary']; } catch { contextSummary = undefined; }
+            eventName = "message";
+            continue;
+          }
           if (line === "data: [DONE]") continue;
           try {
             const chunk = JSON.parse(line.slice(6)) as { choices?: Array<{ delta?: { content?: string } }> };
@@ -488,32 +715,52 @@ export function useApp(dialogs: DialogActions) {
           } catch { /* non-JSON provider events */ }
         }
         setMessages((current) => current.map((message) => (
-          message.id === `${optimisticId}-assistant` ? { ...message, content: answer, sources } : message
+          message.id === optimisticAssistantId ? { ...message, content: answer, sources, usage: callUsage, context_summary: contextSummary } : message
         )));
       }
 
-      setMessages((current) => current
-        .filter((message) => message.id !== optimisticId && message.id !== `${optimisticId}-assistant`)
-        .concat([
-          { id: `local-${Date.now()}`, role: "user", content },
-          { id: `local-answer-${Date.now()}`, role: "assistant", content: answer || "模型沒有產生文字回覆。", sources }
-        ]));
+      const finalAnswer = answer || (consentData ? "我需要擴大本次筆記檢索範圍，等待你一次性確認。"
+        : proposalData ? "已建立筆記修改提案。請檢視差異並手動套用。" : "模型沒有產生文字回覆。");
+      const receivedConsent = consentData as Omit<PendingContextConsent, 'content' | 'costLimit' | 'error'> | null;
+      const assistantId = callUsage[0]?.message_id ?? receivedConsent?.assistantMessageId ?? `local-answer-${requestId}`;
+      if (activeChatRequest.current === requestId
+        && (!conversationIdRef.current || conversationIdRef.current === targetConversation.id)) setConversationId(targetConversation.id);
+      setMessages((current) => current.map((message) => message.id === optimisticAssistantId
+        ? { ...message, id: assistantId, content: finalAnswer, sources,
+          proposal_json: proposalData ? JSON.stringify(proposalData) : null, usage: callUsage, context_summary: contextSummary }
+        : message));
+      if (activeChatRequest.current === requestId) {
+        if (receivedConsent) setPendingConsent({ ...receivedConsent, content, costLimit: '' });
+        else if (options?.consent) setPendingConsent(null);
+      }
       setConversations((current) => current.map((conversation) => (
-        conversation.id === selectedConversation.id && conversation.title === "新對話"
+        conversation.id === targetConversation!.id && (conversation.title === "新對話" || conversation.title === "筆記對話")
           ? { ...conversation, title: content.slice(0, 32) } : conversation
       )));
     } catch (cause) {
-      setMessages((current) => current.filter((message) => message.id !== `${optimisticId}-assistant`));
-      if (cause instanceof TypeError && navigator.onLine) { redirectToAccess(); return; }
+      const isActiveRequest = activeChatRequest.current === requestId;
+      if (isActiveRequest && (!conversationIdRef.current || conversationIdRef.current === targetConversation.id)) setConversationId(targetConversation.id);
+      if (isActiveRequest && consentAttempt && cause instanceof ApiError
+        && ((cause.status !== undefined && cause.status >= 500) || (cause.status === 409 && cause.message.includes("授權")))) {
+        await revokePendingConsent(consentAttempt);
+      }
+      setMessages((current) => current.filter((message) => message.id !== optimisticAssistantId));
+      if (isActiveRequest && cause instanceof TypeError && navigator.onLine) { redirectToAccess(); return; }
       const aborted = cause instanceof Error && cause.name === "AbortError";
       const message = aborted ? "已停止產生回覆。原始訊息仍保留。" : cause instanceof Error ? cause.message : "AI 回覆失敗";
-      if (isAccessFailure(message)) setAccessBlocked(true);
-      else setChatError(message);
+      if (isActiveRequest) {
+        if (isAccessFailure(message)) setAccessBlocked(true);
+        else setChatError(message);
+      }
     } finally {
-      chatAbort.current = null;
-      setChatLoading(false);
+      if (activeChatRequest.current === requestId) {
+        activeChatRequest.current = null;
+        activeChatConversationId.current = null;
+        chatAbort.current = null;
+        setChatLoading(false);
+      }
     }
-  }, [chatInput, chatLoading, conversationId, selectedConversation]);
+  }, [chatInput, chatLoading, dirty, fail, pendingConsent, revokePendingConsent, saveNote, selectedConversation, selectedNote, workspaceId]);
 
   const stopChat = useCallback(() => chatAbort.current?.abort(), []);
 
@@ -562,34 +809,47 @@ export function useApp(dialogs: DialogActions) {
   }, [fail, workspaceId]);
 
   const refreshWorkspace = useCallback(async () => {
+    const requestedWorkspaceId = workspaceId;
+    const requestedNoteId = noteId;
+    const requestedConversationId = conversationId;
     try {
       const data = await loadBootstrap();
-      if (workspaceId) {
-        const result = await api<{ notes: Note[] }>(`/api/workspaces/${workspaceId}/notes`);
-        const remote = result.notes.find((note) => note.id === noteId);
+      if (workspaceIdRef.current !== requestedWorkspaceId) return;
+      if (requestedWorkspaceId) {
+        const result = await api<{ notes: Note[] }>(`/api/workspaces/${requestedWorkspaceId}/notes`);
+        if (workspaceIdRef.current !== requestedWorkspaceId) return;
+        const remote = result.notes.find((note) => note.id === requestedNoteId);
         setNotes(result.notes);
-        if (selectedNote && !remote) {
+        if (noteIdRef.current === requestedNoteId && selectedNote && !remote) {
           setNoteId(""); setDraft(""); setSavedBody(""); setVersion(0);
-        } else if (selectedNote && remote) {
-          if (dirty && remote.version !== version) {
+        } else if (noteIdRef.current === requestedNoteId && selectedNote && remote) {
+          if (draftRef.current !== savedBodyRef.current && remote.version !== versionRef.current) {
             setSaveState("conflict");
             setConflictMessage("另一個裝置已有更新版本。這份本機草稿仍保留，可重新載入或另存副本。");
-          } else if (!dirty) {
+          } else if (draftRef.current === savedBodyRef.current) {
+            versionRef.current = remote.version;
             setDraft(remote.body); setSavedBody(remote.body); setVersion(remote.version); setSaveState("saved");
           }
         }
       }
-      if (conversationId) {
-        const result = await api<{ messages: Message[] }>(`/api/conversations/${conversationId}`);
-        setMessages(result.messages);
+      if (requestedConversationId && !(activeChatRequest.current && activeChatConversationId.current === requestedConversationId)) {
+        const result = await api<{ messages: Message[]; usage: AiCallUsage[]; pendingConsent: PendingContextConsent | null }>(`/api/conversations/${requestedConversationId}`);
+        if (conversationIdRef.current !== requestedConversationId
+          || (activeChatRequest.current && activeChatConversationId.current === requestedConversationId)) return;
+        const byMessage = new Map<string, AiCallUsage[]>();
+        for (const call of result.usage ?? []) if (call.message_id) byMessage.set(call.message_id, [...(byMessage.get(call.message_id) ?? []), call]);
+        setMessages(result.messages.map((message) => ({ ...message, usage: byMessage.get(message.id) ?? [] })));
+        setConversationUsage(result.usage ?? []);
+        setPendingConsent(result.pendingConsent ?? null);
       }
+      if (workspaceIdRef.current !== requestedWorkspaceId || conversationIdRef.current !== requestedConversationId) return;
       if (data.settings.credentials.openrouter.configured && !modelCatalog.length) void refreshModelCatalog();
       toast({ tone: "success", title: "已同步最新資料" });
     } catch (cause) { void fail(cause, "重新整理同步資料失敗"); }
-  }, [conversationId, dirty, fail, loadBootstrap, modelCatalog.length, noteId, refreshModelCatalog, selectedNote, toast, version, workspaceId]);
+  }, [conversationId, fail, loadBootstrap, modelCatalog.length, noteId, refreshModelCatalog, selectedNote, toast, workspaceId]);
 
   const requestNoteProposal = useCallback(async () => {
-    if (!selectedNote || dirty || saveState !== "saved") return;
+    if (!selectedNote || dirty || saveState !== "saved" || chatLoading) return;
     const instruction = await dialogs.prompt({
       title: "AI 修改提案",
       description: "筆記正文會作為上下文送給所選模型；提案產生後需你先檢視差異。",
@@ -598,15 +858,52 @@ export function useApp(dialogs: DialogActions) {
       multiline: true, maxLength: 4000
     });
     if (!instruction) return;
+    let proposalConversationId = selectedConversation?.id;
+    if (!proposalConversationId && workspaceId) {
+      try {
+        const result = await api<{ conversation: Conversation }>("/api/conversations", {
+          method: "POST", body: JSON.stringify({ workspaceId, noteId: selectedNote.id })
+        });
+        proposalConversationId = result.conversation.id;
+        setConversations((current) => current.some((item) => item.id === result.conversation.id)
+          ? current : [result.conversation, ...current]);
+        setConversationId(result.conversation.id);
+      } catch (cause) {
+        void fail(cause, "建立筆記對話失敗");
+        return;
+      }
+    }
     setProposalBusy(true);
     try {
-      const result = await api<{ body: string; version: number }>(`/api/notes/${selectedNote.id}/proposal`, {
-        method: "POST", body: JSON.stringify({ instruction, conversationId: selectedConversation?.id, version })
+      const result = await api<{ body: string; version: number; sources?: Source[]; usage?: AiCallUsage; conversation?: Conversation; retrievalUnavailable?: boolean }>(`/api/notes/${selectedNote.id}/proposal`, {
+        method: "POST", body: JSON.stringify({ instruction, conversationId: proposalConversationId, version, webEnabled: proposalWebEnabled })
       });
-      setProposal({ base: draft, body: result.body, version: result.version, instruction });
+      setProposal({ base: draft, body: result.body, version: result.version, instruction, noteId: selectedNote.id,
+        sources: result.sources, retrievalUnavailable: result.retrievalUnavailable });
+      if (result.conversation) {
+        setConversations((current) => current.some((item) => item.id === result.conversation!.id)
+          ? current.map((item) => item.id === result.conversation!.id ? result.conversation! : item)
+          : [result.conversation!, ...current]);
+        setConversationId(result.conversation.id);
+      }
+      if (result.usage) setConversationUsage((current) => [...current, result.usage!]);
     } catch (cause) { void fail(cause, "AI 提案失敗"); }
     finally { setProposalBusy(false); }
-  }, [dialogs, draft, dirty, fail, saveState, selectedConversation, selectedNote, toast, version]);
+  }, [chatLoading, dialogs, draft, dirty, fail, proposalWebEnabled, saveState, selectedConversation, selectedNote, toast, version, workspaceId]);
+
+  const openMessageProposal = useCallback(async (message: Message) => {
+    try {
+      if (!message.proposal_json) return;
+      const stored = JSON.parse(message.proposal_json) as { base: string; body: string; version: number; instruction: string; noteId?: string; sources?: Source[]; retrievalUnavailable?: boolean };
+      const target = notes.find((note) => note.id === stored.noteId);
+      if (stored.noteId && !target) { setChatError("提案所屬筆記已不存在，無法檢視或套用。"); return; }
+      if (target && target.id !== noteId) {
+        if (dirty && !(await saveNote())) return;
+        await selectNote(target);
+      }
+      setProposal(stored);
+    } catch { setChatError("這則提案資料格式無效，無法開啟。"); }
+  }, [dirty, noteId, notes, saveNote, selectNote]);
 
   const applyNoteProposal = useCallback(async () => {
     if (!selectedNote || !proposal) return;
@@ -632,6 +929,9 @@ export function useApp(dialogs: DialogActions) {
       title: `建立「${target}」`, description: "這個 Wiki 連結指向尚未存在的頁面。", confirmLabel: "建立頁面"
     });
     if (!create || !workspaceId) return;
+    abortActiveChat();
+    if (!(await revokePendingConsent())) return;
+    if (dirty && !(await saveNote())) return;
     try {
       const result = await api<{ note: Note }>("/api/notes", {
         method: "POST", body: JSON.stringify({ workspaceId, path: `${target}.md`, body: `# ${target}\n\n` })
@@ -640,7 +940,7 @@ export function useApp(dialogs: DialogActions) {
       setNoteId(result.note.id); setDraft(result.note.body); setSavedBody(result.note.body); setVersion(result.note.version);
       setSaveState("saved");
     } catch (cause) { void fail(cause, "建立頁面失敗"); }
-  }, [dialogs, fail, notes, selectNote, toast, workspaceId]);
+  }, [abortActiveChat, dialogs, dirty, fail, notes, revokePendingConsent, saveNote, selectNote, toast, workspaceId]);
 
   const saveSettings = useCallback(async () => {
     if (!settingsDraft) return;
@@ -777,11 +1077,14 @@ export function useApp(dialogs: DialogActions) {
     saveDraftAsCopy, renameOrMoveNote, deleteNote, backlinks,
     editorMode, setEditorMode, mobilePanel, setMobilePanel, query, setQuery,
     conversations, workspaceConversations, conversationId, setConversationId,
-    selectedConversation, newConversation, renameConversation, deleteConversation, updateConversation,
+    selectedConversation, newConversation, selectConversation, renameConversation, deleteConversation, updateConversation,
+    cancelContextConsent,
     messages, chatInput, setChatInput, chatLoading, chatError, setChatError,
     selectedSources, setSelectedSources, sendMessage, stopChat, messagesEnd,
     importPreview, importName, importSkipped, importBusy, handleImport, runImport, setImportPreview,
-    proposal, setProposal, proposalBusy, requestNoteProposal, applyNoteProposal, openWikiTarget,
+    proposal, setProposal, proposalBusy, requestNoteProposal, applyNoteProposal, openMessageProposal,
+    proposalWebEnabled, setProposalWebEnabled, pendingConsent, setPendingConsent, conversationUsage,
+    openWikiTarget,
     settingsOpen, setSettingsOpen, settingsTab, setSettingsTab, settingsDraft, setSettingsDraft,
     settingsBusy, saveSettings, modelCatalog, visibleModels,
     modelQuery, setModelQuery, modelLoading, modelError, refreshModelCatalog,

@@ -35,6 +35,18 @@ export function ProposalDialog({ app }: { app: AppController }) {
           <span>只顯示變動</span>
         </label>
       </div>
+      {proposal.sources && proposal.sources.length > 0 && (
+        <details className="proposal-references">
+          <summary>此提案參照 {proposal.sources.length} 個筆記／網頁來源</summary>
+          <div>{proposal.sources.map((source, index) => (
+            <p key={`${source.type}-${index}`}>
+              <b>{source.type === "note" ? "筆記" : "網頁"}：{source.title}</b>
+              <small>{source.path ?? source.url}</small>
+            </p>
+          ))}</div>
+        </details>
+      )}
+      {proposal.retrievalUnavailable && <p className="review-note is-warning">語意檢索目前不可用；此提案僅使用錨定筆記及仍可取得的結構化 metadata。</p>}
       <pre className="diff-view"><code>
         {shown.map((line, index) => (
           <span className={`diff-line diff-${line.kind}`} key={`${index}-${line.kind}`}>

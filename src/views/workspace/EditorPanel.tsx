@@ -1,5 +1,5 @@
 import {
-  AlertTriangle, Check, Eye, Columns2, FileCode2, Link2, Loader2,
+  AlertTriangle, Check, Eye, Columns2, FileCode2, Globe, Link2, Loader2,
   MoreHorizontal, PencilLine, Save, Sparkles, Trash2, Wand2
 } from "lucide-react";
 import { Badge, Button, EmptyState, Segmented } from "../../ui/primitives";
@@ -145,6 +145,11 @@ export function EditorPanel({ app }: { app: AppController }) {
                 {note.embedding_status === "ready" ? "已索引" : "索引重建中"}
               </Badge>
             </span>
+            <label className="proposal-web-toggle" title={!app.bootstrap?.settings.credentials.tavily.configured ? "需先設定 Tavily Key" : "只影響下一次手動提案，不會改動對話設定"}>
+              <input type="checkbox" checked={app.proposalWebEnabled} disabled={!app.bootstrap?.settings.credentials.tavily.configured}
+                onChange={(event) => app.setProposalWebEnabled(event.target.checked)} />
+              <Globe size={12} aria-hidden="true" />提案搜尋網路
+            </label>
             <Button
               size="sm"
               variant="accent"

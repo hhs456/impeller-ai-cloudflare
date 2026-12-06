@@ -19,6 +19,7 @@ export type Note = {
 export type Conversation = {
   id: string;
   workspace_id: string;
+  note_id?: string | null;
   title: string;
   model: string;
   notes_enabled: number;
@@ -33,6 +34,7 @@ export type Source = {
   url?: string;
   excerpt?: string;
   noteId?: string;
+  relation?: string;
 };
 
 export type Message = {
@@ -40,7 +42,29 @@ export type Message = {
   role: "user" | "assistant";
   content: string;
   sources?: string | Source[];
+  proposal_json?: string | null;
+  context_json?: string | null;
+  reply_to_message_id?: string | null;
+  context_summary?: { graphLayers: number; graphNodes: number; excerptCount: number; omitted: number; retrievalUnavailable?: boolean };
+  usage?: AiCallUsage[];
   created_at?: string;
+};
+
+export type AiCallUsage = {
+  id: string;
+  message_id: string | null;
+  call_type: "chat" | "proposal";
+  provider: string;
+  model: string;
+  input_tokens: number | null;
+  output_tokens: number | null;
+  cached_tokens: number | null;
+  cost_usd: number | null;
+  input_price_per_million: number | null;
+  output_price_per_million: number | null;
+  usage_status: "actual" | "estimated" | "unavailable";
+  cost_source: "actual" | "estimated" | "unavailable";
+  created_at: string;
 };
 
 export type ImportItem = { path: string; content: string; conflict: boolean };
@@ -75,6 +99,7 @@ export type ModelInfo = {
   contextLength: number | null;
   pricing: { input: string | null; output: string | null };
   maxCompletionTokens: number | null;
+  supportsTools?: boolean;
 };
 
 export type Bootstrap = {

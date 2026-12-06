@@ -7,13 +7,24 @@ import type { ReactNode } from "react";
 import { Badge, Button, EmptyState, IconButton, Kbd } from "../../ui/primitives";
 import { Menu, MenuItem, MenuLabel, MenuSeparator, Select } from "../../ui/overlay";
 import { MarkdownBody } from "../../ui/markdown";
-import { modelShortName, parseSources } from "../../lib/utils";
+import { formatCount, modelShortName, parseSources } from "../../lib/utils";
 import type { AppController } from "../../lib/useApp";
 import type { Message, Source } from "../../lib/types";
 
 export function ChatPanel({ app }: { app: AppController }) {
   const conversation = app.selectedConversation;
+  const showEmpty = !conversation && !app.selectedNote;
   const sourceWorkspaces = (app.bootstrap?.workspaces ?? []).filter((workspace) => workspace.id !== app.workspaceId);
+  const conversationOptions = app.workspaceConversations.map((item) => ({
+    value: item.id,
+    label: `${item.note_id ? `${app.notes.find((note) => note.id === item.note_id)?.title ?? "筆記"} · ` : ""}${item.title}`
+  }));
+  const totalInput = app.conversationUsage.reduce((sum, call) => sum + (call.input_tokens ?? 0), 0);
+  const totalOutput = app.conversationUsage.reduce((sum, call) => sum + (call.output_tokens ?? 0), 0);
+  const totalCached = app.conversationUsage.reduce((sum, call) => sum + (call.cached_tokens ?? 0), 0);
+  const totalCost = app.conversationUsage.reduce((sum, call) => sum + (call.cost_usd ?? 0), 0);
+  const costKnown = app.conversationUsage.some((call) => call.cost_usd !== null);
+  const costEstimated = app.conversationUsage.some((call) => call.cost_source === "estimated");
 
   const modelOptions = [
     ...(conversation && !app.modelCatalog.some((model) => model.id === conversation.model)
@@ -43,7 +54,7 @@ export function ChatPanel({ app }: { app: AppController }) {
         </div>
       </div>
 
-      {!conversation ? (
+      {showEmpty ? (
         <EmptyState
           icon={<MessageSquarePlus />}
           title={app.workspaceConversations.length ? "選擇一段對話" : "還沒有對話"}
@@ -55,7 +66,7 @@ export function ChatPanel({ app }: { app: AppController }) {
               <Select
                 value=""
                 options={app.workspaceConversations.map((item) => ({ value: item.id, label: item.title }))}
-                onChange={(next) => app.setConversationId(next)}
+                onChange={(next) => void app.selectConversation(next)}
                 ariaLabel="選擇對話"
                 placeholder="載入既有對話"
                 size="sm"
@@ -68,6 +79,20 @@ export function ChatPanel({ app }: { app: AppController }) {
       ) : (
         <>
           <div className="chat-toolbar">
+            {conversationOptions.length > 0 && (
+              <Select
+                value={conversation?.id ?? ""}
+                options={conversationOptions}
+                onChange={(next) => void app.selectConversation(next)}
+                ariaLabel="選擇對話"
+                placeholder={app.selectedNote ? `傳送後建立「${app.selectedNote.title}」對話` : "選擇對話"}
+                searchable
+                size="sm"
+                panelWidth={288}
+              />
+            )}
+            {!conversation && app.selectedNote && <div className="note-chat-anchor">目前筆記：<b>{app.selectedNote.title}</b><span>首次傳送時建立固定對話</span></div>}
+            {conversation && (
             <Select
               value={conversation.model}
               options={modelOptions}
@@ -79,6 +104,8 @@ export function ChatPanel({ app }: { app: AppController }) {
               panelWidth={288}
               emptyText="模型目錄載入中…"
             />
+            )}
+            {conversation && (
             <div className="chip-row">
               <ChipToggle
                 icon={<BookText size={13} strokeWidth={2} aria-hidden="true" />}
@@ -94,7 +121,7 @@ export function ChatPanel({ app }: { app: AppController }) {
                 title={!app.bootstrap?.settings.credentials.tavily.configured ? "需先在 AI 設定完成 Tavily 憑證" : undefined}
                 onClick={() => void app.updateConversation({ webEnabled: !conversation.web_enabled })}
               />
-              {Boolean(conversation.notes_enabled) && sourceWorkspaces.length > 0 && (
+              {Boolean(conversation.notes_enabled) && !conversation.note_id && sourceWorkspaces.length > 0 && (
                 <Menu
                   ariaLabel="額外來源工作區"
                   icon={<Layers size={13} strokeWidth={2} aria-hidden="true" />}
@@ -127,6 +154,10 @@ export function ChatPanel({ app }: { app: AppController }) {
                 </Menu>
               )}
             </div>
+            )}
+            {conversation && app.modelCatalog.find((model) => model.id === conversation.model)?.supportsTools === false && (
+              <small className="chat-tool-hint">此模型不支援工具呼叫；筆記修改仍可使用手動提案。</small>
+            )}
           </div>
 
           <div className="message-list">
@@ -142,32 +173,61 @@ export function ChatPanel({ app }: { app: AppController }) {
                 key={message.id}
                 message={message}
                 streaming={app.chatLoading && index === app.messages.length - 1 && message.role === "assistant"}
-                canRetry={message.role === "assistant" && !app.chatLoading && app.messages[index - 1]?.role === "user"}
-                retryText={app.messages[index - 1]?.role === "user" ? app.messages[index - 1]!.content : undefined}
+                canRetry={!app.chatLoading && (
+                  (message.role === "assistant" && app.messages[index - 1]?.role === "user")
+                  || (message.role === "user" && index === app.messages.length - 1 && Boolean(app.chatError))
+                )}
+                retryText={message.role === "user" ? message.content : app.messages[index - 1]?.role === "user" ? app.messages[index - 1]!.content : undefined}
+                retryLabel={message.role === "user" ? "重新送出失敗訊息" : "重新產生"}
                 notes={app.notes}
                 onOpenNote={(note) => void app.selectNote(note)}
-                onRetry={(text) => void app.sendMessage({ retry: text })}
+                onOpenProposal={() => app.openMessageProposal(message)}
+                onRetry={(text) => void app.sendMessage({ retry: text, ...(message.role === "user" ? { requestId: message.id } : {}) })}
               />
             ))}
             <div ref={app.messagesEnd} />
           </div>
+
+          {app.pendingConsent && (
+            <section className="context-consent" aria-label="一次性筆記脈絡授權">
+              <div className="context-consent-copy">
+                <b>擴大這一則訊息的筆記檢索範圍</b>
+                <p>{app.pendingConsent.reason}{app.pendingConsent.anchorTitle ? `；將包含錨定筆記「${app.pendingConsent.anchorTitle}」全文` : ""}。只對這則訊息生效，授權使用一次，5 分鐘後失效。</p>
+              </div>
+              <label>圖譜層數
+                <select value={app.pendingConsent.layers} onChange={(event) => app.setPendingConsent((current) => current ? { ...current, layers: Number(event.target.value) } : current)}>
+                  {[app.pendingConsent.anchorTitle ? 1 : 0, 2].filter((value, index, values) => value <= app.pendingConsent!.maxLayers && values.indexOf(value) === index)
+                    .map((value) => <option key={value} value={value}>{value} 層</option>)}
+                </select>
+              </label>
+              <label>筆記摘錄篇數
+                <select value={app.pendingConsent.noteLimit} onChange={(event) => app.setPendingConsent((current) => current ? { ...current, noteLimit: Number(event.target.value) } : current)}>
+                  {[5, 8, 10].filter((value) => value <= app.pendingConsent!.maxNoteLimit).map((value) => <option key={value} value={value}>{value} 篇</option>)}
+                </select>
+              </label>
+              <label className="context-cost-limit">費用上限（USD，可留空）
+                <input type="number" min="0" step="0.000001" value={app.pendingConsent.costLimit}
+                  onChange={(event) => app.setPendingConsent((current) => current ? { ...current, costLimit: event.target.value } : current)} />
+              </label>
+              <div className="context-estimate">
+                <span>預估約 {formatCount(app.pendingConsent.inputTokens)} 輸入 + {formatCount(app.pendingConsent.outputTokens)} 輸出 tokens</span>
+                <b>{app.pendingConsent.estimatedCostUsd === null ? "模型未提供價格" : `約 US$${app.pendingConsent.estimatedCostUsd.toFixed(6)}`}</b>
+                {app.pendingConsent.inputPricePerMillion !== null && <span>模型目錄單價：輸入 US${app.pendingConsent.inputPricePerMillion.toFixed(4)} / 百萬 tokens，輸出 US${app.pendingConsent.outputPricePerMillion?.toFixed(4) ?? "未提供"} / 百萬 tokens</span>}
+                <small>估算值，實際用量與供應商帳單可能不同</small>
+              </div>
+              {app.pendingConsent.error && <p className="context-consent-error" role="alert">{app.pendingConsent.error}</p>}
+              <div className="context-consent-actions">
+                <Button size="sm" variant="ghost" onClick={() => void app.cancelContextConsent()}>這次不擴大</Button>
+                <Button size="sm" variant="primary" loading={app.chatLoading} onClick={() => void app.sendMessage({ retry: app.pendingConsent!.content, consent: true })}>授權一次並繼續</Button>
+              </div>
+            </section>
+          )}
 
           {app.chatError && (
             <div className="chat-error" role="alert">
               <span>{app.chatError}</span>
               <div>
                 <button type="button" onClick={() => app.setChatError("")}>關閉</button>
-                {!app.chatLoading && app.messages.some((message) => message.role === "user") && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const lastUser = [...app.messages].reverse().find((message) => message.role === "user");
-                      if (lastUser) void app.sendMessage({ retry: lastUser.content });
-                    }}
-                  >
-                    重試上一則
-                  </button>
-                )}
               </div>
             </div>
           )}
@@ -177,7 +237,9 @@ export function ChatPanel({ app }: { app: AppController }) {
       )}
 
       <div className="chat-foot">
-        <span>AI 檢索範圍由你決定</span>
+        <span>{app.conversationId
+          ? `${app.conversationUsage.length} 次呼叫 · ${totalInput.toLocaleString("zh-TW")} 輸入 / ${totalOutput.toLocaleString("zh-TW")} 輸出 / ${totalCached.toLocaleString("zh-TW")} 快取 tokens · ${costKnown ? `US$${totalCost.toFixed(6)}${costEstimated ? "（含估算）" : ""}` : "費用未提供"}`
+          : "AI 檢索範圍由你決定"}</span>
         <button type="button" onClick={() => void app.refreshWorkspace()} title="同步最新資料" aria-label="同步最新資料">
           <RefreshCw size={13} strokeWidth={2} aria-hidden="true" />
         </button>
@@ -254,19 +316,27 @@ function Composer({ app }: { app: AppController }) {
 }
 
 function MessageRow({
-  message, streaming, canRetry, retryText, notes, onOpenNote, onRetry
+  message, streaming, canRetry, retryText, retryLabel, notes, onOpenNote, onOpenProposal, onRetry
 }: {
   message: Message;
   streaming: boolean;
   canRetry: boolean;
   retryText?: string;
+  retryLabel: string;
   notes: AppController["notes"];
   onOpenNote: (note: AppController["notes"][number]) => void;
+  onOpenProposal: () => void;
   onRetry: (text: string) => void;
 }) {
   const [copied, setCopied] = useState(false);
   const sources = parseSources(message.sources);
   const mine = message.role === "user";
+  let hasProposal = false;
+  try { hasProposal = Boolean(message.proposal_json && JSON.parse(message.proposal_json)?.body); } catch { /* malformed historical proposal */ }
+  const inputTokens = message.usage?.reduce((sum, item) => sum + (item.input_tokens ?? 0), 0) ?? 0;
+  const outputTokens = message.usage?.reduce((sum, item) => sum + (item.output_tokens ?? 0), 0) ?? 0;
+  const cachedTokens = message.usage?.reduce((sum, item) => sum + (item.cached_tokens ?? 0), 0) ?? 0;
+  const cost = message.usage?.reduce((sum, item) => sum + (item.cost_usd ?? 0), 0) ?? 0;
 
   const copy = async () => {
     try {
@@ -287,6 +357,14 @@ function MessageRow({
           </button>
         )}
       </div>
+
+      {hasProposal && (
+        <button type="button" className="proposal-card" onClick={onOpenProposal}>
+          <span className="proposal-card-mark"><PencilLine size={15} aria-hidden="true" /></span>
+          <span><b>筆記修改提案</b><small>開啟差異檢視；確認前不會寫入筆記</small></span>
+          <span className="proposal-card-action">檢視</span>
+        </button>
+      )}
       <div className="msg-bubble">
         {mine
           ? <p className="msg-plain">{message.content}</p>
@@ -303,13 +381,31 @@ function MessageRow({
             <span>{sources.length} 個引用來源</span>
           </summary>
           <div className="cite-list">
-            {sources.map((source, index) => <CiteRow key={`${source.type}-${index}`} source={source} index={index} notes={notes} onOpenNote={onOpenNote} />)}
+            {sources.map((source, index) => <CiteRow key={`${source.type}-${index}`} source={source}
+              index={sources.slice(0, index + 1).filter((item) => item.type === source.type).length - 1} notes={notes} onOpenNote={onOpenNote} />)}
           </div>
         </details>
       )}
 
+      {message.context_summary && (
+        <div className="context-summary">
+          {message.context_summary.graphLayers > 0 && <span>圖譜 {message.context_summary.graphLayers} 層 · {message.context_summary.graphNodes} 節點</span>}
+          <span>{message.context_summary.excerptCount} 篇正文摘錄</span>
+          {message.context_summary.omitted > 0 && <span>省略 {message.context_summary.omitted} 項</span>}
+          {message.context_summary.retrievalUnavailable && <span>語意檢索不可用，僅使用可用 metadata</span>}
+        </div>
+      )}
+
+      {!mine && !streaming && message.usage?.length ? (
+        <div className="message-usage" title={message.usage.map((item) => `${item.call_type}: ${item.usage_status} / cost ${item.cost_source}`).join("; ")}>
+          {formatCount(inputTokens)} in · {formatCount(outputTokens)} out · {formatCount(cachedTokens)} cached tokens · {
+            message.usage.every((item) => item.cost_usd === null) ? "費用未提供" : `US$${cost.toFixed(6)}`
+          } · {message.usage.some((item) => item.usage_status !== "actual" || item.cost_source !== "actual") ? "估算" : "實際用量"}
+        </div>
+      ) : null}
+
       {canRetry && retryText && (
-        <button type="button" className="msg-retry" onClick={() => onRetry(retryText)}>重新產生</button>
+        <button type="button" className="msg-retry" onClick={() => onRetry(retryText)}>{retryLabel}</button>
       )}
     </article>
   );
