@@ -1,20 +1,19 @@
 import {
-  ArrowUp, BookText, Check, Copy, Globe, Layers, MessageSquarePlus,
-  MoreHorizontal, PencilLine, Quote, RefreshCw, Square, Trash2
+  ArrowUp, BookText, Brain, Check, ChevronLeft, ChevronRight, Copy, Globe, Layers, MessageSquarePlus,
+  MoreHorizontal, PencilLine, Quote, RefreshCw, RotateCcw, Square, Trash2
 } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { Fragment, useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { Badge, Button, EmptyState, IconButton, Kbd } from "../../ui/primitives";
 import { Menu, MenuItem, MenuLabel, MenuSeparator, Select } from "../../ui/overlay";
 import { MarkdownBody } from "../../ui/markdown";
-import { formatCount, modelShortName, parseSources } from "../../lib/utils";
+import { formatCount, formatMessageTime, modelShortName, parseSources } from "../../lib/utils";
 import type { AppController } from "../../lib/useApp";
 import type { Message, Source } from "../../lib/types";
 
 export function ChatPanel({ app }: { app: AppController }) {
   const conversation = app.selectedConversation;
   const showEmpty = !conversation && !app.selectedNote;
-  const sourceWorkspaces = (app.bootstrap?.workspaces ?? []).filter((workspace) => workspace.id !== app.workspaceId);
   const conversationOptions = app.workspaceConversations.map((item) => ({
     value: item.id,
     label: `${item.note_id ? `${app.notes.find((note) => note.id === item.note_id)?.title ?? "筆記"} · ` : ""}${item.title}`
@@ -105,58 +104,8 @@ export function ChatPanel({ app }: { app: AppController }) {
               emptyText="模型目錄載入中…"
             />
             )}
-            {conversation && (
-            <div className="chip-row">
-              <ChipToggle
-                icon={<BookText size={13} strokeWidth={2} aria-hidden="true" />}
-                label="筆記"
-                active={Boolean(conversation.notes_enabled)}
-                onClick={() => void app.updateConversation({ notesEnabled: !conversation.notes_enabled })}
-              />
-              <ChipToggle
-                icon={<Globe size={13} strokeWidth={2} aria-hidden="true" />}
-                label="網路"
-                active={Boolean(conversation.web_enabled)}
-                disabled={!app.bootstrap?.settings.credentials.tavily.configured && !conversation.web_enabled}
-                title={!app.bootstrap?.settings.credentials.tavily.configured ? "需先在 AI 設定完成 Tavily 憑證" : undefined}
-                onClick={() => void app.updateConversation({ webEnabled: !conversation.web_enabled })}
-              />
-              {Boolean(conversation.notes_enabled) && !conversation.note_id && sourceWorkspaces.length > 0 && (
-                <Menu
-                  ariaLabel="額外來源工作區"
-                  icon={<Layers size={13} strokeWidth={2} aria-hidden="true" />}
-                  width={224}
-                  triggerClassName="chip menu-chip"
-                >
-                  {(close) => <>
-                    <MenuLabel>參照其他工作區（{app.selectedSources.length}）</MenuLabel>
-                    {sourceWorkspaces.map((workspace) => {
-                      const checked = app.selectedSources.includes(workspace.id);
-                      return (
-                        <MenuItem
-                          key={workspace.id}
-                          icon={checked ? <Check size={15} strokeWidth={2.4} aria-hidden="true" /> : undefined}
-                          onClick={() => {
-                            app.setSelectedSources((current) => (
-                              checked ? current.filter((id) => id !== workspace.id) : [...current, workspace.id]
-                            ));
-                            close();
-                            void app.updateConversation({});
-                          }}
-                        >
-                          {workspace.name}
-                        </MenuItem>
-                      );
-                    })}
-                    <MenuSeparator />
-                    <MenuItem onClick={() => { close(); void app.updateConversation({}); }}>套用來源</MenuItem>
-                  </>}
-                </Menu>
-              )}
-            </div>
-            )}
             {conversation && app.modelCatalog.find((model) => model.id === conversation.model)?.supportsTools === false && (
-              <small className="chat-tool-hint">此模型不支援工具呼叫；筆記修改仍可使用手動提案。</small>
+              <small className="chat-tool-hint">此模型不支援工具呼叫；筆記修改仍可使用手動提案，網路搜尋改為提問前搜尋。</small>
             )}
           </div>
 
@@ -168,60 +117,30 @@ export function ChatPanel({ app }: { app: AppController }) {
                 <p>筆記檢索與網路搜尋各自獨立，開啟後才會納入這段的脈絡。</p>
               </div>
             )}
-            {app.messages.map((message, index) => (
-              <MessageRow
-                key={message.id}
-                message={message}
-                streaming={app.chatLoading && index === app.messages.length - 1 && message.role === "assistant"}
-                canRetry={!app.chatLoading && (
-                  (message.role === "assistant" && app.messages[index - 1]?.role === "user")
-                  || (message.role === "user" && index === app.messages.length - 1 && Boolean(app.chatError))
+            {app.messages.map((message) => (
+              <Fragment key={message.id}>
+                <MessageRow
+                  message={message}
+                  streaming={app.chatLoading && message.role === "assistant" && message.id.startsWith("pending-")}
+                  actionsDisabled={app.chatLoading}
+                  notes={app.notes}
+                  onOpenNote={(note) => void app.selectNote(note)}
+                  onOpenProposal={() => app.openMessageProposal(message)}
+                  onRegenerate={() => {
+                    const parent = message.role === "user" ? message : app.messages.find((item) => item.id === message.reply_to_message_id && item.role === "user");
+                    if (parent) void app.sendMessage({ retry: parent.content, replyToMessageId: parent.id });
+                  }}
+                  onEdit={() => void app.editMessage(message)}
+                  onRollback={() => void app.rollbackMessage(message)}
+                  onSelectVariant={(index) => void app.selectAnswerVariant(message, index)}
+                />
+                {app.pendingConsent && message.id === app.pendingConsent.requestId && (
+                  <ConsentCard app={app} />
                 )}
-                retryText={message.role === "user" ? message.content : app.messages[index - 1]?.role === "user" ? app.messages[index - 1]!.content : undefined}
-                retryLabel={message.role === "user" ? "重新送出失敗訊息" : "重新產生"}
-                notes={app.notes}
-                onOpenNote={(note) => void app.selectNote(note)}
-                onOpenProposal={() => app.openMessageProposal(message)}
-                onRetry={(text) => void app.sendMessage({ retry: text, ...(message.role === "user" ? { requestId: message.id } : {}) })}
-              />
+              </Fragment>
             ))}
             <div ref={app.messagesEnd} />
           </div>
-
-          {app.pendingConsent && (
-            <section className="context-consent" aria-label="一次性筆記脈絡授權">
-              <div className="context-consent-copy">
-                <b>擴大這一則訊息的筆記檢索範圍</b>
-                <p>{app.pendingConsent.reason}{app.pendingConsent.anchorTitle ? `；將包含錨定筆記「${app.pendingConsent.anchorTitle}」全文` : ""}。只對這則訊息生效，授權使用一次，5 分鐘後失效。</p>
-              </div>
-              <label>圖譜層數
-                <select value={app.pendingConsent.layers} onChange={(event) => app.setPendingConsent((current) => current ? { ...current, layers: Number(event.target.value) } : current)}>
-                  {[app.pendingConsent.anchorTitle ? 1 : 0, 2].filter((value, index, values) => value <= app.pendingConsent!.maxLayers && values.indexOf(value) === index)
-                    .map((value) => <option key={value} value={value}>{value} 層</option>)}
-                </select>
-              </label>
-              <label>筆記摘錄篇數
-                <select value={app.pendingConsent.noteLimit} onChange={(event) => app.setPendingConsent((current) => current ? { ...current, noteLimit: Number(event.target.value) } : current)}>
-                  {[5, 8, 10].filter((value) => value <= app.pendingConsent!.maxNoteLimit).map((value) => <option key={value} value={value}>{value} 篇</option>)}
-                </select>
-              </label>
-              <label className="context-cost-limit">費用上限（USD，可留空）
-                <input type="number" min="0" step="0.000001" value={app.pendingConsent.costLimit}
-                  onChange={(event) => app.setPendingConsent((current) => current ? { ...current, costLimit: event.target.value } : current)} />
-              </label>
-              <div className="context-estimate">
-                <span>預估約 {formatCount(app.pendingConsent.inputTokens)} 輸入 + {formatCount(app.pendingConsent.outputTokens)} 輸出 tokens</span>
-                <b>{app.pendingConsent.estimatedCostUsd === null ? "模型未提供價格" : `約 US$${app.pendingConsent.estimatedCostUsd.toFixed(6)}`}</b>
-                {app.pendingConsent.inputPricePerMillion !== null && <span>模型目錄單價：輸入 US${app.pendingConsent.inputPricePerMillion.toFixed(4)} / 百萬 tokens，輸出 US${app.pendingConsent.outputPricePerMillion?.toFixed(4) ?? "未提供"} / 百萬 tokens</span>}
-                <small>估算值，實際用量與供應商帳單可能不同</small>
-              </div>
-              {app.pendingConsent.error && <p className="context-consent-error" role="alert">{app.pendingConsent.error}</p>}
-              <div className="context-consent-actions">
-                <Button size="sm" variant="ghost" onClick={() => void app.cancelContextConsent()}>這次不擴大</Button>
-                <Button size="sm" variant="primary" loading={app.chatLoading} onClick={() => void app.sendMessage({ retry: app.pendingConsent!.content, consent: true })}>授權一次並繼續</Button>
-              </div>
-            </section>
-          )}
 
           {app.chatError && (
             <div className="chat-error" role="alert">
@@ -273,8 +192,50 @@ function ChipToggle({
   );
 }
 
+function ConsentCard({ app }: { app: AppController }) {
+  const consent = app.pendingConsent;
+  if (!consent) return null;
+  return (
+    <section className="context-consent is-inline" aria-label="一次性筆記脈絡授權">
+      <div className="context-consent-copy">
+        <b>擴大這一則訊息的筆記檢索範圍</b>
+        <p>{consent.reason}{consent.anchorTitle ? `；將包含錨定筆記「${consent.anchorTitle}」全文` : ""}。只對這則訊息生效，授權使用一次，5 分鐘後失效。</p>
+      </div>
+      <label>圖譜層數
+        <select value={consent.layers} onChange={(event) => app.setPendingConsent((current) => current ? { ...current, layers: Number(event.target.value) } : current)}>
+          {[consent.anchorTitle ? 1 : 0, 2].filter((value, index, values) => value <= consent.maxLayers && values.indexOf(value) === index)
+            .map((value) => <option key={value} value={value}>{value} 層</option>)}
+        </select>
+      </label>
+      <label>筆記摘錄篇數
+        <select value={consent.noteLimit} onChange={(event) => app.setPendingConsent((current) => current ? { ...current, noteLimit: Number(event.target.value) } : current)}>
+          {[5, 8, 10].filter((value) => value <= consent.maxNoteLimit).map((value) => <option key={value} value={value}>{value} 篇</option>)}
+        </select>
+      </label>
+      <label className="context-cost-limit">費用上限（USD，可留空）
+        <input type="number" min="0" step="0.000001" value={consent.costLimit}
+          onChange={(event) => app.setPendingConsent((current) => current ? { ...current, costLimit: event.target.value } : current)} />
+      </label>
+      <div className="context-estimate">
+        <span>預估約 {formatCount(consent.inputTokens)} 輸入 + {formatCount(consent.outputTokens)} 輸出 tokens</span>
+        <b>{consent.estimatedCostUsd === null ? "模型未提供價格" : `約 US$${consent.estimatedCostUsd.toFixed(6)}`}</b>
+        {consent.inputPricePerMillion !== null && <span>模型目錄單價：輸入 US${consent.inputPricePerMillion.toFixed(4)} / 百萬 tokens，輸出 US${consent.outputPricePerMillion?.toFixed(4) ?? "未提供"} / 百萬 tokens</span>}
+        <small>估算值，實際用量與供應商帳單可能不同</small>
+      </div>
+      {consent.error && <p className="context-consent-error" role="alert">{consent.error}</p>}
+      <div className="context-consent-actions">
+        <Button size="sm" variant="ghost" onClick={() => void app.cancelContextConsent()}>這次不擴大</Button>
+        <Button size="sm" variant="primary" loading={app.chatLoading} onClick={() => void app.sendMessage({ retry: consent.content, consent: true })}>授權一次並繼續</Button>
+      </div>
+    </section>
+  );
+}
+
 function Composer({ app }: { app: AppController }) {
   const box = useRef<HTMLTextAreaElement>(null);
+  const conversation = app.selectedConversation;
+  const sourceWorkspaces = (app.bootstrap?.workspaces ?? []).filter((workspace) => workspace.id !== app.workspaceId);
+  const tavilyReady = Boolean(app.bootstrap?.settings.credentials.tavily.configured);
 
   useEffect(() => {
     const node = box.current;
@@ -302,31 +263,91 @@ function Composer({ app }: { app: AppController }) {
         }}
       />
       <div className="composer-bar">
-        <span className="composer-hint"><Kbd>Enter</Kbd> 傳送 · <Kbd>Shift</Kbd>+<Kbd>Enter</Kbd> 換行</span>
-        {app.chatLoading ? (
-          <Button size="sm" variant="danger" icon={<Square size={12} strokeWidth={2.4} aria-hidden="true" />} onClick={() => void app.stopChat()}>停止</Button>
-        ) : (
-          <button type="submit" className="send-btn" disabled={!app.chatInput.trim()} aria-label="傳送訊息">
-            <ArrowUp size={16} strokeWidth={2.4} aria-hidden="true" />
-          </button>
-        )}
+        <div className="composer-chips">
+          {(conversation || app.selectedNote) && (
+            <ChipToggle
+              icon={<BookText size={13} strokeWidth={2} aria-hidden="true" />}
+              label="筆記"
+              active={conversation ? Boolean(conversation.notes_enabled) : app.preNotesEnabled}
+              onClick={() => conversation
+                ? void app.updateConversation({ notesEnabled: !conversation.notes_enabled })
+                : app.setPreNotesEnabled((value) => !value)}
+            />
+          )}
+          {(conversation || app.selectedNote) && (
+            <ChipToggle
+              icon={<Globe size={13} strokeWidth={2} aria-hidden="true" />}
+              label="網路"
+              active={conversation ? Boolean(conversation.web_enabled) : app.preWebEnabled}
+              disabled={!tavilyReady && !(conversation ? conversation.web_enabled : app.preWebEnabled)}
+              title={!tavilyReady ? "需先在 AI 設定完成 Tavily 憑證" : undefined}
+              onClick={() => conversation
+                ? void app.updateConversation({ webEnabled: !conversation.web_enabled })
+                : app.setPreWebEnabled((value) => !value)}
+            />
+          )}
+          {conversation && Boolean(conversation.notes_enabled) && !conversation.note_id && sourceWorkspaces.length > 0 && (
+            <Menu
+              ariaLabel="額外來源工作區"
+              icon={<Layers size={13} strokeWidth={2} aria-hidden="true" />}
+              width={224}
+              triggerClassName="chip menu-chip"
+            >
+              {(close) => <>
+                <MenuLabel>參照其他工作區（{app.selectedSources.length}）</MenuLabel>
+                {sourceWorkspaces.map((workspace) => {
+                  const checked = app.selectedSources.includes(workspace.id);
+                  return (
+                    <MenuItem
+                      key={workspace.id}
+                      icon={checked ? <Check size={15} strokeWidth={2.4} aria-hidden="true" /> : undefined}
+                      onClick={() => {
+                        app.setSelectedSources((current) => (
+                          checked ? current.filter((id) => id !== workspace.id) : [...current, workspace.id]
+                        ));
+                        close();
+                        void app.updateConversation({});
+                      }}
+                    >
+                      {workspace.name}
+                    </MenuItem>
+                  );
+                })}
+                <MenuSeparator />
+                <MenuItem onClick={() => { close(); void app.updateConversation({}); }}>套用來源</MenuItem>
+              </>}
+            </Menu>
+          )}
+        </div>
+        <div className="composer-actions">
+          <span className="composer-hint"><Kbd>Enter</Kbd> 傳送 · <Kbd>Shift</Kbd>+<Kbd>Enter</Kbd> 換行</span>
+          {app.chatLoading ? (
+            <Button size="sm" variant="danger" icon={<Square size={12} strokeWidth={2.4} aria-hidden="true" />} onClick={() => void app.stopChat()}>停止</Button>
+          ) : (
+            <button type="submit" className="send-btn" disabled={!app.chatInput.trim()} aria-label="傳送訊息">
+              <ArrowUp size={16} strokeWidth={2.4} aria-hidden="true" />
+            </button>
+          )}
+        </div>
       </div>
     </form>
   );
 }
 
 function MessageRow({
-  message, streaming, canRetry, retryText, retryLabel, notes, onOpenNote, onOpenProposal, onRetry
+  message, streaming, actionsDisabled, notes, onOpenNote, onOpenProposal, onRegenerate,
+  onEdit, onRollback, onSelectVariant
 }: {
   message: Message;
   streaming: boolean;
-  canRetry: boolean;
-  retryText?: string;
-  retryLabel: string;
+  actionsDisabled: boolean;
   notes: AppController["notes"];
   onOpenNote: (note: AppController["notes"][number]) => void;
   onOpenProposal: () => void;
-  onRetry: (text: string) => void;
+  onRegenerate: () => void;
+  onEdit: () => void;
+  onRollback: () => void;
+  onSelectVariant: (index: number) => void;
 }) {
   const [copied, setCopied] = useState(false);
   const sources = parseSources(message.sources);
@@ -350,12 +371,8 @@ function MessageRow({
     <article className={`msg ${mine ? "msg-user" : "msg-assistant"} ${streaming && !message.content ? "is-empty" : ""}`}>
       <div className="msg-meta">
         <span className="msg-role">{mine ? "你" : "Assistant"}</span>
-        {!mine && message.content && (
-          <button type="button" className="msg-copy" onClick={() => void copy()} aria-label="複製回覆">
-            {copied ? <Check size={12} strokeWidth={2.4} aria-hidden="true" /> : <Copy size={12} strokeWidth={1.9} aria-hidden="true" />}
-            <span>{copied ? "已複製" : "複製"}</span>
-          </button>
-        )}
+        {message.created_at && <time className="msg-time" dateTime={message.created_at}>{formatMessageTime(message.created_at)}</time>}
+        {streaming && message.activity && <span className="msg-activity" role="status">{message.activity}</span>}
       </div>
 
       {hasProposal && (
@@ -373,6 +390,28 @@ function MessageRow({
             {streaming && <span className="caret" aria-hidden="true" />}
           </>}
       </div>
+
+      {!mine && (message.reasoning || message.tools?.length) ? (
+        <details className="msg-process">
+          <summary>
+            <Brain size={12} strokeWidth={2} aria-hidden="true" />
+            <span>思考與工具</span>
+            {message.tools?.length ? <em>{message.tools.length} 個工具</em> : null}
+          </summary>
+          {message.tools?.length ? (
+            <ul className="msg-tools">
+              {message.tools.map((tool, i) => (
+                <li key={`${tool.name}-${i}`}>
+                  <b>{tool.label}</b>
+                  <span>{tool.status}</span>
+                  {tool.detail ? <small>{tool.detail}</small> : null}
+                </li>
+              ))}
+            </ul>
+          ) : null}
+          {message.reasoning ? <div className="msg-reasoning"><MarkdownBody source={message.reasoning} /></div> : null}
+        </details>
+      ) : null}
 
       {sources.length > 0 && (
         <details className="cites">
@@ -404,9 +443,38 @@ function MessageRow({
         </div>
       ) : null}
 
-      {canRetry && retryText && (
-        <button type="button" className="msg-retry" onClick={() => onRetry(retryText)}>{retryLabel}</button>
-      )}
+      <div className="msg-foot">
+        {!mine && !streaming && (message.variant_ids?.length ?? 0) > 1 && (
+          <span className="msg-variants">
+            <button type="button" className="msg-copy" aria-label="上一個回答版本" disabled={actionsDisabled || (message.variant_index ?? 0) <= 0}
+              onClick={() => onSelectVariant((message.variant_index ?? 0) - 1)}><ChevronLeft size={13} strokeWidth={2.2} aria-hidden="true" /></button>
+            <span>{(message.variant_index ?? 0) + 1} / {message.variant_ids!.length}</span>
+            <button type="button" className="msg-copy" aria-label="下一個回答版本" disabled={actionsDisabled || (message.variant_index ?? 0) >= message.variant_ids!.length - 1}
+              onClick={() => onSelectVariant((message.variant_index ?? 0) + 1)}><ChevronRight size={13} strokeWidth={2.2} aria-hidden="true" /></button>
+          </span>
+        )}
+        {message.content && (
+          <button type="button" className="msg-copy" onClick={() => void copy()} aria-label={mine ? "複製訊息" : "複製回覆"}>
+            {copied ? <Check size={12} strokeWidth={2.4} aria-hidden="true" /> : <Copy size={12} strokeWidth={1.9} aria-hidden="true" />}
+            <span>{copied ? "已複製" : "複製"}</span>
+          </button>
+        )}
+        {!streaming && !actionsDisabled && (
+          <button type="button" className="msg-copy" onClick={onRegenerate} aria-label="重新產生">
+            <RefreshCw size={12} strokeWidth={1.9} aria-hidden="true" /><span>重新產生</span>
+          </button>
+        )}
+        {mine && !streaming && !actionsDisabled && (
+          <>
+            <button type="button" className="msg-copy" onClick={onEdit} aria-label="編輯訊息">
+              <PencilLine size={12} strokeWidth={1.9} aria-hidden="true" /><span>編輯</span>
+            </button>
+            <button type="button" className="msg-copy is-danger" onClick={onRollback} aria-label="回退到這裡">
+              <RotateCcw size={12} strokeWidth={1.9} aria-hidden="true" /><span>回退</span>
+            </button>
+          </>
+        )}
+      </div>
     </article>
   );
 }

@@ -6,6 +6,18 @@ export function wikiMarkdown(body: string) {
   );
 }
 
+export function normalizeWikiTarget(value: string) {
+  let decoded: string;
+  try { decoded = decodeURIComponent(value); } catch { return null; }
+  const target = decoded.split("#", 1)[0]?.trim().replaceAll("\\", "/") ?? "";
+  const segments = target.split("/");
+  if (!target || target.includes(":") || /[\u0000-\u001f\u007f]/.test(target)
+    || segments.length > 12 || segments.some((segment) => !segment || segment === "." || segment === ".." || segment.startsWith(".") || segment.length > 180)) return null;
+  const withoutExtension = target.replace(/\.md$/i, "");
+  if (!withoutExtension) return null;
+  return { target: withoutExtension, path: `${withoutExtension}.md`, title: withoutExtension.split("/").at(-1)! };
+}
+
 export function markdownTags(body: string) {
   return [...new Set([...body.matchAll(/(?:^|[\s([{])#([\p{L}\p{N}_-]+)/gu)].map((match) => match[1] ?? "").filter(Boolean))];
 }
@@ -13,6 +25,15 @@ export function markdownTags(body: string) {
 export function parseSources(input?: string | Source[]): Source[] {
   if (Array.isArray(input)) return input;
   try { return input ? (JSON.parse(input) as Source[]) : []; } catch { return []; }
+}
+
+export function formatMessageTime(value?: string) {
+  if (!value) return "";
+  const iso = /^\d{4}-\d{2}-\d{2}[ T]/.test(value) && !value.endsWith("Z")
+    ? `${value.replace(" ", "T")}Z` : value;
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return "";
+  return date.toLocaleString("zh-TW", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" });
 }
 
 export function parseSourceIds(value?: string) {

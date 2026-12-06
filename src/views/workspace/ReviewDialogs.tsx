@@ -13,15 +13,20 @@ export function ProposalDialog({ app }: { app: AppController }) {
   const lines = diffPreview(proposal.base, proposal.body);
   const stats = diffStats(proposal.base, proposal.body);
   const shown = onlyChanged ? lines.filter((line) => line.kind !== "same") : lines;
+  const target = app.notes.find((note) => note.id === (proposal.noteId ?? app.selectedNote?.id));
+  const superseded = !!target && target.version > proposal.version;
+  const applied = superseded && target!.body === proposal.body;
 
   return (
     <Dialog
       size="xl"
       eyebrow="AI 提案"
-      title="確認差異後才寫入筆記"
+      title={superseded ? (applied ? "此提案已套用" : "此提案已被其他編輯取代") : "確認差異後才寫入筆記"}
       description={proposal.instruction}
       onClose={() => app.setProposal(null)}
-      footer={<>
+      footer={superseded ? <>
+        <Button variant="ghost" onClick={() => app.setProposal(null)}>關閉</Button>
+      </> : <>
         <Button variant="ghost" onClick={() => app.setProposal(null)}>放棄提案</Button>
         <Button variant="primary" icon={<Check />} onClick={() => void app.applyNoteProposal()}>套用並建立新版本</Button>
       </>}
@@ -29,12 +34,21 @@ export function ProposalDialog({ app }: { app: AppController }) {
       <div className="review-bar">
         <Badge tone="success"><Plus size={12} strokeWidth={2.4} aria-hidden="true" />+{stats.added}</Badge>
         <Badge tone="danger"><Minus size={12} strokeWidth={2.4} aria-hidden="true" />−{stats.removed}</Badge>
-        <Badge tone="neutral">V{proposal.version} → V{proposal.version + 1}</Badge>
+        {superseded
+          ? <Badge tone={applied ? "success" : "warning"}>目前 V{target!.version}{applied ? "· 已套用" : "· 已被取代"}</Badge>
+          : <Badge tone="neutral">V{proposal.version} → V{proposal.version + 1}</Badge>}
         <label className="review-toggle">
           <input type="checkbox" checked={onlyChanged} onChange={(event) => setOnlyChanged(event.target.checked)} />
           <span>只顯示變動</span>
         </label>
       </div>
+      {superseded && (
+        <p className={`review-note ${applied ? "is-success" : "is-warning"}`}>
+          {applied
+            ? "這份提案已寫入筆記並建立新版本，內容已合併到目前筆記。如需再次調整，請重新產生提案。"
+            : "筆記在此提案產生後已被其他編輯更新，直接套用會覆蓋新內容。請重新產生提案以比對目前版本。"}
+        </p>
+      )}
       {proposal.sources && proposal.sources.length > 0 && (
         <details className="proposal-references">
           <summary>此提案參照 {proposal.sources.length} 個筆記／網頁來源</summary>

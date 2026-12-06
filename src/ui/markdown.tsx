@@ -3,6 +3,7 @@ import { useState } from "react";
 import type { AnchorHTMLAttributes, ReactNode } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
+import { safeMarkdownUrl } from "./markdown-url";
 
 function rawText(node: ReactNode): string {
   if (typeof node === "string" || typeof node === "number") return String(node);
@@ -51,17 +52,17 @@ export function MarkdownBody({
     <div className={`prose ${className}`}>
       <ReactMarkdown
         remarkPlugins={[remarkGfm]}
+        urlTransform={safeMarkdownUrl}
         components={{
           a: (props: AnchorHTMLAttributes<HTMLAnchorElement> & { href?: string }) => {
             const { href, children, ...rest } = props;
             if (href?.startsWith("wiki:")) {
-              const target = decodeURIComponent(href.slice(5));
               return (
                 <a
                   {...rest}
                   href={href}
                   className="wiki-link"
-                  onClick={(event) => { event.preventDefault(); onWikiLink?.(target); }}
+                  onClick={(event) => { event.preventDefault(); onWikiLink?.(href.slice(5)); }}
                 >
                   {children}
                 </a>
