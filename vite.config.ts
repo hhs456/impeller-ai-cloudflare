@@ -17,7 +17,7 @@ export default defineConfig({
     react(),
     VitePWA({
       registerType: "autoUpdate",
-      includeAssets: ["icon.svg"],
+      includeAssets: ["icon.svg", "icon-180.png", "icon-192.png", "icon-512.png", "icon-maskable-512.png"],
       manifest: {
         id: "/",
         name: "Impeller AI",
@@ -30,9 +30,9 @@ export default defineConfig({
         start_url: "/",
         scope: "/",
         icons: [
-          { src: "/icon.svg", sizes: "192x192", type: "image/svg+xml", purpose: "any" },
-          { src: "/icon.svg", sizes: "512x512", type: "image/svg+xml", purpose: "any" },
-          { src: "/icon.svg", sizes: "512x512", type: "image/svg+xml", purpose: "maskable" }
+          { src: "/icon-192.png", sizes: "192x192", type: "image/png", purpose: "any" },
+          { src: "/icon-512.png", sizes: "512x512", type: "image/png", purpose: "any" },
+          { src: "/icon-maskable-512.png", sizes: "512x512", type: "image/png", purpose: "maskable" }
         ]
       },
       workbox: {

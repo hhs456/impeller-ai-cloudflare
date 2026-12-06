@@ -28,7 +28,7 @@ ACCESS_ALLOWED_EMAIL = "REPLACE_WITH_ALLOWED_EMAIL"
 APP_ENV = "production"
 
 [env.staging]
-name = "workspace-notes-chat-staging"
+name = "impeller-ai"
 workers_dev = true
 
 [[env.staging.d1_databases]]
@@ -46,6 +46,6 @@ index_name = "workspace-note-embeddings-staging"
 
 [env.staging.vars]
 ACCESS_TEAM_DOMAIN = "https://wandering-feather-9ef8.cloudflareaccess.com"
-ACCESS_AUD = "a48b48e42c31d1c2e8fd8861d079dd3a952cc27470951df658ab8834f59a4d5a"
+ACCESS_AUD = "d5d4199a32d350fa20acc2f8d0c900a3f9be5b8e0b618a4e19b1a823af9fe87f"
 ACCESS_ALLOWED_EMAIL = "hhs456@yahoo.com.tw"
 APP_ENV = "production"
