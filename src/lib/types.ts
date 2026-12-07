@@ -37,7 +37,19 @@ export type Source = {
   relation?: string;
 };
 
-export type ToolEvent = { name: string; label: string; status: string; detail?: string };
+export type ToolEvent = { id?: string; order?: number; name: string; label: string; status: string; detail?: string };
+export type ToolConsent = {
+  token: string;
+  capability: "notes" | "web";
+  label: string;
+  purpose: string;
+  target: string;
+  sequence: number;
+  total: number;
+  requestId: string;
+  targetMessageId: string;
+  conversationId: string;
+};
 
 export type MessageVariant = {
   id: string;
@@ -54,6 +66,7 @@ export type Message = {
   sources?: string | Source[];
   proposal_json?: string | null;
   context_json?: string | null;
+  tool_events_json?: string | null;
   reply_to_message_id?: string | null;
   selected_reply_id?: string | null;
   variant_ids?: string[];
@@ -63,6 +76,7 @@ export type Message = {
   reasoning?: string;
   has_reasoning?: boolean;
   tools?: ToolEvent[];
+  pending_consent?: ToolConsent;
   is_control?: boolean;
   context_summary?: { graphLayers: number; graphNodes: number; excerptCount: number; omitted: number; retrievalUnavailable?: boolean };
   usage?: AiCallUsage[];
@@ -103,6 +117,7 @@ export type Preferences = {
   webEnabled: boolean;
   temperature: number;
   maxTokens: number;
+  maxToolCalls: number;
   systemInstructions: string;
 };
 

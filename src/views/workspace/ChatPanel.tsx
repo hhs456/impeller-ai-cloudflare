@@ -29,6 +29,16 @@ export function ChatPanel({ app }: { app: AppController }) {
   appRef.current = app;
   const openNote = useCallback((note: AppController["notes"][number]) => { void appRef.current.selectNote(note); }, []);
   const openProposal = useCallback((message: Message) => appRef.current.openMessageProposal(message), []);
+  const resolveConsent = useCallback((message: Message, decision: "approved" | "denied") => {
+    const consent = message.pending_consent;
+    if (!consent) return;
+    const parent = appRef.current.messages.find((item) => item.id === consent.targetMessageId && item.role === "user");
+    if (!parent) return;
+    void appRef.current.sendMessage({ retry: parent.content,
+      ...(consent.targetMessageId !== consent.requestId ? { replyToMessageId: consent.targetMessageId } : {}),
+      approval: { token: consent.token, decision, requestId: consent.requestId,
+        targetMessageId: consent.targetMessageId, conversationId: consent.conversationId } });
+  }, []);
   const regenerate = useCallback((message: Message) => {
     const current = appRef.current;
     const parent = message.role === "user" ? message : current.messages.find((item) => item.id === message.reply_to_message_id && item.role === "user");
@@ -145,6 +155,7 @@ export function ChatPanel({ app }: { app: AppController }) {
                 notes={app.notes}
                 onOpenNote={openNote}
                 onOpenProposal={openProposal}
+                onResolveConsent={resolveConsent}
                 onRegenerate={regenerate}
                 onEdit={editMessage}
                 onRollback={rollbackMessage}
@@ -311,7 +322,7 @@ function Composer({ app }: { app: AppController }) {
 }
 
 const MessageRow = memo(function MessageRow({
-  message, streaming, actionsDisabled, notes, onOpenNote, onOpenProposal, onRegenerate,
+  message, streaming, actionsDisabled, notes, onOpenNote, onOpenProposal, onResolveConsent, onRegenerate,
   onEdit, onRollback, onSelectVariant, variantLoading, reasoningState, onLoadReasoning
 }: {
   message: Message;
@@ -320,6 +331,7 @@ const MessageRow = memo(function MessageRow({
   notes: AppController["notes"];
   onOpenNote: (note: AppController["notes"][number]) => void;
   onOpenProposal: (message: Message) => void;
+  onResolveConsent: (message: Message, decision: "approved" | "denied") => void;
   onRegenerate: (message: Message) => void;
   onEdit: (message: Message) => void;
   onRollback: (message: Message) => void;
@@ -371,6 +383,22 @@ const MessageRow = memo(function MessageRow({
           </>}
       </div>
 
+      {!mine && message.pending_consent && (
+        <section className="tool-consent-card" aria-label="Agent 工具授權">
+          <div className="tool-consent-heading">
+            <span>{message.pending_consent.sequence} / {message.pending_consent.total}</span>
+            <b>本輪使用授權：{message.pending_consent.label}</b>
+          </div>
+          <p>{message.pending_consent.purpose}</p>
+          {message.pending_consent.target && <code>{message.pending_consent.target}</code>}
+          <small>只授權這一則訊息，5 分鐘內有效；不會更改對話開關。拒絕後本輪不會使用此能力。</small>
+          <div className="tool-consent-actions">
+            <button type="button" onClick={() => onResolveConsent(message, "denied")}>本輪拒絕</button>
+            <button type="button" className="is-approve" onClick={() => onResolveConsent(message, "approved")}>允許本輪使用</button>
+          </div>
+        </section>
+      )}
+
       {!mine && (message.has_reasoning || message.reasoning || message.tools?.length) ? (
         <details className="msg-process" aria-busy={reasoningState?.status === "loading"}
           onToggle={(event) => { if (shouldLoadReasoning(event.currentTarget.open, Boolean(message.has_reasoning), message.reasoning, reasoningState?.status)) onLoadReasoning(message.id); }}>
@@ -382,7 +410,8 @@ const MessageRow = memo(function MessageRow({
           {message.tools?.length ? (
             <ul className="msg-tools">
               {message.tools.map((tool, i) => (
-                <li key={`${tool.name}-${i}`}>
+                <li key={tool.id ?? `${tool.name}-${i}`}>
+                  {tool.order ? <span className="tool-order">{tool.order}</span> : null}
                   <b>{tool.label}</b>
                   <span>{tool.status}</span>
                   {tool.detail ? <small>{tool.detail}</small> : null}

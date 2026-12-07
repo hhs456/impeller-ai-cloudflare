@@ -6,7 +6,7 @@ import type { Theme } from "./theme";
 import { normalizeWikiTarget, parseSourceIds, titleFromPath } from "./utils";
 import type {
   AiCallUsage, Bootstrap, Conversation, ConversationPage, EditorMode, ImportItem, Message, MessageVariant, MobilePanel, ModelInfo,
-  Note, Preferences, Provider, SaveState, SearchHit, SettingsPayload, Source, ToolEvent
+  Note, Preferences, Provider, SaveState, SearchHit, SettingsPayload, Source, ToolConsent, ToolEvent
 } from "./types";
 import { useToast } from "../ui/toast";
 
@@ -50,7 +50,11 @@ function attachMessageUsage(messages: Message[], calls: AiCallUsage[]) {
     if (!context_summary && typeof message.context_json === "string") {
       try { context_summary = JSON.parse(message.context_json) as Message["context_summary"]; } catch { /* malformed metadata */ }
     }
-    return { ...message, context_summary, usage: callsByMessage.get(message.id) ?? [] };
+    let tools = message.tools;
+    if (!tools?.length && typeof message.tool_events_json === "string") {
+      try { tools = JSON.parse(message.tool_events_json) as ToolEvent[]; } catch { /* malformed metadata */ }
+    }
+    return { ...message, context_summary, tools, usage: callsByMessage.get(message.id) ?? [] };
   };
   return messages.map(attach);
 }
@@ -660,10 +664,14 @@ export function useApp(dialogs: DialogActions) {
     } catch (cause) { void fail(cause, "刪除對話失敗"); }
   }, [abortActiveChat, dialogs, fail, selectedConversation, toast]);
 
-  const sendMessage = useCallback(async (options?: { retry?: string; replyToMessageId?: string }) => {
+  const sendMessage = useCallback(async (options?: { retry?: string; replyToMessageId?: string; approval?: {
+    token: string; decision: "approved" | "denied"; requestId: string; targetMessageId: string; conversationId: string;
+  } }) => {
     const content = (options?.retry ?? chatInput).trim();
-    if (!content || chatLoading) return;
-    let targetConversation = selectedConversation;
+    if (!content || chatLoading || activeChatRequest.current) return;
+    let targetConversation = options?.approval
+      ? conversations.find((conversation) => conversation.id === options.approval!.conversationId) ?? null
+      : selectedConversation;
     if (!targetConversation && selectedNote) {
       if (dirty) {
         window.clearTimeout(saveTimer.current);
@@ -688,15 +696,23 @@ export function useApp(dialogs: DialogActions) {
     }
     setChatInput(""); setChatLoading(true); setChatError("");
     chatAbort.current = new AbortController();
-    const requestId = crypto.randomUUID();
+    const requestId = options?.approval?.requestId ?? crypto.randomUUID();
     if (!requestId) { setChatLoading(false); return; }
     const optimisticAssistantId = `pending-${requestId}-assistant`;
     let streamBatch: ReturnType<typeof createFrameBatcher> | null = null;
     activeChatRequest.current = requestId;
     activeChatConversationId.current = targetConversation.id;
-    const anchor = options?.replyToMessageId ?? requestId;
+    const replyToMessageId = options?.replyToMessageId ?? (options?.approval?.targetMessageId !== requestId ? options?.approval?.targetMessageId : undefined);
+    const anchor = replyToMessageId ?? requestId;
+    if (!options?.approval) setMessages((current) => current.map((message) => message.pending_consent
+      ? { ...message, pending_consent: undefined, activity: "本輪授權因新訊息已撤銷" }
+      : message));
     const nowIso = new Date().toISOString();
-    if (options?.replyToMessageId) {
+    if (options?.approval) {
+      setMessages((current) => current.map((message) => message.id === optimisticAssistantId
+        ? { ...message, content: "", reasoning: undefined, activity: "正在恢復請求", pending_consent: undefined }
+        : message));
+    } else if (options?.replyToMessageId) {
       const previous = messages.find((message) => isVariantCarrier(message, anchor));
       if (previous) pendingPreviousAnswers.current.set(optimisticAssistantId, previous);
       const priorVariants = previous ? normalizeVariants(previous) : [];
@@ -722,7 +738,8 @@ export function useApp(dialogs: DialogActions) {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ conversationId: targetConversation.id, content, requestId,
-          ...(options?.replyToMessageId ? { replyToMessageId: options.replyToMessageId } : {}) }),
+          ...(replyToMessageId ? { replyToMessageId } : {}),
+          ...(options?.approval ? { approvalToken: options.approval.token, approvalDecision: options.approval.decision } : {}) }),
         signal: chatAbort.current.signal
       });
       if (!response.ok || !response.body) {
@@ -741,9 +758,11 @@ export function useApp(dialogs: DialogActions) {
       let proposalData: { base: string; body: string; version: number; instruction: string; sources?: Source[] } | null = null;
       let contextSummary: Message['context_summary'] = undefined;
       let callUsage: AiCallUsage[] = [];
+      let pendingConsent: Omit<ToolConsent, "requestId" | "targetMessageId" | "conversationId"> | null = null;
       let activity = "正在產生回答";
       const reasoningChunks: string[] = [];
-      const toolsBuf: ToolEvent[] = [];
+      const pendingAssistant = options?.approval ? messages.find((message) => message.id === optimisticAssistantId) : undefined;
+      const toolsBuf: ToolEvent[] = pendingAssistant?.tools ? [...pendingAssistant.tools] : [];
       let streamError = "";
       let eventName = "message";
       let renderDirty = false;
@@ -819,7 +838,7 @@ export function useApp(dialogs: DialogActions) {
           if (eventName === "tool") {
             try {
               const payload = JSON.parse(line.slice(6)) as ToolEvent;
-              const at = toolsBuf.findIndex((item) => item.name === payload.name);
+              const at = toolsBuf.findIndex((item) => item.id ? item.id === payload.id : item.name === payload.name);
               const next = at >= 0 ? { ...toolsBuf[at], ...payload } : payload;
               if (JSON.stringify(next) !== JSON.stringify(at >= 0 ? toolsBuf[at] : undefined)) {
                 if (at >= 0) toolsBuf[at] = next;
@@ -827,6 +846,13 @@ export function useApp(dialogs: DialogActions) {
                 scheduleFlush();
               }
             } catch { /* Ignore malformed tool metadata. */ }
+            eventName = "message";
+            continue;
+          }
+          if (eventName === "consent") {
+            try {
+              pendingConsent = JSON.parse(line.slice(6)) as Omit<ToolConsent, "requestId" | "targetMessageId" | "conversationId">;
+            } catch { pendingConsent = null; }
             eventName = "message";
             continue;
           }
@@ -849,6 +875,17 @@ export function useApp(dialogs: DialogActions) {
       }
 
       streamBatch.flush();
+      if (pendingConsent) {
+        if (activeChatRequest.current === requestId
+          && (!conversationIdRef.current || conversationIdRef.current === targetConversation.id)) setConversationId(targetConversation.id);
+        setMessages((current) => current.map((message) => message.id === optimisticAssistantId
+          ? { ...message, content: answer, sources, activity: "等待本輪授權", pending_consent: {
+            ...pendingConsent!, requestId, targetMessageId: replyToMessageId ?? requestId, conversationId: targetConversation!.id
+          }, tools: toolsBuf.length ? [...toolsBuf] : undefined }
+          : message));
+        setConversationUsage((current) => [...new Map([...current, ...callUsage].map((item) => [item.id, item])).values()]);
+        return;
+      }
       const finalAnswer = answer || (proposalData ? "已建立筆記修改提案。請檢視差異並手動套用。" : "模型沒有產生文字回覆。");
       const finalReasoning = reasoningChunks.join("").slice(-20000);
       const assistantId = callUsage[0]?.message_id ?? `local-answer-${requestId}`;
@@ -919,7 +956,7 @@ export function useApp(dialogs: DialogActions) {
         setChatLoading(false);
       }
     }
-  }, [chatInput, chatLoading, dirty, fail, messages, preNotesEnabled, preWebEnabled, saveNote, selectedConversation, selectedNote, workspaceId]);
+  }, [chatInput, chatLoading, conversations, dirty, fail, messages, preNotesEnabled, preWebEnabled, saveNote, selectedConversation, selectedNote, workspaceId]);
 
   const stopChat = useCallback(() => chatAbort.current?.abort(), []);
 

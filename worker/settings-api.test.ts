@@ -44,7 +44,7 @@ class MemoryD1 {
           const key = `${args[0]}:${args[1]}`; const current = db.credentials.get(key);
           if (current) db.credentials.set(key, { ...current, active_ciphertext: null, active_nonce: null, pending_ciphertext: null, pending_nonce: null, validated_at: null });
         } else if (query.startsWith("INSERT INTO ai_preferences")) {
-          db.preferences.set(String(args[0]), { default_model: args[1], notes_enabled: args[2], web_enabled: args[3], temperature: args[4], max_tokens: args[5], system_instructions: args[6] });
+          db.preferences.set(String(args[0]), { default_model: args[1], notes_enabled: args[2], web_enabled: args[3], temperature: args[4], max_tokens: args[5], max_tool_calls: args[6], system_instructions: args[7] });
         }
         return { meta: { changes: 1 } };
       }
@@ -78,6 +78,20 @@ async function call(path: string, env = makeEnv(), init?: RequestInit) {
 afterEach(() => vi.unstubAllGlobals());
 
 describe("authenticated AI settings API", () => {
+  it("defaults the tool-call budget to seven and validates its 1-10 range", async () => {
+    const env = makeEnv();
+    const baseline = await call("/api/settings", env);
+    expect((baseline.body.preferences as { maxToolCalls: number }).maxToolCalls).toBe(7);
+    const payload = { defaultModel: "openai/model", notesEnabled: false, webEnabled: false,
+      temperature: 0.4, maxTokens: 2048, maxToolCalls: 11, systemInstructions: "" };
+    expect((await call("/api/settings", env, { method: "PATCH", body: JSON.stringify(payload) })).response.status).toBe(400);
+    payload.maxToolCalls = 10;
+    const saved = await call("/api/settings", env, { method: "PATCH", body: JSON.stringify(payload) });
+    expect(saved.response.status).toBe(200);
+    expect((saved.body.preferences as { maxToolCalls: number }).maxToolCalls).toBe(10);
+    expect(db.preferences.get("email:owner@example.com")?.max_tool_calls).toBe(10);
+  });
+
   it("does not expose stored credentials and scopes their status to the owner", async () => {
     const secret = "sk-openrouter-test-secret";
     vi.stubGlobal("fetch", vi.fn(async () => Response.json({ data: [{ id: "provider/model", name: "Model", context_length: 32000, pricing: { prompt: "0.1", completion: "0.2" } }] })));

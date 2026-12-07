@@ -287,6 +287,23 @@ function GenerationTab({ app }: { app: AppController }) {
             onChange={(event) => app.setSettingsDraft({ ...draft, maxTokens: Number(event.target.value) })}
           />
         </Field>
+
+        <Field
+          label="每輪工具呼叫上限"
+          trailing={<code className="value-chip">{draft.maxToolCalls}</code>}
+          hint="限制 AI 在同一則訊息中依序執行的筆記與網路工具次數；服務端上限為 10。"
+        >
+          <input
+            type="range"
+            min={1}
+            max={10}
+            step={1}
+            value={draft.maxToolCalls}
+            aria-label="每輪工具呼叫上限"
+            onChange={(event) => app.setSettingsDraft({ ...draft, maxToolCalls: Number(event.target.value) })}
+          />
+          <span className="range-scale"><i>1</i><i>5</i><i>10</i></span>
+        </Field>
       </section>
 
       <section className="card">

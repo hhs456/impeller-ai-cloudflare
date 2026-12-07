@@ -610,6 +610,21 @@
 .proposal-card b { font-size: var(--fs-xs); }
 .proposal-card small { color: var(--text-3); font-size: var(--fs-2xs); }
 .proposal-card-action { color: var(--accent-strong); font-size: var(--fs-xs); font-weight: 650; }
+.tool-consent-card {
+  display: grid; gap: 7px; width: min(100%, 460px); padding: 12px;
+  border: 1px solid rgb(var(--accent-rgb) / 0.38); border-radius: var(--r-md);
+  background: linear-gradient(135deg, var(--accent-soft), var(--surface)); color: var(--text-2);
+}
+.tool-consent-heading { display: flex; align-items: center; gap: 8px; color: var(--text); font-size: var(--fs-xs); }
+.tool-consent-heading > span { padding: 2px 6px; border: 1px solid var(--line); border-radius: var(--r-pill); color: var(--accent-strong); font-family: var(--font-mono); font-size: 10px; }
+.tool-consent-card p { margin: 0; font-size: var(--fs-xs); line-height: 1.55; }
+.tool-consent-card code { overflow-wrap: anywhere; color: var(--text-3); font-size: var(--fs-2xs); }
+.tool-consent-card > small { color: var(--text-4); font-size: var(--fs-2xs); line-height: 1.5; }
+.tool-consent-actions { display: flex; justify-content: flex-end; gap: 7px; margin-top: 2px; }
+.tool-consent-actions button { min-height: 32px; padding: 5px 10px; border: 1px solid var(--line); border-radius: var(--r-sm); background: var(--surface); color: var(--text-2); font-size: var(--fs-xs); }
+.tool-consent-actions button:hover { border-color: var(--text-3); }
+.tool-consent-actions button.is-approve { border-color: var(--accent-strong); background: var(--accent-strong); color: var(--surface); font-weight: 650; }
+.msg-tools .tool-order { display: inline-grid; place-items: center; width: 17px; height: 17px; margin-right: 5px; border-radius: var(--r-pill); background: var(--surface-2); color: var(--text-4); font-family: var(--font-mono); font-size: 9px; }
 .proposal-references { margin-bottom: var(--sp-3); border: 1px solid var(--line-soft); border-radius: var(--r-sm); color: var(--text-3); font-size: var(--fs-xs); }
 .proposal-references summary { padding: 8px 10px; cursor: pointer; }
 .proposal-references > div { display: grid; gap: 5px; padding: 0 10px 8px; }

@@ -6,6 +6,7 @@ export type Preferences = {
   webEnabled: boolean;
   temperature: number;
   maxTokens: number;
+  maxToolCalls: number;
   systemInstructions: string;
 };
 
@@ -15,6 +16,7 @@ export const DEFAULT_PREFERENCES: Preferences = {
   webEnabled: false,
   temperature: 0.4,
   maxTokens: 2048,
+  maxToolCalls: 7,
   systemInstructions: ""
 };
 
@@ -34,6 +36,7 @@ export function parsePreferences(value: unknown): Preferences | null {
     || typeof input.webEnabled !== "boolean"
     || typeof input.temperature !== "number" || !Number.isFinite(input.temperature) || input.temperature < 0 || input.temperature > 2
     || !Number.isInteger(input.maxTokens) || Number(input.maxTokens) < 1 || Number(input.maxTokens) > 8192
+    || !Number.isInteger(input.maxToolCalls) || Number(input.maxToolCalls) < 1 || Number(input.maxToolCalls) > 10
     || typeof input.systemInstructions !== "string" || input.systemInstructions.length > 4000) return null;
   return {
     defaultModel: input.defaultModel,
@@ -41,6 +44,7 @@ export function parsePreferences(value: unknown): Preferences | null {
     webEnabled: input.webEnabled,
     temperature: input.temperature,
     maxTokens: Number(input.maxTokens),
+    maxToolCalls: Number(input.maxToolCalls),
     systemInstructions: input.systemInstructions
   };
 }

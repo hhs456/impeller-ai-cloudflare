@@ -16,6 +16,7 @@ export interface Env {
 export interface Identity {
   ownerId: string;
   email: string;
+  sessionKey?: string;
 }
 
 export interface AppContext {

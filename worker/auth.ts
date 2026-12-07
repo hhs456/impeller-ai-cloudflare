@@ -10,6 +10,11 @@ function unauthorized() {
   });
 }
 
+async function fingerprint(value: string) {
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value)));
+  return btoa(String.fromCharCode(...digest)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+
 export async function authenticate(request: Request, env: Env): Promise<Identity | Response> {
   const allowedEmail = env.ACCESS_ALLOWED_EMAIL?.trim().toLowerCase();
   if (!allowedEmail || allowedEmail.includes("REPLACE_WITH")) return unauthorized();
@@ -17,7 +22,7 @@ export async function authenticate(request: Request, env: Env): Promise<Identity
   const url = new URL(request.url);
   const isLocal = url.hostname === "localhost" || url.hostname === "127.0.0.1" || url.hostname === "::1" || url.hostname === "[::1]";
   if (env.APP_ENV === "development" && isLocal && env.DEV_AUTH_EMAIL?.trim().toLowerCase() === allowedEmail) {
-    return { ownerId: `email:${allowedEmail}`, email: allowedEmail };
+    return { ownerId: `email:${allowedEmail}`, email: allowedEmail, sessionKey: `dev:${allowedEmail}` };
   }
 
   const token = request.headers.get("Cf-Access-Jwt-Assertion");
@@ -35,7 +40,7 @@ export async function authenticate(request: Request, env: Env): Promise<Identity
     const { payload } = await jwtVerify(token, jwks, { issuer, audience: env.ACCESS_AUD });
     const email = typeof payload.email === "string" ? payload.email.toLowerCase() : "";
     if (!email || email !== allowedEmail || typeof payload.sub !== "string") return unauthorized();
-    return { ownerId: payload.sub, email };
+    return { ownerId: payload.sub, email, sessionKey: await fingerprint(token) };
   } catch {
     return unauthorized();
   }

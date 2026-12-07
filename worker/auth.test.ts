@@ -11,7 +11,7 @@ const env = {
 describe("Access identity middleware", () => {
   it("permits the explicitly configured local development identity", async () => {
     const result = await authenticate(new Request("http://localhost/api/bootstrap"), env);
-    expect(result).toEqual({ ownerId: "email:notes@example.com", email: "notes@example.com" });
+    expect(result).toEqual({ ownerId: "email:notes@example.com", email: "notes@example.com", sessionKey: "dev:notes@example.com" });
   });
 
   it("does not allow the local bypass on a non-local host", async () => {

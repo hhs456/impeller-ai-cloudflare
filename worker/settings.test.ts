@@ -10,6 +10,7 @@ describe("user settings validation", () => {
     webEnabled: false,
     temperature: 0.4,
     maxTokens: 2048,
+    maxToolCalls: 7,
     systemInstructions: "請簡潔回答"
   };
 
@@ -19,6 +20,8 @@ describe("user settings validation", () => {
     expect(parsePreferences(preferences)).toEqual(preferences);
     expect(parsePreferences({ ...preferences, temperature: 2.1 })).toBeNull();
     expect(parsePreferences({ ...preferences, maxTokens: 8193 })).toBeNull();
+    expect(parsePreferences({ ...preferences, maxToolCalls: 0 })).toBeNull();
+    expect(parsePreferences({ ...preferences, maxToolCalls: 11 })).toBeNull();
     expect(parsePreferences({ ...preferences, systemInstructions: "x".repeat(4001) })).toBeNull();
   });
 });
