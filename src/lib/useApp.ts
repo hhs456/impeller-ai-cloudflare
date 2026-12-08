@@ -5,7 +5,7 @@ import { applyTheme, readStoredNumber, readTheme, writeStoredNumber } from "./th
 import type { Theme } from "./theme";
 import { normalizeWikiTarget, parseSourceIds, titleFromPath } from "./utils";
 import type {
-  AiCallUsage, Bootstrap, Conversation, ConversationPage, EditorMode, ImportItem, Message, MessageVariant, MobilePanel, ModelInfo,
+  AiCallUsage, AgentActionApproval, AgentImportHandoff, Bootstrap, BrowserDownloadAction, Conversation, ConversationPage, EditorMode, ImportItem, Message, MessageVariant, MobilePanel, ModelInfo,
   Note, Preferences, Provider, SaveState, SearchHit, SettingsPayload, Source, ToolConsent, ToolEvent
 } from "./types";
 import { useToast } from "../ui/toast";
@@ -96,6 +96,8 @@ export function useApp(dialogs: DialogActions) {
   const [importName, setImportName] = useState("");
   const [importSkipped, setImportSkipped] = useState(0);
   const [importBusy, setImportBusy] = useState(false);
+  const [importFile, setImportFile] = useState<File | null>(null);
+  const [agentImportHandoff, setAgentImportHandoff] = useState<AgentImportHandoff | null>(null);
 
   const [backlinks, setBacklinks] = useState<Array<{ id: string; path: string; title: string }>>([]);
   const [proposal, setProposal] = useState<{ base: string; body: string; version: number; instruction: string; noteId?: string; sources?: Source[]; retrievalUnavailable?: boolean; webSearchPerformed?: boolean } | null>(null);
@@ -556,7 +558,7 @@ export function useApp(dialogs: DialogActions) {
       setSaveState("saved"); setConflictMessage("");
       toast({ tone: "success", title: "筆記已移動", detail: result.note.path });
     } catch (cause) {
-      if (cause instanceof ApiError && cause.status === 409) { setSaveState("conflict"); setConflictMessage(cause.message); }
+      if (cause instanceof ApiError && cause.status === 409 && cause.message.includes("版本已變更")) { setSaveState("conflict"); setConflictMessage(cause.message); }
       else void fail(cause, "移動筆記失敗");
     }
   }, [dialogs, draft, fail, selectedNote, toast, version]);
@@ -641,10 +643,18 @@ export function useApp(dialogs: DialogActions) {
   }, [fail, selectedConversation, selectedSources]);
 
   const renameConversation = useCallback(async () => {
-    if (!selectedConversation) return;
+    if (!selectedConversation || selectedConversation.note_id) return;
     const title = await dialogs.prompt({ title: "重新命名對話", label: "對話名稱", initialValue: selectedConversation.title, maxLength: 100 });
     if (!title || title === selectedConversation.title) return;
     await updateConversation({ title });
+  }, [dialogs, selectedConversation, updateConversation]);
+
+  const editConversationSubtitle = useCallback(async () => {
+    if (!selectedConversation?.note_id) return;
+    const current = selectedConversation.subtitle ?? "";
+    const subtitle = await dialogs.prompt({ title: "編輯筆記對話副標題", label: "副標題", initialValue: current, maxLength: 120 });
+    if (subtitle === null || subtitle === undefined || subtitle === current) return;
+    await updateConversation({ subtitle });
   }, [dialogs, selectedConversation, updateConversation]);
 
   const deleteConversation = useCallback(async () => {
@@ -665,12 +675,18 @@ export function useApp(dialogs: DialogActions) {
   }, [abortActiveChat, dialogs, fail, selectedConversation, toast]);
 
   const sendMessage = useCallback(async (options?: { retry?: string; replyToMessageId?: string; approval?: {
+    token: string; decision: "approved" | "denied"; requestId: string; targetMessageId: string; conversationId: string; agentFileHandoffId?: string;
+  }; actionApproval?: {
     token: string; decision: "approved" | "denied"; requestId: string; targetMessageId: string; conversationId: string;
   } }) => {
     const content = (options?.retry ?? chatInput).trim();
     if (!content || chatLoading || activeChatRequest.current) return;
-    let targetConversation = options?.approval
-      ? conversations.find((conversation) => conversation.id === options.approval!.conversationId) ?? null
+    const isApprovalResume = Boolean(options?.approval || options?.actionApproval);
+    const hasPendingApproval = messages.some((message) => message.pending_consent || message.pending_action_approval);
+    const handoffForRequest = hasPendingApproval && !isApprovalResume ? null : agentImportHandoff;
+    if (hasPendingApproval && !isApprovalResume) setAgentImportHandoff(null);
+    let targetConversation = options?.approval || options?.actionApproval
+      ? conversations.find((conversation) => conversation.id === (options.approval?.conversationId ?? options.actionApproval?.conversationId)) ?? null
       : selectedConversation;
     if (!targetConversation && selectedNote) {
       if (dirty) {
@@ -690,27 +706,32 @@ export function useApp(dialogs: DialogActions) {
       }
     }
     if (!targetConversation) return;
+    if (handoffForRequest && targetConversation.workspace_id !== handoffForRequest.workspaceId) {
+      setChatError("Agent 匯入 ZIP 綁定於其他工作區；請切換到該工作區的對話後重新傳送。");
+      return;
+    }
     if (targetConversation.note_id && dirty) {
       window.clearTimeout(saveTimer.current);
       if (!(await saveNote())) return;
     }
     setChatInput(""); setChatLoading(true); setChatError("");
     chatAbort.current = new AbortController();
-    const requestId = options?.approval?.requestId ?? crypto.randomUUID();
+    const requestId = options?.approval?.requestId ?? options?.actionApproval?.requestId ?? handoffForRequest?.requestId ?? crypto.randomUUID();
     if (!requestId) { setChatLoading(false); return; }
     const optimisticAssistantId = `pending-${requestId}-assistant`;
     let streamBatch: ReturnType<typeof createFrameBatcher> | null = null;
     activeChatRequest.current = requestId;
     activeChatConversationId.current = targetConversation.id;
-    const replyToMessageId = options?.replyToMessageId ?? (options?.approval?.targetMessageId !== requestId ? options?.approval?.targetMessageId : undefined);
+    const approvalMessageId = options?.approval?.targetMessageId ?? options?.actionApproval?.targetMessageId;
+    const replyToMessageId = options?.replyToMessageId ?? (approvalMessageId !== requestId ? approvalMessageId : undefined);
     const anchor = replyToMessageId ?? requestId;
-    if (!options?.approval) setMessages((current) => current.map((message) => message.pending_consent
-      ? { ...message, pending_consent: undefined, activity: "本輪授權因新訊息已撤銷" }
+    if (!isApprovalResume) setMessages((current) => current.map((message) => message.pending_consent || message.pending_action_approval
+      ? { ...message, pending_consent: undefined, pending_action_approval: undefined, activity: "確認因新訊息已撤銷" }
       : message));
     const nowIso = new Date().toISOString();
-    if (options?.approval) {
+    if (isApprovalResume) {
       setMessages((current) => current.map((message) => message.id === optimisticAssistantId
-        ? { ...message, content: "", reasoning: undefined, activity: "正在恢復請求", pending_consent: undefined }
+        ? { ...message, content: "", reasoning: undefined, activity: "正在恢復請求", pending_consent: undefined, pending_action_approval: undefined }
         : message));
     } else if (options?.replyToMessageId) {
       const previous = messages.find((message) => isVariantCarrier(message, anchor));
@@ -734,12 +755,33 @@ export function useApp(dialogs: DialogActions) {
     }
 
     try {
+      const isMobileLayout = window.matchMedia("(max-width: 940px)").matches;
+      const uiContext = {
+        platform: /Android/i.test(navigator.userAgent) ? "android" : "other",
+        layout: isMobileLayout ? "mobile" : "desktop",
+        page: settingsOpen ? "settings" : workspaceId ? "workspace" : "welcome",
+        ...(isMobileLayout ? { panel: mobilePanel } : {}),
+        ...(settingsOpen ? { settingsTab } : {}),
+        ...(selectedWorkspace ? { workspaceName: selectedWorkspace.name } : {}),
+        ...(selectedNote ? { noteTitle: selectedNote.title, hasUnsavedChanges: dirty } : {}),
+        ...(targetConversation ? {
+          conversationTitle: targetConversation.title,
+          anchoredNote: Boolean(targetConversation.note_id),
+          notesEnabled: Boolean(targetConversation.notes_enabled),
+          webEnabled: Boolean(targetConversation.web_enabled)
+        } : {})
+      };
       const response = await fetch("/api/chat", {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ conversationId: targetConversation.id, content, requestId,
+          uiContext,
           ...(replyToMessageId ? { replyToMessageId } : {}),
-          ...(options?.approval ? { approvalToken: options.approval.token, approvalDecision: options.approval.decision } : {}) }),
+          ...(options?.approval ? { approvalToken: options.approval.token, approvalDecision: options.approval.decision } : {}),
+          ...(options?.actionApproval ? { actionApprovalToken: options.actionApproval.token,
+            actionApprovalDecision: options.actionApproval.decision } : {}),
+          ...((options?.approval?.agentFileHandoffId ?? handoffForRequest?.id)
+            ? { agentFileHandoffId: options?.approval?.agentFileHandoffId ?? handoffForRequest!.id } : {}) }),
         signal: chatAbort.current.signal
       });
       if (!response.ok || !response.body) {
@@ -759,9 +801,13 @@ export function useApp(dialogs: DialogActions) {
       let contextSummary: Message['context_summary'] = undefined;
       let callUsage: AiCallUsage[] = [];
       let pendingConsent: Omit<ToolConsent, "requestId" | "targetMessageId" | "conversationId"> | null = null;
+      let pendingActionApproval: AgentActionApproval | null = null;
+      let pendingDownloadAction: BrowserDownloadAction | null = null;
+      let stateChanged = false;
+      let stateChangedConversationId: string | null = null;
       let activity = "正在產生回答";
       const reasoningChunks: string[] = [];
-      const pendingAssistant = options?.approval ? messages.find((message) => message.id === optimisticAssistantId) : undefined;
+      const pendingAssistant = isApprovalResume ? messages.find((message) => message.id === optimisticAssistantId) : undefined;
       const toolsBuf: ToolEvent[] = pendingAssistant?.tools ? [...pendingAssistant.tools] : [];
       let streamError = "";
       let eventName = "message";
@@ -856,6 +902,27 @@ export function useApp(dialogs: DialogActions) {
             eventName = "message";
             continue;
           }
+          if (eventName === "action_approval") {
+            try { pendingActionApproval = JSON.parse(line.slice(6)) as AgentActionApproval; }
+            catch { pendingActionApproval = null; }
+            eventName = "message";
+            continue;
+          }
+          if (eventName === "state_changed") {
+            stateChanged = true;
+            try {
+              const update = JSON.parse(line.slice(6)) as { conversationId?: string | null };
+              stateChangedConversationId = update.conversationId ?? null;
+            } catch { stateChangedConversationId = null; }
+            eventName = "message";
+            continue;
+          }
+          if (eventName === "download") {
+            try { pendingDownloadAction = JSON.parse(line.slice(6)) as BrowserDownloadAction; }
+            catch { pendingDownloadAction = null; }
+            eventName = "message";
+            continue;
+          }
           if (eventName === "error") {
             try {
               const payload = JSON.parse(line.slice(6)) as { error?: string };
@@ -886,6 +953,15 @@ export function useApp(dialogs: DialogActions) {
         setConversationUsage((current) => [...new Map([...current, ...callUsage].map((item) => [item.id, item])).values()]);
         return;
       }
+      if (pendingActionApproval) {
+        if (activeChatRequest.current === requestId
+          && (!conversationIdRef.current || conversationIdRef.current === targetConversation.id)) setConversationId(targetConversation.id);
+        setMessages((current) => current.map((message) => message.id === optimisticAssistantId
+          ? { ...message, content: answer, sources, activity: "等待操作確認", pending_action_approval: pendingActionApproval!, tools: toolsBuf.length ? [...toolsBuf] : undefined }
+          : message));
+        setConversationUsage((current) => [...new Map([...current, ...callUsage].map((item) => [item.id, item])).values()]);
+        return;
+      }
       const finalAnswer = answer || (proposalData ? "已建立筆記修改提案。請檢視差異並手動套用。" : "模型沒有產生文字回覆。");
       const finalReasoning = reasoningChunks.join("").slice(-20000);
       const assistantId = callUsage[0]?.message_id ?? `local-answer-${requestId}`;
@@ -894,6 +970,7 @@ export function useApp(dialogs: DialogActions) {
       setMessages((current) => {
         const entry: Message = { id: assistantId, role: "assistant", content: finalAnswer, sources,
           proposal_json: proposalData ? JSON.stringify(proposalData) : null, usage: callUsage, context_summary: contextSummary,
+          download_action: pendingDownloadAction ?? undefined,
           activity: "完成", reasoning: finalReasoning || undefined, has_reasoning: Boolean(finalReasoning), tools: toolsBuf.length ? [...toolsBuf] : undefined,
           reply_to_message_id: anchor, created_at: nowIso };
         const cleaned = current.filter((message) => message.id !== optimisticAssistantId && !isVariantCarrier(message, anchor));
@@ -912,6 +989,34 @@ export function useApp(dialogs: DialogActions) {
         conversation.id === targetConversation!.id && (conversation.title === "新對話" || conversation.title === "筆記對話")
           ? { ...conversation, title: content.slice(0, 32) } : conversation
       )));
+      if (handoffForRequest?.requestId === requestId) setAgentImportHandoff(null);
+      if (stateChanged) {
+        const refreshed = await loadBootstrap().catch(() => null);
+        const refreshedConversation = refreshed?.conversations.find((item) => item.id === targetConversation!.id);
+        const refreshWorkspaceId = refreshedConversation?.workspace_id ?? workspaceId;
+        if (refreshWorkspaceId && refreshWorkspaceId === workspaceIdRef.current) {
+          const noteSnapshot = await api<{ notes: Note[] }>(`/api/workspaces/${encodeURIComponent(refreshWorkspaceId)}/notes`).catch(() => null);
+          if (noteSnapshot && workspaceIdRef.current === refreshWorkspaceId) {
+            setNotes(noteSnapshot.notes);
+            const refreshNoteId = refreshedConversation?.note_id ?? noteIdRef.current;
+            const currentNote = noteSnapshot.notes.find((note) => note.id === refreshNoteId);
+            const shouldSelectNote = currentNote && (noteIdRef.current === refreshNoteId
+              || (refreshedConversation?.note_id === refreshNoteId && conversationIdRef.current === targetConversation!.id));
+            if (currentNote && shouldSelectNote && !dirty) {
+              setNoteId(currentNote.id); setDraft(currentNote.body); setSavedBody(currentNote.body); setVersion(currentNote.version);
+            }
+          }
+        }
+        if (stateChangedConversationId === targetConversation.id && conversationIdRef.current === targetConversation.id) {
+          const refreshedConversationMessages = await api<{ messages: Message[]; usage: AiCallUsage[]; page: ConversationPage }>(
+            `/api/conversations/${encodeURIComponent(targetConversation.id)}`).catch(() => null);
+          if (refreshedConversationMessages && conversationIdRef.current === targetConversation.id) {
+            setMessages(attachMessageUsage(refreshedConversationMessages.messages, refreshedConversationMessages.usage ?? []));
+            setConversationUsage(refreshedConversationMessages.usage ?? []);
+            setConversationPage(refreshedConversationMessages.page ?? { hasOlder: false, olderCursor: null });
+          }
+        }
+      }
     } catch (cause) {
       streamBatch?.cancel();
       const isActiveRequest = activeChatRequest.current === requestId;
@@ -956,7 +1061,8 @@ export function useApp(dialogs: DialogActions) {
         setChatLoading(false);
       }
     }
-  }, [chatInput, chatLoading, conversations, dirty, fail, messages, preNotesEnabled, preWebEnabled, saveNote, selectedConversation, selectedNote, workspaceId]);
+  }, [agentImportHandoff, chatInput, chatLoading, conversations, dirty, fail, messages, mobilePanel, preNotesEnabled, preWebEnabled, saveNote,
+    loadBootstrap, selectedConversation, selectedNote, selectedWorkspace, settingsOpen, settingsTab, workspaceId]);
 
   const stopChat = useCallback(() => chatAbort.current?.abort(), []);
 
@@ -1015,6 +1121,7 @@ export function useApp(dialogs: DialogActions) {
 
   const handleImport = useCallback(async (file?: File) => {
     if (!file || !workspaceId) return;
+    setImportFile(file); setAgentImportHandoff(null);
     setImportBusy(true); setImportName(file.name); setImportPreview(null);
     try {
       const response = await fetch(`/api/workspaces/${workspaceId}/import/preview`, {
@@ -1028,6 +1135,29 @@ export function useApp(dialogs: DialogActions) {
     finally { setImportBusy(false); }
   }, [fail, workspaceId]);
 
+  const createAgentImportHandoff = useCallback(async () => {
+    if (!workspaceId || !importFile || !importPreview) return;
+    setImportBusy(true);
+    try {
+      const result = await api<{ handoffId: string; workspaceId: string; fileName: string; fileHash: string;
+        summary: AgentImportHandoff["summary"]; expiresAt: number }>(`/api/workspaces/${encodeURIComponent(workspaceId)}/agent-import-handoffs`, {
+        method: "POST", headers: { "content-type": "application/zip", "x-agent-import-file-name": encodeURIComponent(importName) }, body: importFile
+      });
+      setAgentImportHandoff({ id: result.handoffId, workspaceId: result.workspaceId, fileName: result.fileName,
+        fileHash: result.fileHash, summary: result.summary, expiresAt: result.expiresAt, requestId: crypto.randomUUID() });
+      if (!selectedConversation) await newConversation();
+      setImportPreview(null); setImportFile(null); setMobilePanel("chat");
+      setChatInput("請先預覽剛才選取的 ZIP，然後將筆記匯入目前工作區；遇到同路徑衝突先略過，不要覆寫。");
+      toast({ tone: "success", title: "ZIP 已交給 Agent", detail: `${result.summary.fileCount} 個 Markdown 檔，5 分鐘內有效` });
+    } catch (cause) { void fail(cause, "建立 Agent 匯入交接失敗"); }
+    finally { setImportBusy(false); }
+  }, [fail, importFile, importName, importPreview, newConversation, selectedConversation, toast, workspaceId]);
+
+  const clearAgentImportHandoff = useCallback(() => {
+    setAgentImportHandoff(null);
+    if (chatInput.includes("剛才選取的 ZIP")) setChatInput("");
+  }, [chatInput]);
+
   const runImport = useCallback(async (mode: "replace" | "skip") => {
     if (!workspaceId || !importPreview) return;
     const conflicts = importPreview.filter((item) => item.conflict);
@@ -1039,7 +1169,7 @@ export function useApp(dialogs: DialogActions) {
       });
       const updated = await api<{ notes: Note[] }>(`/api/workspaces/${workspaceId}/notes`);
       setNotes(updated.notes);
-      setImportPreview(null);
+      setImportPreview(null); setImportFile(null);
       toast({ tone: "success", title: "匯入完成", detail: `新增／更新 ${result.imported} 頁，略過 ${result.skipped} 頁。` });
     } catch (cause) { void fail(cause, "匯入失敗"); }
     finally { setImportBusy(false); }
@@ -1056,6 +1186,14 @@ export function useApp(dialogs: DialogActions) {
     try { await downloadFile(`/api/workspaces/${workspaceId}/chats.json`, "workspace-chats.json"); }
     catch (cause) { void fail(cause, "匯出聊天失敗"); }
   }, [fail, workspaceId]);
+
+  const downloadAgentExport = useCallback(async (message: Message) => {
+    if (!message.download_action) return;
+    try {
+      await downloadFile(message.download_action.url, message.download_action.fileName);
+      toast({ tone: "success", title: "已要求瀏覽器下載", detail: message.download_action.fileName });
+    } catch (cause) { setChatError(cause instanceof Error ? cause.message : "下載失敗"); }
+  }, [toast]);
 
   const refreshWorkspace = useCallback(async () => {
     const requestedWorkspaceId = workspaceId;
@@ -1327,13 +1465,14 @@ export function useApp(dialogs: DialogActions) {
     saveDraftAsCopy, renameOrMoveNote, deleteNote, backlinks,
     editorMode, setEditorMode, mobilePanel, setMobilePanel, query, setQuery,
     conversations, workspaceConversations, conversationId, setConversationId,
-    selectedConversation, newConversation, selectConversation, renameConversation, deleteConversation, updateConversation,
+    selectedConversation, newConversation, selectConversation, renameConversation, editConversationSubtitle, deleteConversation, updateConversation,
     rollbackMessage, editMessage, selectAnswerVariant,
     messages, chatInput, setChatInput, chatLoading, chatError, setChatError,
     selectedSources, setSelectedSources, sendMessage, stopChat, messagesEnd, messagesViewport,
     conversationPage, loadingOlder, loadOlderMessages, reasoningState, loadMessageReasoning, switchingVariant,
     preNotesEnabled, setPreNotesEnabled, preWebEnabled, setPreWebEnabled,
     importPreview, importName, importSkipped, importBusy, handleImport, runImport, setImportPreview,
+    createAgentImportHandoff, agentImportHandoff, clearAgentImportHandoff,
     proposal, setProposal, proposalBusy, requestNoteProposal, applyNoteProposal, openMessageProposal,
     proposalWebEnabled, setProposalWebEnabled, conversationUsage,
     openWikiTarget,
@@ -1342,7 +1481,7 @@ export function useApp(dialogs: DialogActions) {
     modelQuery, setModelQuery, modelLoading, modelError, refreshModelCatalog,
     credentialKeys, setCredentialKeys, credentialBusy, saveCredential, deleteCredential,
     paletteOpen, setPaletteOpen, paletteQuery, setPaletteQuery, searchHits, searchBusy,
-    exportNotes, exportChats, refreshWorkspace, createWorkspace, createWorkspaceWithName, renameWorkspace,
+    exportNotes, exportChats, downloadAgentExport, refreshWorkspace, createWorkspace, createWorkspaceWithName, renameWorkspace,
     editWorkspaceDescription, deleteWorkspace, fail,
     sidebarWidth, chatWidth, resizeSidebar, resizeChat,
     openrouterReady

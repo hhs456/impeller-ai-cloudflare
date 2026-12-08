@@ -1,4 +1,4 @@
-import type { Capability } from "./capabilities";
+import type { ApprovalCapability } from "./capabilities";
 
 export type AgentApprovalRow = {
   token: string;
@@ -7,7 +7,7 @@ export type AgentApprovalRow = {
   message_id: string;
   request_id: string;
   session_key: string;
-  capability: Capability;
+  capability: ApprovalCapability;
   status: string;
   expires_at: number;
 };

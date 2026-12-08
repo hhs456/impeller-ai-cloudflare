@@ -16,8 +16,11 @@ describe("Agent capability catalog", () => {
     expect(supported).toContain("目前不可用（網路搜尋需先設定 Tavily 憑證）");
     expect(supported).toContain("不宣稱人格、情感或持久自我意識");
     expect(supported).toContain("search_notes");
+    expect(supported).toContain("介面指引");
+    expect(supported).toContain("get_ui_guide");
     const unsupported = buildCapabilityDescription({ notesEnabled: true, webEnabled: false, supportsTools: false, hasAnchor: true, tavilyConfigured: true });
     expect(unsupported).toContain("不能執行多步 Agent");
+    expect(unsupported).toContain("無法查詢可信 UI 目錄或即時狀態");
     expect(unsupported).toContain("無法執行互動式多步工具或筆記修改提案");
   });
 
@@ -25,6 +28,10 @@ describe("Agent capability catalog", () => {
     expect(detectExplicitCapabilityIntents("請調閱 X 筆記全文，再搜尋網路查最新資訊").map((item) => item.capability))
       .toEqual(["notes", "web"]);
     expect(detectExplicitCapabilityIntents("幫我找一下工作區筆記")).toHaveLength(1);
+    expect(detectExplicitCapabilityIntents("幫我建立筆記 Plan.md").map((item) => item.capability)).toEqual(["notes"]);
+    expect(detectExplicitCapabilityIntents("把 Plan.md 筆記重新命名").map((item) => item.capability)).toEqual(["notes"]);
+    expect(detectExplicitCapabilityIntents("套用剛才的筆記修改提案").map((item) => item.capability)).toEqual(["notes"]);
+    expect(detectExplicitCapabilityIntents("確認套用吧").map((item) => item.capability)).toEqual(["notes"]);
     expect(detectExplicitCapabilityIntents("我在想筆記整理和網路資訊的差異")).toEqual([]);
     expect(detectExplicitCapabilityIntents("這個主題最近有什麼變化？")).toEqual([]);
   });
@@ -50,6 +57,37 @@ describe("Agent capability catalog", () => {
     expect(validateToolArguments("read_note", '{"note":"Plan.md","offset":6000}')).toEqual({ note: "Plan.md", offset: 6000 });
     expect(validateToolArguments("read_note", '{"note":"Plan.md","offset":-1}')).toBeNull();
     expect(validateToolArguments("search_web", '{"query":""}')).toBeNull();
+    expect(validateToolArguments("get_ui_guide", '{"query":"設定 API Key"}')).toEqual({ query: "設定 API Key" });
+    expect(validateToolArguments("get_ui_guide", '{"query":"設定 API Key","uiContext":{"apiKey":"secret"}}')).toBeNull();
+    expect(validateToolArguments("update_conversation", '{"conversationId":"c1","notesEnabled":true,"sourceWorkspaceIds":["w1","w2"]}'))
+      .toEqual({ conversationId: "c1", notesEnabled: true, sourceWorkspaceIds: ["w1", "w2"] });
+    expect(validateToolArguments("update_conversation", '{"conversationId":"c1","notesEnabled":"true"}')).toBeNull();
+    expect(validateToolArguments("update_conversation", '{"conversationId":"c1","sourceWorkspaceIds":["w1","w1"]}')).toBeNull();
+    expect(validateToolArguments("update_ai_preferences", '{"temperature":1.5,"maxToolCalls":7}'))
+      .toEqual({ temperature: 1.5, maxToolCalls: 7 });
+    expect(validateToolArguments("update_ai_preferences", '{"temperature":2.1}')).toBeNull();
+    expect(validateToolArguments("create_note", '{"workspaceId":"w1","path":"Plans/Research.md","anchorCurrentConversation":false}'))
+      .toEqual({ workspaceId: "w1", path: "Plans/Research.md", anchorCurrentConversation: false });
+    expect(validateToolArguments("rename_note", '{"workspaceId":"w1","note":"Plan.md","newPath":"Roadmap.md"}'))
+      .toEqual({ workspaceId: "w1", note: "Plan.md", newPath: "Roadmap.md" });
+    expect(validateToolArguments("apply_note_edit", '{"proposalId":"p1","noteId":"n1","expectedVersion":2}'))
+      .toEqual({ proposalId: "p1", noteId: "n1", expectedVersion: 2 });
+    expect(validateToolArguments("apply_note_edit", '{"proposalId":"p1","noteId":"n1","expectedVersion":2,"body":"overwrite"}')).toBeNull();
+    expect(validateToolArguments("preview_import", '{"handoffId":"h1","fileHash":"' + 'a'.repeat(64) + '","fileName":"notes.zip","workspaceId":"w1"}'))
+      .toMatchObject({ handoffId: "h1", workspaceId: "w1" });
+    expect(validateToolArguments("import_notes", '{"handoffId":"h1","fileHash":"' + 'a'.repeat(64)
+      + '","fileName":"notes.zip","workspaceId":"w1","conflictMode":"replace","expectedConflicts":["Plan.md@2"]}'))
+      .toMatchObject({ conflictMode: "replace" });
+    expect(validateToolArguments("import_notes", '{"handoffId":"h1","fileHash":"' + 'a'.repeat(64)
+      + '","fileName":"notes.zip","workspaceId":"w1","conflictMode":"overwrite","expectedConflicts":[]}')).toBeNull();
+    expect(validateToolArguments("transfer_notes", '{"sourceWorkspaceId":"s","targetWorkspaceId":"t","noteIds":["n1","n2"],'
+      + '"notePaths":["A.md","B.md"],"expectedVersions":[1,1],"mode":"copy","expectedConflicts":[]}'))
+      .toMatchObject({ expectedVersions: [1, 1] });
+    expect(validateToolArguments("export_workspace", '{"workspaceId":"w1","format":"notes_zip"}')).toEqual({ workspaceId: "w1", format: "notes_zip" });
+    expect(validateToolArguments("edit_user_message", '{"conversationId":"c1","messageId":"m1","content":"new text"}'))
+      .toEqual({ conversationId: "c1", messageId: "m1", content: "new text" });
+    expect(validateToolArguments("rollback_user_message", '{"conversationId":"c1","messageId":"m1"}'))
+      .toEqual({ conversationId: "c1", messageId: "m1" });
     expect(validateToolArguments("search_notes", '{"query":"notes","extra":true}')).toBeNull();
     expect(validateToolArguments("unknown_tool", "{}")).toBeNull();
   });

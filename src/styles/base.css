@@ -193,6 +193,12 @@ code, kbd, pre { font-family: var(--font-mono); }
 .code-block pre { margin: 0; padding: 12px 13px; overflow: auto; }
 .code-block code { font-size: var(--fs-sm); line-height: 1.65; }
 
+@media (max-width: 640px) {
+  .code-block pre { max-width: 100%; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .code-block code { font-size: var(--fs-xs); }
+  .prose table { max-width: 100%; }
+}
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     animation-duration: 0.01ms !important;

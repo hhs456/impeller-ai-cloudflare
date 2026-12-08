@@ -21,6 +21,7 @@ export type Conversation = {
   workspace_id: string;
   note_id?: string | null;
   title: string;
+  subtitle?: string;
   model: string;
   notes_enabled: number;
   web_enabled: number;
@@ -49,7 +50,20 @@ export type ToolConsent = {
   requestId: string;
   targetMessageId: string;
   conversationId: string;
+  agentFileHandoffId?: string;
 };
+export type AgentActionApproval = {
+  token: string;
+  actionId: string;
+  label: string;
+  target: string;
+  impact: string;
+  expiresAt: number;
+  requestId: string;
+  targetMessageId: string;
+  conversationId: string;
+};
+export type BrowserDownloadAction = { url: string; fileName: string; format: "notes_zip" | "chats_json" };
 
 export type MessageVariant = {
   id: string;
@@ -77,6 +91,8 @@ export type Message = {
   has_reasoning?: boolean;
   tools?: ToolEvent[];
   pending_consent?: ToolConsent;
+  pending_action_approval?: AgentActionApproval;
+  download_action?: BrowserDownloadAction;
   is_control?: boolean;
   context_summary?: { graphLayers: number; graphNodes: number; excerptCount: number; omitted: number; retrievalUnavailable?: boolean };
   usage?: AiCallUsage[];
@@ -103,6 +119,24 @@ export type AiCallUsage = {
 };
 
 export type ImportItem = { path: string; content: string; conflict: boolean };
+export type AgentImportHandoff = {
+  id: string;
+  workspaceId: string;
+  fileName: string;
+  fileHash: string;
+  requestId: string;
+  expiresAt: number;
+  summary: {
+    fileCount: number;
+    conflicts: number;
+    skippedUnsupported: number;
+    totalBytes: number;
+    expectedConflicts: string[];
+    hasMoreFiles?: boolean;
+    hasMoreConflicts?: boolean;
+    files: Array<{ path: string; conflict: boolean; existingVersion?: number }>;
+  };
+};
 
 export type ImportSummary = {
   files: number;

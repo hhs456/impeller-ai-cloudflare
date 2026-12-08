@@ -1,6 +1,6 @@
 import {
-  ArrowUp, BookText, Brain, Check, ChevronLeft, ChevronRight, Copy, Globe, Layers, MessageSquarePlus,
-  MoreHorizontal, PencilLine, Quote, RefreshCw, RotateCcw, Square, Trash2
+  ArrowUp, BookText, Brain, Check, ChevronLeft, ChevronRight, Copy, FileArchive, Globe, Layers, MessageSquarePlus,
+  MoreHorizontal, PencilLine, Quote, RefreshCw, RotateCcw, Square, Trash2, X
 } from "lucide-react";
 import { memo, useCallback, useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
@@ -17,7 +17,7 @@ export function ChatPanel({ app }: { app: AppController }) {
   const showEmpty = !conversation && !app.selectedNote;
   const conversationOptions = app.workspaceConversations.map((item) => ({
     value: item.id,
-    label: `${item.note_id ? `${app.notes.find((note) => note.id === item.note_id)?.title ?? "筆記"} · ` : ""}${item.title}`
+    label: `${item.note_id ? `${app.notes.find((note) => note.id === item.note_id)?.title ?? "筆記"} · ` : ""}${item.note_id ? item.subtitle || item.title : item.title}`
   }));
   const totalInput = app.conversationUsage.reduce((sum, call) => sum + (call.input_tokens ?? 0), 0);
   const totalOutput = app.conversationUsage.reduce((sum, call) => sum + (call.output_tokens ?? 0), 0);
@@ -37,7 +37,18 @@ export function ChatPanel({ app }: { app: AppController }) {
     void appRef.current.sendMessage({ retry: parent.content,
       ...(consent.targetMessageId !== consent.requestId ? { replyToMessageId: consent.targetMessageId } : {}),
       approval: { token: consent.token, decision, requestId: consent.requestId,
-        targetMessageId: consent.targetMessageId, conversationId: consent.conversationId } });
+        targetMessageId: consent.targetMessageId, conversationId: consent.conversationId,
+        ...(consent.agentFileHandoffId ? { agentFileHandoffId: consent.agentFileHandoffId } : {}) } });
+  }, []);
+  const resolveActionApproval = useCallback((message: Message, decision: "approved" | "denied") => {
+    const approval = message.pending_action_approval;
+    if (!approval) return;
+    const parent = appRef.current.messages.find((item) => item.id === approval.targetMessageId && item.role === "user");
+    if (!parent) return;
+    void appRef.current.sendMessage({ retry: parent.content,
+      ...(approval.targetMessageId !== approval.requestId ? { replyToMessageId: approval.targetMessageId } : {}),
+      actionApproval: { token: approval.token, decision, requestId: approval.requestId,
+        targetMessageId: approval.targetMessageId, conversationId: approval.conversationId } });
   }, []);
   const regenerate = useCallback((message: Message) => {
     const current = appRef.current;
@@ -68,7 +79,9 @@ export function ChatPanel({ app }: { app: AppController }) {
           {conversation && (
             <Menu ariaLabel="對話操作" icon={<MoreHorizontal size={16} strokeWidth={2} aria-hidden="true" />} width={200}>
               {(close) => <>
-                <MenuItem icon={<PencilLine size={15} strokeWidth={1.9} aria-hidden="true" />} onClick={() => { close(); void app.renameConversation(); }}>重新命名對話</MenuItem>
+                {conversation.note_id
+                  ? <MenuItem icon={<PencilLine size={15} strokeWidth={1.9} aria-hidden="true" />} onClick={() => { close(); void app.editConversationSubtitle(); }}>編輯筆記對話副標題</MenuItem>
+                  : <MenuItem icon={<PencilLine size={15} strokeWidth={1.9} aria-hidden="true" />} onClick={() => { close(); void app.renameConversation(); }}>重新命名對話</MenuItem>}
                 <MenuSeparator />
                 <MenuItem tone="danger" icon={<Trash2 size={15} strokeWidth={1.9} aria-hidden="true" />} onClick={() => { close(); void app.deleteConversation(); }}>刪除對話</MenuItem>
               </>}
@@ -156,6 +169,8 @@ export function ChatPanel({ app }: { app: AppController }) {
                 onOpenNote={openNote}
                 onOpenProposal={openProposal}
                 onResolveConsent={resolveConsent}
+                onResolveActionApproval={resolveActionApproval}
+                onDownload={(item) => void app.downloadAgentExport(item)}
                 onRegenerate={regenerate}
                 onEdit={editMessage}
                 onRollback={rollbackMessage}
@@ -220,6 +235,7 @@ function ChipToggle({
 
 function Composer({ app }: { app: AppController }) {
   const box = useRef<HTMLTextAreaElement>(null);
+  const [mobileInput, setMobileInput] = useState(() => typeof window !== "undefined" && window.matchMedia("(max-width: 940px)").matches);
   const conversation = app.selectedConversation;
   const sourceWorkspaces = (app.bootstrap?.workspaces ?? []).filter((workspace) => workspace.id !== app.workspaceId);
   const tavilyReady = Boolean(app.bootstrap?.settings.credentials.tavily.configured);
@@ -231,6 +247,13 @@ function Composer({ app }: { app: AppController }) {
     node.style.height = `${Math.min(180, Math.max(44, node.scrollHeight))}px`;
   }, [app.chatInput]);
 
+  useEffect(() => {
+    const media = window.matchMedia("(max-width: 940px)");
+    const update = () => setMobileInput(media.matches);
+    update(); media.addEventListener("change", update);
+    return () => media.removeEventListener("change", update);
+  }, []);
+
   const send = () => void app.sendMessage();
 
   return (
@@ -238,6 +261,13 @@ function Composer({ app }: { app: AppController }) {
       className="composer"
       onSubmit={(event) => { event.preventDefault(); send(); }}
     >
+      {app.agentImportHandoff && (
+        <div className="agent-file-handoff">
+          <FileArchive size={14} aria-hidden="true" />
+          <span>{app.agentImportHandoff.fileName} · {app.agentImportHandoff.summary.fileCount} 個 Markdown · {app.agentImportHandoff.summary.conflicts} 個衝突</span>
+          <button type="button" aria-label="移除 Agent 匯入 ZIP" onClick={app.clearAgentImportHandoff}><X size={14} aria-hidden="true" /></button>
+        </div>
+      )}
       <textarea
         ref={box}
         value={app.chatInput}
@@ -246,7 +276,7 @@ function Composer({ app }: { app: AppController }) {
         aria-label="訊息內容"
         onChange={(event) => app.setChatInput(event.target.value)}
         onKeyDown={(event) => {
-          if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); send(); }
+          if (event.key === "Enter" && !event.shiftKey && !mobileInput && !event.nativeEvent.isComposing) { event.preventDefault(); send(); }
         }}
       />
       <div className="composer-bar">
@@ -256,6 +286,7 @@ function Composer({ app }: { app: AppController }) {
               icon={<BookText size={13} strokeWidth={2} aria-hidden="true" />}
               label="筆記"
               active={conversation ? Boolean(conversation.notes_enabled) : app.preNotesEnabled}
+              title={conversation?.notes_enabled ? "本對話允許筆記工具；點擊停用" : app.preNotesEnabled ? "新對話預設啟用筆記工具；點擊停用" : "筆記工具關閉；明確要求時需逐次同意"}
               onClick={() => conversation
                 ? void app.updateConversation({ notesEnabled: !conversation.notes_enabled })
                 : app.setPreNotesEnabled((value) => !value)}
@@ -267,7 +298,7 @@ function Composer({ app }: { app: AppController }) {
               label="網路"
               active={conversation ? Boolean(conversation.web_enabled) : app.preWebEnabled}
               disabled={!tavilyReady && !(conversation ? conversation.web_enabled : app.preWebEnabled)}
-              title={!tavilyReady ? "需先在 AI 設定完成 Tavily 憑證" : undefined}
+              title={!tavilyReady ? "需先在 AI 設定完成 Tavily 憑證" : conversation?.web_enabled ? "本對話允許公開網路搜尋；點擊停用" : app.preWebEnabled ? "新對話預設啟用網路搜尋；點擊停用" : "網路搜尋關閉；明確要求時需逐次同意"}
               onClick={() => conversation
                 ? void app.updateConversation({ webEnabled: !conversation.web_enabled })
                 : app.setPreWebEnabled((value) => !value)}
@@ -307,7 +338,9 @@ function Composer({ app }: { app: AppController }) {
           )}
         </div>
         <div className="composer-actions">
-          <span className="composer-hint"><Kbd>Enter</Kbd> 傳送 · <Kbd>Shift</Kbd>+<Kbd>Enter</Kbd> 換行</span>
+          <span className="composer-hint">{mobileInput
+            ? <>手機：<Kbd>Enter</Kbd> 換行 · 點箭頭送出</>
+            : <><Kbd>Enter</Kbd> 傳送 · <Kbd>Shift</Kbd>+<Kbd>Enter</Kbd> 換行</>}</span>
           {app.chatLoading ? (
             <Button size="sm" variant="danger" icon={<Square size={12} strokeWidth={2.4} aria-hidden="true" />} onClick={() => void app.stopChat()}>停止</Button>
           ) : (
@@ -322,7 +355,7 @@ function Composer({ app }: { app: AppController }) {
 }
 
 const MessageRow = memo(function MessageRow({
-  message, streaming, actionsDisabled, notes, onOpenNote, onOpenProposal, onResolveConsent, onRegenerate,
+  message, streaming, actionsDisabled, notes, onOpenNote, onOpenProposal, onResolveConsent, onResolveActionApproval, onDownload, onRegenerate,
   onEdit, onRollback, onSelectVariant, variantLoading, reasoningState, onLoadReasoning
 }: {
   message: Message;
@@ -332,6 +365,8 @@ const MessageRow = memo(function MessageRow({
   onOpenNote: (note: AppController["notes"][number]) => void;
   onOpenProposal: (message: Message) => void;
   onResolveConsent: (message: Message, decision: "approved" | "denied") => void;
+  onResolveActionApproval: (message: Message, decision: "approved" | "denied") => void;
+  onDownload: (message: Message) => void;
   onRegenerate: (message: Message) => void;
   onEdit: (message: Message) => void;
   onRollback: (message: Message) => void;
@@ -396,6 +431,31 @@ const MessageRow = memo(function MessageRow({
             <button type="button" onClick={() => onResolveConsent(message, "denied")}>本輪拒絕</button>
             <button type="button" className="is-approve" onClick={() => onResolveConsent(message, "approved")}>允許本輪使用</button>
           </div>
+        </section>
+      )}
+      {!mine && message.pending_action_approval && (
+        <section className="tool-consent-card" aria-label="Agent 單次操作確認">
+          <div className="tool-consent-heading">
+            <span>單次操作</span>
+            <b>確認執行：{message.pending_action_approval.label}</b>
+          </div>
+          <pre className="tool-action-target">{message.pending_action_approval.target}</pre>
+          <p>{message.pending_action_approval.impact}</p>
+          <small>確認僅綁定以上目標與內容，5 分鐘內有效且只能使用一次。批准後 Worker 仍會重新驗證權限與版本；拒絕不執行。</small>
+          <div className="tool-consent-actions">
+            <button type="button" disabled={actionsDisabled} onClick={() => onResolveActionApproval(message, "denied")}>拒絕操作</button>
+            <button type="button" className="is-approve" disabled={actionsDisabled}
+              onClick={() => onResolveActionApproval(message, "approved")}>確認並執行</button>
+          </div>
+        </section>
+      )}
+      {!mine && message.download_action && (
+        <section className="tool-consent-card download-action-card" aria-label="瀏覽器下載動作">
+          <b>匯出檔案已準備好</b>
+          <p>檔案內容不會傳給 Agent。點擊按鈕後由瀏覽器直接從你的工作區下載。</p>
+          <Button size="sm" icon={<FileArchive size={14} aria-hidden="true" />} onClick={() => onDownload(message)}>
+            下載 {message.download_action.fileName}
+          </Button>
         </section>
       )}
 

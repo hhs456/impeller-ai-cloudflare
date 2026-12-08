@@ -1,4 +1,4 @@
-import { AlertTriangle, Check, Diff, FileArchive, Minus, Plus } from "lucide-react";
+import { AlertTriangle, Bot, Check, Diff, FileArchive, Minus, Plus } from "lucide-react";
 import { useState } from "react";
 import { Badge, Button } from "../../ui/primitives";
 import { Dialog } from "../../ui/overlay";
@@ -93,6 +93,8 @@ export function ImportDialog({ app }: { app: AppController }) {
       onClose={() => app.setImportPreview(null)}
       footer={<>
         <Button variant="ghost" onClick={() => app.setImportPreview(null)}>取消</Button>
+        <Button variant="secondary" icon={<Bot size={14} strokeWidth={2} aria-hidden="true" />} loading={app.importBusy}
+          onClick={() => void app.createAgentImportHandoff()}>交給 Agent 處理</Button>
         {conflicts.length > 0 && (
           <Button variant="secondary" loading={app.importBusy} onClick={() => void app.runImport("skip")}>略過衝突並匯入</Button>
         )}
@@ -106,6 +108,7 @@ export function ImportDialog({ app }: { app: AppController }) {
         {conflicts.length > 0 && <Badge tone="danger"><AlertTriangle size={12} strokeWidth={2.1} aria-hidden="true" />{conflicts.length} 個路徑衝突</Badge>}
         {app.importSkipped > 0 && <Badge tone="warning">{app.importSkipped} 個非 Markdown 檔被略過</Badge>}
       </div>
+      <p className="review-note">Worker 會將 Markdown 暫存最多 5 分鐘；Agent 只會看到檔名與衝突摘要，不會收到正文。短效交接最多 900 KB，超限請使用一般匯入。</p>
       {app.importSkipped > 0 && (
         <p className="review-note is-warning">
           附件（圖片、PDF 等非 .md 檔案）不會隨 ZIP 匯入。筆記中的附件連結會保留，但在本工作區可能無法顯示。

@@ -1,0 +1,1 @@
+ALTER TABLE conversations ADD COLUMN subtitle TEXT NOT NULL DEFAULT '';

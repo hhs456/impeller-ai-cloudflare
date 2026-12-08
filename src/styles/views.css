@@ -619,6 +619,7 @@
 .tool-consent-heading > span { padding: 2px 6px; border: 1px solid var(--line); border-radius: var(--r-pill); color: var(--accent-strong); font-family: var(--font-mono); font-size: 10px; }
 .tool-consent-card p { margin: 0; font-size: var(--fs-xs); line-height: 1.55; }
 .tool-consent-card code { overflow-wrap: anywhere; color: var(--text-3); font-size: var(--fs-2xs); }
+.tool-action-target { max-height: 220px; margin: 0; overflow: auto; overflow-wrap: anywhere; white-space: pre-wrap; color: var(--text-2); font-family: var(--font-mono); font-size: var(--fs-2xs); line-height: 1.45; }
 .tool-consent-card > small { color: var(--text-4); font-size: var(--fs-2xs); line-height: 1.5; }
 .tool-consent-actions { display: flex; justify-content: flex-end; gap: 7px; margin-top: 2px; }
 .tool-consent-actions button { min-height: 32px; padding: 5px 10px; border: 1px solid var(--line); border-radius: var(--r-sm); background: var(--surface); color: var(--text-2); font-size: var(--fs-xs); }
@@ -669,6 +670,9 @@
   transition: border-color var(--t-fast) var(--ease), box-shadow var(--t-fast) var(--ease);
 }
 .composer:focus-within { border-color: var(--accent); box-shadow: var(--ring); background: var(--surface); }
+.agent-file-handoff { display: flex; align-items: center; gap: 8px; min-width: 0; padding: 7px 9px; border: 1px solid var(--line); border-radius: var(--r-sm); color: var(--text-2); background: var(--surface-2); font-size: var(--fs-2xs); }
+.agent-file-handoff span { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.agent-file-handoff button { display: grid; place-items: center; padding: 2px; border: 0; color: var(--text-3); background: transparent; cursor: pointer; }
 .composer textarea {
   min-height: 40px;
   max-height: 180px;
