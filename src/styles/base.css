@@ -161,6 +161,8 @@ code, kbd, pre { font-family: var(--font-mono); }
 .prose tbody tr:nth-child(even) td { background: rgb(var(--shadow-rgb) / 0.03); }
 
 .code-block {
+  min-width: 0;
+  max-width: 100%;
   margin: 1.1em 0;
   border: 1px solid var(--line);
   border-radius: var(--r-md);
@@ -190,11 +192,10 @@ code, kbd, pre { font-family: var(--font-mono); }
   transition: background var(--t-fast) var(--ease), color var(--t-fast) var(--ease);
 }
 .code-bar button:hover { background: var(--surface-3); color: var(--text); }
-.code-block pre { margin: 0; padding: 12px 13px; overflow: auto; }
-.code-block code { font-size: var(--fs-sm); line-height: 1.65; }
+.code-block pre { max-width: 100%; margin: 0; padding: 12px 13px; overflow: auto; white-space: pre; }
+.code-block code { font-size: var(--fs-sm); line-height: 1.65; overflow-wrap: normal; }
 
 @media (max-width: 640px) {
-  .code-block pre { max-width: 100%; white-space: pre-wrap; overflow-wrap: anywhere; }
   .code-block code { font-size: var(--fs-xs); }
   .prose table { max-width: 100%; }
 }

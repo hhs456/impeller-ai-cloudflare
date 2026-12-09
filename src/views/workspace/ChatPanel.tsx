@@ -235,6 +235,7 @@ function ChipToggle({
 
 function Composer({ app }: { app: AppController }) {
   const box = useRef<HTMLTextAreaElement>(null);
+  const isAndroid = typeof navigator !== "undefined" && /Android/i.test(navigator.userAgent);
   const [mobileInput, setMobileInput] = useState(() => typeof window !== "undefined" && window.matchMedia("(max-width: 940px)").matches);
   const conversation = app.selectedConversation;
   const sourceWorkspaces = (app.bootstrap?.workspaces ?? []).filter((workspace) => workspace.id !== app.workspaceId);
@@ -276,7 +277,7 @@ function Composer({ app }: { app: AppController }) {
         aria-label="訊息內容"
         onChange={(event) => app.setChatInput(event.target.value)}
         onKeyDown={(event) => {
-          if (event.key === "Enter" && !event.shiftKey && !mobileInput && !event.nativeEvent.isComposing) { event.preventDefault(); send(); }
+          if (event.key === "Enter" && !event.shiftKey && !isAndroid && !mobileInput && !event.nativeEvent.isComposing) { event.preventDefault(); send(); }
         }}
       />
       <div className="composer-bar">
@@ -338,8 +339,10 @@ function Composer({ app }: { app: AppController }) {
           )}
         </div>
         <div className="composer-actions">
-          <span className="composer-hint">{mobileInput
-            ? <>手機：<Kbd>Enter</Kbd> 換行 · 點箭頭送出</>
+          <span className="composer-hint">{isAndroid
+            ? <>Android：<Kbd>Enter</Kbd> 換行 · 按箭頭送出</>
+            : mobileInput
+              ? <>手機：<Kbd>Enter</Kbd> 換行 · 點箭頭送出</>
             : <><Kbd>Enter</Kbd> 傳送 · <Kbd>Shift</Kbd>+<Kbd>Enter</Kbd> 換行</>}</span>
           {app.chatLoading ? (
             <Button size="sm" variant="danger" icon={<Square size={12} strokeWidth={2.4} aria-hidden="true" />} onClick={() => void app.stopChat()}>停止</Button>
