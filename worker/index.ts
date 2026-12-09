@@ -13,6 +13,7 @@ import { executeAgentMessageAction, resolveAgentMessageAction } from "./agent-me
 import { DEFAULT_PREFERENCES, decryptCredential, encryptCredential, isModelId, isProvider, maskCredential, parsePreferences } from "./settings";
 import { buildCapabilityDescription, CAPABILITY_CATALOG, detectExplicitCapabilityIntents, getToolCapability, needsCapabilityConsent, nextConsentPosition, TOOL_CATALOG, updateCapabilitySystemPrompt, validateToolArguments, type ApprovalCapability } from "./capabilities";
 import { extractExplicitNoteReference, isNextNoteOffset, matchNoteReference, sliceNoteChunk, type NoteReadProgress } from "./note-tools";
+import { handleManualWorkspaceMove } from "./manual-workspace-moves";
 import type { AppContext, Env, Identity } from "./types";
 
 type NoteRow = {
@@ -2234,6 +2235,13 @@ async function routeApi(request: Request, env: Env, context: AppContext, identit
   const url = new URL(request.url);
   const path = url.pathname;
   const method = request.method;
+
+  if (path === "/api/workspace-moves/preview" && method === "POST") {
+    return handleManualWorkspaceMove(request, env, context, identity.ownerId, false);
+  }
+  if (path === "/api/workspace-moves" && method === "POST") {
+    return handleManualWorkspaceMove(request, env, context, identity.ownerId, true);
+  }
 
   if (path === "/api/auth/start" && method === "GET") {
     const returnTo = url.searchParams.get("returnTo") ?? "/";

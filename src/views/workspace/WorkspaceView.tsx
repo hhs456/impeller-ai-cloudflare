@@ -4,7 +4,7 @@ import { ResizeHandle } from "../../ui/ResizeHandle";
 import { ChatPanel } from "./ChatPanel";
 import { EditorPanel } from "./EditorPanel";
 import { FilesPanel } from "./FilesPanel";
-import { ImportDialog, ProposalDialog } from "./ReviewDialogs";
+import { ImportDialog, ManualMoveDialog, ProposalDialog } from "./ReviewDialogs";
 import type { AppController } from "../../lib/useApp";
 import type { MobilePanel } from "../../lib/types";
 
@@ -63,6 +63,7 @@ export function WorkspaceView({ app }: { app: AppController }) {
 
       <ProposalDialog app={app} />
       <ImportDialog app={app} />
+      <ManualMoveDialog app={app} />
     </div>
   );
 }

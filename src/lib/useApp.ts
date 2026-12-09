@@ -5,7 +5,7 @@ import { applyTheme, readStoredNumber, readTheme, writeStoredNumber } from "./th
 import type { Theme } from "./theme";
 import { normalizeWikiTarget, parseSourceIds, titleFromPath } from "./utils";
 import type {
-  AiCallUsage, AgentActionApproval, AgentImportHandoff, Bootstrap, BrowserDownloadAction, Conversation, ConversationPage, EditorMode, ImportItem, Message, MessageVariant, MobilePanel, ModelInfo,
+  AiCallUsage, AgentActionApproval, AgentImportHandoff, Bootstrap, BrowserDownloadAction, Conversation, ConversationPage, EditorMode, ImportItem, ManualMoveKind, ManualMovePreview, ManualMoveState, Message, MessageVariant, MobilePanel, ModelInfo,
   Note, Preferences, Provider, SaveState, SearchHit, SettingsPayload, Source, ToolConsent, ToolEvent
 } from "./types";
 import { useToast } from "../ui/toast";
@@ -98,6 +98,7 @@ export function useApp(dialogs: DialogActions) {
   const [importBusy, setImportBusy] = useState(false);
   const [importFile, setImportFile] = useState<File | null>(null);
   const [agentImportHandoff, setAgentImportHandoff] = useState<AgentImportHandoff | null>(null);
+  const [manualMove, setManualMove] = useState<ManualMoveState | null>(null);
 
   const [backlinks, setBacklinks] = useState<Array<{ id: string; path: string; title: string }>>([]);
   const [proposal, setProposal] = useState<{ base: string; body: string; version: number; instruction: string; noteId?: string; sources?: Source[]; retrievalUnavailable?: boolean; webSearchPerformed?: boolean } | null>(null);
@@ -136,6 +137,8 @@ export function useApp(dialogs: DialogActions) {
   const activeChatRequest = useRef<string | null>(null);
   const activeChatConversationId = useRef<string | null>(null);
   const chatAbort = useRef<AbortController | null>(null);
+  const preferredMoveConversationId = useRef<string | null>(null);
+  const manualMoveRequest = useRef(0);
   const messagesEnd = useRef<HTMLDivElement>(null);
   const messagesViewport = useRef<HTMLDivElement>(null);
   const suppressAutoScroll = useRef(false);
@@ -262,6 +265,10 @@ export function useApp(dialogs: DialogActions) {
     let active = true;
     const stillTargetingNote = () => {
       if (!active || noteIdRef.current !== currentNoteId || activeChatRequest.current) return false;
+      if (preferredMoveConversationId.current && conversationIdRef.current === preferredMoveConversationId.current) {
+        preferredMoveConversationId.current = null;
+        return false;
+      }
       const current = conversations.find((item) => item.id === conversationIdRef.current);
       return !current || current.note_id === currentNoteId;
     };
@@ -631,6 +638,98 @@ export function useApp(dialogs: DialogActions) {
     abortActiveChat();
     setConversationId(next);
   }, [abortActiveChat, conversations, notes, selectNote]);
+
+  const closeManualMove = useCallback(() => {
+    manualMoveRequest.current++;
+    setManualMove(null);
+  }, []);
+
+  const openManualMove = useCallback(async (kind: ManualMoveKind, itemId: string) => {
+    if (!selectedWorkspace) return;
+    if (saveState === "conflict") {
+      toast({ tone: "error", title: "筆記版本衝突", detail: "請先解決目前草稿衝突，再移動工作區資料。" });
+      return;
+    }
+    if (dirty || saveState === "saving") {
+      window.clearTimeout(saveTimer.current);
+      if (!(await saveNote())) return;
+    }
+    manualMoveRequest.current++;
+    setManualMove({ kind, itemId, sourceWorkspaceId: selectedWorkspace.id, targetWorkspaceId: "",
+      preview: null, loading: false, busy: false, error: "" });
+  }, [dirty, saveNote, saveState, selectedWorkspace, toast]);
+
+  const previewManualMove = useCallback(async (targetWorkspaceId: string) => {
+    const current = manualMove;
+    if (!current) return;
+    if (!targetWorkspaceId) {
+      setManualMove((state) => state ? { ...state, targetWorkspaceId, preview: null, loading: false, error: "" } : state);
+      return;
+    }
+    const requestId = ++manualMoveRequest.current;
+    setManualMove((state) => state ? { ...state, targetWorkspaceId, preview: null, loading: true, error: "" } : state);
+    try {
+      const preview = await api<ManualMovePreview>("/api/workspace-moves/preview", {
+        method: "POST", body: JSON.stringify({ kind: current.kind, itemId: current.itemId,
+          sourceWorkspaceId: current.sourceWorkspaceId, targetWorkspaceId })
+      });
+      if (manualMoveRequest.current === requestId) setManualMove((state) => state
+        ? { ...state, targetWorkspaceId, preview, loading: false, error: "" } : state);
+    } catch (cause) {
+      if (manualMoveRequest.current === requestId) setManualMove((state) => state
+        ? { ...state, targetWorkspaceId, preview: null, loading: false,
+          error: cause instanceof Error ? cause.message : "載入移動預覽失敗。" } : state);
+    }
+  }, [manualMove]);
+
+  const executeManualMove = useCallback(async () => {
+    const current = manualMove;
+    if (!current?.preview || current.busy || current.loading) return;
+    if (saveState === "conflict") {
+      setManualMove((state) => state ? { ...state, error: "筆記版本衝突，請先解決衝突並重新預覽。" } : state);
+      return;
+    }
+    if (dirty || saveState === "saving") {
+      window.clearTimeout(saveTimer.current);
+      if (!(await saveNote())) return;
+      await previewManualMove(current.targetWorkspaceId);
+      setManualMove((state) => state ? { ...state, error: "草稿已儲存，請檢閱更新後的影響再確認移動。" } : state);
+      return;
+    }
+
+    const requestId = ++manualMoveRequest.current;
+    setManualMove((state) => state ? { ...state, busy: true, error: "" } : state);
+    try {
+      const result = await api<{ note: Note | null; conversation: Conversation | null }>("/api/workspace-moves", {
+        method: "POST", body: JSON.stringify({ kind: current.kind, itemId: current.itemId,
+          sourceWorkspaceId: current.sourceWorkspaceId, targetWorkspaceId: current.targetWorkspaceId,
+          expectedVersion: current.preview.snapshot.version, snapshot: current.preview.snapshot })
+      });
+      if (result.conversation) {
+        setConversations((items) => items.map((item) => item.id === result.conversation!.id ? result.conversation! : item));
+      }
+      if (result.note) {
+        const remaining = notes.filter((item) => item.id !== result.note!.id);
+        setNotes(remaining);
+        setBootstrap((data) => data ? { ...data, workspaces: data.workspaces.map((workspace) => workspace.id === current.sourceWorkspaceId
+          ? { ...workspace, note_count: Math.max(0, (workspace.note_count ?? 1) - 1) }
+          : workspace.id === current.targetWorkspaceId ? { ...workspace, note_count: (workspace.note_count ?? 0) + 1 } : workspace) } : data);
+      }
+      if (result.conversation) preferredMoveConversationId.current = result.conversation.id;
+      try { await loadBootstrap(); }
+      catch { toast({ tone: "warning", title: "資料已移動", detail: "工作區清單同步失敗，已保留本機移動結果。" }); }
+      setWorkspaceId(current.targetWorkspaceId);
+      setConversationId(result.conversation?.id ?? "");
+      setManualMove(null);
+      const itemName = result.note?.path ?? result.conversation?.title ?? current.itemId;
+      toast({ tone: "success", title: "已移至其他工作區", detail: `${itemName} → ${current.preview.targetWorkspace.name}` });
+    } catch (cause) {
+      if (manualMoveRequest.current === requestId) setManualMove((state) => state ? {
+        ...state, busy: false, preview: cause instanceof ApiError && cause.status === 409 ? null : state.preview,
+        error: cause instanceof Error ? cause.message : "移動失敗，請重新預覽。"
+      } : state);
+    }
+  }, [dirty, loadBootstrap, manualMove, notes, previewManualMove, saveNote, saveState, toast]);
 
   const updateConversation = useCallback(async (patch: Record<string, unknown>) => {
     if (!selectedConversation) return;
@@ -1473,6 +1572,7 @@ export function useApp(dialogs: DialogActions) {
     preNotesEnabled, setPreNotesEnabled, preWebEnabled, setPreWebEnabled,
     importPreview, importName, importSkipped, importBusy, handleImport, runImport, setImportPreview,
     createAgentImportHandoff, agentImportHandoff, clearAgentImportHandoff,
+    manualMove, openManualMove, previewManualMove, executeManualMove, closeManualMove,
     proposal, setProposal, proposalBusy, requestNoteProposal, applyNoteProposal, openMessageProposal,
     proposalWebEnabled, setProposalWebEnabled, conversationUsage,
     openWikiTarget,

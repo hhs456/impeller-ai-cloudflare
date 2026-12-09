@@ -1,6 +1,6 @@
 import {
   ArrowUp, BookText, Brain, Check, ChevronLeft, ChevronRight, Copy, FileArchive, Globe, Layers, MessageSquarePlus,
-  MoreHorizontal, PencilLine, Quote, RefreshCw, RotateCcw, Square, Trash2, X
+  FolderInput, MoreHorizontal, PencilLine, Quote, RefreshCw, RotateCcw, Square, Trash2, X
 } from "lucide-react";
 import { memo, useCallback, useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
@@ -82,6 +82,8 @@ export function ChatPanel({ app }: { app: AppController }) {
                 {conversation.note_id
                   ? <MenuItem icon={<PencilLine size={15} strokeWidth={1.9} aria-hidden="true" />} onClick={() => { close(); void app.editConversationSubtitle(); }}>編輯筆記對話副標題</MenuItem>
                   : <MenuItem icon={<PencilLine size={15} strokeWidth={1.9} aria-hidden="true" />} onClick={() => { close(); void app.renameConversation(); }}>重新命名對話</MenuItem>}
+                <MenuItem icon={<FolderInput size={15} strokeWidth={1.9} aria-hidden="true" />} disabled={app.chatLoading}
+                  onClick={() => { close(); void app.openManualMove("conversation", conversation.id); }}>移至其他工作區</MenuItem>
                 <MenuSeparator />
                 <MenuItem tone="danger" icon={<Trash2 size={15} strokeWidth={1.9} aria-hidden="true" />} onClick={() => { close(); void app.deleteConversation(); }}>刪除對話</MenuItem>
               </>}

@@ -28,6 +28,31 @@ export type Conversation = {
   source_workspace_ids?: string;
 };
 
+export type ManualMoveKind = "note" | "conversation";
+export type ManualMoveLinkImpact =
+  | { direction: "outgoing"; target: string }
+  | { direction: "incoming"; target: string; noteId: string; path: string; title: string };
+export type ManualMoveSnapshot = { version: number | null; conflicts: string[]; links: ManualMoveLinkImpact[] };
+export type ManualMovePreview = {
+  kind: ManualMoveKind;
+  sourceWorkspace: Workspace;
+  targetWorkspace: Workspace;
+  note: Note | null;
+  conversation: Conversation | null;
+  snapshot: ManualMoveSnapshot;
+  blocked: string[];
+};
+export type ManualMoveState = {
+  kind: ManualMoveKind;
+  itemId: string;
+  sourceWorkspaceId: string;
+  targetWorkspaceId: string;
+  preview: ManualMovePreview | null;
+  loading: boolean;
+  busy: boolean;
+  error: string;
+};
+
 export type Source = {
   type: "note" | "web";
   title: string;

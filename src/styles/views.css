@@ -760,6 +760,15 @@
 .import-files li.is-conflict b { color: var(--danger); }
 .import-files li small, .conflict-table small { color: var(--text-4); font-family: var(--font-mono); font-size: var(--fs-2xs); }
 .conflict-table > small, .import-files > small { color: var(--text-4); font-size: var(--fs-2xs); }
+.manual-move-target { display: grid; gap: 7px; margin-bottom: var(--sp-4); }
+.manual-move-links, .manual-move-blockers { display: grid; gap: 7px; margin: var(--sp-4) 0; }
+.manual-move-links ul, .manual-move-blockers ul { display: grid; gap: 5px; max-height: 190px; overflow: auto; margin: 0; padding: 9px 11px; border: 1px solid var(--line); border-radius: var(--r-sm); background: var(--surface-inset); list-style: none; }
+.manual-move-links li { display: flex; justify-content: space-between; gap: var(--sp-3); color: var(--text-2); font-size: var(--fs-xs); }
+.manual-move-links li small { color: var(--text-4); font-family: var(--font-mono); }
+.manual-move-links > p, .manual-move-blockers > p { margin: 0; color: var(--text-4); font-size: var(--fs-xs); line-height: 1.6; }
+.manual-move-blockers { padding: 10px; border: 1px solid var(--line); border-radius: var(--r-sm); background: var(--warn-soft); }
+.manual-move-blockers ul { padding: 0; border: 0; background: transparent; color: var(--warn); font-size: var(--fs-xs); }
+.manual-move-links .link-head, .manual-move-blockers .link-head { display: flex; align-items: center; gap: 6px; }
 
 .settings { display: flex; flex: 1; min-height: 0; flex-direction: column; overflow: auto; background: var(--bg); }
 .settings-hero { position: relative; padding: var(--sp-5) clamp(var(--sp-4), 5vw, 60px) var(--sp-4); background: linear-gradient(180deg, var(--surface-2), var(--bg)); border-bottom: 1px solid var(--line); }

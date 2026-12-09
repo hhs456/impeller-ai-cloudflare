@@ -1,6 +1,6 @@
 import {
   AlertTriangle, Check, Eye, Columns2, FileCode2, Globe, Link2, Loader2,
-  MoreHorizontal, PencilLine, Save, Sparkles, Trash2, Wand2
+  FolderInput, MoreHorizontal, PencilLine, Save, Sparkles, Trash2, Wand2
 } from "lucide-react";
 import { Badge, Button, EmptyState, Segmented } from "../../ui/primitives";
 import { Menu, MenuItem, MenuSeparator } from "../../ui/overlay";
@@ -48,6 +48,8 @@ export function EditorPanel({ app }: { app: AppController }) {
             <Menu ariaLabel="筆記操作" icon={<MoreHorizontal size={16} strokeWidth={2} aria-hidden="true" />} width={210}>
               {(close) => <>
                 <MenuItem icon={<PencilLine size={15} strokeWidth={1.9} aria-hidden="true" />} onClick={() => { close(); void app.renameOrMoveNote(); }}>重新命名／移動</MenuItem>
+                <MenuItem icon={<FolderInput size={15} strokeWidth={1.9} aria-hidden="true" />} disabled={app.chatLoading || app.saveState === "conflict"}
+                  onClick={() => { close(); void app.openManualMove("note", note.id); }}>移至其他工作區</MenuItem>
                 <MenuItem icon={<Save size={15} strokeWidth={1.9} aria-hidden="true" />} onClick={() => { close(); void app.saveDraftAsCopy(); }}>另存草稿副本</MenuItem>
                 <MenuSeparator />
                 <MenuItem tone="danger" icon={<Trash2 size={15} strokeWidth={1.9} aria-hidden="true" />} onClick={() => { close(); void app.deleteNote(); }}>刪除筆記</MenuItem>
