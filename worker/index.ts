@@ -2367,7 +2367,7 @@ async function routeApi(request: Request, env: Env, context: AppContext, identit
     const [workspaces, conversations] = await Promise.all([
       env.DB.prepare(`SELECT w.*, (SELECT count(*) FROM notes n WHERE n.workspace_id = w.id AND n.owner_id = w.owner_id) AS note_count
         FROM workspaces w WHERE w.owner_id = ? ORDER BY w.updated_at DESC`).bind(identity.ownerId).all(),
-      env.DB.prepare("SELECT id, workspace_id, note_id, title, model, notes_enabled, web_enabled, source_workspace_ids, updated_at FROM conversations WHERE owner_id = ? ORDER BY updated_at DESC")
+      env.DB.prepare("SELECT id, workspace_id, note_id, title, subtitle, model, notes_enabled, web_enabled, source_workspace_ids, updated_at FROM conversations WHERE owner_id = ? ORDER BY updated_at DESC")
         .bind(identity.ownerId).all()
     ]);
     return json({ identity: { email: identity.email }, workspaces: workspaces.results, conversations: conversations.results,

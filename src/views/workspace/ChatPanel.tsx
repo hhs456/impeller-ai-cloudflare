@@ -15,9 +15,12 @@ import type { Message, Source } from "../../lib/types";
 export function ChatPanel({ app }: { app: AppController }) {
   const conversation = app.selectedConversation;
   const showEmpty = !conversation && !app.selectedNote;
+  const conversationLabel = (item: (typeof app.workspaceConversations)[number]) => item.note_id
+    ? `${app.notes.find((note) => note.id === item.note_id)?.title ?? "筆記"} · ${item.subtitle || item.title}`
+    : item.title;
   const conversationOptions = app.workspaceConversations.map((item) => ({
     value: item.id,
-    label: `${item.note_id ? `${app.notes.find((note) => note.id === item.note_id)?.title ?? "筆記"} · ` : ""}${item.note_id ? item.subtitle || item.title : item.title}`
+    label: conversationLabel(item)
   }));
   const totalInput = app.conversationUsage.reduce((sum, call) => sum + (call.input_tokens ?? 0), 0);
   const totalOutput = app.conversationUsage.reduce((sum, call) => sum + (call.output_tokens ?? 0), 0);
@@ -71,7 +74,7 @@ export function ChatPanel({ app }: { app: AppController }) {
     <div className="panel chat-panel">
       <div className="panel-head">
         <div className="panel-title">
-          <h2>對話</h2>
+          <h2>{conversation?.note_id ? conversationLabel(conversation) : "對話"}</h2>
           <Badge tone="neutral">{app.workspaceConversations.length}</Badge>
         </div>
         <div className="head-tools">

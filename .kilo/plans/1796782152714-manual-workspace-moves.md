@@ -2,9 +2,9 @@
 
 ## 目前狀態
 
-- Worker API、前端入口／確認流程及 `worker/workspace-moves-api.test.ts` 已存在於目前工作樹，相關變更尚未提交。
-- 本階段進入收尾與驗證；先檢視現有變更並補足缺口，不要重做已存在的功能，也不要清除或覆蓋其他未提交變更。
-- 本次規畫未執行測試、建置或裝置驗收；通過前不得標示階段完成。
+- Worker API、前端入口／確認流程及 `worker/workspace-moves-api.test.ts` 已提交於 `d195b5c`。
+- 2026-12-09 驗證：`npm test`（27 個測試檔、107 項）及 `npm run build` 通過，提交差異的 `git show --check` 通過。
+- 使用者已確認本計畫第 29–31 項手動 UI 情境均驗收完成；連同上述測試、建置與差異檢查，階段已完成。
 
 ## 目標與範圍
 
@@ -36,12 +36,12 @@
 - Worker：`worker/index.ts` 及必要的 domain/helper；新增對應 API 測試。避免改動 Agent tool 註冊、執行與授權邏輯。
 - 前端資料流：`src/lib/useApp.ts`、`src/lib/types.ts`。
 - UI：`src/views/workspace/EditorPanel.tsx`、`src/views/workspace/ChatPanel.tsx`、`src/views/workspace/ReviewDialogs.tsx`；若有必要才擴充 overlay 樣式。
-- 本階段不改寫或刪除原始 `plan/` 需求文件；彙整後的刪除／歸檔另行處理。不把匯入／匯出、工作區刪除或 AI 工具修復併入本階段。
+- 原始 `plan/` 需求文件的彙整與移除屬文件整理，不改變本階段範圍；不把匯入／匯出、工作區刪除或 AI 工具修復併入本階段。
 - 預期不需要 schema migration。若實作證明需要，先只在本機 D1 驗證；不得對遠端個人使用中的 D1 測 migration。
 
 ## 完成條件與限制
 
 - 所有 Worker API 測試、專案測試、建置及 diff 檢查通過；未通過前保留「進行中」狀態。
-- 上述手動情境均驗收通過，且失敗不會留下筆記／對話分屬不同工作區的部分移動。
+- 使用者已確認上述手動情境均驗收通過；API 測試驗證失敗不會留下筆記／對話分屬不同工作區的部分移動。
 - 不新增 React 元件測試框架；不對正式／遠端 D1 執行 migration 或測試寫入。
 - 本階段完成後，才在新的對話另行規畫下一階段；不在本文件預先撰寫第 2 階段內容。
