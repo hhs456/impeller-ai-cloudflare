@@ -582,6 +582,8 @@
 .cite-copy p { color: var(--text-3); font-size: var(--fs-2xs); line-height: 1.6; }
 .msg-copy.is-danger:hover { background: var(--danger-soft); color: var(--danger); }
 .msg-variants { display: inline-flex; align-items: center; gap: 2px; color: var(--text-4); font-family: var(--font-mono); font-size: var(--fs-2xs); }
+.msg-tool-activity { border-top: 1px solid var(--line-soft); padding-top: 7px; }
+.msg-tool-heading { color: var(--text-4); font-size: var(--fs-2xs); font-weight: 650; letter-spacing: .04em; text-transform: uppercase; }
 .msg-process { border-top: 1px dashed var(--line); padding-top: 6px; }
 .msg-process summary { display: inline-flex; align-items: center; gap: 6px; padding: 3px 7px; border-radius: var(--r-xs); color: var(--text-4); cursor: pointer; list-style: none; font-size: var(--fs-2xs); font-weight: 550; }
 .msg-process summary::-webkit-details-marker { display: none; }

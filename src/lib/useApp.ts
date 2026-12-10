@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ApiError, api, downloadFile, isAccessFailure, redirectToAccess } from "./api";
-import { createFrameBatcher, loadAndSelectVariant, mergeEmbeddingStatuses, mergeOlderMessages, noteConversationPayload, noteProposalPayload } from "./chat-state";
+import { createFrameBatcher, loadAndSelectVariant, mergeEmbeddingStatuses, mergeInterruptedAssistant, mergeOlderMessages, mergeToolEvent, noteConversationPayload, noteProposalPayload } from "./chat-state";
 import { applyTheme, readStoredNumber, readTheme, writeStoredNumber } from "./theme";
 import type { Theme } from "./theme";
 import { normalizeWikiTarget, parseSourceIds, titleFromPath } from "./utils";
@@ -819,6 +819,8 @@ export function useApp(dialogs: DialogActions) {
     if (!requestId) { setChatLoading(false); return; }
     const optimisticAssistantId = `pending-${requestId}-assistant`;
     let streamBatch: ReturnType<typeof createFrameBatcher> | null = null;
+    let streamedAnswer = "";
+    let streamedTools = messages.find((message) => message.id === optimisticAssistantId)?.tools ?? [];
     activeChatRequest.current = requestId;
     activeChatConversationId.current = targetConversation.id;
     const approvalMessageId = options?.approval?.targetMessageId ?? options?.actionApproval?.targetMessageId;
@@ -907,7 +909,8 @@ export function useApp(dialogs: DialogActions) {
       let activity = "正在產生回答";
       const reasoningChunks: string[] = [];
       const pendingAssistant = isApprovalResume ? messages.find((message) => message.id === optimisticAssistantId) : undefined;
-      const toolsBuf: ToolEvent[] = pendingAssistant?.tools ? [...pendingAssistant.tools] : [];
+      let toolsBuf: ToolEvent[] = pendingAssistant?.tools ? [...pendingAssistant.tools] : [];
+      streamedTools = toolsBuf;
       let streamError = "";
       let eventName = "message";
       let renderDirty = false;
@@ -983,13 +986,8 @@ export function useApp(dialogs: DialogActions) {
           if (eventName === "tool") {
             try {
               const payload = JSON.parse(line.slice(6)) as ToolEvent;
-              const at = toolsBuf.findIndex((item) => item.id ? item.id === payload.id : item.name === payload.name);
-              const next = at >= 0 ? { ...toolsBuf[at], ...payload } : payload;
-              if (JSON.stringify(next) !== JSON.stringify(at >= 0 ? toolsBuf[at] : undefined)) {
-                if (at >= 0) toolsBuf[at] = next;
-                else toolsBuf.push(next);
-                scheduleFlush();
-              }
+              const next = mergeToolEvent(toolsBuf, payload);
+              if (next !== toolsBuf) { toolsBuf = next; streamedTools = next; scheduleFlush(); }
             } catch { /* Ignore malformed tool metadata. */ }
             eventName = "message";
             continue;
@@ -1034,7 +1032,7 @@ export function useApp(dialogs: DialogActions) {
           try {
             const chunk = JSON.parse(line.slice(6)) as { choices?: Array<{ delta?: { content?: string } }> };
             const text = chunk.choices?.[0]?.delta?.content ?? "";
-            if (text) { answer += text; scheduleFlush(); }
+            if (text) { answer += text; streamedAnswer = answer; scheduleFlush(); }
           } catch { /* non-JSON provider events */ }
         }
         if (streamError) throw new ApiError(streamError);
@@ -1120,12 +1118,21 @@ export function useApp(dialogs: DialogActions) {
       streamBatch?.cancel();
       const isActiveRequest = activeChatRequest.current === requestId;
       if (isActiveRequest && (!conversationIdRef.current || conversationIdRef.current === targetConversation.id)) setConversationId(targetConversation.id);
+      const aborted = cause instanceof Error && cause.name === "AbortError";
+      const interrupted = isActiveRequest && streamedTools.length ? {
+        ...(messages.find((message) => message.id === optimisticAssistantId) ?? {}),
+        id: optimisticAssistantId, role: "assistant" as const, content: streamedAnswer,
+        activity: aborted ? "回答已停止" : "回答失敗", tools: streamedTools,
+        reply_to_message_id: anchor, created_at: nowIso,
+        pending_consent: undefined, pending_action_approval: undefined
+      } satisfies Message : null;
       let reconciled = false;
       if (isActiveRequest && options?.replyToMessageId) {
         try {
           const snapshot = await api<{ messages: Message[]; usage: AiCallUsage[]; page: ConversationPage }>(`/api/conversations/${targetConversation.id}`);
           if (activeChatRequest.current === requestId && conversationIdRef.current === targetConversation.id) {
-            setMessages(attachMessageUsage(snapshot.messages, snapshot.usage ?? []));
+            const refreshedMessages = attachMessageUsage(snapshot.messages, snapshot.usage ?? []);
+            setMessages(interrupted ? mergeInterruptedAssistant(refreshedMessages, interrupted) : refreshedMessages);
             setConversationUsage(snapshot.usage ?? []);
             setConversationPage(snapshot.page ?? { hasOlder: false, olderCursor: null });
             reconciled = true;
@@ -1133,6 +1140,7 @@ export function useApp(dialogs: DialogActions) {
         } catch { /* Keep the optimistic fallback if the refresh also fails. */ }
       }
       if (!reconciled) setMessages((current) => {
+        if (interrupted) return mergeInterruptedAssistant(current, interrupted);
         const pending = current.find((message) => message.id === optimisticAssistantId);
         if (!pending) return current;
         const prior = pendingPreviousAnswers.current.get(optimisticAssistantId);
@@ -1144,7 +1152,6 @@ export function useApp(dialogs: DialogActions) {
         return current.filter((message) => message.id !== optimisticAssistantId);
       });
       if (isActiveRequest && cause instanceof TypeError && navigator.onLine) { redirectToAccess(); return; }
-      const aborted = cause instanceof Error && cause.name === "AbortError";
       const message = aborted ? "已停止產生回覆。原始訊息仍保留。" : cause instanceof Error ? cause.message : "AI 回覆失敗";
       if (isActiveRequest) {
         if (isAccessFailure(message)) setAccessBlocked(true);

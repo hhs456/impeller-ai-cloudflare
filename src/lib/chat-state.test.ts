@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { createFrameBatcher, loadAndSelectVariant, mergeEmbeddingStatuses, mergeOlderMessages, noteConversationPayload, noteProposalPayload, proposalApplicationState, shouldLoadReasoning } from "./chat-state";
+import { createFrameBatcher, loadAndSelectVariant, mergeEmbeddingStatuses, mergeInterruptedAssistant, mergeOlderMessages, mergeToolEvent, noteConversationPayload, noteProposalPayload, proposalApplicationState, shouldLoadReasoning, sortToolEvents } from "./chat-state";
 import type { Message, MessageVariant } from "./types";
 
 const message = (id: string): Message => ({ id, role: "user", content: id });
@@ -41,6 +41,31 @@ describe("chat state helpers", () => {
     expect(shouldLoadReasoning(true, true, undefined, "loading")).toBe(false);
     expect(shouldLoadReasoning(true, true, undefined, "loaded")).toBe(false);
     expect(shouldLoadReasoning(true, true, undefined, "error")).toBe(true);
+  });
+
+  it("updates an existing tool invocation and displays events by stable order", () => {
+    const first = { id: "call-2", order: 2, name: "read_note", label: "讀取筆記", status: "呼叫中" };
+    const second = { id: "call-1", order: 1, name: "search_notes", label: "搜尋筆記", status: "完成" };
+    const updated = mergeToolEvent([first, second], { ...first, status: "失敗", detail: "讀取失敗" });
+    expect(updated).toHaveLength(2);
+    expect(updated[0]?.status).toBe("失敗");
+    expect(sortToolEvents(updated).map((item) => item.id)).toEqual(["call-1", "call-2"]);
+    expect(mergeToolEvent(updated, { ...first, status: "失敗", detail: "讀取失敗" })).toBe(updated);
+  });
+
+  it("restores an interrupted tool trace into refreshed history without marking it complete", () => {
+    const anchor = message("user-1");
+    const interrupted: Message = { id: "pending-r-assistant", role: "assistant", content: "partial",
+      activity: "回答已停止", reply_to_message_id: anchor.id, tools: [
+        { id: "call-2", order: 2, name: "read_note", label: "讀取筆記", status: "呼叫中" },
+        { id: "call-1", order: 1, name: "search_notes", label: "搜尋筆記", status: "完成" }
+      ] };
+    const refreshed = [anchor, message("later-user")];
+    const restored = mergeInterruptedAssistant(refreshed, interrupted);
+    expect(restored.map((item) => item.id)).toEqual([anchor.id, interrupted.id, "later-user"]);
+    expect(restored[1]?.activity).toBe("回答已停止");
+    expect(restored[1]?.tools?.map((item) => item.id)).toEqual(["call-1", "call-2"]);
+    expect(mergeInterruptedAssistant(refreshed, { ...interrupted, tools: undefined })).toBe(refreshed);
   });
 
   it("fetches a summarized answer body before changing the selected variant", async () => {

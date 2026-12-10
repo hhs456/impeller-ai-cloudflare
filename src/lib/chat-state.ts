@@ -1,4 +1,4 @@
-import type { Message, MessageVariant } from "./types";
+import type { Message, MessageVariant, ToolEvent } from "./types";
 
 type JsonRequest = <T>(path: string, init?: RequestInit) => Promise<T>;
 
@@ -10,6 +10,42 @@ export function mergeOlderMessages(current: Message[], older: Message[]) {
     return true;
   });
   return [...uniqueOlder, ...current];
+}
+
+export function mergeToolEvent(current: ToolEvent[], incoming: ToolEvent) {
+  const index = current.findIndex((item) => incoming.id ? item.id === incoming.id : item.name === incoming.name);
+  if (index < 0) return [...current, incoming];
+  const merged = { ...current[index], ...incoming };
+  if (JSON.stringify(merged) === JSON.stringify(current[index])) return current;
+  const next = current.slice();
+  next[index] = merged;
+  return next;
+}
+
+export function sortToolEvents(events: ToolEvent[]) {
+  return events.map((event, index) => ({ event, index }))
+    .sort((left, right) => {
+      const leftOrder = Number.isFinite(left.event.order) ? left.event.order! : Number.POSITIVE_INFINITY;
+      const rightOrder = Number.isFinite(right.event.order) ? right.event.order! : Number.POSITIVE_INFINITY;
+      return leftOrder - rightOrder || left.index - right.index;
+    })
+    .map(({ event }) => event);
+}
+
+export function mergeInterruptedAssistant(messages: Message[], interrupted: Message) {
+  if (!interrupted.tools?.length) return messages;
+  const index = messages.findIndex((message) => message.id === interrupted.id);
+  if (index >= 0) {
+    const current = messages[index]!;
+    const tools = sortToolEvents((interrupted.tools ?? []).reduce(mergeToolEvent, current.tools ?? []));
+    const next = messages.slice();
+    next[index] = { ...current, ...interrupted, tools };
+    return next;
+  }
+  const anchorIndex = messages.findIndex((message) => message.id === interrupted.reply_to_message_id);
+  const next = messages.slice();
+  next.splice(anchorIndex >= 0 ? anchorIndex + 1 : next.length, 0, { ...interrupted, tools: sortToolEvents(interrupted.tools) });
+  return next;
 }
 
 export function mergeEmbeddingStatuses<T extends { id: string; version: number; embedding_status: string }>(

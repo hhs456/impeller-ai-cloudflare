@@ -14,6 +14,7 @@ import { DEFAULT_PREFERENCES, decryptCredential, encryptCredential, isModelId, i
 import { buildCapabilityDescription, CAPABILITY_CATALOG, detectExplicitCapabilityIntents, getToolCapability, needsCapabilityConsent, nextConsentPosition, TOOL_CATALOG, updateCapabilitySystemPrompt, validateToolArguments, type ApprovalCapability } from "./capabilities";
 import { extractExplicitNoteReference, isNextNoteOffset, matchNoteReference, sliceNoteChunk, type NoteReadProgress } from "./note-tools";
 import { handleManualWorkspaceMove } from "./manual-workspace-moves";
+import { createAssistantAnswerBuffer, replaySavedToolEvents } from "./chat-stream";
 import type { AppContext, Env, Identity } from "./types";
 
 type NoteRow = {
@@ -1190,27 +1191,32 @@ async function handleChat(request: Request, env: Env, context: AppContext, ident
   const stream = new ReadableStream<Uint8Array>({
     async start(controller) {
       controller.enqueue(encoder.encode(`event: sources\ndata: ${JSON.stringify(sources)}\n\n`));
-      if (savedContinuation?.answer) controller.enqueue(encoder.encode(`data: ${JSON.stringify({ choices: [{ delta: { content: savedContinuation.answer } }] })}\n\n`));
       if (savedContinuation?.reasoning) controller.enqueue(encoder.encode(`event: reasoning\ndata: ${JSON.stringify({ text: savedContinuation.reasoning })}\n\n`));
       const emitActivity = (status: string) => controller.enqueue(encoder.encode(`event: activity\ndata: ${JSON.stringify({ status })}\n\n`));
-       const reasoningChunks: string[] = savedContinuation?.reasoning ? [savedContinuation.reasoning] : [];
-       const toolEvents = savedContinuation?.toolEvents ? [...savedContinuation.toolEvents] : [];
+      const reasoningChunks: string[] = savedContinuation?.reasoning ? [savedContinuation.reasoning] : [];
+      const toolEvents = savedContinuation?.toolEvents ? [...savedContinuation.toolEvents] : [];
+      const answerStream = createAssistantAnswerBuffer(savedContinuation?.answer ?? "", Boolean(tools), (text) => {
+        controller.enqueue(encoder.encode(`data: ${JSON.stringify({ choices: [{ delta: { content: text } }] })}\n\n`));
+      });
       const emitReasoning = (text: string) => {
         reasoningChunks.push(text);
         controller.enqueue(encoder.encode(`event: reasoning\ndata: ${JSON.stringify({ text })}\n\n`));
       };
-       const emitTool = (name: string, status: string, detail?: string, invocationId: string = id(), order = 0) => {
-         const event = { id: invocationId, order, name, label: TOOL_CATALOG[name]?.label ?? CAPABILITY_CATALOG[getToolCapability(name) ?? "notes"].label, status, detail };
-         const existing = toolEvents.findIndex((item) => item.id === invocationId);
-         if (existing >= 0) toolEvents[existing] = event; else toolEvents.push(event);
-         controller.enqueue(encoder.encode(`event: tool\ndata: ${JSON.stringify(event)}\n\n`));
-       };
+      const emitToolEvent = (event: AgentContinuation["toolEvents"][number]) => {
+        const existing = toolEvents.findIndex((item) => item.id === event.id);
+        if (existing >= 0) toolEvents[existing] = event; else toolEvents.push(event);
+        controller.enqueue(encoder.encode(`event: tool\ndata: ${JSON.stringify(event)}\n\n`));
+      };
+      const emitTool = (name: string, status: string, detail?: string, invocationId: string = id(), order = 0) => {
+        emitToolEvent({ id: invocationId, order, name,
+          label: TOOL_CATALOG[name]?.label ?? CAPABILITY_CATALOG[getToolCapability(name) ?? "notes"].label, status, detail });
+      };
+      replaySavedToolEvents(savedContinuation?.toolEvents ?? [], emitToolEvent);
       emitActivity(conversation.notes_enabled || conversation.web_enabled ? "正在整理脈絡" : "正在產生回答");
-       const reader = upstream?.body?.getReader() ?? null;
+      const reader = upstream?.body?.getReader() ?? null;
       const decoder = new TextDecoder();
       let buffer = "";
-        let answer = savedContinuation?.answer ?? "";
-       let providerUsage: ReturnType<typeof parseProviderUsage> = savedContinuation?.modelRounds[0]?.providerUsage ?? null;
+      let providerUsage: ReturnType<typeof parseProviderUsage> = savedContinuation?.modelRounds[0]?.providerUsage ?? null;
       const toolCalls = new Map<number, { id: string; name: string; arguments: string }>();
       const inspectLine = (line: string) => {
         if (!line.startsWith("data: ") || line === "data: [DONE]") return;
@@ -1225,8 +1231,7 @@ async function handleChat(request: Request, env: Env, context: AppContext, ident
           const reasoning = delta?.reasoning ?? delta?.reasoning_content ?? "";
           if (reasoning) emitReasoning(reasoning);
           const text = delta?.content ?? "";
-          answer += text;
-          if (text) controller.enqueue(encoder.encode(`data: ${JSON.stringify({ choices: [{ delta: { content: text } }] })}\n\n`));
+          answerStream.append(text);
           for (const call of delta?.tool_calls ?? []) {
             const index = call.index ?? 0;
             const existing = toolCalls.get(index) ?? { id: "", name: "", arguments: "" };
@@ -1256,7 +1261,7 @@ async function handleChat(request: Request, env: Env, context: AppContext, ident
         let changedConversationId: string | null = null;
         let agentImportExecuted = false;
         let modelRounds: AgentModelRound[] = savedContinuation?.modelRounds ?? [
-          { providerUsage, promptText: JSON.stringify(messages), outputText: toolCalls.size ? JSON.stringify([...toolCalls.values()]) : answer }
+          { providerUsage, promptText: JSON.stringify(messages), outputText: toolCalls.size ? JSON.stringify([...toolCalls.values()]) : answerStream.value }
         ];
         let savedRounds = savedContinuation?.savedRounds ?? 0;
         let currentMessages: ChatPromptMessage[] = savedContinuation?.messages ?? [...messages];
@@ -1270,7 +1275,7 @@ async function handleChat(request: Request, env: Env, context: AppContext, ident
         let pausedForActionApproval = false;
         let roundIndex = 0;
         const persistContinuation = async () => {
-          const continuation: AgentContinuation = { messages: currentMessages, calls: pendingCalls, answer,
+          const continuation: AgentContinuation = { messages: currentMessages, calls: pendingCalls, answer: answerStream.value,
             reasoning: reasoningChunks.join("").slice(-20000), modelRounds, savedRounds, toolCount, toolOrder,
             maxToolCalls, sources, noteContext, webContext, webSearchStatus, proposalPayload, pendingProposalUsage,
             incompleteNoteRead, noteReadProgress, toolEvents, contextSummary };
@@ -1282,7 +1287,7 @@ async function handleChat(request: Request, env: Env, context: AppContext, ident
           if (request.signal.aborted) throw new Error("聊天請求已取消。");
           if (toolChainStopped) {
             for (const call of pendingCalls) emitTool(call.name, "工具鏈已停止，未執行", undefined, id(), ++toolOrder);
-            answer += answer ? "\n\n工具鏈已停止，未執行後續工具。" : "工具鏈已停止，未執行後續工具。";
+            answerStream.append(`${answerStream.value ? "\n\n" : ""}工具鏈已停止，未執行後續工具。`);
             break;
           }
           if (toolCount >= maxToolCalls) {
@@ -1290,7 +1295,7 @@ async function handleChat(request: Request, env: Env, context: AppContext, ident
               emitTool(call.name, "達到工具上限", "此步驟未執行", id(), ++toolOrder);
             }
             const suffix = `已達本輪工具呼叫上限 ${maxToolCalls}，已停止後續工具步驟。`;
-            answer += answer ? `\n\n${suffix}` : suffix;
+            answerStream.append(`${answerStream.value ? "\n\n" : ""}${suffix}`);
             break;
           }
           let actionCallIndex = -1;
@@ -1339,7 +1344,7 @@ async function handleChat(request: Request, env: Env, context: AppContext, ident
             if (!approval || !matchesAgentActionApproval(approval, binding)) {
               toolChainStopped = true;
               emitTool(call.name, "確認內容已變更，未執行", confirmation.label, call.id, toolOrder + actionCallIndex + 1);
-              answer += answer ? "\n\n操作確認內容已變更，未執行該操作。請重新提出要求。" : "操作確認內容已變更，未執行該操作。請重新提出要求。";
+              answerStream.append(`${answerStream.value ? "\n\n" : ""}操作確認內容已變更，未執行該操作。請重新提出要求。`);
               break;
             }
             if (approval.status === "pending") {
@@ -1348,7 +1353,7 @@ async function handleChat(request: Request, env: Env, context: AppContext, ident
                   .bind(approval.token).run();
                 toolChainStopped = true;
                 emitTool(call.name, "操作確認已逾時，未執行", confirmation.label, call.id, toolOrder + actionCallIndex + 1);
-                answer += answer ? "\n\n操作確認已逾時，未執行該操作。請重新提出要求。" : "操作確認已逾時，未執行該操作。請重新提出要求。";
+                answerStream.append(`${answerStream.value ? "\n\n" : ""}操作確認已逾時，未執行該操作。請重新提出要求。`);
                 break;
               }
               emitTool(call.name, "等待操作確認", confirmation.label, call.id, toolOrder + actionCallIndex + 1);
@@ -1372,7 +1377,7 @@ async function handleChat(request: Request, env: Env, context: AppContext, ident
             if (approval.status === "approved" && !isApprovedAgentAction(approval, binding)) {
               toolChainStopped = true;
               emitTool(call.name, "核准已失效，未執行", confirmation.target, call.id, toolOrder + actionCallIndex + 1);
-              answer += answer ? "\n\n操作核准已失效，未執行該操作。請重新提出要求。" : "操作核准已失效，未執行該操作。請重新提出要求。";
+              answerStream.append(`${answerStream.value ? "\n\n" : ""}操作核准已失效，未執行該操作。請重新提出要求。`);
               break;
             }
           }
@@ -1385,6 +1390,7 @@ async function handleChat(request: Request, env: Env, context: AppContext, ident
               approved: approvedCapabilities.has(capability), denied: deniedCapabilities.has(capability) });
           });
           if (unauthorized) {
+            const unauthorizedIndex = pendingCalls.findIndex((call) => call.id === unauthorized.id);
             const capability = getToolCapability(unauthorized.name);
             if (!capability || capability === "ui" || capability === "workspace") throw new Error("工具能力映射無效。");
             let args: Record<string, unknown> = {};
@@ -1393,6 +1399,9 @@ async function handleChat(request: Request, env: Env, context: AppContext, ident
             const purpose = capability === "web" ? "AI 判斷需要搜尋公開網頁以回答此訊息"
               : unauthorized.name === "propose_note_edit" ? "AI 請求建立錨定筆記修改提案"
                 : unauthorized.name === "read_note" ? "AI 請求讀取指定筆記" : "AI 請求搜尋工作區筆記";
+            const existingTrace = toolEvents.find((item) => item.id === unauthorized.id);
+            emitTool(unauthorized.name, "等待本輪授權", target, unauthorized.id,
+              existingTrace?.order ?? toolOrder + unauthorizedIndex + 1);
             const approval = await requestApproval(capability, purpose, target);
             if (approval) {
               for (const round of modelRounds.slice(savedRounds)) {
@@ -1434,8 +1443,10 @@ async function handleChat(request: Request, env: Env, context: AppContext, ident
             const toolCallId = String(providerCalls[index]!.id);
             const parsedArgs = validateToolArguments(call.name, call.arguments);
             const actionConfirmation = parsedArgs ? await resolveAgentActionConfirmation(call.name, parsedArgs) : null;
-            const traceId = actionConfirmation ? toolCallId : id();
-            const order = ++toolOrder;
+            const traceId = toolCallId || id();
+            const priorTrace = toolEvents.find((item) => item.id === traceId);
+            const order = priorTrace?.order ?? ++toolOrder;
+            toolOrder = Math.max(toolOrder, order);
             const label = CAPABILITY_CATALOG[getToolCapability(call.name) ?? "notes"].label;
             const detail = (() => { try { const args = JSON.parse(call.arguments) as Record<string, unknown>; return String(args.query ?? args.note ?? "").slice(0, 120); } catch { return ""; } })();
             emitTool(call.name, "呼叫中", detail, traceId, order);
@@ -1991,7 +2002,7 @@ async function handleChat(request: Request, env: Env, context: AppContext, ident
           const followupMessages = [...currentMessages, ...toolMessages];
           if (!fitContext(followupMessages, model.contextLength ?? 32000, maxTokens)) {
             const suffix = "工具結果超出模型上下文預算，已停止後續工具鏈；請依已列來源查看資料，未能完成摘要。";
-            answer += answer ? `\n\n${suffix}` : suffix;
+            answerStream.append(`${answerStream.value ? "\n\n" : ""}${suffix}`);
             break;
           }
           currentMessages = followupMessages;
@@ -2016,11 +2027,11 @@ async function handleChat(request: Request, env: Env, context: AppContext, ident
             });
           } catch {
             if (request.signal.aborted) throw new Error("聊天請求已取消。");
-            answer += "\n\n工具已執行，但模型後續回答失敗。請參考已列出的來源；未能完成來源比對。";
+            answerStream.append("\n\n工具已執行，但模型後續回答失敗。請參考已列出的來源；未能完成來源比對。");
             break;
           }
           if (!followup.ok || !followup.body) {
-            answer += "\n\n工具已執行，但模型後續回答失敗。請參考已列出的來源；未能完成來源比對。";
+            answerStream.append("\n\n工具已執行，但模型後續回答失敗。請參考已列出的來源；未能完成來源比對。");
             break;
           }
           const nextCalls = new Map<number, { id: string; name: string; arguments: string }>();
@@ -2043,8 +2054,8 @@ async function handleChat(request: Request, env: Env, context: AppContext, ident
               if (reasoning) emitReasoning(reasoning);
               const text = delta?.content ?? "";
               if (text) {
-                nextText += text; answer += text;
-                controller.enqueue(encoder.encode(`data: ${JSON.stringify({ choices: [{ delta: { content: text } }] })}\n\n`));
+                nextText += text;
+                answerStream.append(text);
               }
               for (const call of delta?.tool_calls ?? []) {
                 const callIndex = call.index ?? 0;
@@ -2069,9 +2080,9 @@ async function handleChat(request: Request, env: Env, context: AppContext, ident
           pendingCalls = [...nextCalls.values()];
         }
           if (pausedForConsent || pausedForActionApproval) return;
-        if (pendingCalls.length) answer += "\n\n已停止後續工具鏈，因達到安全輪數上限。";
-        if (incompleteNoteRead) answer += "\n\n（指定筆記未能完整讀取；以上內容不是全文，請勿視為已讀全文。）";
-        const responseText = answer || "模型沒有產生文字回覆。";
+        if (pendingCalls.length) answerStream.append("\n\n已停止後續工具鏈，因達到安全輪數上限。");
+        if (incompleteNoteRead) answerStream.append("\n\n（指定筆記未能完整讀取；以上內容不是全文，請勿視為已讀全文。）");
+        const responseText = answerStream.value || "模型沒有產生文字回覆。";
         const reasoningText = reasoningChunks.join("").slice(-20000);
         await env.DB.prepare(`INSERT INTO messages (id, conversation_id, owner_id, role, content, sources, proposal_json, context_json, reply_to_message_id, reasoning, tool_events_json)
           VALUES (?, ?, ?, 'assistant', ?, ?, ?, ?, ?, ?, ?)`)
@@ -2103,6 +2114,7 @@ async function handleChat(request: Request, env: Env, context: AppContext, ident
         await env.DB.prepare(`UPDATE agent_file_handoffs SET status = 'expired', payload_json = '', summary_json = ''
           WHERE owner_id = ? AND conversation_id = ? AND request_id = ? AND status = 'bound'`)
           .bind(identity.ownerId, conversation.id, requestId).run();
+        answerStream.flush();
         if (proposalPayload) controller.enqueue(encoder.encode(`event: proposal\ndata: ${JSON.stringify(proposalPayload)}\n\n`));
         if (stateChanged) controller.enqueue(encoder.encode(`event: state_changed\ndata: ${JSON.stringify({ conversationId: changedConversationId })}\n\n`));
         controller.enqueue(encoder.encode(`event: context\ndata: ${JSON.stringify(contextSummary)}\n\n`));

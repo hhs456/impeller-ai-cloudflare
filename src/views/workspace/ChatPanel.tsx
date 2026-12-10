@@ -7,7 +7,7 @@ import type { ReactNode } from "react";
 import { Badge, Button, EmptyState, IconButton, Kbd } from "../../ui/primitives";
 import { Menu, MenuItem, MenuLabel, MenuSeparator, Select } from "../../ui/overlay";
 import { MarkdownBody } from "../../ui/markdown";
-import { shouldLoadReasoning } from "../../lib/chat-state";
+import { shouldLoadReasoning, sortToolEvents } from "../../lib/chat-state";
 import { formatCount, formatMessageTime, modelShortName, parseSources } from "../../lib/utils";
 import type { AppController } from "../../lib/useApp";
 import type { Message, Source } from "../../lib/types";
@@ -407,8 +407,24 @@ const MessageRow = memo(function MessageRow({
       <div className="msg-meta">
         <span className="msg-role">{mine ? "你" : "Assistant"}</span>
         {message.created_at && <time className="msg-time" dateTime={message.created_at}>{formatMessageTime(message.created_at)}</time>}
-        {streaming && message.activity && <span className="msg-activity" role="status">{message.activity}</span>}
+        {message.activity && message.activity !== "完成" && <span className="msg-activity" role="status">{message.activity}</span>}
       </div>
+
+      {!mine && message.tools?.length ? (
+        <section className="msg-tool-activity" aria-label="工具活動">
+          <span className="msg-tool-heading">工具活動 · {message.tools.length}</span>
+          <ul className="msg-tools" aria-live="polite">
+            {sortToolEvents(message.tools).map((tool, i) => (
+              <li key={tool.id ?? `${tool.name}-${i}`}>
+                {tool.order ? <span className="tool-order">{tool.order}</span> : null}
+                <b>{tool.label}</b>
+                <span>{tool.status}</span>
+                {tool.detail ? <small>{tool.detail}</small> : null}
+              </li>
+            ))}
+          </ul>
+        </section>
+      ) : null}
 
       {hasProposal && (
         <button type="button" className="proposal-card" onClick={() => onOpenProposal(message)}>
@@ -467,26 +483,13 @@ const MessageRow = memo(function MessageRow({
         </section>
       )}
 
-      {!mine && (message.has_reasoning || message.reasoning || message.tools?.length) ? (
+      {!mine && (message.has_reasoning || message.reasoning) ? (
         <details className="msg-process" aria-busy={reasoningState?.status === "loading"}
           onToggle={(event) => { if (shouldLoadReasoning(event.currentTarget.open, Boolean(message.has_reasoning), message.reasoning, reasoningState?.status)) onLoadReasoning(message.id); }}>
           <summary>
             <Brain size={12} strokeWidth={2} aria-hidden="true" />
-            <span>思考與工具</span>
-            {message.tools?.length ? <em>{message.tools.length} 個工具</em> : null}
+            <span>思考內容</span>
           </summary>
-          {message.tools?.length ? (
-            <ul className="msg-tools">
-              {message.tools.map((tool, i) => (
-                <li key={tool.id ?? `${tool.name}-${i}`}>
-                  {tool.order ? <span className="tool-order">{tool.order}</span> : null}
-                  <b>{tool.label}</b>
-                  <span>{tool.status}</span>
-                  {tool.detail ? <small>{tool.detail}</small> : null}
-                </li>
-              ))}
-            </ul>
-          ) : null}
           {reasoningState?.status === "loading" ? <p className="reasoning-state">正在載入思考內容…</p> : null}
           {reasoningState?.status === "error" ? <div className="reasoning-state is-error" role="alert">
             <span>{reasoningState.error ?? "載入思考內容失敗"}</span>
