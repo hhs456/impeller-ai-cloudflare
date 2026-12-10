@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { createFrameBatcher, loadAndSelectVariant, mergeEmbeddingStatuses, mergeInterruptedAssistant, mergeOlderMessages, mergeToolEvent, noteConversationPayload, noteProposalPayload, proposalApplicationState, shouldLoadReasoning, sortToolEvents } from "./chat-state";
+import { createFrameBatcher, loadAndSelectVariant, mergeEmbeddingStatuses, mergeInterruptedAssistant, mergeOlderMessages, mergeToolEvent, noteConversationPayload, noteProposalPayload, proposalApplicationState, shouldLoadReasoning, sliceReasoningSegment, sortToolEvents } from "./chat-state";
 import type { Message, MessageVariant } from "./types";
 
 const message = (id: string): Message => ({ id, role: "user", content: id });
@@ -43,6 +43,12 @@ describe("chat state helpers", () => {
     expect(shouldLoadReasoning(true, true, undefined, "error")).toBe(true);
   });
 
+  it("slices each persisted reasoning range using JavaScript UTF-16 offsets", () => {
+    const reasoning = "思考😀片段";
+    const start = reasoning.indexOf("😀");
+    expect(sliceReasoningSegment(reasoning, start, start + "😀".length)).toBe("😀");
+  });
+
   it("updates an existing tool invocation and displays events by stable order", () => {
     const first = { id: "call-2", order: 2, name: "read_note", label: "讀取筆記", status: "呼叫中" };
     const second = { id: "call-1", order: 1, name: "search_notes", label: "搜尋筆記", status: "完成" };
@@ -68,15 +74,27 @@ describe("chat state helpers", () => {
     expect(mergeInterruptedAssistant(refreshed, { ...interrupted, tools: undefined })).toBe(refreshed);
   });
 
+  it("keeps an interrupted reasoning-only timeline without inventing tools", () => {
+    const anchor = message("user-1");
+    const interrupted: Message = { id: "pending-r-assistant", role: "assistant", content: "partial",
+      activity: "回答已停止", reply_to_message_id: anchor.id, timeline: [{ type: "reasoning", start: 0, end: 7 }] };
+    const restored = mergeInterruptedAssistant([anchor], interrupted);
+    expect(restored[1]?.timeline).toEqual([{ type: "reasoning", start: 0, end: 7 }]);
+    expect(restored[1]?.tools).toEqual([]);
+  });
+
   it("fetches a summarized answer body before changing the selected variant", async () => {
     const calls: Array<{ path: string; method?: string }> = [];
-    const full = { id: "answer/full", role: "assistant" as const, content: "full answer" };
+    const full = { id: "answer/full", role: "assistant" as const, content: "full answer",
+      tool_events_json: JSON.stringify([{ id: "call-1", order: 1, name: "search_notes", label: "搜尋筆記", status: "完成" }]),
+      timeline: [{ type: "reasoning" as const, start: 0, end: 4 }, { type: "tool" as const, toolId: "call-1" }] };
     const request = async <T>(path: string, init?: RequestInit): Promise<T> => {
       calls.push({ path, method: init?.method });
       return (calls.length === 1 ? { message: full } : {}) as T;
     };
     const variant: MessageVariant = { id: "answer/full", summary: "summary", length: 120, has_reasoning: true };
-    await expect(loadAndSelectVariant(request, "conversation", "user-turn", variant)).resolves.toEqual(full);
+    await expect(loadAndSelectVariant(request, "conversation", "user-turn", variant)).resolves.toEqual({ ...full,
+      tools: [{ id: "call-1", order: 1, name: "search_notes", label: "搜尋筆記", status: "完成" }] });
     expect(calls).toEqual([
       { path: "/api/conversations/conversation/messages/answer%2Ffull", method: undefined },
       { path: "/api/conversations/conversation/messages/user-turn/variant", method: "PATCH" }

@@ -5,7 +5,7 @@ import { applyTheme, readStoredNumber, readTheme, writeStoredNumber } from "./th
 import type { Theme } from "./theme";
 import { normalizeWikiTarget, parseSourceIds, titleFromPath } from "./utils";
 import type {
-  AiCallUsage, AgentActionApproval, AgentImportHandoff, Bootstrap, BrowserDownloadAction, Conversation, ConversationPage, EditorMode, ImportItem, ManualMoveKind, ManualMovePreview, ManualMoveState, Message, MessageVariant, MobilePanel, ModelInfo,
+  AiCallUsage, AgentActionApproval, AgentImportHandoff, Bootstrap, BrowserDownloadAction, ChatTimelineEntry, Conversation, ConversationPage, EditorMode, ImportItem, ManualMoveKind, ManualMovePreview, ManualMoveState, Message, MessageVariant, MobilePanel, ModelInfo,
   Note, Preferences, Provider, SaveState, SearchHit, SettingsPayload, Source, ToolConsent, ToolEvent
 } from "./types";
 import { useToast } from "../ui/toast";
@@ -32,7 +32,8 @@ function isVariantCarrier(message: Message, anchor: string) {
 
 function summarizeVariant(message: Message): MessageVariant {
   return { id: message.id, created_at: message.created_at, summary: message.content.slice(0, 180),
-    length: message.content.length, has_reasoning: Boolean(message.has_reasoning || message.reasoning) };
+    length: message.content.length, has_reasoning: Boolean(message.has_reasoning || message.reasoning),
+    has_timeline: Boolean(message.timeline?.length) };
 }
 
 function normalizeVariants(carrier: Message): MessageVariant[] {
@@ -345,13 +346,16 @@ export function useApp(dialogs: DialogActions) {
     }
   }, [conversationId, conversationPage, loadingOlder]);
 
-  const loadMessageReasoning = useCallback(async (messageId: string) => {
+  const loadMessageReasoning = useCallback(async (messageId: string, pendingRequestId?: string) => {
     const current = reasoningState[messageId];
     if (!selectedConversation || current?.status === "loaded" || current?.status === "loading") return;
     const targetConversationId = selectedConversation.id;
     setReasoningState((state) => ({ ...state, [messageId]: { status: "loading" } }));
     try {
-      const result = await api<{ reasoning: string }>(`/api/conversations/${encodeURIComponent(targetConversationId)}/messages/${encodeURIComponent(messageId)}/reasoning`);
+      const reasoningPath = pendingRequestId
+        ? `/api/conversations/${encodeURIComponent(targetConversationId)}/pending/${encodeURIComponent(pendingRequestId)}/reasoning`
+        : `/api/conversations/${encodeURIComponent(targetConversationId)}/messages/${encodeURIComponent(messageId)}/reasoning`;
+      const result = await api<{ reasoning: string }>(reasoningPath);
       if (conversationIdRef.current === targetConversationId) setReasoningState((state) => ({ ...state, [messageId]: { status: "loaded", text: result.reasoning } }));
     } catch (cause) {
       if (conversationIdRef.current === targetConversationId) setReasoningState((state) => ({ ...state, [messageId]: {
@@ -820,7 +824,9 @@ export function useApp(dialogs: DialogActions) {
     const optimisticAssistantId = `pending-${requestId}-assistant`;
     let streamBatch: ReturnType<typeof createFrameBatcher> | null = null;
     let streamedAnswer = "";
+    let streamedReasoning = "";
     let streamedTools = messages.find((message) => message.id === optimisticAssistantId)?.tools ?? [];
+    let streamedTimeline = messages.find((message) => message.id === optimisticAssistantId)?.timeline ?? [];
     activeChatRequest.current = requestId;
     activeChatConversationId.current = targetConversation.id;
     const approvalMessageId = options?.approval?.targetMessageId ?? options?.actionApproval?.targetMessageId;
@@ -910,7 +916,9 @@ export function useApp(dialogs: DialogActions) {
       const reasoningChunks: string[] = [];
       const pendingAssistant = isApprovalResume ? messages.find((message) => message.id === optimisticAssistantId) : undefined;
       let toolsBuf: ToolEvent[] = pendingAssistant?.tools ? [...pendingAssistant.tools] : [];
+      let timelineBuf: ChatTimelineEntry[] = pendingAssistant?.timeline ? [...pendingAssistant.timeline] : [];
       streamedTools = toolsBuf;
+      streamedTimeline = timelineBuf;
       let streamError = "";
       let eventName = "message";
       let renderDirty = false;
@@ -920,7 +928,8 @@ export function useApp(dialogs: DialogActions) {
         const reasoning = reasoningChunks.join("").slice(-20000);
         setMessages((current) => current.map((message) => message.id === optimisticAssistantId
           ? { ...message, content: answer, sources, context_summary: contextSummary, activity,
-            reasoning: reasoning || undefined, tools: toolsBuf.length ? [...toolsBuf] : undefined }
+            reasoning: reasoning || undefined, tools: toolsBuf.length ? [...toolsBuf] : undefined,
+            timeline: timelineBuf.length ? [...timelineBuf] : undefined }
           : message));
       });
       const scheduleFlush = () => { renderDirty = true; streamBatch?.schedule(); };
@@ -978,8 +987,32 @@ export function useApp(dialogs: DialogActions) {
             try {
               const payload = JSON.parse(line.slice(6)) as { text?: string };
               const text = payload.text ?? "";
-              if (text) { reasoningChunks.push(text); scheduleFlush(); }
+              if (text) {
+                reasoningChunks.push(text);
+                streamedReasoning = reasoningChunks.join("").slice(-20000);
+                scheduleFlush();
+              }
             } catch { /* Ignore malformed reasoning metadata. */ }
+            eventName = "message";
+            continue;
+          }
+          if (eventName === "timeline") {
+            try {
+              const payload = JSON.parse(line.slice(6)) as ChatTimelineEntry[] | { entries?: ChatTimelineEntry[]; tools?: ToolEvent[] };
+              const entries = Array.isArray(payload) ? payload : payload.entries;
+              let changed = false;
+              if (Array.isArray(entries) && JSON.stringify(entries) !== JSON.stringify(timelineBuf)) {
+                timelineBuf = entries;
+                streamedTimeline = entries;
+                changed = true;
+              }
+              if (!Array.isArray(payload) && Array.isArray(payload.tools) && JSON.stringify(payload.tools) !== JSON.stringify(toolsBuf)) {
+                toolsBuf = payload.tools;
+                streamedTools = toolsBuf;
+                changed = true;
+              }
+              if (changed) scheduleFlush();
+            } catch { /* Ignore malformed timeline metadata. */ }
             eventName = "message";
             continue;
           }
@@ -1045,7 +1078,8 @@ export function useApp(dialogs: DialogActions) {
         setMessages((current) => current.map((message) => message.id === optimisticAssistantId
           ? { ...message, content: answer, sources, activity: "等待本輪授權", pending_consent: {
             ...pendingConsent!, requestId, targetMessageId: replyToMessageId ?? requestId, conversationId: targetConversation!.id
-          }, tools: toolsBuf.length ? [...toolsBuf] : undefined }
+          }, tools: toolsBuf.length ? [...toolsBuf] : undefined, timeline: timelineBuf.length ? [...timelineBuf] : undefined,
+            has_reasoning: reasoningChunks.length > 0, pending_request_id: requestId }
           : message));
         setConversationUsage((current) => [...new Map([...current, ...callUsage].map((item) => [item.id, item])).values()]);
         return;
@@ -1054,7 +1088,9 @@ export function useApp(dialogs: DialogActions) {
         if (activeChatRequest.current === requestId
           && (!conversationIdRef.current || conversationIdRef.current === targetConversation.id)) setConversationId(targetConversation.id);
         setMessages((current) => current.map((message) => message.id === optimisticAssistantId
-          ? { ...message, content: answer, sources, activity: "等待操作確認", pending_action_approval: pendingActionApproval!, tools: toolsBuf.length ? [...toolsBuf] : undefined }
+          ? { ...message, content: answer, sources, activity: "等待操作確認", pending_action_approval: pendingActionApproval!,
+            tools: toolsBuf.length ? [...toolsBuf] : undefined, timeline: timelineBuf.length ? [...timelineBuf] : undefined,
+            has_reasoning: reasoningChunks.length > 0, pending_request_id: requestId }
           : message));
         setConversationUsage((current) => [...new Map([...current, ...callUsage].map((item) => [item.id, item])).values()]);
         return;
@@ -1069,6 +1105,8 @@ export function useApp(dialogs: DialogActions) {
           proposal_json: proposalData ? JSON.stringify(proposalData) : null, usage: callUsage, context_summary: contextSummary,
           download_action: pendingDownloadAction ?? undefined,
           activity: "完成", reasoning: finalReasoning || undefined, has_reasoning: Boolean(finalReasoning), tools: toolsBuf.length ? [...toolsBuf] : undefined,
+          timeline: timelineBuf.length ? [...timelineBuf] : undefined,
+          pending_request_id: undefined,
           reply_to_message_id: anchor, created_at: nowIso };
         const cleaned = current.filter((message) => message.id !== optimisticAssistantId && !isVariantCarrier(message, anchor));
         const idx = cleaned.findIndex((message) => message.id === anchor);
@@ -1119,10 +1157,12 @@ export function useApp(dialogs: DialogActions) {
       const isActiveRequest = activeChatRequest.current === requestId;
       if (isActiveRequest && (!conversationIdRef.current || conversationIdRef.current === targetConversation.id)) setConversationId(targetConversation.id);
       const aborted = cause instanceof Error && cause.name === "AbortError";
-      const interrupted = isActiveRequest && streamedTools.length ? {
+      const interrupted = isActiveRequest && (streamedTools.length || streamedTimeline.length) ? {
         ...(messages.find((message) => message.id === optimisticAssistantId) ?? {}),
         id: optimisticAssistantId, role: "assistant" as const, content: streamedAnswer,
-        activity: aborted ? "回答已停止" : "回答失敗", tools: streamedTools,
+        activity: aborted ? "回答已停止" : "回答失敗", tools: streamedTools, timeline: streamedTimeline,
+        reasoning: streamedReasoning || undefined,
+        pending_request_id: undefined,
         reply_to_message_id: anchor, created_at: nowIso,
         pending_consent: undefined, pending_action_approval: undefined
       } satisfies Message : null;

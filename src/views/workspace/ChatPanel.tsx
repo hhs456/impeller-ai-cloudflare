@@ -7,7 +7,7 @@ import type { ReactNode } from "react";
 import { Badge, Button, EmptyState, IconButton, Kbd } from "../../ui/primitives";
 import { Menu, MenuItem, MenuLabel, MenuSeparator, Select } from "../../ui/overlay";
 import { MarkdownBody } from "../../ui/markdown";
-import { shouldLoadReasoning, sortToolEvents } from "../../lib/chat-state";
+import { shouldLoadReasoning, sliceReasoningSegment, sortToolEvents } from "../../lib/chat-state";
 import { formatCount, formatMessageTime, modelShortName, parseSources } from "../../lib/utils";
 import type { AppController } from "../../lib/useApp";
 import type { Message, Source } from "../../lib/types";
@@ -61,7 +61,9 @@ export function ChatPanel({ app }: { app: AppController }) {
   const editMessage = useCallback((message: Message) => { void appRef.current.editMessage(message); }, []);
   const rollbackMessage = useCallback((message: Message) => { void appRef.current.rollbackMessage(message); }, []);
   const selectVariant = useCallback((message: Message, index: number) => { void appRef.current.selectAnswerVariant(message, index); }, []);
-  const loadReasoning = useCallback((messageId: string) => { void appRef.current.loadMessageReasoning(messageId); }, []);
+  const loadReasoning = useCallback((messageId: string, pendingRequestId?: string) => {
+    void appRef.current.loadMessageReasoning(messageId, pendingRequestId);
+  }, []);
 
   const modelOptions = [
     ...(conversation && !app.modelCatalog.some((model) => model.id === conversation.model)
@@ -381,7 +383,7 @@ const MessageRow = memo(function MessageRow({
   onSelectVariant: (message: Message, index: number) => void;
   variantLoading: boolean;
   reasoningState?: AppController["reasoningState"][string];
-  onLoadReasoning: (messageId: string) => void;
+  onLoadReasoning: (messageId: string, pendingRequestId?: string) => void;
 }) {
   const [copied, setCopied] = useState(false);
   const sources = parseSources(message.sources);
@@ -410,7 +412,41 @@ const MessageRow = memo(function MessageRow({
         {message.activity && message.activity !== "完成" && <span className="msg-activity" role="status">{message.activity}</span>}
       </div>
 
-      {!mine && message.tools?.length ? (
+      {!mine && message.timeline?.length ? (
+        <section className="msg-timeline" aria-label="思考與工具時間線">
+          {message.timeline.map((entry, index) => {
+            if (entry.type === "tool") {
+              const tool = message.tools?.find((item) => item.id === entry.toolId);
+              return <div className="timeline-tool" key={`tool-${entry.toolId}`} aria-live="polite">
+                <span className="timeline-marker"><Layers size={12} strokeWidth={2} aria-hidden="true" /></span>
+                {tool ? <>
+                  <b>{tool.label}</b>
+                  <span>{tool.status}</span>
+                  {tool.detail ? <small>{tool.detail}</small> : null}
+                </> : <span>工具狀態已無法恢復</span>}
+              </div>;
+            }
+            const segmentNumber = message.timeline!.slice(0, index + 1).filter((item) => item.type === "reasoning").length;
+            const reasoningText = message.reasoning ?? reasoningState?.text;
+            return <details className="timeline-reasoning" key={`reasoning-${index}`} aria-busy={reasoningState?.status === "loading"}
+              onToggle={(event) => {
+                if (shouldLoadReasoning(event.currentTarget.open, true, message.reasoning, reasoningState?.status)) {
+                  onLoadReasoning(message.id, message.pending_request_id);
+                }
+              }}>
+              <summary><Brain size={12} strokeWidth={2} aria-hidden="true" /><span>思考片段 {segmentNumber}</span></summary>
+              {reasoningState?.status === "loading" ? <p className="reasoning-state">正在載入思考內容…</p> : null}
+              {reasoningState?.status === "error" ? <div className="reasoning-state is-error" role="alert">
+                <span>{reasoningState.error ?? "載入思考內容失敗"}</span>
+                <button type="button" onClick={() => onLoadReasoning(message.id, message.pending_request_id)}>重試</button>
+              </div> : null}
+              {reasoningText ? <div className="msg-reasoning"><MarkdownBody source={sliceReasoningSegment(reasoningText, entry.start, entry.end)} /></div> : null}
+            </details>;
+          })}
+        </section>
+      ) : null}
+
+      {!mine && !message.timeline?.length && message.tools?.length ? (
         <section className="msg-tool-activity" aria-label="工具活動">
           <span className="msg-tool-heading">工具活動 · {message.tools.length}</span>
           <ul className="msg-tools" aria-live="polite">
@@ -483,9 +519,9 @@ const MessageRow = memo(function MessageRow({
         </section>
       )}
 
-      {!mine && (message.has_reasoning || message.reasoning) ? (
+      {!mine && !message.timeline?.length && (message.has_reasoning || message.reasoning) ? (
         <details className="msg-process" aria-busy={reasoningState?.status === "loading"}
-          onToggle={(event) => { if (shouldLoadReasoning(event.currentTarget.open, Boolean(message.has_reasoning), message.reasoning, reasoningState?.status)) onLoadReasoning(message.id); }}>
+          onToggle={(event) => { if (shouldLoadReasoning(event.currentTarget.open, Boolean(message.has_reasoning), message.reasoning, reasoningState?.status)) onLoadReasoning(message.id, message.pending_request_id); }}>
           <summary>
             <Brain size={12} strokeWidth={2} aria-hidden="true" />
             <span>思考內容</span>
@@ -493,7 +529,7 @@ const MessageRow = memo(function MessageRow({
           {reasoningState?.status === "loading" ? <p className="reasoning-state">正在載入思考內容…</p> : null}
           {reasoningState?.status === "error" ? <div className="reasoning-state is-error" role="alert">
             <span>{reasoningState.error ?? "載入思考內容失敗"}</span>
-            <button type="button" onClick={() => onLoadReasoning(message.id)}>重試</button>
+            <button type="button" onClick={() => onLoadReasoning(message.id, message.pending_request_id)}>重試</button>
           </div> : null}
           {(message.reasoning ?? reasoningState?.text) ? <div className="msg-reasoning"><MarkdownBody source={message.reasoning ?? reasoningState!.text!} /></div> : null}
         </details>

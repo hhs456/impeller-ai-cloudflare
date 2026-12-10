@@ -33,7 +33,7 @@ export function sortToolEvents(events: ToolEvent[]) {
 }
 
 export function mergeInterruptedAssistant(messages: Message[], interrupted: Message) {
-  if (!interrupted.tools?.length) return messages;
+  if (!interrupted.tools?.length && !interrupted.timeline?.length) return messages;
   const index = messages.findIndex((message) => message.id === interrupted.id);
   if (index >= 0) {
     const current = messages[index]!;
@@ -44,7 +44,7 @@ export function mergeInterruptedAssistant(messages: Message[], interrupted: Mess
   }
   const anchorIndex = messages.findIndex((message) => message.id === interrupted.reply_to_message_id);
   const next = messages.slice();
-  next.splice(anchorIndex >= 0 ? anchorIndex + 1 : next.length, 0, { ...interrupted, tools: sortToolEvents(interrupted.tools) });
+  next.splice(anchorIndex >= 0 ? anchorIndex + 1 : next.length, 0, { ...interrupted, tools: sortToolEvents(interrupted.tools ?? []) });
   return next;
 }
 
@@ -82,6 +82,10 @@ export function shouldLoadReasoning(open: boolean, hasReasoning: boolean, inline
   return open && hasReasoning && !inlineReasoning && status !== "loaded" && status !== "loading";
 }
 
+export function sliceReasoningSegment(reasoning: string, start: number, end: number) {
+  return reasoning.slice(start, end);
+}
+
 export function createFrameBatcher(
   flush: () => void,
   requestFrame: (callback: FrameRequestCallback) => number = (callback) => requestAnimationFrame(callback),
@@ -115,8 +119,12 @@ export function createFrameBatcher(
 export async function loadAndSelectVariant(request: JsonRequest, conversationId: string, parentId: string, variant: MessageVariant) {
   const conversationPath = `/api/conversations/${encodeURIComponent(conversationId)}`;
   const { message } = await request<{ message: Message }>(`${conversationPath}/messages/${encodeURIComponent(variant.id)}`);
+  let tools = message.tools;
+  if (!tools?.length && typeof message.tool_events_json === "string") {
+    try { tools = JSON.parse(message.tool_events_json) as ToolEvent[]; } catch { /* Ignore malformed saved tool metadata. */ }
+  }
   await request(`${conversationPath}/messages/${encodeURIComponent(parentId)}/variant`, {
     method: "PATCH", body: JSON.stringify({ replyId: variant.id })
   });
-  return message;
+  return { ...message, tools };
 }

@@ -64,6 +64,9 @@ export type Source = {
 };
 
 export type ToolEvent = { id?: string; order?: number; name: string; label: string; status: string; detail?: string };
+export type ChatTimelineEntry =
+  | { type: "reasoning"; start: number; end: number }
+  | { type: "tool"; toolId: string };
 export type ToolConsent = {
   token: string;
   capability: "notes" | "web";
@@ -96,6 +99,7 @@ export type MessageVariant = {
   summary: string;
   length: number;
   has_reasoning: boolean;
+  has_timeline?: boolean;
 };
 
 export type Message = {
@@ -106,6 +110,7 @@ export type Message = {
   proposal_json?: string | null;
   context_json?: string | null;
   tool_events_json?: string | null;
+  timeline?: ChatTimelineEntry[];
   reply_to_message_id?: string | null;
   selected_reply_id?: string | null;
   variant_ids?: string[];
@@ -117,6 +122,7 @@ export type Message = {
   tools?: ToolEvent[];
   pending_consent?: ToolConsent;
   pending_action_approval?: AgentActionApproval;
+  pending_request_id?: string;
   download_action?: BrowserDownloadAction;
   is_control?: boolean;
   context_summary?: { graphLayers: number; graphNodes: number; excerptCount: number; omitted: number; retrievalUnavailable?: boolean };

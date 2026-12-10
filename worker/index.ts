@@ -15,7 +15,9 @@ import { buildCapabilityDescription, CAPABILITY_CATALOG, detectExplicitCapabilit
 import { extractExplicitNoteReference, isNextNoteOffset, matchNoteReference, sliceNoteChunk, type NoteReadProgress } from "./note-tools";
 import { handleManualWorkspaceMove } from "./manual-workspace-moves";
 import { createAssistantAnswerBuffer, replaySavedToolEvents } from "./chat-stream";
+import { ChatTimelineBuilder, MAX_REASONING_LENGTH, parseChatTimeline } from "./chat-timeline";
 import type { AppContext, Env, Identity } from "./types";
+import type { ChatTimelineEntry } from "../src/lib/types";
 
 type NoteRow = {
   id: string;
@@ -84,6 +86,7 @@ type AgentContinuation = {
   incompleteNoteRead: boolean;
   noteReadProgress: Record<string, NoteReadProgress>;
   toolEvents: Array<{ id: string; order: number; name: string; label: string; status: string; detail?: string }>;
+  timeline?: ChatTimelineEntry[];
   contextSummary: { graphLayers: number; graphNodes: number; excerptCount: number; omitted: number; retrievalUnavailable: boolean };
 };
 
@@ -613,12 +616,12 @@ function initialAttemptId(requestId: string) {
 }
 
 async function replayChatResponse(env: Env, conversationId: string, requestId: string, ownerId: string, responseMessageId?: string): Promise<Response | null> {
-  const assistant = await env.DB.prepare(`SELECT id, content, sources, proposal_json, context_json, reasoning, tool_events_json FROM messages
+  const assistant = await env.DB.prepare(`SELECT id, content, sources, proposal_json, context_json, reasoning, tool_events_json, timeline_json FROM messages
     WHERE conversation_id = ? AND owner_id = ? AND role = 'assistant' AND is_control = 0
       AND reply_to_message_id = ?
     ORDER BY (id = ?) DESC, created_at DESC, id DESC LIMIT 1`)
     .bind(conversationId, ownerId, requestId, responseMessageId ?? "")
-    .first<{ id: string; content: string; sources: string; proposal_json: string | null; context_json: string | null; reasoning: string | null; tool_events_json: string | null }>();
+    .first<{ id: string; content: string; sources: string; proposal_json: string | null; context_json: string | null; reasoning: string | null; tool_events_json: string | null; timeline_json: string | null }>();
   if (!assistant) return null;
   const usage = await env.DB.prepare(`SELECT id, message_id, call_type, provider, model, input_tokens, output_tokens, cached_tokens,
     cost_usd, input_price_per_million, output_price_per_million, usage_status, cost_source, created_at
@@ -626,6 +629,7 @@ async function replayChatResponse(env: Env, conversationId: string, requestId: s
     .bind(conversationId, ownerId, assistant.id).all();
   const events = [
     `event: sources\ndata: ${assistant.sources || "[]"}\n\n`,
+    ...(assistant.timeline_json ? [`event: timeline\ndata: ${JSON.stringify({ entries: parseStoredTimeline(assistant.timeline_json), tools: parseStoredToolEvents(assistant.tool_events_json) })}\n\n`] : []),
     ...(assistant.reasoning ? [`event: reasoning\ndata: ${JSON.stringify({ text: assistant.reasoning })}\n\n`] : []),
     ...parseStoredToolEvents(assistant.tool_events_json).map((tool) => `event: tool\ndata: ${JSON.stringify(tool)}\n\n`),
     ...usage.results.map((call) => `event: usage\ndata: ${JSON.stringify(call)}\n\n`),
@@ -643,6 +647,34 @@ function parseStoredToolEvents(value: string | null) {
     const parsed: unknown = JSON.parse(value);
     return Array.isArray(parsed) ? parsed.filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === "object") : [];
   } catch { return []; }
+}
+
+function parseStoredTimeline(value: string | null, reasoningLength = MAX_REASONING_LENGTH) {
+  if (!value) return [] as ChatTimelineEntry[];
+  try { return parseChatTimeline(JSON.parse(value), reasoningLength); } catch { return []; }
+}
+
+async function loadActiveWaitingContinuation(
+  env: Env, ownerId: string, conversationId: string, sessionKey: string, messageId: string, requestId: string
+) {
+  const row = await env.DB.prepare(`SELECT r.continuation_json FROM agent_tool_runs r
+    WHERE r.owner_id = ? AND r.conversation_id = ? AND r.message_id = ? AND r.request_id = ? AND r.state = 'waiting'
+      AND EXISTS (SELECT 1 FROM messages m WHERE m.id = r.message_id AND m.owner_id = r.owner_id
+        AND m.conversation_id = r.conversation_id AND m.role = 'user' AND m.is_control = 0)
+      AND (EXISTS (SELECT 1 FROM agent_tool_approvals a WHERE a.owner_id = r.owner_id
+          AND a.conversation_id = r.conversation_id AND a.message_id = r.message_id AND a.request_id = r.request_id
+          AND a.session_key = ? AND a.status = 'pending' AND a.expires_at > ?)
+        OR EXISTS (SELECT 1 FROM agent_action_approvals a WHERE a.owner_id = r.owner_id
+          AND a.conversation_id = r.conversation_id AND a.message_id = r.message_id AND a.request_id = r.request_id
+          AND a.session_key = ? AND a.status = 'pending' AND a.expires_at > ?))`)
+    .bind(ownerId, conversationId, messageId, requestId, sessionKey, Date.now(), sessionKey, Date.now())
+    .first<{ continuation_json: string | null }>();
+  if (!row?.continuation_json) return null;
+  try {
+    const continuation = JSON.parse(row.continuation_json) as AgentContinuation;
+    if (typeof continuation.reasoning !== "string" || !Array.isArray(continuation.toolEvents)) return null;
+    return { ...continuation, timeline: parseChatTimeline(continuation.timeline, continuation.reasoning.length) };
+  } catch { return null; }
 }
 
 async function requestProposalBody(
@@ -1191,27 +1223,32 @@ async function handleChat(request: Request, env: Env, context: AppContext, ident
   const stream = new ReadableStream<Uint8Array>({
     async start(controller) {
       controller.enqueue(encoder.encode(`event: sources\ndata: ${JSON.stringify(sources)}\n\n`));
+      const timelineBuilder = new ChatTimelineBuilder(savedContinuation?.reasoning ?? "", savedContinuation?.timeline);
+      const toolEvents = savedContinuation?.toolEvents ? [...savedContinuation.toolEvents] : [];
+      const emitTimeline = () => controller.enqueue(encoder.encode(`event: timeline\ndata: ${JSON.stringify({ entries: timelineBuilder.timeline, tools: toolEvents })}\n\n`));
+      if (savedContinuation?.timeline?.length) emitTimeline();
       if (savedContinuation?.reasoning) controller.enqueue(encoder.encode(`event: reasoning\ndata: ${JSON.stringify({ text: savedContinuation.reasoning })}\n\n`));
       const emitActivity = (status: string) => controller.enqueue(encoder.encode(`event: activity\ndata: ${JSON.stringify({ status })}\n\n`));
-      const reasoningChunks: string[] = savedContinuation?.reasoning ? [savedContinuation.reasoning] : [];
-      const toolEvents = savedContinuation?.toolEvents ? [...savedContinuation.toolEvents] : [];
       const answerStream = createAssistantAnswerBuffer(savedContinuation?.answer ?? "", Boolean(tools), (text) => {
         controller.enqueue(encoder.encode(`data: ${JSON.stringify({ choices: [{ delta: { content: text } }] })}\n\n`));
       });
       const emitReasoning = (text: string) => {
-        reasoningChunks.push(text);
-        controller.enqueue(encoder.encode(`event: reasoning\ndata: ${JSON.stringify({ text })}\n\n`));
+        timelineBuilder.appendReasoning(text);
+        controller.enqueue(encoder.encode(`event: reasoning\ndata: ${JSON.stringify({ text })}\n\n`
+          + `event: timeline\ndata: ${JSON.stringify({ entries: timelineBuilder.timeline, tools: toolEvents })}\n\n`));
       };
-      const emitToolEvent = (event: AgentContinuation["toolEvents"][number]) => {
+      const emitToolEvent = (event: AgentContinuation["toolEvents"][number], recordTimeline = true) => {
         const existing = toolEvents.findIndex((item) => item.id === event.id);
         if (existing >= 0) toolEvents[existing] = event; else toolEvents.push(event);
-        controller.enqueue(encoder.encode(`event: tool\ndata: ${JSON.stringify(event)}\n\n`));
+        if (recordTimeline) timelineBuilder.addTool(event);
+        controller.enqueue(encoder.encode(`event: tool\ndata: ${JSON.stringify(event)}\n\n`
+          + (recordTimeline ? `event: timeline\ndata: ${JSON.stringify({ entries: timelineBuilder.timeline, tools: toolEvents })}\n\n` : "")));
       };
       const emitTool = (name: string, status: string, detail?: string, invocationId: string = id(), order = 0) => {
         emitToolEvent({ id: invocationId, order, name,
           label: TOOL_CATALOG[name]?.label ?? CAPABILITY_CATALOG[getToolCapability(name) ?? "notes"].label, status, detail });
       };
-      replaySavedToolEvents(savedContinuation?.toolEvents ?? [], emitToolEvent);
+      replaySavedToolEvents(savedContinuation?.toolEvents ?? [], (event) => emitToolEvent(event, false));
       emitActivity(conversation.notes_enabled || conversation.web_enabled ? "正在整理脈絡" : "正在產生回答");
       const reader = upstream?.body?.getReader() ?? null;
       const decoder = new TextDecoder();
@@ -1276,7 +1313,7 @@ async function handleChat(request: Request, env: Env, context: AppContext, ident
         let roundIndex = 0;
         const persistContinuation = async () => {
           const continuation: AgentContinuation = { messages: currentMessages, calls: pendingCalls, answer: answerStream.value,
-            reasoning: reasoningChunks.join("").slice(-20000), modelRounds, savedRounds, toolCount, toolOrder,
+            reasoning: timelineBuilder.text, timeline: timelineBuilder.timeline, modelRounds, savedRounds, toolCount, toolOrder,
             maxToolCalls, sources, noteContext, webContext, webSearchStatus, proposalPayload, pendingProposalUsage,
             incompleteNoteRead, noteReadProgress, toolEvents, contextSummary };
           await env.DB.prepare(`UPDATE agent_tool_runs SET state = 'waiting', tool_count = ?, continuation_json = ?, updated_at = datetime('now')
@@ -2083,12 +2120,13 @@ async function handleChat(request: Request, env: Env, context: AppContext, ident
         if (pendingCalls.length) answerStream.append("\n\n已停止後續工具鏈，因達到安全輪數上限。");
         if (incompleteNoteRead) answerStream.append("\n\n（指定筆記未能完整讀取；以上內容不是全文，請勿視為已讀全文。）");
         const responseText = answerStream.value || "模型沒有產生文字回覆。";
-        const reasoningText = reasoningChunks.join("").slice(-20000);
-        await env.DB.prepare(`INSERT INTO messages (id, conversation_id, owner_id, role, content, sources, proposal_json, context_json, reply_to_message_id, reasoning, tool_events_json)
-          VALUES (?, ?, ?, 'assistant', ?, ?, ?, ?, ?, ?, ?)`)
+        const reasoningText = timelineBuilder.text;
+        await env.DB.prepare(`INSERT INTO messages (id, conversation_id, owner_id, role, content, sources, proposal_json, context_json, reply_to_message_id, reasoning, tool_events_json, timeline_json)
+          VALUES (?, ?, ?, 'assistant', ?, ?, ?, ?, ?, ?, ?, ?)`)
           .bind(assistantId, conversation.id, identity.ownerId, responseText, JSON.stringify(sources),
             proposalPayload ? JSON.stringify(proposalPayload) : null, JSON.stringify(contextSummary), targetMessageId,
-            reasoningText || null, toolEvents.length ? JSON.stringify(toolEvents) : null).run();
+            reasoningText || null, toolEvents.length ? JSON.stringify(toolEvents) : null,
+            timelineBuilder.timeline.length ? JSON.stringify(timelineBuilder.timeline) : null).run();
         await env.DB.prepare(`UPDATE messages SET selected_reply_id = ? WHERE id = ? AND owner_id = ? AND conversation_id = ? AND role = 'user'`)
           .bind(assistantId, targetMessageId, identity.ownerId, conversation.id).run();
         await env.DB.prepare(`UPDATE chat_request_claims SET response_message_id = ? WHERE attempt_id = ? AND claim_token = ? AND owner_id = ?`)
@@ -2746,9 +2784,19 @@ async function routeApi(request: Request, env: Env, context: AppContext, identit
     return json({ conversation });
   }
   const conversationMatch = path.match(/^\/api\/conversations\/([^/]+)$/);
+  const pendingReasoningMatch = path.match(/^\/api\/conversations\/([^/]+)\/pending\/([^/]+)\/reasoning$/);
   const messageReasoningMatch = path.match(/^\/api\/conversations\/([^/]+)\/messages\/([^/]+)\/reasoning$/);
   const messageDetailMatch = path.match(/^\/api\/conversations\/([^/]+)\/messages\/([^/]+)$/);
   const conversationMessageActionMatch = path.match(/^\/api\/conversations\/([^/]+)\/messages\/([^/]+)\/(rollback|edit|variant)$/);
+  if (pendingReasoningMatch && method === "GET") {
+    const conversationId = decodeURIComponent(pendingReasoningMatch[1]!);
+    const requestId = decodeURIComponent(pendingReasoningMatch[2]!);
+    const run = await env.DB.prepare(`SELECT message_id FROM agent_tool_runs WHERE owner_id = ? AND conversation_id = ? AND request_id = ?`)
+      .bind(identity.ownerId, conversationId, requestId).first<{ message_id: string }>();
+    const continuation = run ? await loadActiveWaitingContinuation(env, identity.ownerId, conversationId,
+      identity.sessionKey ?? identity.ownerId, run.message_id, requestId) : null;
+    return continuation ? json({ reasoning: continuation.reasoning }) : error("找不到有效的待確認推理內容。", 404);
+  }
   if (messageReasoningMatch && method === "GET") {
     const reasoning = await env.DB.prepare(`SELECT reasoning FROM messages WHERE id = ? AND conversation_id = ? AND owner_id = ?
       AND role = 'assistant' AND is_control = 0 AND content NOT IN (${LEGACY_CONSENT_STATUS_CONTENTS.map(() => "?").join(",")})
@@ -2761,7 +2809,7 @@ async function routeApi(request: Request, env: Env, context: AppContext, identit
     return json({ reasoning: reasoning.reasoning });
   }
   if (messageDetailMatch && method === "GET") {
-    const message = await env.DB.prepare(`SELECT id, role, content, sources, proposal_json, context_json, tool_events_json,
+    const message = await env.DB.prepare(`SELECT id, role, content, sources, proposal_json, context_json, tool_events_json, timeline_json,
       reply_to_message_id, created_at, reasoning IS NOT NULL AS has_reasoning FROM messages
       WHERE id = ? AND conversation_id = ? AND owner_id = ? AND role = 'assistant' AND is_control = 0
         AND content NOT IN (${LEGACY_CONSENT_STATUS_CONTENTS.map(() => "?").join(",")})
@@ -2769,8 +2817,11 @@ async function routeApi(request: Request, env: Env, context: AppContext, identit
           AND parent.owner_id = messages.owner_id AND parent.conversation_id = messages.conversation_id
           AND parent.role = 'user' AND parent.is_control = 0)`)
       .bind(decodeURIComponent(messageDetailMatch[2]!), decodeURIComponent(messageDetailMatch[1]!), identity.ownerId,
-        ...LEGACY_CONSENT_STATUS_CONTENTS).first();
-    return message ? json({ message }) : error("找不到此回答版本。", 404);
+        ...LEGACY_CONSENT_STATUS_CONTENTS).first<Record<string, unknown> & { timeline_json: string | null }>();
+    if (!message) return error("找不到此回答版本。", 404);
+    const { timeline_json, ...messageData } = message;
+    const timeline = parseStoredTimeline(timeline_json);
+    return json({ message: { ...messageData, ...(timeline.length ? { timeline } : {}) } });
   }
   if (conversationMessageActionMatch && (method === "POST" || method === "PATCH")) {
     const conversationId = decodeURIComponent(conversationMessageActionMatch[1]!);
@@ -2887,12 +2938,12 @@ async function routeApi(request: Request, env: Env, context: AppContext, identit
     const turnIds = turns.map((turn) => turn.id);
     const turnParams = turnIds.length ? turnIds : [""];
     const variants = await env.DB.prepare(`SELECT id, reply_to_message_id, created_at, length(content) AS length,
-      substr(content, 1, 180) AS summary, reasoning IS NOT NULL AS has_reasoning
+      substr(content, 1, 180) AS summary, reasoning IS NOT NULL AS has_reasoning, timeline_json IS NOT NULL AS has_timeline
       FROM messages WHERE owner_id = ? AND conversation_id = ? AND role = 'assistant' AND is_control = 0
         AND content NOT IN (${LEGACY_CONSENT_STATUS_CONTENTS.map(() => "?").join(",")})
         AND reply_to_message_id IN (${turnParams.map(() => "?").join(",")}) ORDER BY created_at, id`)
       .bind(identity.ownerId, conversationId, ...LEGACY_CONSENT_STATUS_CONTENTS, ...turnParams)
-      .all<Record<string, unknown> & { id: string; reply_to_message_id: string; has_reasoning: number }>();
+      .all<Record<string, unknown> & { id: string; reply_to_message_id: string; has_reasoning: number; has_timeline: number }>();
     const variantsByUser = new Map<string, Array<Record<string, unknown>>>();
     for (const variant of variants.results) {
       variantsByUser.set(variant.reply_to_message_id, [...(variantsByUser.get(variant.reply_to_message_id) ?? []), variant]);
@@ -2902,7 +2953,7 @@ async function routeApi(request: Request, env: Env, context: AppContext, identit
       return rowVariants.some((variant) => variant.id === turn.selected_reply_id) ? [String(turn.selected_reply_id)] : [];
     }))];
     const selectedParams = selectedIds.length ? selectedIds : [""];
-    const selectedRows = selectedIds.length ? await env.DB.prepare(`SELECT id, content, sources, proposal_json, context_json, tool_events_json,
+    const selectedRows = selectedIds.length ? await env.DB.prepare(`SELECT id, content, sources, proposal_json, context_json, tool_events_json, timeline_json,
       reply_to_message_id, created_at, reasoning IS NOT NULL AS has_reasoning FROM messages
       WHERE owner_id = ? AND conversation_id = ? AND role = 'assistant' AND is_control = 0
         AND content NOT IN (${LEGACY_CONSENT_STATUS_CONTENTS.map(() => "?").join(",")})
@@ -2916,8 +2967,12 @@ async function routeApi(request: Request, env: Env, context: AppContext, identit
       const selected = typeof turn.selected_reply_id === "string" ? selectedById.get(turn.selected_reply_id) : undefined;
       messages.push({ id: turn.id, role: turn.role, content: turn.content, created_at: turn.created_at,
         selected_reply_id: selected?.id ?? null });
-      if (selected) messages.push({ ...selected, variant_ids: turnVariants.map((variant) => variant.id),
-        variant_index: turnVariants.findIndex((variant) => variant.id === selected.id), variants: turnVariants });
+      if (selected) {
+        const { timeline_json, ...selectedData } = selected as Record<string, unknown> & { timeline_json?: string | null };
+        const timeline = parseStoredTimeline(timeline_json ?? null);
+        messages.push({ ...selectedData, ...(timeline.length ? { timeline } : {}), variant_ids: turnVariants.map((variant) => variant.id),
+          variant_index: turnVariants.findIndex((variant) => variant.id === selected.id), variants: turnVariants });
+      }
     }
     const pendingApprovals = await env.DB.prepare(`SELECT token, message_id, request_id, capability, purpose, target, sequence, total
       FROM agent_tool_approvals WHERE owner_id = ? AND conversation_id = ? AND session_key = ?
@@ -2930,8 +2985,13 @@ async function routeApi(request: Request, env: Env, context: AppContext, identit
       const handoff = await env.DB.prepare(`SELECT id FROM agent_file_handoffs WHERE owner_id = ? AND conversation_id = ?
         AND request_id = ? AND status = 'bound' AND expires_at > ?`)
         .bind(identity.ownerId, conversationId, approval.request_id, Date.now()).first<{ id: string }>();
+      const continuation = await loadActiveWaitingContinuation(env, identity.ownerId, conversationId,
+        identity.sessionKey ?? identity.ownerId, approval.message_id, approval.request_id);
       messages.splice(userIndex + 1, 0, { id: `pending-${approval.request_id}-assistant`, role: "assistant", content: "",
         created_at: messages[userIndex]!.created_at,
+        ...(continuation ? { pending_request_id: approval.request_id, has_reasoning: Boolean(continuation.reasoning),
+          ...(continuation.timeline?.length ? { timeline: continuation.timeline } : {}),
+          ...(continuation.toolEvents.length ? { tools: continuation.toolEvents } : {}) } : {}),
         pending_consent: { token: approval.token, capability: approval.capability, label: CAPABILITY_CATALOG[approval.capability].label,
           purpose: approval.purpose, target: approval.target, sequence: approval.sequence, total: approval.total,
           ...(handoff ? { agentFileHandoffId: handoff.id } : {}),
@@ -2945,8 +3005,13 @@ async function routeApi(request: Request, env: Env, context: AppContext, identit
     for (const approval of pendingActionApprovals.results) {
       const userIndex = messages.findIndex((message) => message.id === approval.message_id && message.role === "user");
       if (userIndex < 0) continue;
+      const continuation = await loadActiveWaitingContinuation(env, identity.ownerId, conversationId,
+        identity.sessionKey ?? identity.ownerId, approval.message_id, approval.request_id);
       messages.splice(userIndex + 1, 0, { id: `pending-${approval.request_id}-assistant`, role: "assistant", content: "",
         created_at: messages[userIndex]!.created_at,
+        ...(continuation ? { pending_request_id: approval.request_id, has_reasoning: Boolean(continuation.reasoning),
+          ...(continuation.timeline?.length ? { timeline: continuation.timeline } : {}),
+          ...(continuation.toolEvents.length ? { tools: continuation.toolEvents } : {}) } : {}),
         pending_action_approval: { token: approval.token, actionId: approval.action_id, label: approval.label,
           target: approval.target, impact: approval.impact, expiresAt: approval.expires_at,
           requestId: approval.request_id, targetMessageId: approval.message_id, conversationId } });
