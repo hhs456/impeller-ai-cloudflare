@@ -1,6 +1,6 @@
 import { Check, ChevronDown, Search, X } from "lucide-react";
-import { useCallback, useEffect, useId, useRef, useState } from "react";
-import type { KeyboardEvent as ReactKeyboardEvent, ReactNode, RefObject } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import type { CSSProperties, KeyboardEvent as ReactKeyboardEvent, ReactNode, RefObject } from "react";
 import { createPortal } from "react-dom";
 import { Button } from "./primitives";
 import type { ConfirmRequest, DialogRequest, PromptRequest } from "../lib/useDialogs";
@@ -95,30 +95,56 @@ export function Dialog({
 export function Menu({
   icon,
   ariaLabel,
+  label,
+  title,
   children,
   align = "end",
   placement = "down",
   width = 208,
   triggerClassName = "",
-  panelClassName = ""
+  panelClassName = "",
+  viewportBounded = false
 }: {
   icon: ReactNode;
   ariaLabel: string;
+  label?: string;
+  title?: string;
   children: (close: () => void) => ReactNode;
   align?: "start" | "end";
   placement?: "down" | "up";
   width?: number;
   triggerClassName?: string;
   panelClassName?: string;
+  viewportBounded?: boolean;
 }) {
   const [open, setOpen] = useState(false);
+  const [boundedPosition, setBoundedPosition] = useState<CSSProperties>({});
   const wrap = useRef<HTMLDivElement>(null);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const panel = useRef<HTMLDivElement>(null);
   const close = useCallback(() => setOpen(false), []);
+  const updateBoundedPosition = useCallback(() => {
+    const rect = trigger.current?.getBoundingClientRect();
+    if (!rect) return;
+    const containerRect = wrap.current?.closest<HTMLElement>(".chat-panel")?.getBoundingClientRect();
+    const rightEdge = Math.min(window.innerWidth - 8, containerRect?.right ?? window.innerWidth - 8);
+    const left = Math.min(rect.left, rightEdge - 1);
+    const panelWidth = Math.max(1, Math.min(width, rightEdge - left));
+    setBoundedPosition({
+      position: "fixed",
+      left,
+      width: panelWidth,
+      ...(placement === "up"
+        ? { bottom: window.innerHeight - rect.top + 5 }
+        : { top: rect.bottom + 5 })
+    });
+  }, [placement, width]);
 
   useEffect(() => {
     if (!open) return;
     const onPointerDown = (event: PointerEvent) => {
-      if (!wrap.current?.contains(event.target as Node)) setOpen(false);
+      const target = event.target as Node;
+      if (!wrap.current?.contains(target) && !panel.current?.contains(target)) setOpen(false);
     };
     const onKeyDown = (event: KeyboardEvent) => { if (event.key === "Escape") setOpen(false); };
     document.addEventListener("pointerdown", onPointerDown);
@@ -129,27 +155,50 @@ export function Menu({
     };
   }, [open]);
 
+  useLayoutEffect(() => {
+    if (!open || !viewportBounded) return;
+    updateBoundedPosition();
+    window.addEventListener("resize", updateBoundedPosition);
+    window.addEventListener("scroll", updateBoundedPosition, true);
+    return () => {
+      window.removeEventListener("resize", updateBoundedPosition);
+      window.removeEventListener("scroll", updateBoundedPosition, true);
+    };
+  }, [open, updateBoundedPosition, viewportBounded]);
+
+  const menuPanel = open && (
+    <div
+      ref={panel}
+      role="menu"
+      className={`menu-panel menu-${align} menu-${placement} ${viewportBounded ? "menu-panel-bounded" : ""} ${panelClassName}`}
+      style={viewportBounded ? boundedPosition : { width }}
+    >
+      {children(close)}
+    </div>
+  );
+
   return (
     <div className="menu-wrap" ref={wrap}>
       <button
+        ref={trigger}
         type="button"
         aria-label={ariaLabel}
         aria-haspopup="menu"
         aria-expanded={open}
         className={`menu-trigger ${open ? "is-open" : ""} ${triggerClassName}`}
-        onClick={() => setOpen((current) => !current)}
+        title={title}
+        onClick={() => {
+          if (open) setOpen(false);
+          else {
+            if (viewportBounded) updateBoundedPosition();
+            setOpen(true);
+          }
+        }}
       >
         {icon}
+        {label && <span className="menu-trigger-label">{label}</span>}
       </button>
-      {open && (
-        <div
-          role="menu"
-          className={`menu-panel menu-${align} menu-${placement} ${panelClassName}`}
-          style={{ width }}
-        >
-          {children(close)}
-        </div>
-      )}
+      {viewportBounded && menuPanel ? createPortal(menuPanel, document.body) : menuPanel}
     </div>
   );
 }

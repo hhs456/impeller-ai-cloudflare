@@ -339,6 +339,8 @@ input[type="range"]:hover::-webkit-slider-thumb { transform: scale(1.14); }
   box-shadow: var(--shadow-3);
   animation: rise var(--t) var(--ease-out);
 }
+.menu-panel-bounded { right: auto; }
+.menu-panel-bounded .menu-item > span:first-of-type { white-space: normal; overflow-wrap: anywhere; }
 .menu-down { top: calc(100% + 5px); }
 .menu-up { bottom: calc(100% + 5px); }
 .menu-end { right: 0; }

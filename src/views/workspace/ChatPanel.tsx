@@ -216,13 +216,14 @@ export function ChatPanel({ app }: { app: AppController }) {
 }
 
 function ChipToggle({
-  icon, label, active, onClick, disabled, title
+  icon, label, active, onClick, disabled, disabledReason, title
 }: {
   icon: ReactNode;
   label: string;
   active: boolean;
   onClick: () => void;
   disabled?: boolean;
+  disabledReason?: string;
   title?: string;
 }) {
   return (
@@ -232,10 +233,14 @@ function ChipToggle({
       onClick={onClick}
       disabled={disabled}
       title={title}
+      aria-label={label}
       aria-pressed={active}
+      aria-describedby={disabledReason ? "web-toggle-disabled-reason" : undefined}
     >
       {icon}
-      <span>{label}</span>
+      <span className="chip-label">{label}</span>
+      {active && <span className="chip-state" aria-hidden="true" />}
+      {disabledReason && <span id="web-toggle-disabled-reason" className="sr-only">{disabledReason}</span>}
     </button>
   );
 }
@@ -247,6 +252,7 @@ function Composer({ app }: { app: AppController }) {
   const conversation = app.selectedConversation;
   const sourceWorkspaces = (app.bootstrap?.workspaces ?? []).filter((workspace) => workspace.id !== app.workspaceId);
   const tavilyReady = Boolean(app.bootstrap?.settings.credentials.tavily.configured);
+  const webDisabled = !tavilyReady && !(conversation ? conversation.web_enabled : app.preWebEnabled);
 
   useEffect(() => {
     const node = box.current;
@@ -305,7 +311,8 @@ function Composer({ app }: { app: AppController }) {
               icon={<Globe size={13} strokeWidth={2} aria-hidden="true" />}
               label="網路"
               active={conversation ? Boolean(conversation.web_enabled) : app.preWebEnabled}
-              disabled={!tavilyReady && !(conversation ? conversation.web_enabled : app.preWebEnabled)}
+              disabled={webDisabled}
+              disabledReason={webDisabled ? "需先在 AI 設定完成 Tavily 憑證" : undefined}
               title={!tavilyReady ? "需先在 AI 設定完成 Tavily 憑證" : conversation?.web_enabled ? "本對話允許公開網路搜尋；點擊停用" : app.preWebEnabled ? "新對話預設啟用網路搜尋；點擊停用" : "網路搜尋關閉；明確要求時需逐次同意"}
               onClick={() => conversation
                 ? void app.updateConversation({ webEnabled: !conversation.web_enabled })
@@ -314,10 +321,15 @@ function Composer({ app }: { app: AppController }) {
           )}
           {conversation && Boolean(conversation.notes_enabled) && !conversation.note_id && sourceWorkspaces.length > 0 && (
             <Menu
-              ariaLabel="額外來源工作區"
+              ariaLabel="參照其他工作區"
               icon={<Layers size={13} strokeWidth={2} aria-hidden="true" />}
+              label="來源"
+              title="選擇要參照的其他工作區"
+              align="start"
+              placement="up"
               width={224}
               triggerClassName="chip menu-chip"
+              viewportBounded
             >
               {(close) => <>
                 <MenuLabel>參照其他工作區（{app.selectedSources.length}）</MenuLabel>
@@ -349,7 +361,7 @@ function Composer({ app }: { app: AppController }) {
           <span className="composer-hint">{isAndroid
             ? <>Android：<Kbd>Enter</Kbd> 換行 · 按箭頭送出</>
             : mobileInput
-              ? <>手機：<Kbd>Enter</Kbd> 換行 · 點箭頭送出</>
+              ? <><Kbd>Enter</Kbd> 換行 · 點箭頭送出</>
             : <><Kbd>Enter</Kbd> 傳送 · <Kbd>Shift</Kbd>+<Kbd>Enter</Kbd> 換行</>}</span>
           {app.chatLoading ? (
             <Button size="sm" variant="danger" icon={<Square size={12} strokeWidth={2.4} aria-hidden="true" />} onClick={() => void app.stopChat()}>停止</Button>

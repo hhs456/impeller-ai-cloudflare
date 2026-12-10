@@ -482,6 +482,7 @@
 .chip:hover:not(:disabled) { border-color: var(--line-strong); color: var(--text); }
 .chip:disabled { opacity: 0.45; }
 .chip.is-on { background: var(--accent-soft); border-color: rgb(var(--accent-rgb) / 0.34); color: var(--accent-strong); }
+.chip-state { display: none; }
 .menu-chip { padding: 0; border: 0; background: none; }
 .menu-chip > .chip { pointer-events: none; }
 
@@ -1007,6 +1008,8 @@
 }
 
 @media (max-width: 940px) {
+  .composer-chips .chip-label, .composer-chips .menu-trigger-label { display: none; }
+  .composer-chips .chip-state { display: inline-block; width: 5px; height: 5px; margin-left: 1px; border-radius: 50%; background: currentColor; }
   .workspace { display: block; position: relative; }
   .workspace > .workspace-col { position: absolute; inset: 0 0 var(--nav-h); display: none; }
   .workspace > .workspace-col.mobile-active { display: flex; animation: fade var(--t) var(--ease); }
