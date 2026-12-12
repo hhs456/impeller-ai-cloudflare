@@ -29,9 +29,21 @@ describe("Agent action confirmation binding", () => {
     expect(buildAgentActionConfirmation("update_ai_preferences", { systemInstructions: instructions })?.target).toContain(instructions);
     expect(buildAgentActionConfirmation("edit_user_message", { conversationId: "c1", messageId: "m1", content: instructions })?.target)
       .toContain(JSON.stringify(instructions));
-    expect(buildAgentActionConfirmation("import_notes", { conflictMode: "skip", expectedConflicts: [] })).toBeNull();
+    const newImport = buildAgentActionConfirmation("import_notes", { conflictMode: "skip", fileName: "notes.zip", fileHash: "hash",
+      workspaceId: "w1", expectedConflicts: [] }, undefined, "研究工作區", [{ path: "Folder/New.md", conflict: false }]);
+    expect(newImport).toMatchObject({ actionId: "files.import", label: "匯入 ZIP 筆記" });
+    expect(newImport?.target).toContain("Folder/New.md（新增）");
+    expect(newImport?.target).toContain("工作區 研究工作區");
+    expect(newImport?.impact).toContain("單次核准");
     expect(buildAgentActionConfirmation("import_notes", { conflictMode: "replace", fileName: "notes.zip", fileHash: "hash",
-      workspaceId: "w1", expectedConflicts: ["Plan.md@3"] })?.target).toContain("Plan.md@3");
+      workspaceId: "w1", expectedConflicts: [] }, undefined, "研究工作區", [{ path: "Folder/New.md", conflict: false }]))
+      .toMatchObject({ actionId: "files.import", label: "匯入 ZIP 筆記" });
+    const overwriteImport = buildAgentActionConfirmation("import_notes", { conflictMode: "replace", fileName: "notes.zip", fileHash: "hash",
+      workspaceId: "w1", expectedConflicts: ["Plan.md@3"] }, undefined, "研究工作區", [
+      { path: "New.md", conflict: false }, { path: "Plan.md", conflict: true, existingVersion: 3 }
+    ]);
+    expect(overwriteImport?.target).toContain("Plan.md（覆寫 V3）");
+    expect(overwriteImport?.target).toContain("New.md（新增）");
     const candidateReview = { status: "similar" as const, candidates: [
       { id: "n1", path: "Docs/Plan.md", title: "Plan", version: 4, score: 0.934 }
     ], hasMore: true };

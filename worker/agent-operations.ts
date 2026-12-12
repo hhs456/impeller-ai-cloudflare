@@ -246,10 +246,10 @@ export const AGENT_OPERATION_CATALOG: AgentOperation[] = [
     desktop: "AI 設定的「供應商憑證」分頁。", android: "AI 設定的「供應商憑證」分頁。"
   },
   {
-    id: "files.import", area: "匯入／匯出", action: "匯入 ZIP", mode: "agent", status: "available", toolName: "import_notes",
-    intent: "匯入使用者選取的筆記 ZIP", target: "短效檔案交接、目標工作區與衝突清單",
+    id: "files.import", area: "匯入／匯出", action: "匯入 ZIP", mode: "confirm", status: "available", toolName: "import_notes",
+    intent: "匯入使用者選取的筆記 ZIP", target: "短效檔案交接、目標工作區與逐項路徑處理清單",
     preconditions: "使用者透過 UI 預覽並建立 5 分鐘短效交接；Worker 驗證工作區／檔案摘要；Agent 限 100 個 Markdown、900 KB、20 個衝突，正文不進模型上下文。",
-    scope: "只匯入 Worker 驗證的檔案交接；衝突項目預設略過。", result: "回報實際新增、略過及失敗數量。",
+    scope: "新增、略過或覆寫前都須逐次確認路徑與處理方式；衝突項目預設略過。", result: "回報實際新增、略過及失敗數量。",
     desktop: "檔案面板的匯入控制與匯入預覽視窗。", android: "底部「檔案」面板的匯入控制與匯入預覽視窗。"
   },
   {
@@ -262,7 +262,7 @@ export const AGENT_OPERATION_CATALOG: AgentOperation[] = [
   {
     id: "files.import-overwrite", area: "匯入／匯出", action: "匯入時覆寫衝突筆記", mode: "confirm", status: "available", toolName: "import_notes",
     intent: "以 ZIP 中同路徑檔案覆寫現有筆記", target: "檔案交接、工作區、每個衝突路徑及其版本",
-    preconditions: "逐次確認卡列明每個將被覆寫的目標與差異；批准後重新驗證工作區及版本。",
+    preconditions: "逐次確認卡列明每個將被覆寫的目標與版本；批准後重新驗證工作區及版本。",
     scope: "只覆寫確認卡明列且仍符合基礎版本的筆記。", result: "回報各筆記新增、覆寫、略過或衝突結果。",
     desktop: "匯入預覽視窗中的衝突清單與取代選項。", android: "匯入預覽視窗中的衝突清單與取代選項。"
   },

@@ -225,13 +225,13 @@ export const TOOL_CATALOG: Record<string, ToolSchema & { capability: Capability 
   },
   import_notes: {
     capability: "notes", label: "匯入筆記 ZIP", type: "function",
-    function: { name: "import_notes", description: "只可使用使用者透過匯入預覽明確交給 Agent 的短效 ZIP 交接。檔案正文不會進模型上下文；新增匯入可略過衝突，覆寫必須逐次確認。",
+    function: { name: "import_notes", description: "只可使用使用者透過匯入預覽明確交給 Agent 的短效 ZIP 交接。檔案正文不會進模型上下文；新增或覆寫都必須先逐次確認實際路徑清單與處理方式，衝突預設略過。",
       parameters: { type: "object", properties: {
         handoffId: stringParameter("目前對話附加 ZIP 的短效交接識別碼", 100),
         fileHash: stringParameter("交接預覽回傳的 SHA-256 檔案摘要", 64, 64),
         fileName: stringParameter("交接預覽回傳的 ZIP 檔名", 180),
         workspaceId: stringParameter("交接綁定的目標工作區識別碼", 100),
-        conflictMode: enumStringParameter("衝突處理：skip 只匯入新路徑；replace 會逐次確認覆寫", ["skip", "replace"]),
+        conflictMode: enumStringParameter("衝突處理：skip 只匯入新路徑；replace 會在確認卡明列覆寫路徑", ["skip", "replace"]),
         expectedConflicts: stringArrayParameter("preview_import 回傳的衝突路徑與版本（path@version）", 20, 230)
       }, required: ["handoffId", "fileHash", "fileName", "workspaceId", "conflictMode", "expectedConflicts"], additionalProperties: false } }
   },
@@ -346,7 +346,7 @@ export function buildCapabilityDescription(options: {
   const scope = `本輪筆記檢索範圍：Worker 已驗證 ${Math.max(0, Math.trunc(options.permittedWorkspaceCount ?? 0))} 個此對話允許的自有工作區；錨定筆記${options.hasAnchor ? "存在" : "不存在"}。此範圍不擴張其他工具的權限。`;
   const policy = "一般聊天或模糊提問不可觸發授權；只有直接指令、明確工具關鍵字或語意明確要求該功能才提出授權。拒絕後不可重複詢問該能力，且不可使用相關資料。不可聲稱完成未執行的搜尋或筆記操作。";
   const tools = options.supportsTools
-    ? `工具規則：介面操作問題使用 get_ui_guide，僅依可信目錄和精簡狀態給步驟，不可執行操作或把 UI 狀態當權限；只有明確要求清單時使用 list_workspaces/list_conversations/list_workspace_notes；工作區清單若有 nextCursor，原樣續讀至 hasMore 為 false；遇到本輪呼叫或上下文上限就明確表示清單不完整；工作區、對話與全域偏好只可在使用者明確指示具體動作時管理，先澄清模糊目標；update_ai_preferences 必須取得額外單次確認；同一輪只發出一個寫入工具呼叫，等待完成後才能提出下一項；只有 UI 提供短效檔案交接時才能 preview_import/import_notes，先預覽，預設略過衝突，覆寫必須逐次確認，絕不把 ZIP 正文放入上下文；export_workspace 只觸發瀏覽器下載，不讀取檔案內容；transfer_notes 必須逐次確認來源／目標、版本、衝突和連結影響；移動錨定筆記時對話成組移動，複製僅建立筆記副本且不複製對話；衝突項目略過，連結警告不自動改寫，絕不覆寫；edit_user_message/rollback_user_message 必須明確指向既有訊息並逐次確認，保留本次操作指令；只可用 select_answer_variant 選取既有回答版本；重新產生回答只提供 UI 指引，不透過 Agent 執行；永不刪除工作區／對話／筆記或讀寫 API 憑證；指定筆記全文使用 read_note；一般筆記問題可先用 search_notes 或既有自動檢索；需要即時公開資訊才用 search_web；建立筆記只使用使用者提供、本輪對話或本輪已授權且實際取得的筆記／網頁來源，不得補造事實；引用檢索來源時只使用本輪提供的 [N#]/[W#]；資料不足時先詢問或只建立標題骨架；相似內容或索引檢查不完整必須逐次確認，絕不覆寫；修改既有筆記只用 propose_note_edit。工具會依序執行，每次呼叫前確認對應能力已啟用或取得本輪授權。${options.hasAnchor ? "propose_note_edit 僅能用於目前錨定筆記。" : "目前沒有錨定筆記，不可提出筆記修改。"}`
+      ? `工具規則：介面操作問題使用 get_ui_guide，僅依可信目錄和精簡狀態給步驟，不可執行操作或把 UI 狀態當權限；只有明確要求清單時使用 list_workspaces/list_conversations/list_workspace_notes；工作區清單若有 nextCursor，原樣續讀至 hasMore 為 false；遇到本輪呼叫或上下文上限就明確表示清單不完整；工作區、對話與全域偏好只可在使用者明確指示具體動作時管理，先澄清模糊目標；update_ai_preferences 必須取得額外單次確認；同一輪只發出一個寫入工具呼叫，等待完成後才能提出下一項；只有 UI 提供短效檔案交接時才能 preview_import/import_notes，先預覽，匯入前必須逐次確認完整路徑與新增／略過／覆寫方式，預設略過衝突，絕不把 ZIP 正文放入上下文；export_workspace 只觸發瀏覽器下載，不讀取檔案內容；transfer_notes 必須逐次確認來源／目標、版本、衝突和連結影響；移動錨定筆記時對話成組移動，複製僅建立筆記副本且不複製對話；衝突項目略過，連結警告不自動改寫，絕不覆寫；edit_user_message/rollback_user_message 必須明確指向既有訊息並逐次確認，保留本次操作指令；只可用 select_answer_variant 選取既有回答版本；重新產生回答只提供 UI 指引，不透過 Agent 執行；永不刪除工作區／對話／筆記或讀寫 API 憑證；指定筆記全文使用 read_note；一般筆記問題可先用 search_notes 或既有自動檢索；需要即時公開資訊才用 search_web；建立筆記只使用使用者提供、本輪對話或本輪已授權且實際取得的筆記／網頁來源，不得補造事實；引用檢索來源時只使用本輪提供的 [N#]/[W#]；資料不足時先詢問或只建立標題骨架；相似內容或索引檢查不完整必須逐次確認，絕不覆寫；修改既有筆記只用 propose_note_edit。工具會依序執行，每次呼叫前確認對應能力已啟用或取得本輪授權。${options.hasAnchor ? "propose_note_edit 僅能用於目前錨定筆記。" : "目前沒有錨定筆記，不可提出筆記修改。"}`
     : "此模型不支援 tool calling，不能執行多步 Agent。仍可使用安全的直接筆記讀取與既有提問前 Web 搜尋 fallback；無法執行互動式多步工具或筆記修改提案，請如實說明。";
   return [identity, metadata, scope, policy, ...lines, tools].join("\n");
 }

@@ -214,6 +214,8 @@ class AgentTransferChatDb extends TransferDb {
   messages: Array<{ id: string; conversation_id: string; owner_id: string; role: string; content: string }> = [];
   claims: Array<{ attempt_id: string; request_id: string; conversation_id: string; owner_id: string; state: string; lease_until: number; claim_token: string; message_id: string }> = [];
   actionApprovals: Array<Record<string, unknown>> = [];
+  fileHandoffs: Array<{ id: string; owner_id: string; workspace_id: string; conversation_id: string; request_id: string;
+    file_hash: string; file_name: string; payload_json: string; summary_json: string; status: string; expires_at: number }> = [];
   runs: Array<{ owner_id: string; conversation_id: string; message_id: string; request_id: string; state: string; continuation_json: string | null; tool_count: number }> = [];
 
   constructor(owner: string) {
@@ -230,12 +232,26 @@ class AgentTransferChatDb extends TransferDb {
     }
     if (sql.includes("FROM ai_preferences WHERE owner_id = ?")) return this.preferences as T;
     if (sql.includes("FROM ai_credentials WHERE owner_id = ? AND provider = ?")) return this.credential as T | null;
+    if (sql.includes("SELECT name FROM workspaces WHERE id = ? AND owner_id = ?")) {
+      return (this.workspaces.find((workspace) => workspace.id === values[0] && workspace.owner_id === values[1]) as T | undefined) ?? null;
+    }
+    if (sql.includes("FROM agent_file_handoffs WHERE id = ? AND owner_id = ? AND workspace_id = ?")) {
+      return (this.fileHandoffs.find((handoff) => handoff.id === values[0] && handoff.owner_id === values[1]
+        && handoff.workspace_id === values[2] && handoff.conversation_id === values[3] && handoff.request_id === values[4]
+        && handoff.status === "bound" && handoff.expires_at > Number(values[5])) as T | undefined) ?? null;
+    }
+    if (sql.includes("FROM agent_file_handoffs WHERE id = ? AND owner_id = ?")) {
+      return (this.fileHandoffs.find((handoff) => handoff.id === values[0] && handoff.owner_id === values[1]) as T | undefined) ?? null;
+    }
     if (sql.includes("FROM agent_tool_runs") && sql.includes("continuation_json")) {
       return this.runs.find((run) => run.owner_id === values[0] && run.conversation_id === values[1]
         && run.message_id === values[2] && run.request_id === values[3]) as T ?? null;
     }
     if (sql.includes("FROM agent_action_approvals WHERE token = ?")) {
       return (this.actionApprovals.find((row) => row.token === values[0]) as T | undefined) ?? null;
+    }
+    if (sql.includes("FROM notes WHERE id = ? AND owner_id = ?")) {
+      return (this.notes.find((note) => note.id === values[0] && note.owner_id === values[1]) as T | undefined) ?? null;
     }
     if (sql.includes("FROM agent_action_approvals") && sql.includes("tool_call_id = ?")) {
       return (this.actionApprovals.find((row) => row.owner_id === values[0] && row.conversation_id === values[1]
@@ -250,6 +266,9 @@ class AgentTransferChatDb extends TransferDb {
   }
 
   override all<T>(sql: string, values: unknown[]): T[] {
+    if (sql.includes("SELECT id, path, version FROM notes")) {
+      return this.notes.filter((item) => item.owner_id === values[0] && item.workspace_id === values[1]) as T[];
+    }
     if (sql.includes("WITH recent_turns AS")) return [];
     if (sql.includes("FROM agent_tool_approvals")) return [];
     if (sql.includes("SELECT response_message_id")) return [];
@@ -260,6 +279,29 @@ class AgentTransferChatDb extends TransferDb {
   }
 
   override async run(sql: string, values: unknown[]) {
+    if (sql.startsWith("UPDATE agent_file_handoffs SET conversation_id = ?, request_id = ?, status = 'bound'")) {
+      const [conversationId, requestId, id, ownerId] = values;
+      const handoff = this.fileHandoffs.find((item) => item.id === id && item.owner_id === ownerId && item.status === "pending");
+      if (!handoff) return { meta: { changes: 0 } };
+      handoff.conversation_id = String(conversationId); handoff.request_id = String(requestId); handoff.status = "bound";
+      return { meta: { changes: 1 } };
+    }
+    if (sql.startsWith("UPDATE agent_file_handoffs SET status = 'consumed'")) {
+      const [id, ownerId, conversationId, requestId] = values;
+      const handoff = this.fileHandoffs.find((item) => item.id === id && item.owner_id === ownerId
+        && item.conversation_id === conversationId && item.request_id === requestId && item.status === "bound");
+      if (!handoff) return { meta: { changes: 0 } };
+      handoff.status = "consumed"; handoff.payload_json = ""; handoff.summary_json = "";
+      return { meta: { changes: 1 } };
+    }
+    if (sql.startsWith("INSERT INTO notes (id, workspace_id, owner_id, path, title, body)") && String(values[2]) === this.owner) {
+      const [id, workspaceId, ownerId, path, title, body] = values.map(String);
+      if (this.notes.some((note) => note.owner_id === ownerId && note.workspace_id === workspaceId && note.path === path)) {
+        throw new Error("Path conflict");
+      }
+      this.notes.push({ id, owner_id: ownerId, workspace_id: workspaceId, path, title, body, version: 1 });
+      return { meta: { changes: 1 } };
+    }
     if (sql.startsWith("INSERT INTO messages")) {
       const role = sql.includes("'user'") ? "user" : "assistant";
       this.messages.push({ id: String(values[0]), conversation_id: String(values[1]), owner_id: String(values[2]), role,
@@ -555,6 +597,95 @@ describe("Agent transfer chat confirmation", () => {
       expect(db.notes.find((note) => note.id === "n1")).toMatchObject({ workspace_id: "target", version: 3 });
       expect(db.conversations.find((conversation) => conversation.id === "anchor-chat")?.workspace_id).toBe("target");
       expect(db.conversations.find((conversation) => conversation.id === "control-chat")?.workspace_id).toBe("source");
+      await Promise.all(responses);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});
+
+describe("Agent ZIP import confirmation", () => {
+  it("requires a one-time path-specific approval before adding conflict-free notes", async () => {
+    const email = "import-confirmation@example.com";
+    const owner = `email:${email}`;
+    const encryptionKey = "42".repeat(32);
+    const encrypted = await encryptCredential(encryptionKey, owner, "openrouter", "test-router-key");
+    const db = new AgentTransferChatDb(owner);
+    db.credential = { active_ciphertext: encrypted.ciphertext, active_nonce: encrypted.nonce,
+      pending_ciphertext: null, pending_nonce: null, validated_at: Date.now() };
+    const responses: Promise<unknown>[] = [];
+    const context: AppContext = { waitUntil: (promise) => { responses.push(promise); } };
+    const addHandoff = (handoffId: string) => {
+      db.fileHandoffs.push({ id: handoffId, owner_id: owner, workspace_id: "source", conversation_id: "",
+        request_id: "", file_hash: "a".repeat(64), file_name: "notes.zip",
+        payload_json: JSON.stringify([{ path: "New.md", content: "# New note\n" }]),
+        summary_json: JSON.stringify({ fileCount: 1, files: [{ path: "New.md", conflict: false }] }),
+        status: "pending", expires_at: Date.now() + 60_000 });
+    };
+    let activeHandoffId = "";
+    const upstream = (event: unknown) => new Response(`data: ${JSON.stringify(event)}\n\ndata: [DONE]\n\n`, {
+      headers: { "content-type": "text/event-stream" }
+    });
+    const fetchStub = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/models")) return new Response(JSON.stringify({ data: [{ id: "openai/gpt-4o-mini", name: "Test model",
+        context_length: 32000, supported_parameters: ["tools"], pricing: { prompt: "0", completion: "0" },
+        top_provider: { max_completion_tokens: 1024 } }] }), { headers: { "content-type": "application/json" } });
+      if (url.endsWith("/chat/completions")) {
+        const requestBody = JSON.parse(String(init?.body)) as { messages?: Array<{ role?: string }> };
+        if (!requestBody.messages?.some((message) => message.role === "tool")) return upstream({ choices: [{ delta: { tool_calls: [{ index: 0,
+          id: "preview-call", function: { name: "preview_import", arguments: JSON.stringify({ handoffId: activeHandoffId,
+            fileHash: "a".repeat(64), fileName: "notes.zip", workspaceId: "source" }) } }] } }] });
+        const previousToolCalls = requestBody.messages.filter((message) => message.role === "tool").length;
+        if (previousToolCalls === 1) return upstream({ choices: [{ delta: { tool_calls: [{ index: 0, id: "import-call",
+          function: { name: "import_notes", arguments: JSON.stringify({ handoffId: activeHandoffId, fileHash: "a".repeat(64),
+            fileName: "notes.zip", workspaceId: "source", conflictMode: "replace", expectedConflicts: [] }) } }] } }] });
+        return upstream({ choices: [{ delta: { content: "已完成 ZIP 筆記匯入。" } }] });
+      }
+      return new Response("not found", { status: 404 });
+    });
+    vi.stubGlobal("fetch", fetchStub);
+    const env = { DB: db, AI: { run: async (_model: string, input: { text: string[] }) => ({ data: input.text.map(() => Array(8).fill(0.1)) }) },
+      NOTE_INDEX: { query: async () => ({ matches: [] }), deleteByIds: async () => undefined, upsert: async () => undefined },
+      ASSETS: { fetch: async () => new Response("not found", { status: 404 }) }, APP_ENV: "development",
+      DEV_AUTH_EMAIL: email, ACCESS_ALLOWED_EMAIL: email, USER_SETTINGS_ENCRYPTION_KEY: encryptionKey } as unknown as Env;
+    const request = (requestId: string, handoffId: string, actionApprovalToken?: string, actionApprovalDecision?: "approved" | "denied") => {
+      activeHandoffId = handoffId;
+      return worker.fetch(new Request("http://localhost/api/chat", {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ conversationId: "control-chat", requestId, content: "匯入剛才預覽的 ZIP 筆記",
+          ...(actionApprovalToken && actionApprovalDecision ? { actionApprovalToken, actionApprovalDecision } : {}),
+          ...(actionApprovalToken ? {} : { agentFileHandoffId: handoffId }) })
+      }), env, context);
+    };
+
+    try {
+      addHandoff("handoff-denied");
+      const firstPreview = await request("import-denied", "handoff-denied");
+      const firstText = await firstPreview.text();
+      const firstEvent = firstText.match(/event: action_approval\ndata: ([^\r\n]+)/u);
+      expect(firstPreview.status, firstText).toBe(200);
+      expect(firstEvent?.[1]).toBeTruthy();
+      const firstApproval = JSON.parse(firstEvent![1]!) as { token: string; target: string };
+      expect(firstApproval.target).toContain("New.md（新增）");
+      expect(db.notes.some((note) => note.path === "New.md")).toBe(false);
+      await request("import-denied", "handoff-denied", firstApproval.token, "denied");
+      expect(db.notes.some((note) => note.path === "New.md")).toBe(false);
+
+      addHandoff("handoff-approved");
+      const secondPreview = await request("import-approved", "handoff-approved");
+      const secondText = await secondPreview.text();
+      const secondEvent = secondText.match(/event: action_approval\ndata: ([^\r\n]+)/u);
+      expect(secondEvent?.[1]).toBeTruthy();
+      const secondApproval = JSON.parse(secondEvent![1]!) as { token: string; target: string };
+      expect(secondApproval.target).toContain("New.md（新增）");
+      expect(db.notes.some((note) => note.path === "New.md")).toBe(false);
+
+      const completed = await request("import-approved", "handoff-approved", secondApproval.token, "approved");
+      const completedText = await completed.text();
+      expect(completed.status, completedText).toBe(200);
+      expect(completedText).toContain("已完成 ZIP 筆記匯入");
+      expect(db.notes.find((note) => note.path === "New.md")).toMatchObject({ workspace_id: "source", body: "# New note\n" });
       await Promise.all(responses);
     } finally {
       vi.unstubAllGlobals();

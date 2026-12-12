@@ -56,7 +56,7 @@ describe("trusted Agent operation inventory", () => {
     }
     expect(operation("notes.propose-edit").mode).toBe("agent");
     expect(operation("notes.apply-edit").mode).toBe("confirm");
-    expect(operation("files.import").mode).toBe("agent");
+    expect(operation("files.import").mode).toBe("confirm");
     expect(operation("files.import-overwrite").mode).toBe("confirm");
   });
 

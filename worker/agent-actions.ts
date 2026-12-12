@@ -40,12 +40,20 @@ export type AgentActionApprovalBinding = {
   impact: string;
 };
 
+type AgentImportFileTarget = { path: string; conflict: boolean; existingVersion?: number };
+
 function displayValue(value: unknown, maxLength = 180) {
   const text = typeof value === "string" ? value : JSON.stringify(value);
   return (text || "未指定").replace(/[\u0000-\u001f\u007f]/gu, " ").slice(0, maxLength);
 }
 
-export function buildAgentActionConfirmation(toolName: string, args: Record<string, unknown>, noteSimilarity?: SimilarNoteSearch, workspaceName?: string): AgentActionConfirmation | null {
+export function buildAgentActionConfirmation(
+  toolName: string,
+  args: Record<string, unknown>,
+  noteSimilarity?: SimilarNoteSearch,
+  workspaceName?: string,
+  importFiles?: AgentImportFileTarget[]
+): AgentActionConfirmation | null {
   switch (toolName) {
     case "create_note":
       if (!noteSimilarity || noteSimilarity.status === "clear") return null;
@@ -71,12 +79,23 @@ export function buildAgentActionConfirmation(toolName: string, args: Record<stri
         impact: "變更會套用至全域偏好，可能影響後續多段對話；不會修改 API Key。"
       };
     case "import_notes":
-      if (args.conflictMode !== "replace" || !Array.isArray(args.expectedConflicts) || !args.expectedConflicts.length) return null;
-      return {
-        actionId: "files.import-overwrite", label: "匯入並覆寫衝突筆記",
-        target: `ZIP ${displayValue(args.fileName)}；檔案摘要 ${displayValue(args.fileHash)}；工作區 ${displayValue(args.workspaceId)}；衝突路徑／版本 ${displayValue(args.expectedConflicts, 12000)}`,
-        impact: "只會覆寫確認卡列出的現有筆記；執行前重新檢查檔案交接、工作區及版本。"
-      };
+      if (!Array.isArray(args.expectedConflicts)) return null;
+      {
+        const overwrite = args.conflictMode === "replace";
+        const hasOverwrites = overwrite && args.expectedConflicts.length > 0;
+        const files = importFiles?.map((file) => {
+          const action = file.conflict
+            ? overwrite ? `覆寫 V${displayValue(file.existingVersion)}` : `略過 V${displayValue(file.existingVersion)}`
+            : "新增";
+          return `${displayValue(file.path, 240)}（${action}）`;
+        }).join("；") ?? "等待 Worker 驗證檔案清單";
+        return {
+          actionId: hasOverwrites ? "files.import-overwrite" : "files.import",
+          label: hasOverwrites ? "匯入並覆寫衝突筆記" : "匯入 ZIP 筆記",
+          target: `ZIP ${displayValue(args.fileName)}；檔案摘要 ${displayValue(args.fileHash)}；工作區 ${displayValue(workspaceName ?? "指定工作區")}；逐項處理：${files}`,
+          impact: "單次核准只套用以上路徑與處理方式；執行前重新檢查檔案交接、工作區與衝突版本。"
+        };
+      }
     case "transfer_notes":
       return {
         actionId: "notes.transfer", label: "跨工作區移轉或複製筆記",
