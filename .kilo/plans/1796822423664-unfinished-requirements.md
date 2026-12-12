@@ -12,7 +12,7 @@
 - 以下階段條目是本文件建立時的歷史待辦，不可再據此判定目前功能未實作；目前完成順序與驗收依 `.kilo/plans/1797049177955-ai-capability-awareness.md` 為準。
 - 原列 Agent 能力、筆記建立／更名安全及工作區清單／移轉軟體工作均已在後續批次完成；原索引第 5 至第 7 階段及一般 UI 驗收已確認完成或已有實作，不重做。
 - ZIP 匯入的高影響寫入確認規則已決定並實作：Agent 新增和覆寫都先逐次確認，卡片列出每個路徑與處理方式。
-- **唯一待驗：** Android 實機與 TalkBack 驗收。此環境沒有 `adb` 或 Android 模擬器，故仍需外部裝置測試；在結果回報前不得將整條路線標成全部完成。
+- Android 實機與 TalkBack 檢查已由使用者執行，並回報少數小問題；依使用者決定遞延下一計畫修正，不屬本路線未完成項目。
 - 批次 4 程式驗收已通過：`npm test`（30 個測試檔、142 項）、`npm run build` 與 `git diff --check`。
 - 測試版本已部署至 `https://impeller-ai.tinkerpump.workers.dev`（Worker version `d2bea08d-241d-4841-91ac-68b649365bb9`），並確認入口受 Cloudflare Access 保護。
 
