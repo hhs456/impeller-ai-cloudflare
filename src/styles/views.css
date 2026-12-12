@@ -465,6 +465,8 @@
 .foot-meta b { color: var(--text-2); font-weight: 600; font-family: var(--font-mono); }
 
 .chat-toolbar { display: grid; gap: var(--sp-2); flex: 0 0 auto; padding: var(--sp-3) var(--sp-4); border-bottom: 1px solid var(--line-soft); }
+.chat-conversation-select-desktop { width: 100%; }
+.chat-conversation-select-mobile { display: none; }
 .chip-row { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
 .chip {
   display: inline-flex;
@@ -482,7 +484,6 @@
 .chip:hover:not(:disabled) { border-color: var(--line-strong); color: var(--text); }
 .chip:disabled { opacity: 0.45; }
 .chip.is-on { background: var(--accent-soft); border-color: rgb(var(--accent-rgb) / 0.34); color: var(--accent-strong); }
-.chip-state { display: none; }
 .menu-chip { padding: 0; border: 0; background: none; }
 .menu-chip > .chip { pointer-events: none; }
 
@@ -1009,7 +1010,20 @@
 
 @media (max-width: 940px) {
   .composer-chips .chip-label, .composer-chips .menu-trigger-label { display: none; }
-  .composer-chips .chip-state { display: inline-block; width: 5px; height: 5px; margin-left: 1px; border-radius: 50%; background: currentColor; }
+  .chat-panel .panel-head { min-width: 0; gap: var(--sp-2); padding-inline: var(--sp-3); }
+  .chat-panel .panel-title { flex: 1 1 auto; gap: 6px; }
+  .chat-panel .panel-title h2 { flex: 0 1 auto; min-width: 0; max-width: 40%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .chat-panel .head-tools { flex: 0 0 auto; }
+  .chat-conversation-select-desktop { display: none; }
+  .chat-conversation-select-mobile { display: block; flex: 1 1 80px; min-width: 0; }
+  .composer-bar { gap: 4px; }
+  .composer-chips { flex: 0 0 auto; flex-wrap: nowrap; gap: 3px; }
+  .composer-chips .menu-chip { padding: 4px 10px; border: 1px solid var(--line); border-radius: var(--r-pill); background: var(--surface-inset); }
+  .composer-chips .menu-chip:hover, .composer-chips .menu-chip.is-open { border-color: var(--line-strong); background: var(--surface-2); color: var(--text); }
+  .composer-actions { flex: 0 0 auto; gap: 6px; }
+  .composer-hint { white-space: nowrap; }
+  .composer-stop { width: 30px; padding-inline: 0; }
+  .composer-stop .btn-label { display: none; }
   .workspace { display: block; position: relative; }
   .workspace > .workspace-col { position: absolute; inset: 0 0 var(--nav-h); display: none; }
   .workspace > .workspace-col.mobile-active { display: flex; animation: fade var(--t) var(--ease); }

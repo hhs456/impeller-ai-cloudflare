@@ -78,6 +78,20 @@ export function ChatPanel({ app }: { app: AppController }) {
         <div className="panel-title">
           <h2>{conversation?.note_id ? conversationLabel(conversation) : "對話"}</h2>
           <Badge tone="neutral">{app.workspaceConversations.length}</Badge>
+          {conversationOptions.length > 0 && (
+            <div className="chat-conversation-select chat-conversation-select-mobile">
+              <Select
+                value={conversation?.id ?? ""}
+                options={conversationOptions}
+                onChange={(next) => void app.selectConversation(next)}
+                ariaLabel="選擇對話"
+                placeholder={app.selectedNote ? `傳送後建立「${app.selectedNote.title}」對話` : "選擇對話"}
+                searchable
+                size="sm"
+                panelWidth={288}
+              />
+            </div>
+          )}
         </div>
         <div className="head-tools">
           <IconButton label="新對話" icon={<MessageSquarePlus />} size="sm" variant="secondary" onClick={() => void app.newConversation()} />
@@ -123,16 +137,18 @@ export function ChatPanel({ app }: { app: AppController }) {
         <>
           <div className="chat-toolbar">
             {conversationOptions.length > 0 && (
-              <Select
-                value={conversation?.id ?? ""}
-                options={conversationOptions}
-                onChange={(next) => void app.selectConversation(next)}
-                ariaLabel="選擇對話"
-                placeholder={app.selectedNote ? `傳送後建立「${app.selectedNote.title}」對話` : "選擇對話"}
-                searchable
-                size="sm"
-                panelWidth={288}
-              />
+              <div className="chat-conversation-select chat-conversation-select-desktop">
+                <Select
+                  value={conversation?.id ?? ""}
+                  options={conversationOptions}
+                  onChange={(next) => void app.selectConversation(next)}
+                  ariaLabel="選擇對話"
+                  placeholder={app.selectedNote ? `傳送後建立「${app.selectedNote.title}」對話` : "選擇對話"}
+                  searchable
+                  size="sm"
+                  panelWidth={288}
+                />
+              </div>
             )}
             {!conversation && app.selectedNote && <div className="note-chat-anchor">目前筆記：<b>{app.selectedNote.title}</b><span>首次傳送時建立固定對話</span></div>}
             {conversation && (
@@ -239,7 +255,6 @@ function ChipToggle({
     >
       {icon}
       <span className="chip-label">{label}</span>
-      {active && <span className="chip-state" aria-hidden="true" />}
       {disabledReason && <span id="web-toggle-disabled-reason" className="sr-only">{disabledReason}</span>}
     </button>
   );
@@ -358,13 +373,12 @@ function Composer({ app }: { app: AppController }) {
           )}
         </div>
         <div className="composer-actions">
-          <span className="composer-hint">{isAndroid
-            ? <>Android：<Kbd>Enter</Kbd> 換行 · 按箭頭送出</>
-            : mobileInput
-              ? <><Kbd>Enter</Kbd> 換行 · 點箭頭送出</>
+          <span className="composer-hint">{mobileInput || isAndroid
+            ? <><Kbd>Enter</Kbd> 換行 · 按箭頭送出</>
             : <><Kbd>Enter</Kbd> 傳送 · <Kbd>Shift</Kbd>+<Kbd>Enter</Kbd> 換行</>}</span>
           {app.chatLoading ? (
-            <Button size="sm" variant="danger" icon={<Square size={12} strokeWidth={2.4} aria-hidden="true" />} onClick={() => void app.stopChat()}>停止</Button>
+            <Button size="sm" variant="danger" className="composer-stop" aria-label="停止生成"
+              icon={<Square size={12} strokeWidth={2.4} aria-hidden="true" />} onClick={() => void app.stopChat()}>停止</Button>
           ) : (
             <button type="submit" className="send-btn" disabled={!app.chatInput.trim()} aria-label="傳送訊息">
               <ArrowUp size={16} strokeWidth={2.4} aria-hidden="true" />
