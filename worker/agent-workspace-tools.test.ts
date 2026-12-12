@@ -28,6 +28,7 @@ class MemoryDb {
     "owner-a", { default_model: "openai/gpt-4o-mini", notes_enabled: 1, web_enabled: 0, temperature: 0.4,
       max_tokens: 2048, max_tool_calls: 7, system_instructions: "keep concise" }
   ]]);
+  workspaceListQueryCount = 0;
   prepare(sql: string) { return new MemoryStatement(this, sql); }
 
   async first<T>(sql: string, values: unknown[]): Promise<T | null> {
@@ -43,7 +44,17 @@ class MemoryDb {
 
   all<T>(sql: string, values: unknown[]): T[] {
     if (sql.includes("FROM workspaces w LEFT JOIN notes")) {
-      return this.workspaces.filter((item) => item.owner_id === values[0]).map((item) => ({ ...item, note_count: 0 })) as T[];
+      this.workspaceListQueryCount += 1;
+      const cursor = sql.includes("w.updated_at < ?") ? {
+        updatedAt: String(values[1]), name: String(values[3]).toLocaleLowerCase(), id: String(values[5])
+      } : null;
+      return this.workspaces.filter((item) => item.owner_id === values[0] && (!cursor
+        || item.updated_at < cursor.updatedAt
+        || (item.updated_at === cursor.updatedAt && (item.name.toLocaleLowerCase() > cursor.name
+          || (item.name.toLocaleLowerCase() === cursor.name && item.id > cursor.id)))))
+        .sort((left, right) => right.updated_at.localeCompare(left.updated_at)
+          || left.name.toLocaleLowerCase().localeCompare(right.name.toLocaleLowerCase()) || left.id.localeCompare(right.id))
+        .slice(0, 51).map(({ id, name, description, updated_at }) => ({ id, name, description, updated_at, note_count: 0 })) as T[];
     }
     if (sql.includes("FROM conversations c LEFT JOIN notes")) {
       return this.conversations.filter((item) => item.owner_id === values[0] && item.workspace_id === values[1])
@@ -100,6 +111,8 @@ describe("owner-scoped workspace and preference Agent tools", () => {
     const { db, env } = setup();
     const workspaces = await executeAgentWorkspaceTool(env, "owner-a", "list_workspaces", {}, false);
     expect(JSON.parse(workspaces.content).workspaces.map((item: Workspace) => item.id)).toEqual(["workspace-a"]);
+    expect(JSON.parse(workspaces.content)).toMatchObject({ hasMore: false });
+    expect(JSON.parse(workspaces.content)).not.toHaveProperty("nextCursor");
     const conversations = await executeAgentWorkspaceTool(env, "owner-a", "list_conversations", { workspaceId: "workspace-a" }, false);
     expect(JSON.parse(conversations.content).conversations).toHaveLength(1);
     expect(conversations.content).not.toContain("message");
@@ -107,6 +120,43 @@ describe("owner-scoped workspace and preference Agent tools", () => {
     const notes = await executeAgentWorkspaceTool(env, "owner-a", "list_workspace_notes", { workspaceId: "workspace-a" }, false);
     expect(JSON.parse(notes.content).notes).toEqual([{ id: "note-1", path: "Plan.md", title: "Plan", version: 3, updated_at: "now" }]);
     expect(notes.content).not.toContain("private body");
+  });
+
+  it("continues past 50 workspaces without duplicates or cross-owner results", async () => {
+    const { db, env } = setup();
+    db.workspaces = [
+      ...Array.from({ length: 53 }, (_, index) => ({
+        id: `workspace-${String(index).padStart(2, "0")}`, owner_id: "owner-a", name: `Workspace-${String(index).padStart(2, "0")}`,
+        description: "", updated_at: "2026-01-01 00:00:00"
+      })),
+      { id: "workspace-alpha-z", owner_id: "owner-a", name: "alpha", description: "", updated_at: "2026-01-01 00:00:00" },
+      { id: "workspace-alpha-a", owner_id: "owner-a", name: "Alpha", description: "", updated_at: "2026-01-01 00:00:00" },
+      { id: "workspace-foreign", owner_id: "owner-b", name: "Private", description: "", updated_at: "2026-01-02 00:00:00" }
+    ];
+
+    const firstPage = JSON.parse((await executeAgentWorkspaceTool(env, "owner-a", "list_workspaces", {}, false)).content);
+    expect(firstPage.workspaces).toHaveLength(50);
+    expect(firstPage.hasMore).toBe(true);
+    expect(firstPage.nextCursor).toEqual(expect.any(String));
+    expect(firstPage.workspaces.slice(0, 2).map((item: Workspace) => item.id)).toEqual(["workspace-alpha-a", "workspace-alpha-z"]);
+
+    const lastPage = JSON.parse((await executeAgentWorkspaceTool(env, "owner-a", "list_workspaces", { cursor: firstPage.nextCursor }, false)).content);
+    expect(lastPage.workspaces).toHaveLength(5);
+    expect(lastPage.hasMore).toBe(false);
+    expect(lastPage).not.toHaveProperty("nextCursor");
+
+    const all = [...firstPage.workspaces, ...lastPage.workspaces];
+    expect(all).toHaveLength(55);
+    expect(new Set(all.map((item: Workspace) => item.id)).size).toBe(55);
+    expect(all.some((item: Workspace) => item.id === "workspace-foreign")).toBe(false);
+  });
+
+  it("rejects malformed workspace cursors instead of silently restarting", async () => {
+    const { db, env } = setup();
+    const result = await executeAgentWorkspaceTool(env, "owner-a", "list_workspaces", { cursor: "e30" }, false);
+    expect(result.status).toBe("游標無效");
+    expect(JSON.parse(result.content)).toHaveProperty("error");
+    expect(db.workspaceListQueryCount).toBe(0);
   });
 
   it("does not update another owner's workspace or conversation", async () => {

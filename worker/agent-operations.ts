@@ -124,8 +124,8 @@ export const AGENT_OPERATION_CATALOG: AgentOperation[] = [
   {
     id: "workspaces.list", area: "工作區", action: "列出工作區", mode: "agent", status: "available", toolName: "list_workspaces",
     intent: "查看目前使用者有權存取的工作區", target: "目前已驗證使用者",
-    preconditions: "由 Worker 重新查詢 owner 範圍。", scope: "只回傳目前使用者擁有的工作區摘要。",
-    result: "回傳工作區識別碼、名稱、說明與筆記數。", desktop: "左側檔案面板頂端的工作區選擇器。",
+    preconditions: "由 Worker 重新查詢 owner 範圍；超過單頁時使用 nextCursor 續讀。", scope: "只回傳目前使用者擁有的工作區摘要，不包含筆記正文。",
+    result: "回傳工作區識別碼、名稱、說明、筆記數及續讀狀態；多頁時 Agent 應合併至完整或明確標示部分清單。", desktop: "左側檔案面板頂端的工作區選擇器。",
     android: "底部「檔案」面板頂端的工作區選擇器。"
   },
   {

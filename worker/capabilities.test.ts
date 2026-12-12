@@ -10,6 +10,13 @@ describe("Agent capability catalog", () => {
     expect(description).toContain("預設不錨定");
   });
 
+  it("supports an optional cursor for listing all workspaces", () => {
+    const tool = TOOL_CATALOG.list_workspaces!.function;
+    expect(tool.description).toContain("nextCursor，必須原樣傳入 cursor 續讀");
+    expect(tool.parameters.properties).toHaveProperty("cursor");
+    expect(tool.parameters.required).not.toContain("cursor");
+  });
+
   it("describes every provider tool and maps it to a known capability", () => {
     for (const [name, tool] of Object.entries(TOOL_CATALOG)) {
       expect(tool.function.name).toBe(name);
@@ -56,6 +63,8 @@ describe("Agent capability catalog", () => {
     expect(prompt).toContain("建立筆記只使用使用者提供、本輪對話或本輪已授權且實際取得的筆記／網頁來源");
     expect(prompt).toContain("引用檢索來源時只使用本輪提供的 [N#]/[W#]");
     expect(prompt).toContain("相似內容或索引檢查不完整必須逐次確認");
+    expect(prompt).toContain("工作區清單若有 nextCursor，原樣續讀至 hasMore 為 false");
+    expect(prompt).toContain("明確表示清單不完整");
   });
 
   it("requests consent only for clear tool intent, not topic mentions", () => {

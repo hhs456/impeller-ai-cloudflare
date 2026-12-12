@@ -8,17 +8,61 @@ export type AgentWorkspaceToolName =
 export type AgentWorkspaceToolResult = { content: string; status: string; detail: string; changed: boolean };
 
 const output = (value: unknown) => JSON.stringify(value);
+const WORKSPACE_PAGE_SIZE = 50;
+type WorkspaceCursor = { updatedAt: string; name: string; id: string };
+
+function encodeWorkspaceCursor(cursor: WorkspaceCursor) {
+  const bytes = new TextEncoder().encode(JSON.stringify({ v: 1, ...cursor }));
+  let binary = "";
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary).replace(/\+/gu, "-").replace(/\//gu, "_").replace(/=+$/gu, "");
+}
+
+function decodeWorkspaceCursor(value: unknown): WorkspaceCursor | null {
+  if (typeof value !== "string" || !value || value.length > 512 || !/^[A-Za-z0-9_-]+$/u.test(value) || value.length % 4 === 1) return null;
+  try {
+    const base64 = value.replace(/-/gu, "+").replace(/_/gu, "/");
+    const binary = atob(base64.padEnd(Math.ceil(base64.length / 4) * 4, "="));
+    const bytes = Uint8Array.from(binary, (character) => character.charCodeAt(0));
+    const parsed = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)) as Record<string, unknown>;
+    if (parsed.v !== 1 || Object.keys(parsed).sort().join(",") !== "id,name,updatedAt,v"
+      || typeof parsed.updatedAt !== "string" || !/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/u.test(parsed.updatedAt)
+      || typeof parsed.name !== "string" || !parsed.name || parsed.name.length > 80
+      || typeof parsed.id !== "string" || !parsed.id || parsed.id.length > 100) return null;
+    return { updatedAt: parsed.updatedAt, name: parsed.name, id: parsed.id };
+  } catch {
+    return null;
+  }
+}
 
 export async function executeAgentWorkspaceTool(
   env: Env, ownerId: string, name: AgentWorkspaceToolName, args: Record<string, unknown>, tavilyConfigured: boolean
 ): Promise<AgentWorkspaceToolResult> {
   if (name === "list_workspaces") {
-    const workspaces = await env.DB.prepare(`SELECT w.id, w.name, w.description, w.updated_at, COUNT(n.id) AS note_count
+    const cursor = args.cursor === undefined ? null : decodeWorkspaceCursor(args.cursor);
+    if (args.cursor !== undefined && !cursor) {
+      return { content: output({ error: "工作區清單游標無效，請從第一頁重新列出。" }), status: "游標無效", detail: "工作區清單未讀取", changed: false };
+    }
+    const query = cursor
+      ? `SELECT w.id, w.name, w.description, w.updated_at, COUNT(n.id) AS note_count
+        FROM workspaces w LEFT JOIN notes n ON n.workspace_id = w.id AND n.owner_id = w.owner_id
+        WHERE w.owner_id = ? AND (w.updated_at < ? OR (w.updated_at = ? AND
+          (w.name COLLATE NOCASE > ? OR (w.name COLLATE NOCASE = ? AND w.id > ?))))
+        GROUP BY w.id ORDER BY w.updated_at DESC, w.name COLLATE NOCASE ASC, w.id ASC LIMIT ${WORKSPACE_PAGE_SIZE + 1}`
+      : `SELECT w.id, w.name, w.description, w.updated_at, COUNT(n.id) AS note_count
       FROM workspaces w LEFT JOIN notes n ON n.workspace_id = w.id AND n.owner_id = w.owner_id
-      WHERE w.owner_id = ? GROUP BY w.id ORDER BY w.updated_at DESC, w.name COLLATE NOCASE LIMIT 51`)
-      .bind(ownerId).all();
-    return { content: output({ workspaces: workspaces.results.slice(0, 50), hasMore: workspaces.results.length > 50 }),
-      status: "完成", detail: `列出 ${Math.min(workspaces.results.length, 50)} 個工作區`, changed: false };
+      WHERE w.owner_id = ? GROUP BY w.id ORDER BY w.updated_at DESC, w.name COLLATE NOCASE ASC, w.id ASC LIMIT ${WORKSPACE_PAGE_SIZE + 1}`;
+    const values = cursor
+      ? [ownerId, cursor.updatedAt, cursor.updatedAt, cursor.name, cursor.name, cursor.id]
+      : [ownerId];
+    const workspaces = await env.DB.prepare(query).bind(...values).all<{ id: string; name: string; description: string; updated_at: string; note_count: number }>();
+    const page = workspaces.results.slice(0, WORKSPACE_PAGE_SIZE);
+    const hasMore = workspaces.results.length > WORKSPACE_PAGE_SIZE;
+    const nextCursor = hasMore && page.length
+      ? encodeWorkspaceCursor({ updatedAt: page[page.length - 1]!.updated_at, name: page[page.length - 1]!.name, id: page[page.length - 1]!.id })
+      : undefined;
+    return { content: output({ workspaces: page, hasMore, ...(nextCursor ? { nextCursor } : {}) }),
+      status: "完成", detail: `列出 ${page.length} 個工作區${hasMore ? "，尚有後續頁" : ""}`, changed: false };
   }
 
   if (name === "list_conversations") {
