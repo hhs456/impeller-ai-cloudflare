@@ -32,6 +32,23 @@ describe("Agent action confirmation binding", () => {
     expect(buildAgentActionConfirmation("import_notes", { conflictMode: "skip", expectedConflicts: [] })).toBeNull();
     expect(buildAgentActionConfirmation("import_notes", { conflictMode: "replace", fileName: "notes.zip", fileHash: "hash",
       workspaceId: "w1", expectedConflicts: ["Plan.md@3"] })?.target).toContain("Plan.md@3");
+    const candidateReview = { status: "similar" as const, candidates: [
+      { id: "n1", path: "Docs/Plan.md", title: "Plan", version: 4, score: 0.934 }
+    ], hasMore: true };
+    const similar = buildAgentActionConfirmation("create_note", { path: "Docs/New-plan.md", workspaceId: "internal-id" }, candidateReview, "研究工作區");
+    expect(similar).toMatchObject({ actionId: "notes.create-similar", label: "確認後建立筆記" });
+    expect(similar?.target).toContain("工作區 研究工作區");
+    expect(similar?.target).not.toContain("internal-id");
+    expect(similar?.target).toContain("Plan（Docs/Plan.md，相似度 0.93，版本 V4）");
+    expect(similar?.target).toContain("另有未列項目");
+    expect(similar?.impact).toContain("不會覆寫或修改候選筆記");
+    const unavailable = buildAgentActionConfirmation("create_note", { path: "Docs/New.md" }, {
+      status: "unavailable", reason: "unindexed-notes", pendingCount: 3
+    });
+    expect(unavailable?.actionId).toBe("notes.create-similarity-unavailable");
+    expect(unavailable?.target).toContain("部分筆記尚未完成索引，共 3 篇");
+    expect(unavailable?.impact).toContain("核准此風險後才新增");
+    expect(buildAgentActionConfirmation("create_note", { path: "Docs/New.md" }, { status: "clear" })).toBeNull();
   });
 
   it("hashes exact arguments independent of JSON key order", async () => {

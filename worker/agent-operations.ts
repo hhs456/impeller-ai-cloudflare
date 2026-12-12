@@ -89,8 +89,8 @@ export const AGENT_OPERATION_CATALOG: AgentOperation[] = [
   {
     id: "notes.create", area: "筆記", action: "建立筆記", mode: "agent", status: "available", toolName: "create_note",
     intent: "在指定工作區建立 Markdown 筆記", target: "工作區、相對路徑及初始內容",
-    preconditions: "使用者明確指定目標；路徑有效且不存在同名筆記。新筆記預設不錨定對話，只有明確要求才錨定目前一般對話。",
-    scope: "只在指定自有工作區新增一篇筆記。", result: "回報建立後的筆記識別碼、路徑與版本。",
+    preconditions: "使用者明確指定目標；路徑有效且不存在同名筆記。高度相似候選或索引檢查不完整時須逐次確認。內容限本輪可用來源，不得補造事實。新筆記預設不錨定對話，只有明確要求才錨定目前一般對話。",
+    scope: "只在指定自有工作區新增一篇筆記，不覆寫既有筆記。", result: "回報建立後的筆記識別碼、路徑、版本、錨定狀態及相似檢查結果。",
     desktop: "左側檔案面板的建立筆記控制。", android: "底部「檔案」面板的建立筆記控制。"
   },
   {

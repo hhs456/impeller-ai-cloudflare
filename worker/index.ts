@@ -6,7 +6,7 @@ import { isCurrentAgentApproval } from "./agent-approval";
 import { buildAgentActionConfirmation, hashAgentToolArguments, isApprovedAgentAction, isCurrentAgentActionApproval, isExplicitAgentManagementIntent, isExplicitAgentNoteIntent, isExplicitNoteAnchorIntent, matchesAgentActionApproval, type AgentActionApprovalBinding, type AgentActionApprovalRow } from "./agent-actions";
 import { buildAgentOperationDescription, buildAgentUIGuide, findAgentOperations, sanitizeAgentUIContext } from "./agent-operations";
 import { executeAgentWorkspaceTool, type AgentWorkspaceToolName } from "./agent-workspace-tools";
-import { findOwnedNoteBacklinks } from "./agent-note-tools";
+import { findOwnedNoteBacklinks, findSimilarOwnedNotes } from "./agent-note-tools";
 import { classifyImportArchivePath, loadAgentImportPreview, sameOrderedStrings, type AgentFileHandoff } from "./agent-file-tools";
 import { prepareAgentTransfer } from "./agent-transfer-tools";
 import { executeAgentMessageAction, resolveAgentMessageAction } from "./agent-message-tools";
@@ -876,8 +876,39 @@ async function handleChat(request: Request, env: Env, context: AppContext, ident
     try { savedContinuation = JSON.parse(savedRun.continuation_json) as AgentContinuation; }
     catch { return failBeforeStream(error("本輪 Agent 暫停狀態無法恢復，請重新提出問題。", 409)); }
   }
+  const inspectCreateNoteSimilarity = async (args: Record<string, unknown>) => {
+    const workspaceId = typeof args.workspaceId === "string" ? args.workspaceId : "";
+    const notePath = typeof args.path === "string" ? normalizeNotePath(args.path) : null;
+    if (!workspaceId || !notePath || !await ownsWorkspace(env, identity.ownerId, workspaceId)) return null;
+    const title = noteTitle(notePath);
+    const [pathClash, titleClash] = await Promise.all([
+      env.DB.prepare("SELECT id FROM notes WHERE owner_id = ? AND workspace_id = ? AND path = ?")
+        .bind(identity.ownerId, workspaceId, notePath).first(),
+      env.DB.prepare("SELECT id FROM notes WHERE owner_id = ? AND workspace_id = ? AND lower(title) = lower(?) LIMIT 1")
+        .bind(identity.ownerId, workspaceId, title).first()
+    ]);
+    if (pathClash || titleClash) return null;
+    const body = typeof args.body === "string" ? args.body : `# ${title}\n\n`;
+    try {
+      const embedding = await env.AI.run(EMBEDDING_MODEL, { text: [`${title}\n${notePath}\n\n${body}`.slice(0, 4000)] }) as { data?: number[][] };
+      const vector = embedding.data?.[0];
+      if (!vector) return { status: "unavailable", reason: "embedding-unavailable" } as const;
+      return await findSimilarOwnedNotes(env, identity.ownerId, workspaceId, vector);
+    } catch {
+      return { status: "unavailable", reason: "embedding-unavailable" } as const;
+    }
+  };
+  const buildCreateNoteReviewConfirmation = async (args: Record<string, unknown>, review: NonNullable<Awaited<ReturnType<typeof inspectCreateNoteSimilarity>>>) => {
+    const workspaceId = typeof args.workspaceId === "string" ? args.workspaceId : "";
+    const workspace = await env.DB.prepare("SELECT name FROM workspaces WHERE id = ? AND owner_id = ?")
+      .bind(workspaceId, identity.ownerId).first<{ name: string }>().catch(() => null);
+    return buildAgentActionConfirmation("create_note", args, review, workspace?.name ?? "指定工作區");
+  };
   const resolveAgentActionConfirmation = async (toolName: string, args: Record<string, unknown>) => {
-    let confirmation = buildAgentActionConfirmation(toolName, args);
+    const noteSimilarity = toolName === "create_note" ? await inspectCreateNoteSimilarity(args) : null;
+    let confirmation = toolName === "create_note"
+      ? noteSimilarity ? await buildCreateNoteReviewConfirmation(args, noteSimilarity) : null
+      : buildAgentActionConfirmation(toolName, args);
     if (!confirmation) return null;
     if (toolName === "import_notes") {
       const preview = await loadAgentImportPreview(env, identity.ownerId, conversation.id, requestId, args);
@@ -1761,32 +1792,84 @@ async function handleChat(request: Request, env: Env, context: AppContext, ident
                       result = JSON.stringify({ error: "目前對話不在指定工作區、已錨定其他筆記或已不存在；未建立筆記。" });
                       emitTool(call.name, "無法錨定目前對話", notePath, traceId, order);
                     } else {
-                      const noteId = id();
-                      try {
-                        await env.DB.prepare("INSERT INTO notes (id, workspace_id, owner_id, path, title, body) VALUES (?, ?, ?, ?, ?, ?)")
-                          .bind(noteId, workspaceId, identity.ownerId, notePath, title, body).run();
-                        if (anchored) {
-                          const linked = await env.DB.prepare(`UPDATE conversations SET note_id = ?, updated_at = datetime('now')
-                            WHERE id = ? AND owner_id = ? AND workspace_id = ? AND note_id IS NULL`)
-                            .bind(noteId, conversation.id, identity.ownerId, workspaceId).run();
-                          if (!linked.meta.changes) {
-                            await env.DB.prepare("DELETE FROM notes WHERE id = ? AND owner_id = ?").bind(noteId, identity.ownerId).run();
-                            result = JSON.stringify({ error: "目前對話狀態已變更；未建立或錨定筆記。" });
-                            emitTool(call.name, "對話狀態已變更", notePath, traceId, order);
+                      const similarity = await inspectCreateNoteSimilarity(args);
+                      const similarityConfirmation = similarity && similarity.status !== "clear"
+                        ? await buildCreateNoteReviewConfirmation(args, similarity) : null;
+                      if (!similarity) {
+                        result = JSON.stringify({ error: "建立條件已變更或相似內容檢查無法啟動；未建立筆記，請重新提出要求。" });
+                        toolFailure = true;
+                        emitTool(call.name, "建立條件已變更，未建立", notePath, traceId, order);
+                      } else if (similarityConfirmation && (!actionConfirmation || actionConfirmation.actionId !== similarityConfirmation.actionId
+                        || actionConfirmation.target !== similarityConfirmation.target || actionConfirmation.impact !== similarityConfirmation.impact)) {
+                        result = JSON.stringify({ error: "相似內容或索引狀態需要逐次確認；未建立筆記。" });
+                        toolFailure = true;
+                        emitTool(call.name, "相似內容尚未確認，未建立", notePath, traceId, order);
+                      } else {
+                        const noteId = id();
+                        try {
+                          await env.DB.prepare("INSERT INTO notes (id, workspace_id, owner_id, path, title, body) VALUES (?, ?, ?, ?, ?, ?)")
+                            .bind(noteId, workspaceId, identity.ownerId, notePath, title, body).run();
+                          if (anchored) {
+                            const linked = await env.DB.prepare(`UPDATE conversations SET note_id = ?, updated_at = datetime('now')
+                              WHERE id = ? AND owner_id = ? AND workspace_id = ? AND note_id IS NULL`)
+                              .bind(noteId, conversation.id, identity.ownerId, workspaceId).run();
+                            if (!linked.meta.changes) throw new Error("Conversation anchor changed before note creation completed");
                           }
-                        }
-                        const note = await getOwnedNote(env, identity.ownerId, noteId);
-                        if (!result && note) {
+                          const note = await getOwnedNote(env, identity.ownerId, noteId);
+                          if (!note || note.owner_id !== identity.ownerId || note.workspace_id !== workspaceId
+                            || note.path !== notePath || note.version !== 1) throw new Error("Created note could not be verified");
+                          if (anchored) {
+                            const linkedConversation = await env.DB.prepare(`SELECT note_id FROM conversations
+                              WHERE id = ? AND owner_id = ? AND workspace_id = ?`).bind(conversation.id, identity.ownerId, workspaceId)
+                              .first<{ note_id: string | null }>();
+                            if (linkedConversation?.note_id !== noteId) throw new Error("Created note anchor could not be verified");
+                          }
                           await updateLinks(env, note);
                           context.waitUntil(refreshEmbedding(env, note));
                           stateChanged = true;
-                          result = JSON.stringify({ created: true, note: { id: note.id, title: note.title, path: note.path, version: note.version }, anchored });
-                          emitTool(call.name, "已建立", note.path, traceId, order);
+                          result = JSON.stringify({ created: true, note: { id: note.id, title: note.title, path: note.path, version: note.version },
+                            anchored, similarityReview: similarity.status === "clear" ? { status: "complete" }
+                                : similarity.status === "similar" ? { status: "confirmed-candidates", candidates: similarity.candidates.map(({ path, title, version, score }) => ({ path, title, version, score })), hasMore: similarity.hasMore }
+                                : { status: "confirmed-incomplete", reason: similarity.reason === "unindexed-notes" ? `部分筆記尚未完成索引，共 ${similarity.pendingCount} 篇`
+                                  : similarity.reason === "embedding-unavailable" ? "無法產生比對向量" : "向量搜尋無法使用" } });
+                          emitTool(call.name, "已建立", `${note.path}；相似檢查 ${similarity.status === "clear" ? "完成" : "已確認"}`, traceId, order);
+                        } catch {
+                          let rollbackComplete = true;
+                          if (anchored) {
+                            try {
+                              await env.DB.prepare(`UPDATE conversations SET note_id = NULL, updated_at = datetime('now')
+                                WHERE id = ? AND owner_id = ? AND note_id = ?`).bind(conversation.id, identity.ownerId, noteId).run();
+                            } catch { rollbackComplete = false; }
+                          }
+                          try { await env.DB.prepare("DELETE FROM notes WHERE id = ? AND owner_id = ?").bind(noteId, identity.ownerId).run(); }
+                          catch { rollbackComplete = false; }
+                          let remaining: NoteRow | null = null;
+                          let remainingVerified = true;
+                          try { remaining = await getOwnedNote(env, identity.ownerId, noteId); }
+                          catch { remainingVerified = false; }
+                          if (remaining) {
+                            rollbackComplete = false;
+                            stateChanged = true;
+                            let anchorState: boolean | "unknown" = false;
+                            if (anchored) {
+                              anchorState = "unknown";
+                              try {
+                                const currentAnchor = await env.DB.prepare("SELECT note_id FROM conversations WHERE id = ? AND owner_id = ?")
+                                  .bind(conversation.id, identity.ownerId).first<{ note_id: string | null }>();
+                                anchorState = currentAnchor?.note_id === noteId;
+                              } catch { /* preserve unknown state */ }
+                            }
+                            result = JSON.stringify({ created: true, note: { id: remaining.id, title: remaining.title, path: remaining.path, version: remaining.version },
+                              anchored: anchorState, warning: "建立後處理未完成；請先重新讀取筆記與對話狀態，不要重複建立。" });
+                            emitTool(call.name, "建立後處理未完成", notePath, traceId, order);
+                          } else {
+                            stateChanged = !rollbackComplete || !remainingVerified;
+                            result = JSON.stringify({ created: remainingVerified ? false : "unknown", error: "筆記建立未完成。",
+                              rollback: rollbackComplete && remainingVerified ? "complete" : "incomplete" });
+                            toolFailure = true;
+                            emitTool(call.name, rollbackComplete ? "建立失敗，已回復" : "建立失敗，回復狀態待確認", notePath, traceId, order);
+                          }
                         }
-                      } catch {
-                        await env.DB.prepare("DELETE FROM notes WHERE id = ? AND owner_id = ?").bind(noteId, identity.ownerId).run().catch(() => {});
-                        result = JSON.stringify({ error: "筆記建立失敗或路徑已被使用；沒有覆寫任何筆記。" });
-                        emitTool(call.name, "建立失敗", notePath, traceId, order);
                       }
                     }
                   }

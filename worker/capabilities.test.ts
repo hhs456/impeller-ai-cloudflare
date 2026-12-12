@@ -2,6 +2,14 @@ import { describe, expect, it } from "vitest";
 import { APPLICATION_VERSION, buildCapabilityDescription, CAPABILITY_CATALOG, detectExplicitCapabilityIntents, needsCapabilityConsent, nextConsentPosition, TOOL_CATALOG, updateCapabilitySystemPrompt, validateToolArguments } from "./capabilities";
 
 describe("Agent capability catalog", () => {
+  it("limits created note content to available sources and forbids invented facts", () => {
+    const description = TOOL_CATALOG.create_note!.function.description;
+    expect(description).toContain("本輪已授權且實際取得的筆記／網頁來源");
+    expect(description).toContain("不得補造事實");
+    expect(description).toContain("相似內容候選須逐次確認");
+    expect(description).toContain("預設不錨定");
+  });
+
   it("describes every provider tool and maps it to a known capability", () => {
     for (const [name, tool] of Object.entries(TOOL_CATALOG)) {
       expect(tool.function.name).toBe(name);
@@ -40,6 +48,14 @@ describe("Agent capability catalog", () => {
     expect(unknown).toContain("應用版本 未知");
     expect(unknown).toContain('本輪模型 ID "未知"，模型目錄名稱 "未知"');
     expect(unknown).toContain("tool calling 不支援");
+  });
+
+  it("instructs the Agent to ground created note content in current sources", () => {
+    const prompt = buildCapabilityDescription({ notesEnabled: true, webEnabled: true, supportsTools: true,
+      hasAnchor: false, tavilyConfigured: true });
+    expect(prompt).toContain("建立筆記只使用使用者提供、本輪對話或本輪已授權且實際取得的筆記／網頁來源");
+    expect(prompt).toContain("引用檢索來源時只使用本輪提供的 [N#]/[W#]");
+    expect(prompt).toContain("相似內容或索引檢查不完整必須逐次確認");
   });
 
   it("requests consent only for clear tool intent, not topic mentions", () => {

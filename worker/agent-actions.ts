@@ -1,3 +1,5 @@
+import type { SimilarNoteSearch } from "./agent-note-tools";
+
 export type AgentActionConfirmation = {
   actionId: string;
   label: string;
@@ -43,8 +45,19 @@ function displayValue(value: unknown, maxLength = 180) {
   return (text || "未指定").replace(/[\u0000-\u001f\u007f]/gu, " ").slice(0, maxLength);
 }
 
-export function buildAgentActionConfirmation(toolName: string, args: Record<string, unknown>): AgentActionConfirmation | null {
+export function buildAgentActionConfirmation(toolName: string, args: Record<string, unknown>, noteSimilarity?: SimilarNoteSearch, workspaceName?: string): AgentActionConfirmation | null {
   switch (toolName) {
+    case "create_note":
+      if (!noteSimilarity || noteSimilarity.status === "clear") return null;
+      return noteSimilarity.status === "similar" ? {
+        actionId: "notes.create-similar", label: "確認後建立筆記",
+        target: `工作區 ${displayValue(workspaceName ?? "指定工作區")}；新筆記 ${displayValue(args.path)}；可能相似項目：${noteSimilarity.candidates.map((note) => `${displayValue(note.title)}（${displayValue(note.path)}，相似度 ${note.score.toFixed(2)}，版本 V${note.version}）`).join("；")}${noteSimilarity.hasMore ? "；另有未列項目" : ""}`,
+        impact: "相似度僅是候選，不代表內容相同；核准後只新增指定路徑，不會覆寫或修改候選筆記。"
+      } : {
+        actionId: "notes.create-similarity-unavailable", label: "在檢查不完整時建立筆記",
+        target: `工作區 ${displayValue(workspaceName ?? "指定工作區")}；新筆記 ${displayValue(args.path)}；相似內容檢查未完成（${noteSimilarity.reason === "unindexed-notes" ? `部分筆記尚未完成索引，共 ${noteSimilarity.pendingCount} 篇` : noteSimilarity.reason === "embedding-unavailable" ? "無法產生比對向量" : "向量搜尋無法使用"}）。`,
+        impact: "可能存在未被比對的相似筆記；只有核准此風險後才新增。寫入仍會拒絕同路徑／同標題且絕不覆寫。"
+      };
     case "apply_note_edit":
       return {
         actionId: "notes.apply-edit", label: "套用筆記修改提案",

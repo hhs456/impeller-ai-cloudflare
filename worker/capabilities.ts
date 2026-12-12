@@ -107,7 +107,7 @@ export const TOOL_CATALOG: Record<string, ToolSchema & { capability: Capability 
   },
   create_note: {
     capability: "notes", label: "建立筆記", type: "function",
-    function: { name: "create_note", description: "只依使用者明確要求在指定自有工作區建立筆記。預設不錨定任何對話；只有使用者明確要求時才可錨定目前一般對話。不得覆寫或自行補入未提供／未查證的事實。",
+    function: { name: "create_note", description: "只依使用者明確要求在指定自有工作區建立筆記。內容只能根據使用者提供、本輪對話或本輪已授權且實際取得的筆記／網頁來源；資料不足時不得補造事實，可省略正文建立標題骨架。相似內容候選須逐次確認；預設不錨定任何對話，只有使用者明確要求時才可錨定目前一般對話。不得覆寫。",
       parameters: { type: "object", properties: {
         workspaceId: stringParameter("工作區識別碼", 100), path: stringParameter("相對 Markdown 路徑", 2200),
         body: stringParameter("初始 Markdown 內容；省略時只建立標題骨架", 6000, 0),
@@ -346,7 +346,7 @@ export function buildCapabilityDescription(options: {
   const scope = `本輪筆記檢索範圍：Worker 已驗證 ${Math.max(0, Math.trunc(options.permittedWorkspaceCount ?? 0))} 個此對話允許的自有工作區；錨定筆記${options.hasAnchor ? "存在" : "不存在"}。此範圍不擴張其他工具的權限。`;
   const policy = "一般聊天或模糊提問不可觸發授權；只有直接指令、明確工具關鍵字或語意明確要求該功能才提出授權。拒絕後不可重複詢問該能力，且不可使用相關資料。不可聲稱完成未執行的搜尋或筆記操作。";
   const tools = options.supportsTools
-    ? `工具規則：介面操作問題使用 get_ui_guide，僅依可信目錄和精簡狀態給步驟，不可執行操作或把 UI 狀態當權限；只有明確要求清單時使用 list_workspaces/list_conversations/list_workspace_notes；工作區、對話與全域偏好只可在使用者明確指示具體動作時管理，先澄清模糊目標；update_ai_preferences 必須取得額外單次確認；同一輪只發出一個寫入工具呼叫，等待完成後才能提出下一項；只有 UI 提供短效檔案交接時才能 preview_import/import_notes，先預覽，預設略過衝突，覆寫必須逐次確認，絕不把 ZIP 正文放入上下文；export_workspace 只觸發瀏覽器下載，不讀取檔案內容；transfer_notes 必須逐次確認且不得覆寫目標；edit_user_message/rollback_user_message 必須明確指向既有訊息並逐次確認，保留本次操作指令；只可用 select_answer_variant 選取既有回答版本；重新產生回答只提供 UI 指引，不透過 Agent 執行；永不刪除工作區／對話／筆記或讀寫 API 憑證；指定筆記全文使用 read_note；一般筆記問題可先用 search_notes 或既有自動檢索；需要即時公開資訊才用 search_web；修改筆記只用 propose_note_edit。工具會依序執行，每次呼叫前確認對應能力已啟用或取得本輪授權。${options.hasAnchor ? "propose_note_edit 僅能用於目前錨定筆記。" : "目前沒有錨定筆記，不可提出筆記修改。"}`
+    ? `工具規則：介面操作問題使用 get_ui_guide，僅依可信目錄和精簡狀態給步驟，不可執行操作或把 UI 狀態當權限；只有明確要求清單時使用 list_workspaces/list_conversations/list_workspace_notes；工作區、對話與全域偏好只可在使用者明確指示具體動作時管理，先澄清模糊目標；update_ai_preferences 必須取得額外單次確認；同一輪只發出一個寫入工具呼叫，等待完成後才能提出下一項；只有 UI 提供短效檔案交接時才能 preview_import/import_notes，先預覽，預設略過衝突，覆寫必須逐次確認，絕不把 ZIP 正文放入上下文；export_workspace 只觸發瀏覽器下載，不讀取檔案內容；transfer_notes 必須逐次確認且不得覆寫目標；edit_user_message/rollback_user_message 必須明確指向既有訊息並逐次確認，保留本次操作指令；只可用 select_answer_variant 選取既有回答版本；重新產生回答只提供 UI 指引，不透過 Agent 執行；永不刪除工作區／對話／筆記或讀寫 API 憑證；指定筆記全文使用 read_note；一般筆記問題可先用 search_notes 或既有自動檢索；需要即時公開資訊才用 search_web；建立筆記只使用使用者提供、本輪對話或本輪已授權且實際取得的筆記／網頁來源，不得補造事實；引用檢索來源時只使用本輪提供的 [N#]/[W#]；資料不足時先詢問或只建立標題骨架；相似內容或索引檢查不完整必須逐次確認，絕不覆寫；修改既有筆記只用 propose_note_edit。工具會依序執行，每次呼叫前確認對應能力已啟用或取得本輪授權。${options.hasAnchor ? "propose_note_edit 僅能用於目前錨定筆記。" : "目前沒有錨定筆記，不可提出筆記修改。"}`
     : "此模型不支援 tool calling，不能執行多步 Agent。仍可使用安全的直接筆記讀取與既有提問前 Web 搜尋 fallback；無法執行互動式多步工具或筆記修改提案，請如實說明。";
   return [identity, metadata, scope, policy, ...lines, tools].join("\n");
 }
