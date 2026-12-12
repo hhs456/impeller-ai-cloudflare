@@ -17,6 +17,13 @@ describe("Agent capability catalog", () => {
     expect(tool.parameters.required).not.toContain("cursor");
   });
 
+  it("describes transfer groups and the note-only copy behavior", () => {
+    const description = TOOL_CATALOG.transfer_notes!.function.description;
+    expect(description).toContain("移動錨定筆記時連同錨定對話一起移動");
+    expect(description).toContain("複製只建立筆記正文副本，不複製對話");
+    expect(description).toContain("連結影響");
+  });
+
   it("describes every provider tool and maps it to a known capability", () => {
     for (const [name, tool] of Object.entries(TOOL_CATALOG)) {
       expect(tool.function.name).toBe(name);

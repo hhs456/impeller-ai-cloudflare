@@ -277,7 +277,8 @@ export const AGENT_OPERATION_CATALOG: AgentOperation[] = [
     id: "notes.transfer", area: "工作區移轉", action: "移轉或複製筆記", mode: "confirm", status: "available", toolName: "transfer_notes",
     intent: "將指定筆記移轉或複製到另一工作區", target: "來源、目標工作區、筆記清單與衝突",
     preconditions: "來源與目標均重新驗證所有權；逐次確認卡明確區分移轉與複製並列出連結／錨定影響。",
-    scope: "只處理確認卡列出的筆記；衝突或目標歧義時不執行。", result: "回報每篇筆記的移轉／複製結果與衝突。",
+    scope: "移動錨定筆記時連同對話成組移動；複製只建立筆記正文副本，不複製對話或更改來源錨定；連結不自動改寫。",
+    result: "回報移動／複製、錨定對話、衝突略過、失敗及已確認的連結影響。",
     desktop: "檔案面板的筆記操作與移轉確認視窗。", android: "底部「檔案」面板的筆記操作與移轉確認視窗。"
   },
   {

@@ -1,41 +1,342 @@
-import { describe, expect, it } from "vitest";
-import { prepareAgentTransfer } from "./agent-transfer-tools";
-import type { Env } from "./types";
+import { describe, expect, it, vi } from "vitest";
+import { buildAgentTransferConfirmation, executeAgentTransfer, prepareAgentTransfer } from "./agent-transfer-tools";
+import type { AppContext, Env } from "./types";
+import worker from "./index";
+import { encryptCredential } from "./settings";
 
-type Note = { id: string; path: string; title: string; version: number; body: string };
+type Note = { id: string; owner_id: string; workspace_id: string; path: string; title: string; version: number; body: string };
+type Conversation = { id: string; owner_id: string; workspace_id: string; note_id: string | null; title: string; model?: string; notes_enabled?: number; web_enabled?: number; source_workspace_ids?: string };
+type Link = { owner_id: string; workspace_id: string; source_note_id: string; target_title: string };
+type Workspace = { id: string; name: string; owner_id: string };
+
 class TransferStatement {
   private values: unknown[] = [];
-  constructor(private db: TransferDb, private sql: string) {}
+  constructor(private readonly db: TransferDb, private readonly sql: string) {}
   bind(...values: unknown[]) { this.values = values; return this; }
   async all<T>() { return { results: this.db.all<T>(this.sql, this.values) }; }
   async first<T>() { return this.db.first<T>(this.sql, this.values); }
+  async run() { return this.db.run(this.sql, this.values); }
 }
 
 class TransferDb {
-  notes: Note[] = [
-    { id: "n1", path: "Guides/Plan.md", title: "Plan", version: 2, body: "[[Reference]]" },
-    { id: "n2", path: "Guides/Reference.md", title: "Reference", version: 1, body: "Content" },
-    { id: "n3", path: "Guides/Not-selected.md", title: "Not selected", version: 1, body: "Content" }
-  ];
-  targetNotes: Array<{ id: string; path: string; title: string; version: number }> = [];
-  anchored = false;
-  inbound = false;
+  readonly owner: string;
+  readonly workspaces: Workspace[];
+  notes: Note[];
+  conversations: Conversation[] = [];
+  links: Link[];
+  tags: Array<{ owner_id: string; note_id: string; tag: string }>;
+  blocked = false;
+  failBatchAt = -1;
+
+  constructor(owner = "owner-a") {
+    this.owner = owner;
+    this.workspaces = [
+      { id: "source", owner_id: owner, name: "Source" },
+      { id: "target", owner_id: owner, name: "Target" },
+      { id: "foreign", owner_id: "owner-b", name: "Private" }
+    ];
+    this.notes = [
+      { id: "n1", owner_id: owner, workspace_id: "source", path: "Guides/Plan.md", title: "Plan", version: 2, body: "[[Reference]]" },
+      { id: "n2", owner_id: owner, workspace_id: "source", path: "Guides/Reference.md", title: "Reference", version: 1, body: "Content" },
+      { id: "n3", owner_id: owner, workspace_id: "source", path: "Guides/Not-selected.md", title: "Not selected", version: 1, body: "Content" }
+    ];
+    this.links = [{ owner_id: owner, workspace_id: "source", source_note_id: "n1", target_title: "Reference" }];
+    this.tags = [{ owner_id: owner, note_id: "n1", tag: "plan" }];
+  }
+
   prepare(sql: string) { return new TransferStatement(this, sql); }
+
+  async batch(statements: Array<{ run(): Promise<unknown> }>) {
+    const before = structuredClone({ notes: this.notes, conversations: this.conversations, links: this.links, tags: this.tags });
+    try {
+      const results = [];
+      for (const [index, statement] of statements.entries()) {
+        if (index === this.failBatchAt) throw new Error("Injected batch failure");
+        results.push(await statement.run() as { meta: { changes: number } });
+      }
+      return results;
+    } catch (cause) {
+      this.notes = before.notes;
+      this.conversations = before.conversations;
+      this.links = before.links;
+      this.tags = before.tags;
+      throw cause;
+    }
+  }
+
   all<T>(sql: string, values: unknown[]): T[] {
     if (sql.includes("SELECT id, name FROM workspaces")) {
-      return [{ id: "source", name: "Source" }, { id: "target", name: "Target" }].filter((item) => values.slice(1).includes(item.id)) as T[];
+      const [owner, ...ids] = values.map(String);
+      return this.workspaces.filter((item) => item.owner_id === owner && ids.includes(item.id)) as T[];
+    }
+    if (sql.includes("FROM workspaces WHERE owner_id = ?")) {
+      const [owner, ...ids] = values.map(String);
+      return this.workspaces.filter((item) => item.owner_id === owner && ids.includes(item.id)).map(({ id }) => ({ id })) as T[];
     }
     if (sql.includes("SELECT id, path, title, version, body FROM notes")) {
-      return this.notes.filter((item) => values[1] === "source" && values.slice(2).includes(item.id)) as T[];
+      return this.notes.filter((item) => item.owner_id === values[0] && item.workspace_id === values[1]
+        && values.slice(2).includes(item.id)) as T[];
     }
-    if (sql.includes("SELECT id, path, title, version FROM notes")) return this.targetNotes as T[];
-    if (sql.includes("SELECT id, path, title FROM notes")) return this.notes.map(({ id, path, title }) => ({ id, path, title })) as T[];
+    if (sql.includes("SELECT id, path, title, version FROM notes")) {
+      return this.notes.filter((item) => item.owner_id === values[0] && item.workspace_id === values[1]) as T[];
+    }
+    if (sql.includes("SELECT id, path, title FROM notes")) {
+      return this.notes.filter((item) => item.owner_id === values[0] && item.workspace_id === values[1])
+        .map(({ id, path, title }) => ({ id, path, title })) as T[];
+    }
+    if (sql.includes("SELECT id, workspace_id, note_id, title FROM conversations")) {
+      return this.conversations.filter((item) => item.owner_id === values[0] && values.slice(1).includes(item.note_id)) as T[];
+    }
+    if (sql.includes("SELECT DISTINCT links.target_title")) {
+      const excludedCount = (sql.match(/source\.id NOT IN \((?:\?,?)+\)/)?.[0].match(/\?/g) ?? []).length;
+      const owner = String(values[0]); const workspace = String(values[1]);
+      const excluded = new Set(values.slice(2, 2 + excludedCount).map(String));
+      const aliases = new Set(values.slice(2 + excludedCount).map(String));
+      return this.links.filter((link) => link.owner_id === owner && link.workspace_id === workspace
+        && !excluded.has(link.source_note_id) && aliases.has(link.target_title.toLocaleLowerCase()))
+        .flatMap((link) => {
+          const note = this.notes.find((item) => item.id === link.source_note_id);
+          return note ? [{ target_title: link.target_title, id: note.id, path: note.path, title: note.title }] : [];
+        }) as T[];
+    }
+    if (sql.includes("SELECT * FROM notes WHERE owner_id = ? AND id IN")) {
+      const [owner, ...ids] = values.map(String);
+      return this.notes.filter((note) => note.owner_id === owner && ids.includes(note.id)) as T[];
+    }
     return [];
   }
+
   async first<T>(sql: string, _values: unknown[]): Promise<T | null> {
-    if (sql.includes("FROM conversations WHERE owner_id")) return this.anchored ? { id: "conversation" } as T : null;
-    if (sql.includes("FROM note_links links")) return this.inbound ? { path: "Backlink.md" } as T : null;
+    if (this.blocked && /FROM (?:chat_request_claims|context_consents|agent_tool_approvals|agent_action_approvals|agent_tool_runs|agent_file_handoffs)/u.test(sql)) {
+      return { id: "pending" } as T;
+    }
     return null;
+  }
+
+  async run(sql: string, values: unknown[]) {
+    if (sql.startsWith("UPDATE notes SET workspace_id = ?") && sql.includes("AND (id, version) IN")) {
+      const idsCount = (sql.match(/id IN \((?:\?,?)+\) AND \(id, version\)/)?.[0].match(/\?/g) ?? []).length;
+      const target = String(values[0]); const owner = String(values[1]); const source = String(values[2]);
+      const pairStart = 3 + idsCount;
+      const versions = Array.from({ length: idsCount }, (_, index) => ({ id: String(values[pairStart + 2 * index]), version: Number(values[pairStart + 2 * index + 1]) }));
+      if (versions.some(({ id, version }) => {
+        const note = this.notes.find((item) => item.id === id);
+        return !note || note.owner_id !== owner || note.workspace_id !== source || note.version !== version
+          || this.notes.some((other) => other.owner_id === owner && other.workspace_id === target && other.path === note.path);
+      })) return { meta: { changes: 0 } };
+      for (const { id } of versions) {
+        const note = this.notes.find((item) => item.id === id)!;
+        note.workspace_id = target; note.version += 1;
+      }
+      return { meta: { changes: versions.length } };
+    }
+    if (sql.startsWith("UPDATE conversations SET workspace_id = ?") && sql.includes("SELECT count(*) FROM conversations")) {
+      const pairCount = (sql.match(/\(id = \? AND note_id = \?\)/g) ?? []).length / 2;
+      const target = String(values[0]); const owner = String(values[1]); const source = String(values[2]);
+      const pairs = Array.from({ length: pairCount }, (_, index) => ({ id: String(values[3 + 2 * index]), noteId: String(values[4 + 2 * index]) }));
+      if (this.blocked || pairs.some(({ id, noteId }) => {
+        const conversation = this.conversations.find((item) => item.id === id);
+        return !conversation || conversation.owner_id !== owner || conversation.workspace_id !== source || conversation.note_id !== noteId;
+      })) return { meta: { changes: 0 } };
+      for (const { id } of pairs) this.conversations.find((item) => item.id === id)!.workspace_id = target;
+      return { meta: { changes: pairs.length } };
+    }
+    if (sql.startsWith("UPDATE note_links SET workspace_id = ?")) {
+      const [workspaceId, ownerId, ...ids] = values.map(String);
+      let changes = 0;
+      for (const link of this.links) if (link.owner_id === ownerId && ids.includes(link.source_note_id)) {
+        link.workspace_id = workspaceId!; changes += 1;
+      }
+      return { meta: { changes } };
+    }
+    if (sql.startsWith("UPDATE notes SET workspace_id = CASE WHEN")) {
+      const where = sql.slice(sql.lastIndexOf("WHERE owner_id = ? AND id IN ("));
+      const count = (where.match(/\?/g) ?? []).length - 1;
+      const ids = values.slice(-count).map(String); const owner = String(values.at(-count - 1));
+      const target = String(values[1]);
+      const expected = Array.from({ length: count }, (_, index) => ({ id: String(values[2 + 2 * index]), version: Number(values[3 + 2 * index]) }));
+      const valid = expected.every(({ id, version }) => {
+        const note = this.notes.find((item) => item.id === id);
+        return Boolean(note && note.owner_id === owner && note.workspace_id === target && note.version === version
+          && this.links.filter((link) => link.owner_id === owner && link.source_note_id === id).every((link) => link.workspace_id === target));
+      }) && ids.every((id) => this.notes.some((item) => item.id === id && item.owner_id === owner))
+        && this.conversations.filter((item) => item.owner_id === owner && item.note_id !== null && ids.includes(item.note_id)).every((item) => item.workspace_id === target);
+      if (!valid) throw new Error("Move consistency guard failed");
+      return { meta: { changes: count } };
+    }
+    if (sql.startsWith("INSERT INTO notes (id, workspace_id, owner_id, path, title, body)")) {
+      const [id, workspaceId, sourceId, ownerId, sourceWorkspace, version] = values.map(String);
+      const source = this.notes.find((item) => item.id === sourceId);
+      if (!source || source.owner_id !== ownerId || source.workspace_id !== sourceWorkspace || source.version !== Number(version)
+        || this.notes.some((item) => item.owner_id === ownerId && item.workspace_id === workspaceId && item.path === source.path)) return { meta: { changes: 0 } };
+      this.notes.push({ ...source, id: String(id), workspace_id: String(workspaceId), version: 1 });
+      return { meta: { changes: 1 } };
+    }
+    if (sql.startsWith("INSERT INTO note_links (owner_id, workspace_id, source_note_id, target_title)")) {
+      const [workspaceId, copyId, ownerId, sourceId, sourceWorkspace] = values.map(String);
+      const sourceLinks = this.links.filter((item) => item.owner_id === ownerId && item.workspace_id === sourceWorkspace && item.source_note_id === sourceId);
+      if (this.notes.some((item) => item.id === copyId)) this.links.push(...sourceLinks.map((item) => ({ ...item, workspace_id: String(workspaceId), source_note_id: String(copyId) })));
+      return { meta: { changes: sourceLinks.length } };
+    }
+    if (sql.startsWith("INSERT INTO tags (owner_id, note_id, tag)")) {
+      const [copyId, ownerId, sourceId] = values.map(String);
+      const sourceTags = this.tags.filter((item) => item.owner_id === ownerId && item.note_id === sourceId);
+      if (this.notes.some((item) => item.id === copyId)) this.tags.push(...sourceTags.map((item) => ({ ...item, note_id: String(copyId) })));
+      return { meta: { changes: sourceTags.length } };
+    }
+    if (sql.startsWith("DELETE FROM note_links")) {
+      const [owner, ...ids] = values.map(String); const before = this.links.length;
+      this.links = this.links.filter((link) => link.owner_id !== owner || !ids.includes(link.source_note_id));
+      return { meta: { changes: before - this.links.length } };
+    }
+    if (sql.startsWith("DELETE FROM tags")) {
+      const [owner, ...ids] = values.map(String); const before = this.tags.length;
+      this.tags = this.tags.filter((tag) => tag.owner_id !== owner || !ids.includes(tag.note_id));
+      return { meta: { changes: before - this.tags.length } };
+    }
+    if (sql.startsWith("DELETE FROM notes")) {
+      const [owner, ...ids] = values.map(String); const before = this.notes.length;
+      this.notes = this.notes.filter((note) => note.owner_id !== owner || !ids.includes(note.id));
+      return { meta: { changes: before - this.notes.length } };
+    }
+    return { meta: { changes: 0 } };
+  }
+}
+
+class AgentTransferChatDb extends TransferDb {
+  readonly controlConversation: Conversation = {
+    id: "control-chat", owner_id: this.owner, workspace_id: "source", note_id: null, title: "Move note",
+    model: "openai/gpt-4o-mini", notes_enabled: 1, web_enabled: 0, source_workspace_ids: "[]"
+  };
+  preferences = { default_model: "openai/gpt-4o-mini", notes_enabled: 1, web_enabled: 0, temperature: 0.2,
+    max_tokens: 1024, max_tool_calls: 4, system_instructions: "" };
+  credential: { active_ciphertext: string; active_nonce: string; pending_ciphertext: null; pending_nonce: null; validated_at: number } | null = null;
+  messages: Array<{ id: string; conversation_id: string; owner_id: string; role: string; content: string }> = [];
+  claims: Array<{ attempt_id: string; request_id: string; conversation_id: string; owner_id: string; state: string; lease_until: number; claim_token: string; message_id: string }> = [];
+  actionApprovals: Array<Record<string, unknown>> = [];
+  runs: Array<{ owner_id: string; conversation_id: string; message_id: string; request_id: string; state: string; continuation_json: string | null; tool_count: number }> = [];
+
+  constructor(owner: string) {
+    super(owner);
+    this.conversations.push(this.controlConversation, {
+      id: "anchor-chat", owner_id: owner, workspace_id: "source", note_id: "n1", title: "Plan chat",
+      model: "openai/gpt-4o-mini", notes_enabled: 1, web_enabled: 0, source_workspace_ids: "[]"
+    });
+  }
+
+  override async first<T>(sql: string, values: unknown[]): Promise<T | null> {
+    if (/FROM conversations c\s+JOIN workspaces/u.test(sql)) {
+      return values[0] === this.controlConversation.id && values[1] === this.owner ? this.controlConversation as T : null;
+    }
+    if (sql.includes("FROM ai_preferences WHERE owner_id = ?")) return this.preferences as T;
+    if (sql.includes("FROM ai_credentials WHERE owner_id = ? AND provider = ?")) return this.credential as T | null;
+    if (sql.includes("FROM agent_tool_runs") && sql.includes("continuation_json")) {
+      return this.runs.find((run) => run.owner_id === values[0] && run.conversation_id === values[1]
+        && run.message_id === values[2] && run.request_id === values[3]) as T ?? null;
+    }
+    if (sql.includes("FROM agent_action_approvals WHERE token = ?")) {
+      return (this.actionApprovals.find((row) => row.token === values[0]) as T | undefined) ?? null;
+    }
+    if (sql.includes("FROM agent_action_approvals") && sql.includes("tool_call_id = ?")) {
+      return (this.actionApprovals.find((row) => row.owner_id === values[0] && row.conversation_id === values[1]
+        && row.request_id === values[2] && row.tool_call_id === values[3]) as T | undefined) ?? null;
+    }
+    if (sql.includes("FROM messages WHERE id = ? AND conversation_id = ? AND owner_id = ?")) {
+      return this.messages.find((message) => message.id === values[0] && message.conversation_id === values[1]
+        && message.owner_id === values[2]) as T ?? null;
+    }
+    if (sql.includes("FROM chat_request_claims") && sql.includes("response_message_id")) return null;
+    return super.first(sql, values);
+  }
+
+  override all<T>(sql: string, values: unknown[]): T[] {
+    if (sql.includes("WITH recent_turns AS")) return [];
+    if (sql.includes("FROM agent_tool_approvals")) return [];
+    if (sql.includes("SELECT response_message_id")) return [];
+    if (sql.includes("SELECT id, role, content FROM messages")) {
+      return this.messages.filter((message) => message.owner_id === values[0] && message.conversation_id === values[1]) as T[];
+    }
+    return super.all(sql, values);
+  }
+
+  override async run(sql: string, values: unknown[]) {
+    if (sql.startsWith("INSERT INTO messages")) {
+      const role = sql.includes("'user'") ? "user" : "assistant";
+      this.messages.push({ id: String(values[0]), conversation_id: String(values[1]), owner_id: String(values[2]), role,
+        content: String(values[3] ?? "") });
+      return { meta: { changes: 1 } };
+    }
+    if (sql.startsWith("INSERT INTO chat_request_claims")) {
+      const [attemptId, requestId, conversationId, ownerId, leaseUntil, claimToken, messageId] = values;
+      if (this.claims.some((claim) => claim.attempt_id === attemptId)) return { meta: { changes: 0 } };
+      this.claims.push({ attempt_id: String(attemptId), request_id: String(requestId), conversation_id: String(conversationId),
+        owner_id: String(ownerId), state: "processing", lease_until: Number(leaseUntil), claim_token: String(claimToken), message_id: String(messageId) });
+      return { meta: { changes: 1 } };
+    }
+    if (sql.startsWith("UPDATE chat_request_claims SET state = 'processing'")) {
+      const [leaseUntil, claimToken, attemptId] = values;
+      const claim = this.claims.find((item) => item.attempt_id === attemptId);
+      if (!claim) return { meta: { changes: 0 } };
+      claim.state = "processing"; claim.lease_until = Number(leaseUntil); claim.claim_token = String(claimToken);
+      return { meta: { changes: 1 } };
+    }
+    if (sql.startsWith("UPDATE chat_request_claims SET state = ?")) {
+      const [state, leaseUntil, _replyId, attemptId, claimToken] = values;
+      const claim = this.claims.find((item) => item.attempt_id === attemptId && item.claim_token === claimToken);
+      if (!claim) return { meta: { changes: 0 } };
+      claim.state = String(state); claim.lease_until = Number(leaseUntil);
+      return { meta: { changes: 1 } };
+    }
+    if (sql.startsWith("INSERT OR IGNORE INTO agent_tool_runs")) {
+      const [owner, conversation, message, request] = values.map(String);
+      if (!this.runs.some((run) => run.owner_id === owner && run.conversation_id === conversation && run.request_id === request)) {
+        this.runs.push({ owner_id: owner, conversation_id: conversation, message_id: message, request_id: request,
+          state: "processing", continuation_json: null, tool_count: 0 });
+      }
+      return { meta: { changes: 1 } };
+    }
+    if (sql.startsWith("UPDATE agent_tool_runs SET state = 'waiting'")) {
+      const [toolCount, continuation, owner, conversation, message, request] = values;
+      const run = this.runs.find((item) => item.owner_id === owner && item.conversation_id === conversation && item.message_id === message && item.request_id === request);
+      if (!run) return { meta: { changes: 0 } };
+      run.state = "waiting"; run.tool_count = Number(toolCount); run.continuation_json = String(continuation);
+      return { meta: { changes: 1 } };
+    }
+    if (sql.startsWith("UPDATE agent_tool_runs SET state = 'processing'")) {
+      const [owner, conversation, request] = values;
+      const run = this.runs.find((item) => item.owner_id === owner && item.conversation_id === conversation && item.request_id === request);
+      if (!run) return { meta: { changes: 0 } };
+      run.state = "processing";
+      return { meta: { changes: 1 } };
+    }
+    if (sql.startsWith("UPDATE agent_tool_runs SET state = ?")) {
+      const [state, _toolCount, owner, conversation, request] = values;
+      const run = this.runs.find((item) => item.owner_id === owner && item.conversation_id === conversation && item.request_id === request);
+      if (run) run.state = String(state);
+      return { meta: { changes: run ? 1 : 0 } };
+    }
+    if (sql.startsWith("INSERT OR IGNORE INTO agent_action_approvals")) {
+      const [token, owner_id, conversation_id, message_id, request_id, session_key, tool_call_id, tool_name,
+        action_id, label, arguments_hash, target, impact, expires_at] = values;
+      if (!this.actionApprovals.some((row) => row.tool_call_id === tool_call_id && row.request_id === request_id)) {
+        this.actionApprovals.push({ token, owner_id, conversation_id, message_id, request_id, session_key, tool_call_id, tool_name,
+          action_id, label, arguments_hash, target, impact, expires_at, status: "pending" });
+      }
+      return { meta: { changes: 1 } };
+    }
+    if (sql.startsWith("UPDATE agent_action_approvals SET status = ?")) {
+      const [status, token] = values;
+      const row = this.actionApprovals.find((item) => item.token === token);
+      if (row) row.status = String(status);
+      return { meta: { changes: row ? 1 : 0 } };
+    }
+    if (sql.startsWith("UPDATE agent_action_approvals SET status = 'consumed'")) {
+      const [token] = values;
+      const row = this.actionApprovals.find((item) => item.token === token);
+      if (row) { row.status = "consumed"; row.target = ""; row.impact = ""; }
+      return { meta: { changes: row ? 1 : 0 } };
+    }
+    return super.run(sql, values);
   }
 }
 
@@ -49,39 +350,214 @@ const args = {
 };
 
 describe("cross-workspace transfer preflight", () => {
-  it("returns the exact owned source, destination, versions, and link-safe set", async () => {
+  it("returns the exact owned source, destination, versions, and copy-only note set", async () => {
     const { env } = setup();
     const plan = await prepareAgentTransfer(env, "owner-a", args);
-    expect(plan).toMatchObject({ source: { id: "source" }, target: { id: "target" }, mode: "copy", conflicts: [] });
+    expect(plan).toMatchObject({ source: { id: "source" }, target: { id: "target" }, mode: "copy", conflicts: [], blocked: [] });
     expect(plan?.notes.map((note) => note.path)).toEqual(args.notePaths);
+    expect(plan?.notes[0]?.conversation).toBeNull();
+    expect(plan?.linkImpacts).toEqual([]);
   });
 
   it("rejects stale version/path snapshots and a target-conflict list that changed", async () => {
     const { db, env } = setup();
     expect(await prepareAgentTransfer(env, "owner-a", { ...args, expectedVersions: [1, 1] })).toBeNull();
-    db.targetNotes = [{ id: "existing", path: "Guides/Plan.md", title: "Plan", version: 5 }];
+    db.notes.push({ id: "existing", owner_id: "owner-a", workspace_id: "target", path: "Guides/Plan.md", title: "Plan", version: 5, body: "" });
     expect(await prepareAgentTransfer(env, "owner-a", args)).toBeNull();
     const plan = await prepareAgentTransfer(env, "owner-a", { ...args, expectedConflicts: ["Guides/Plan.md@5"] });
     expect(plan?.conflicts).toEqual(["Guides/Plan.md@5"]);
   });
 
-  it("blocks unsafe moves of anchored notes, external backlinks, or unresolved internal links", async () => {
+  it("allows an anchored note move as a grouped note and conversation operation", async () => {
     const { db, env } = setup();
-    db.anchored = true;
-    expect(await prepareAgentTransfer(env, "owner-a", { ...args, mode: "move" })).toBeNull();
-    db.anchored = false;
+    db.conversations.push({ id: "conversation-1", owner_id: "owner-a", workspace_id: "source", note_id: "n1", title: "Plan chat" });
+    const plan = await prepareAgentTransfer(env, "owner-a", { ...args, mode: "move" });
+    expect(plan?.notes[0]?.conversation).toEqual({ id: "conversation-1", title: "Plan chat" });
+    expect(plan?.blocked).toEqual([]);
+    const confirmation = buildAgentTransferConfirmation(plan!);
+    expect(confirmation.target).toContain("來源 \"Source\" → 目標 \"Target\"");
+    expect(confirmation.target).toContain("錨定對話 \"Plan chat\"");
+    expect(confirmation.target).not.toContain("workspace id");
+    expect(confirmation.impact).toContain("成組移動");
+
+    const result = await executeAgentTransfer(env, "owner-a", plan!);
+    expect(result, JSON.stringify(result)).toMatchObject({ ok: true, stateChanged: true });
+    expect(result.moved).toHaveLength(2);
+    expect(result.moved[0]).toMatchObject({ id: "n1", workspace_id: "target", version: 3, conversation: { title: "Plan chat" } });
+    expect(db.notes.find((note) => note.id === "n1")).toMatchObject({ workspace_id: "target", version: 3 });
+    expect(db.notes.find((note) => note.id === "n2")).toMatchObject({ workspace_id: "target", version: 2 });
+    expect(db.conversations[0]).toMatchObject({ workspace_id: "target", note_id: "n1" });
+    expect(db.links.find((link) => link.source_note_id === "n1")?.workspace_id).toBe("target");
+  });
+
+  it("rolls back all selected note/conversation groups when a move batch fails", async () => {
+    const { db, env } = setup();
+    db.conversations.push({ id: "conversation-1", owner_id: "owner-a", workspace_id: "source", note_id: "n1", title: "Plan chat" });
+    const plan = await prepareAgentTransfer(env, "owner-a", { ...args, mode: "move" });
+    db.failBatchAt = 1;
+    const result = await executeAgentTransfer(env, "owner-a", plan!);
+    expect(result).toMatchObject({ ok: false, stateChanged: false, failedPaths: args.notePaths });
+    expect(db.notes.filter((note) => ["n1", "n2"].includes(note.id)).map((note) => note.workspace_id)).toEqual(["source", "source"]);
+    expect(db.conversations[0]?.workspace_id).toBe("source");
+    expect(db.links.find((link) => link.source_note_id === "n1")?.workspace_id).toBe("source");
+  });
+
+  it("warns on link impacts instead of blocking a move after explicit confirmation", async () => {
+    const { db, env } = setup();
     db.notes[0]!.body = "[[Not selected]]";
-    expect(await prepareAgentTransfer(env, "owner-a", args)).toBeNull();
-    db.notes[0]!.body = "Content";
-    db.anchored = true;
-    expect(await prepareAgentTransfer(env, "owner-a", { ...args, mode: "move" })).toBeNull();
-    db.anchored = false; db.inbound = true;
-    expect(await prepareAgentTransfer(env, "owner-a", { ...args, mode: "move" })).toBeNull();
+    db.links.push({ owner_id: "owner-a", workspace_id: "source", source_note_id: "n3", target_title: "Plan" });
+    const plan = await prepareAgentTransfer(env, "owner-a", { ...args, noteIds: ["n1"], notePaths: ["Guides/Plan.md"],
+      expectedVersions: [2], mode: "move" });
+    expect(plan?.linkImpacts).toEqual(expect.arrayContaining([
+      expect.objectContaining({ notePath: "Guides/Plan.md", direction: "outgoing", target: "Not selected" }),
+      expect.objectContaining({ notePath: "Guides/Plan.md", direction: "incoming", target: "Plan", sourcePath: "Guides/Not-selected.md" })
+    ]));
+    const confirmation = buildAgentTransferConfirmation(plan!);
+    expect(confirmation.target).toContain("可能失效的 Wiki 連結 (2)");
+    expect(confirmation.impact).toContain("不會自動改寫");
+  });
+
+  it("blocks an impact list too large for a complete confirmation card", async () => {
+    const { db, env } = setup();
+    db.notes[0]!.body = Array.from({ length: 21 }, (_, index) => `[[Reference ${index}]]`).join("\n");
+    db.notes.push(...Array.from({ length: 21 }, (_, index) => ({ id: `ref-${index}`, owner_id: "owner-a", workspace_id: "source",
+      path: `Guides/Reference-${index}.md`, title: `Reference ${index}`, version: 1, body: "" })));
+    const plan = await prepareAgentTransfer(env, "owner-a", { ...args, noteIds: ["n1"], notePaths: ["Guides/Plan.md"],
+      expectedVersions: [2], mode: "move" });
+    expect(plan?.linkImpactCount).toBe(21);
+    expect(plan?.linkImpacts).toHaveLength(20);
+    expect(plan?.blocked).toContain("連結影響超過單次確認上限 20 項，請縮小清單並先用 UI 檢視影響。");
+  });
+
+  it("blocks moving an anchored group with a pending operation", async () => {
+    const { db, env } = setup();
+    db.blocked = true;
+    db.conversations.push({ id: "conversation-1", owner_id: "owner-a", workspace_id: "source", note_id: "n1", title: "Plan chat" });
+    const plan = await prepareAgentTransfer(env, "owner-a", { ...args, noteIds: ["n1"], notePaths: ["Guides/Plan.md"],
+      expectedVersions: [2], mode: "move" });
+    expect(plan?.blocked.length).toBeGreaterThan(0);
+    const result = await executeAgentTransfer(env, "owner-a", plan!);
+    expect(result.ok).toBe(false);
+    expect(db.notes.find((note) => note.id === "n1")?.workspace_id).toBe("source");
+  });
+
+  it("copies note content and indexes only without copying its anchored conversation", async () => {
+    const { db, env } = setup();
+    db.conversations.push({ id: "conversation-1", owner_id: "owner-a", workspace_id: "source", note_id: "n1", title: "Plan chat" });
+    const plan = await prepareAgentTransfer(env, "owner-a", { ...args, noteIds: ["n1"], notePaths: ["Guides/Plan.md"],
+      expectedVersions: [2], mode: "copy" });
+    const result = await executeAgentTransfer(env, "owner-a", plan!);
+    expect(result).toMatchObject({ ok: true, stateChanged: true });
+    expect(result.copied).toHaveLength(1);
+    expect(result.copied[0]).toMatchObject({ path: "Guides/Plan.md", title: "Plan", body: "[[Reference]]", workspace_id: "target", version: 1 });
+    expect(result.copied[0]!.id).not.toBe("n1");
+    expect(db.notes.find((note) => note.id === "n1")).toMatchObject({ workspace_id: "source", version: 2 });
+    expect(db.conversations).toEqual([{ id: "conversation-1", owner_id: "owner-a", workspace_id: "source", note_id: "n1", title: "Plan chat" }]);
+    expect(db.links.some((link) => link.source_note_id === result.copied[0]!.id && link.workspace_id === "target")).toBe(true);
+    expect(db.tags.some((tag) => tag.note_id === result.copied[0]!.id)).toBe(true);
+  });
+
+  it("rolls back the complete copy transaction on injected D1 batch failure", async () => {
+    const { db, env } = setup();
+    const plan = await prepareAgentTransfer(env, "owner-a", { ...args, noteIds: ["n1"], notePaths: ["Guides/Plan.md"], expectedVersions: [2] });
+    db.failBatchAt = 1;
+    const result = await executeAgentTransfer(env, "owner-a", plan!);
+    expect(result).toMatchObject({ ok: false, stateChanged: false, failedPaths: ["Guides/Plan.md"] });
+    expect(db.notes).toHaveLength(3);
+    expect(db.links).toHaveLength(1);
+  });
+
+  it("cleans up earlier copies when a later source version changed after preflight", async () => {
+    const { db, env } = setup();
+    const plan = await prepareAgentTransfer(env, "owner-a", args);
+    db.notes.find((note) => note.id === "n2")!.version += 1;
+    const result = await executeAgentTransfer(env, "owner-a", plan!);
+    expect(result).toMatchObject({ ok: false, stateChanged: false, failedPaths: args.notePaths });
+    expect(db.notes).toHaveLength(3);
+    expect(db.links).toHaveLength(1);
+    expect(db.tags).toHaveLength(1);
   });
 
   it("rejects identical workspaces and notes that are not all owned by the source", async () => {
     const { env } = setup();
     expect(await prepareAgentTransfer(env, "owner-a", { ...args, targetWorkspaceId: "source" })).toBeNull();
     expect(await prepareAgentTransfer(env, "owner-a", { ...args, noteIds: ["n1", "foreign"], notePaths: args.notePaths, expectedVersions: args.expectedVersions })).toBeNull();
+  });
+});
+
+describe("Agent transfer chat confirmation", () => {
+  it("pauses for confirmation, then moves an anchored note and conversation on approval", async () => {
+    const email = "transfer-e2e@example.com";
+    const owner = `email:${email}`;
+    const encryptionKey = "31".repeat(32);
+    const encrypted = await encryptCredential(encryptionKey, owner, "openrouter", "test-router-key");
+    const db = new AgentTransferChatDb(owner);
+    db.credential = { active_ciphertext: encrypted.ciphertext, active_nonce: encrypted.nonce,
+      pending_ciphertext: null, pending_nonce: null, validated_at: Date.now() };
+    const responses: Promise<unknown>[] = [];
+    const context: AppContext = { waitUntil: (promise) => { responses.push(promise); } };
+    const toolArguments = JSON.stringify({ sourceWorkspaceId: "source", targetWorkspaceId: "target", noteIds: ["n1"],
+      notePaths: ["Guides/Plan.md"], expectedVersions: [2], mode: "move", expectedConflicts: [] });
+    const upstream = (event: unknown) => new Response(`data: ${JSON.stringify(event)}\n\ndata: [DONE]\n\n`, {
+      headers: { "content-type": "text/event-stream" }
+    });
+    const fetchStub = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/models")) return new Response(JSON.stringify({ data: [{ id: "openai/gpt-4o-mini", name: "Test model",
+        context_length: 32000, supported_parameters: ["tools"], pricing: { prompt: "0", completion: "0" },
+        top_provider: { max_completion_tokens: 1024 } }] }), { headers: { "content-type": "application/json" } });
+      if (url.endsWith("/chat/completions")) {
+        const requestBody = JSON.parse(String(init?.body)) as { messages?: Array<{ role?: string }> };
+        if (!requestBody.messages?.some((message) => message.role === "tool")) return upstream({ choices: [{ delta: { tool_calls: [{ index: 0, id: "transfer-call",
+          function: { name: "transfer_notes", arguments: toolArguments } }] } }] });
+        return upstream({ choices: [{ delta: { content: "筆記與錨定對話已移轉。" } }] });
+      }
+      return new Response("not found", { status: 404 });
+    });
+    vi.stubGlobal("fetch", fetchStub);
+    const env = { DB: db, AI: { run: async (_model: string, input: { text: string[] }) => ({ data: input.text.map(() => Array(8).fill(0.1)) }) },
+      NOTE_INDEX: { query: async () => ({ matches: [] }), deleteByIds: async () => undefined, upsert: async () => undefined },
+      ASSETS: { fetch: async () => new Response("not found", { status: 404 }) }, APP_ENV: "development",
+      DEV_AUTH_EMAIL: email, ACCESS_ALLOWED_EMAIL: email, USER_SETTINGS_ENCRYPTION_KEY: encryptionKey } as unknown as Env;
+    const request = (requestId: string, actionApprovalToken?: string, actionApprovalDecision?: "approved" | "denied") => worker.fetch(new Request("http://localhost/api/chat", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ conversationId: "control-chat", requestId, content: "將 Plan.md 筆記移動到 Target 工作區",
+        ...(actionApprovalToken && actionApprovalDecision ? { actionApprovalToken, actionApprovalDecision } : {}) })
+    }), env, context);
+
+    try {
+      const preview = await request("transfer-request-denied");
+      const previewText = await preview.text();
+      expect(preview.status, previewText).toBe(200);
+      const approvalEvent = previewText.match(/event: action_approval\ndata: ([^\r\n]+)/u);
+      expect(approvalEvent?.[1]).toBeTruthy();
+      const approval = JSON.parse(approvalEvent![1]!) as { token: string; target: string; impact: string };
+      expect(approval.target).toContain("Plan chat");
+      expect(approval.impact).toContain("成組移動");
+      expect(db.notes.find((note) => note.id === "n1")?.workspace_id).toBe("source");
+      expect(db.conversations.find((conversation) => conversation.id === "anchor-chat")?.workspace_id).toBe("source");
+
+      const denied = await request("transfer-request-denied", approval.token, "denied");
+      expect(denied.status).toBe(200);
+      expect(db.notes.find((note) => note.id === "n1")?.workspace_id).toBe("source");
+      expect(db.conversations.find((conversation) => conversation.id === "anchor-chat")?.workspace_id).toBe("source");
+
+      const secondPreview = await request("transfer-request-approved");
+      const secondPreviewText = await secondPreview.text();
+      const secondApprovalEvent = secondPreviewText.match(/event: action_approval\ndata: ([^\r\n]+)/u);
+      expect(secondApprovalEvent?.[1]).toBeTruthy();
+      const secondApproval = JSON.parse(secondApprovalEvent![1]!) as { token: string };
+
+      const completed = await request("transfer-request-approved", secondApproval.token, "approved");
+      const completedText = await completed.text();
+      expect(completed.status, completedText).toBe(200);
+      expect(completedText).toContain("筆記與錨定對話已移轉");
+      expect(db.notes.find((note) => note.id === "n1")).toMatchObject({ workspace_id: "target", version: 3 });
+      expect(db.conversations.find((conversation) => conversation.id === "anchor-chat")?.workspace_id).toBe("target");
+      expect(db.conversations.find((conversation) => conversation.id === "control-chat")?.workspace_id).toBe("source");
+      await Promise.all(responses);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

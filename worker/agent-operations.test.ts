@@ -34,6 +34,7 @@ describe("trusted Agent operation inventory", () => {
   it("renders operation mode separately from implementation status", () => {
     const description = buildAgentOperationDescription();
     const workspaceListing = AGENT_OPERATION_CATALOG.find((operation) => operation.id === "workspaces.list")!;
+    const noteTransfer = AGENT_OPERATION_CATALOG.find((operation) => operation.id === "notes.transfer")!;
     expect(description).toContain("模式表示 Agent 如何參與，實作狀態表示產品支援狀態");
     expect(description).toContain("筆記／建立筆記：模式 Agent 工具操作；實作狀態 已實作。工具 create_note。");
     expect(description).toContain("筆記／套用筆記提案：模式 Agent 工具操作，須逐次取得使用者確認；實作狀態 已實作。工具 apply_note_edit。");
@@ -43,6 +44,8 @@ describe("trusted Agent operation inventory", () => {
     expect(description).not.toContain("另存筆記副本：模式 Agent 可執行");
     expect(workspaceListing.preconditions).toContain("nextCursor 續讀");
     expect(workspaceListing.result).toContain("完整或明確標示部分清單");
+    expect(noteTransfer.scope).toContain("複製只建立筆記正文副本");
+    expect(noteTransfer.scope).toContain("移動錨定筆記時連同對話成組移動");
   });
 
   it("keeps permanent deletion and credentials UI-only and proposals separate from writes", () => {

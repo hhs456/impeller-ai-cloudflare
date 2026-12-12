@@ -132,6 +132,59 @@ class MoveDb {
 
   async run(sql: string, values: unknown[]) {
     if (sql.startsWith("INSERT INTO users")) return { meta: { changes: 1 } };
+    if (sql.startsWith("UPDATE notes SET workspace_id = ?") && sql.includes("AND (id, version) IN")) {
+      const idClause = sql.match(/id IN \((?:\?,?)+\) AND \(id, version\)/)?.[0] ?? "";
+      const count = (idClause.match(/\?/g) ?? []).length;
+      const target = String(values[0]); const owner = String(values[1]); const source = String(values[2]);
+      const ids = values.slice(3, 3 + count).map(String);
+      const pairStart = 3 + count;
+      const pairs = Array.from({ length: count }, (_, index) => ({ id: String(values[pairStart + index * 2]), version: Number(values[pairStart + index * 2 + 1]) }));
+      const valid = pairs.every((pair) => {
+        const note = this.notes.get(pair.id);
+        return Boolean(note && note.owner_id === owner && note.workspace_id === source && note.version === pair.version
+          && this.workspaces.some((workspace) => workspace.owner_id === owner && workspace.id === target)
+          && ![...this.notes.values()].some((other) => other.owner_id === owner && other.workspace_id === target && other.path === note.path));
+      });
+      if (!valid || ids.length !== count) return { meta: { changes: 0 } };
+      for (const pair of pairs) {
+        const note = this.notes.get(pair.id)!;
+        note.workspace_id = target; note.version++; note.embedding_status = "pending"; note.updated_at = "updated";
+      }
+      if (this.createAnchorDuringNoteUpdate) this.conversations.set("late-anchor", {
+        id: "late-anchor", owner_id: this.owner, workspace_id: source, note_id: ids[0]!, title: "新建立的固定對話",
+        model: "model", notes_enabled: 0, web_enabled: 0, source_workspace_ids: "[]"
+      });
+      return { meta: { changes: count } };
+    }
+    if (sql.startsWith("UPDATE conversations SET workspace_id = ?") && sql.includes("SELECT count(*) FROM conversations")) {
+      const target = String(values[0]); const owner = String(values[1]); const source = String(values[2]);
+      const idClause = sql.match(/id IN \((?:\?,?)+\)/)?.[0] ?? "";
+      const count = (idClause.match(/\?/g) ?? []).length;
+      const anchorIds = values.slice(3, 3 + count).map(String);
+      const expectedStart = 5 + count * 3;
+      const expected = values.slice(expectedStart, expectedStart + count * 2).map(String);
+      const anchorCount = Number(values[expectedStart + count * 2]);
+      if (this.failConversationUpdateWithBlocker) {
+        this.claims.push({ owner_id: owner, conversation_id: anchorIds[0]!, state: "processing", lease_until: Date.now() + 60_000 });
+      }
+      const pairs = Array.from({ length: count }, (_, index) => ({ id: expected[index * 2], noteId: expected[index * 2 + 1] }));
+      const valid = pairs.every((pair) => {
+        const row = this.conversations.get(pair.id!);
+        return Boolean(row && row.owner_id === owner && row.workspace_id === source && row.note_id === pair.noteId
+          && !this.claims.some((claim) => claim.owner_id === owner && claim.conversation_id === row.id && claim.lease_until > Date.now()));
+      });
+      if (!valid || anchorCount !== count) return { meta: { changes: 0 } };
+      for (const pair of pairs) this.conversations.get(pair.id!)!.workspace_id = target;
+      return { meta: { changes: count } };
+    }
+    if (sql.startsWith("UPDATE note_links SET workspace_id = ?")) {
+      const [workspaceId, ownerId, ...noteIds] = values.map(String);
+      let changes = 0;
+      for (const link of this.links) {
+        if (link.owner_id === ownerId && noteIds.includes(link.source_note_id)) { link.workspace_id = workspaceId!; changes += 1; }
+      }
+      return { meta: { changes } };
+    }
     if (sql.startsWith("UPDATE notes SET workspace_id") && !sql.includes("CASE WHEN")) {
       const [target, id, owner, source, version, targetAgain, targetOwner, conflictOwner, conflictWorkspace, path] = values;
       const note = this.notes.get(String(id));
@@ -167,6 +220,26 @@ class MoveDb {
       const [owner_id, workspace_id, source_note_id, target_title] = values.map(String);
       this.links.push({ owner_id, workspace_id, source_note_id, target_title });
       return { meta: { changes: 1 } };
+    }
+    if (sql.startsWith("UPDATE notes SET workspace_id = CASE WHEN")) {
+      const endWhere = sql.lastIndexOf("WHERE owner_id = ? AND id IN (");
+      const idClause = sql.slice(endWhere).match(/WHERE owner_id = \? AND id IN \((?:\?,?)+\)/)?.[0] ?? "";
+      const count = (idClause.match(/\?/g) ?? []).length - 1;
+      const ids = values.slice(-count).map(String); const ownerId = String(values.at(-count - 1));
+      const target = String(values[1]);
+      const pairStart = 2;
+      const expected = Array.from({ length: count }, (_, index) => ({ id: String(values[pairStart + index * 2]), version: Number(values[pairStart + index * 2 + 1]) }));
+      const valid = expected.every((pair) => {
+        const note = this.notes.get(pair.id);
+        return Boolean(note && note.owner_id === ownerId && note.workspace_id === target && note.version === pair.version
+          && this.links.filter((link) => link.owner_id === ownerId && link.source_note_id === pair.id).every((link) => link.workspace_id === target));
+      }) && ids.every((id) => this.notes.get(id)?.owner_id === ownerId)
+        && !this.claims.some((claim) => ids.some((id) => [...this.conversations.values()].some((conversation) => conversation.note_id === id
+          && conversation.id === claim.conversation_id)) && claim.lease_until > Date.now())
+        && [...this.conversations.values()].filter((conversation) => conversation.owner_id === ownerId && ids.includes(conversation.note_id ?? ""))
+          .every((conversation) => conversation.workspace_id === target);
+      if (!valid) throw new Error("transaction consistency guard failed");
+      return { meta: { changes: count } };
     }
     if (sql.startsWith("UPDATE notes SET workspace_id = CASE")) {
       const [target, version, , noteId, targetWorkspace, expectedLinks, , , , ...rest] = values;
@@ -232,7 +305,7 @@ describe("manual workspace moves API", () => {
     expect(preview.conversation).toMatchObject({ id: "anchored-chat", title: "固定對話" });
 
     const moved = await call(env, context, "/api/workspace-moves", { ...anchoredMove, expectedVersion: 3, snapshot: preview.snapshot });
-    expect(moved.status).toBe(200);
+    expect(moved.status, await moved.clone().text()).toBe(200);
     expect(DB.notes.get("note-1")).toMatchObject({ workspace_id: "target", version: 4, embedding_status: "pending" });
     expect(DB.conversations.get("anchored-chat")).toMatchObject({ workspace_id: "target", model: "model-original", notes_enabled: 1, web_enabled: 1, source_workspace_ids: '["other-source"]' });
     expect(DB.links.find((link) => link.source_note_id === "note-1")?.workspace_id).toBe("target");
@@ -300,7 +373,7 @@ describe("manual workspace moves API", () => {
     const input = { kind: "conversation", sourceWorkspaceId: "source", targetWorkspaceId: "target", itemId: "plain-chat" };
     const preview = await (await call(env, context, "/api/workspace-moves/preview", input)).json() as { snapshot: unknown };
     const response = await call(env, context, "/api/workspace-moves", { ...input, snapshot: preview.snapshot });
-    expect(response.status).toBe(200);
+    expect(response.status, await response.clone().text()).toBe(200);
     expect(DB.conversations.get("plain-chat")).toMatchObject({ workspace_id: "target", model: "model-plain", title: "一般對話" });
   });
 

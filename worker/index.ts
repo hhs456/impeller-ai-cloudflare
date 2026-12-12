@@ -8,7 +8,7 @@ import { buildAgentOperationDescription, buildAgentUIGuide, findAgentOperations,
 import { executeAgentWorkspaceTool, type AgentWorkspaceToolName } from "./agent-workspace-tools";
 import { findOwnedNoteBacklinks, findSimilarOwnedNotes } from "./agent-note-tools";
 import { classifyImportArchivePath, loadAgentImportPreview, sameOrderedStrings, type AgentFileHandoff } from "./agent-file-tools";
-import { prepareAgentTransfer } from "./agent-transfer-tools";
+import { buildAgentTransferConfirmation, executeAgentTransfer, prepareAgentTransfer } from "./agent-transfer-tools";
 import { executeAgentMessageAction, resolveAgentMessageAction } from "./agent-message-tools";
 import { DEFAULT_PREFERENCES, decryptCredential, encryptCredential, isModelId, isProvider, maskCredential, parsePreferences } from "./settings";
 import { APPLICATION_VERSION, buildCapabilityDescription, CAPABILITY_CATALOG, detectExplicitCapabilityIntents, getToolCapability, needsCapabilityConsent, nextConsentPosition, TOOL_CATALOG, updateCapabilitySystemPrompt, validateToolArguments, type ApprovalCapability } from "./capabilities";
@@ -267,7 +267,7 @@ async function updateLinks(env: Env, note: Pick<NoteRow, "id" | "workspace_id" |
   await env.DB.batch(statements);
 }
 
-async function refreshEmbedding(env: Env, note: NoteRow) {
+async function refreshEmbedding(env: Env, note: Pick<NoteRow, "id" | "owner_id" | "workspace_id" | "path" | "title" | "body" | "version">) {
   const ids = Array.from({ length: MAX_CHUNKS_PER_NOTE }, (_, index) => `${note.id}-${index}`);
   try {
     await env.NOTE_INDEX.deleteByIds(ids);
@@ -917,10 +917,8 @@ async function handleChat(request: Request, env: Env, context: AppContext, ident
     }
     if (toolName === "transfer_notes") {
       const plan = await prepareAgentTransfer(env, identity.ownerId, args);
-      if (!plan) return null;
-      confirmation = { ...confirmation,
-        target: `來源「${plan.source.name}」→ 目標「${plan.target.name}」；${plan.mode === "move" ? "移轉" : "複製"}：${plan.notes.map((note) => `${note.path} V${note.version}`).join("、")}；目標衝突（略過）：${plan.conflicts.join("、") || "無"}`,
-        impact: `${plan.mode === "move" ? "成功項目會從來源工作區移除" : "來源筆記會保留"}；衝突項目會略過；錨定與無法解析的連結會使操作拒絕。` };
+      if (!plan || plan.blocked.length) return null;
+      confirmation = { ...confirmation, ...buildAgentTransferConfirmation(plan) };
     }
     if (toolName === "edit_user_message" || toolName === "rollback_user_message") {
       const snapshot = await resolveAgentMessageAction(env, identity.ownerId, conversation.id, targetMessageId, requestId,
@@ -1721,45 +1719,30 @@ async function handleChat(request: Request, env: Env, context: AppContext, ident
                     result = JSON.stringify({ error: "來源／目標權限、筆記版本、衝突或連結前置條件已變更；沒有移轉或複製任何筆記。" });
                     toolFailure = true;
                     emitTool(call.name, "移轉前置條件失效，未執行", String(args.mode ?? ""), traceId, order);
+                  } else if (plan.blocked.length) {
+                    result = JSON.stringify({ error: "移轉前置條件尚未解除；沒有移動或複製任何筆記。", blocked: plan.blocked,
+                      linkImpactCount: plan.linkImpactCount, linkImpacts: plan.linkImpacts, linkImpactsTruncated: plan.linkImpactsTruncated });
+                    toolFailure = true;
+                    emitTool(call.name, "存在待處理操作，未執行", plan.blocked.join("；"), traceId, order);
+                  } else if (!actionConfirmation
+                    || actionConfirmation.actionId !== "notes.transfer"
+                    || actionConfirmation.target !== buildAgentTransferConfirmation(plan).target
+                    || actionConfirmation.impact !== buildAgentTransferConfirmation(plan).impact) {
+                    result = JSON.stringify({ error: "移轉內容或連結影響在確認後已變更；沒有移動或複製任何筆記，請重新預覽。" });
+                    toolFailure = true;
+                    emitTool(call.name, "確認內容已過期，未執行", String(args.mode ?? ""), traceId, order);
                   } else {
-                    const conflictPaths = new Set(plan.conflicts.map((value) => value.slice(0, value.lastIndexOf("@"))));
-                    let moved = 0;
-                    let copied = 0;
-                    const skipped = [...conflictPaths];
-                    const failed: string[] = [];
-                    for (const note of plan.notes) {
-                      if (conflictPaths.has(note.path)) continue;
-                      try {
-                        if (plan.mode === "move") {
-                          const updated = await env.DB.prepare(`UPDATE notes SET workspace_id = ?, version = version + 1,
-                            embedding_status = 'pending', updated_at = datetime('now')
-                            WHERE id = ? AND owner_id = ? AND workspace_id = ? AND version = ?`)
-                            .bind(plan.target.id, note.id, identity.ownerId, plan.source.id, note.version).run();
-                          if (!updated.meta.changes) { failed.push(note.path); continue; }
-                          const movedNote = await getOwnedNote(env, identity.ownerId, note.id);
-                          if (!movedNote || movedNote.workspace_id !== plan.target.id) { failed.push(note.path); continue; }
-                          await updateLinks(env, movedNote);
-                          context.waitUntil(refreshEmbedding(env, movedNote));
-                          moved++;
-                        } else {
-                          const copyId = id();
-                          await env.DB.prepare(`INSERT INTO notes (id, workspace_id, owner_id, path, title, body)
-                            VALUES (?, ?, ?, ?, ?, ?)`)
-                            .bind(copyId, plan.target.id, identity.ownerId, note.path, note.title, note.body).run();
-                          const copy = await getOwnedNote(env, identity.ownerId, copyId);
-                          if (!copy) { failed.push(note.path); continue; }
-                          await updateLinks(env, copy);
-                          context.waitUntil(refreshEmbedding(env, copy));
-                          copied++;
-                        }
-                        stateChanged = true;
-                      } catch { failed.push(note.path); }
-                    }
-                    result = JSON.stringify({ mode: plan.mode, moved, copied, skippedConflict: skipped.length,
-                      skippedPaths: skipped, failed: failed.length, failedPaths: failed });
-                    if (failed.length) toolFailure = true;
-                    emitTool(call.name, failed.length ? "部分移轉失敗" : "移轉完成",
-                      `${moved} 移轉、${copied} 複製、${skipped.length} 衝突略過`, traceId, order);
+                    const execution = await executeAgentTransfer(env, identity.ownerId, plan);
+                    for (const note of [...execution.moved, ...execution.copied]) context.waitUntil(refreshEmbedding(env, note));
+                    stateChanged = execution.stateChanged;
+                    result = JSON.stringify({ mode: plan.mode, moved: execution.moved.map((note) => ({
+                      path: note.path, version: note.version, anchoredConversation: note.conversation?.title ?? null
+                    })), copied: execution.copied.map((note) => ({ path: note.path, version: note.version })),
+                    skippedConflicts: execution.skippedConflicts, failedPaths: execution.failedPaths, error: execution.error,
+                    linkImpactCount: plan.linkImpactCount, linkImpacts: plan.linkImpacts, linkImpactsTruncated: plan.linkImpactsTruncated });
+                    if (!execution.ok || execution.failedPaths.length) toolFailure = true;
+                    emitTool(call.name, execution.ok ? "移轉完成" : execution.stateChanged ? "移轉部分完成，狀態需確認" : "移轉失敗，已回復",
+                      `${execution.moved.length} 移動、${execution.copied.length} 複製、${execution.skippedConflicts.length} 衝突略過、${execution.failedPaths.length} 失敗`, traceId, order);
                   }
                 } else if (call.name === "create_note") {
                   const workspaceId = typeof args.workspaceId === "string" ? args.workspaceId : "";

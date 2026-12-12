@@ -33,6 +33,118 @@ function failure(message: string, status = 400) {
   return json({ error: message }, status);
 }
 
+export type WorkspaceNoteMoveGroup = { noteId: string; version: number; conversationId: string | null };
+
+function placeholders(count: number) {
+  return Array.from({ length: count }, () => "?").join(",");
+}
+
+function pendingMovePredicate(conversationIds: string[]) {
+  const ids = placeholders(conversationIds.length);
+  return `NOT EXISTS (SELECT 1 FROM chat_request_claims WHERE owner_id = ? AND conversation_id IN (${ids}) AND state = 'processing' AND lease_until > ?)
+    AND NOT EXISTS (SELECT 1 FROM context_consents WHERE owner_id = ? AND conversation_id IN (${ids}) AND used_at IS NULL AND expires_at > ?)
+    AND NOT EXISTS (SELECT 1 FROM agent_tool_approvals WHERE owner_id = ? AND conversation_id IN (${ids}) AND status = 'pending' AND expires_at > ?)
+    AND NOT EXISTS (SELECT 1 FROM agent_action_approvals WHERE owner_id = ? AND conversation_id IN (${ids}) AND status IN ('pending', 'approved') AND expires_at > ?)
+    AND NOT EXISTS (SELECT 1 FROM agent_tool_runs WHERE owner_id = ? AND conversation_id IN (${ids}) AND state IN ('processing', 'waiting') AND updated_at > datetime('now', '-5 minutes'))
+    AND NOT EXISTS (SELECT 1 FROM agent_file_handoffs WHERE owner_id = ? AND conversation_id IN (${ids}) AND status = 'bound' AND expires_at > ?)`;
+}
+
+export async function moveManualWorkspaceNoteGroups(
+  env: Env,
+  ownerId: string,
+  sourceWorkspaceId: string,
+  targetWorkspaceId: string,
+  groups: WorkspaceNoteMoveGroup[]
+) {
+  if (!groups.length) return true;
+  if (groups.length > 20 || new Set(groups.map((group) => group.noteId)).size !== groups.length) return false;
+  const noteIds = groups.map((group) => group.noteId);
+  const noteIdsSql = placeholders(noteIds.length);
+  const versionPairs = groups.map(() => "(?, ?)").join(",");
+  const versionValues = groups.flatMap((group) => [group.noteId, group.version]);
+  const expectedNextVersions = groups.map(() => "(?, ?)").join(",");
+  const expectedNextVersionValues = groups.flatMap((group) => [group.noteId, group.version + 1]);
+  const targetConflict = `NOT EXISTS (SELECT 1 FROM notes source_note JOIN notes target_note
+    ON target_note.owner_id = source_note.owner_id AND target_note.workspace_id = ? AND target_note.path = source_note.path
+    WHERE source_note.owner_id = ? AND source_note.workspace_id = ? AND source_note.id IN (${noteIdsSql}))`;
+  const targetConflictValues = [targetWorkspaceId, ownerId, sourceWorkspaceId, ...noteIds];
+  const movedTargetConflict = `NOT EXISTS (SELECT 1 FROM notes moved_note JOIN notes target_note
+    ON target_note.owner_id = moved_note.owner_id AND target_note.workspace_id = ? AND target_note.path = moved_note.path
+      AND target_note.id != moved_note.id
+    WHERE moved_note.owner_id = ? AND moved_note.workspace_id = ? AND moved_note.id IN (${noteIdsSql}))`;
+  const movedTargetConflictValues = [targetWorkspaceId, ownerId, targetWorkspaceId, ...noteIds];
+  const statements: D1PreparedStatement[] = [env.DB.prepare(`UPDATE notes SET workspace_id = ?, version = version + 1,
+    embedding_status = 'pending', updated_at = datetime('now')
+    WHERE owner_id = ? AND workspace_id = ? AND id IN (${noteIdsSql}) AND (id, version) IN (${versionPairs})
+      AND EXISTS (SELECT 1 FROM workspaces WHERE id = ? AND owner_id = ?) AND ${targetConflict}`)
+    .bind(targetWorkspaceId, ownerId, sourceWorkspaceId, ...noteIds, ...versionValues,
+      targetWorkspaceId, ownerId, ...targetConflictValues)];
+
+  const anchorGroups = groups.filter((group): group is WorkspaceNoteMoveGroup & { conversationId: string } => Boolean(group.conversationId));
+  const anchorIds = anchorGroups.map((group) => group.conversationId);
+  const anchorPairsSql = anchorGroups.map(() => "(id = ? AND note_id = ?)").join(" OR ");
+  const anchorPairsValues = anchorGroups.flatMap((group) => [group.conversationId, group.noteId]);
+  const now = Date.now();
+  if (anchorGroups.length) {
+    const pendingIds = placeholders(anchorIds.length);
+    const pendingValues = [
+      ownerId, ...anchorIds, now,
+      ownerId, ...anchorIds, now,
+      ownerId, ...anchorIds, now,
+      ownerId, ...anchorIds, now,
+      ownerId, ...anchorIds,
+      ownerId, ...anchorIds, now
+    ];
+    statements.push(env.DB.prepare(`UPDATE conversations SET workspace_id = ?, updated_at = datetime('now')
+      WHERE owner_id = ? AND workspace_id = ? AND (${anchorPairsSql})
+        AND (SELECT count(*) FROM conversations WHERE owner_id = ? AND workspace_id = ? AND id IN (${pendingIds}) AND (${anchorPairsSql})) = ?
+        AND (SELECT count(*) FROM notes WHERE owner_id = ? AND workspace_id = ? AND (id, version) IN (${expectedNextVersions})) = ?
+        AND ${pendingMovePredicate(anchorIds)}`)
+      .bind(targetWorkspaceId, ownerId, sourceWorkspaceId, ...anchorPairsValues,
+        ownerId, sourceWorkspaceId, ...anchorIds, ...anchorPairsValues, anchorGroups.length,
+        ownerId, targetWorkspaceId, ...expectedNextVersionValues, groups.length, ...pendingValues));
+  }
+  statements.push(env.DB.prepare(`UPDATE note_links SET workspace_id = ? WHERE owner_id = ? AND source_note_id IN (${noteIdsSql})
+    AND EXISTS (SELECT 1 FROM notes moved_note WHERE moved_note.id = note_links.source_note_id
+      AND moved_note.owner_id = ? AND moved_note.workspace_id = ? AND (moved_note.id, moved_note.version) IN (${expectedNextVersions}))`)
+    .bind(targetWorkspaceId, ownerId, ...noteIds, ownerId, targetWorkspaceId, ...expectedNextVersionValues));
+
+  const anchorGuard = anchorGroups.length ? `
+      AND (SELECT count(*) FROM conversations WHERE owner_id = ? AND workspace_id = ? AND id IN (${placeholders(anchorIds.length)})
+        AND (${anchorPairsSql})) = ?
+      AND NOT EXISTS (SELECT 1 FROM conversations WHERE owner_id = ? AND note_id IN (${noteIdsSql}) AND id NOT IN (${placeholders(anchorIds.length)}))
+       AND ${pendingMovePredicate(anchorIds)}`
+    : `AND NOT EXISTS (SELECT 1 FROM conversations WHERE owner_id = ? AND note_id IN (${noteIdsSql}))`;
+  const anchorGuardValues = anchorGroups.length ? [
+    ownerId, targetWorkspaceId, ...anchorIds, ...anchorPairsValues, anchorGroups.length,
+    ownerId, ...noteIds, ...anchorIds,
+    ownerId, ...anchorIds, now,
+    ownerId, ...anchorIds, now,
+    ownerId, ...anchorIds, now,
+    ownerId, ...anchorIds, now,
+    ownerId, ...anchorIds,
+    ownerId, ...anchorIds, now
+  ] : [ownerId, ...noteIds];
+  const guardValues = [
+    ownerId, targetWorkspaceId, ...groups.flatMap((group) => [group.noteId, group.version + 1]), groups.length,
+    ownerId, ...noteIds, targetWorkspaceId,
+    ...anchorGuardValues,
+    ...movedTargetConflictValues,
+    ownerId, ...noteIds
+  ];
+  statements.push(env.DB.prepare(`UPDATE notes SET workspace_id = CASE WHEN
+      (SELECT count(*) FROM notes WHERE owner_id = ? AND workspace_id = ? AND (id, version) IN (${expectedNextVersions})) = ?
+      AND NOT EXISTS (SELECT 1 FROM note_links WHERE owner_id = ? AND source_note_id IN (${noteIdsSql}) AND workspace_id != ?)
+      ${anchorGuard}
+      AND ${movedTargetConflict}
+      THEN workspace_id ELSE NULL END
+    WHERE owner_id = ? AND id IN (${noteIdsSql})`)
+    .bind(...guardValues));
+
+  const results = await env.DB.batch(statements);
+  return Number(results.at(-1)?.meta.changes ?? 0) === groups.length;
+}
+
 async function readInput(request: Request): Promise<MoveInput | null> {
   try { return await request.json() as MoveInput; } catch { return null; }
 }
@@ -132,7 +244,7 @@ async function findLinkImpact(env: Env, ownerId: string, sourceWorkspaceId: stri
     .localeCompare(`${b.direction}:${b.direction === "incoming" ? b.path : ""}:${b.target}`));
 }
 
-async function findMoveBlockers(env: Env, ownerId: string, conversationId: string) {
+export async function findMoveBlockers(env: Env, ownerId: string, conversationId: string) {
   const now = Date.now();
   const [claim, contextConsent, consent, action, run, handoff] = await Promise.all([
     env.DB.prepare(`SELECT attempt_id FROM chat_request_claims WHERE owner_id = ? AND conversation_id = ?
@@ -197,45 +309,18 @@ export async function handleManualWorkspaceMove(request: Request, env: Env, cont
     ownerId, conversationId, now, ownerId, conversationId, now, ownerId, conversationId, now, ownerId, conversationId, now,
     ownerId, conversationId, ownerId, conversationId, now
   ];
-  const statements: D1PreparedStatement[] = [];
   const now = Date.now();
   if (state.note) {
-    statements.push(env.DB.prepare(`UPDATE notes SET workspace_id = ?, version = version + 1, embedding_status = 'pending', updated_at = datetime('now')
-      WHERE id = ? AND owner_id = ? AND workspace_id = ? AND version = ?
-        AND EXISTS (SELECT 1 FROM workspaces WHERE id = ? AND owner_id = ?)
-        AND NOT EXISTS (SELECT 1 FROM notes WHERE owner_id = ? AND workspace_id = ? AND path = ? AND id != ?)`)
-      .bind(normalized.targetWorkspaceId, state.note.id, ownerId, normalized.sourceWorkspaceId, state.note.version,
-        normalized.targetWorkspaceId, ownerId, ownerId, normalized.targetWorkspaceId, state.note.path, state.note.id));
-    if (state.conversation) {
-      statements.push(env.DB.prepare(`UPDATE conversations SET workspace_id = ?, updated_at = datetime('now')
-        WHERE id = ? AND owner_id = ? AND workspace_id = ? AND note_id = ?
-          AND ${pendingConditions()}`)
-        .bind(normalized.targetWorkspaceId, state.conversation.id, ownerId, normalized.sourceWorkspaceId, state.note.id,
-          ...bindPending(state.conversation.id, now)));
+    try {
+      const moved = await moveManualWorkspaceNoteGroups(env, ownerId, normalized.sourceWorkspaceId, normalized.targetWorkspaceId, [{
+        noteId: state.note.id, version: state.note.version, conversationId: state.conversation?.id ?? null
+      }]);
+      if (!moved) return failure("項目在移動期間已變更，請重新預覽。", 409);
+    } catch {
+      return failure("項目在移動期間已變更或無法完整更新；未完成任何移動，請重新預覽。", 409);
     }
-    statements.push(env.DB.prepare("DELETE FROM note_links WHERE owner_id = ? AND source_note_id = ?")
-      .bind(ownerId, state.note.id));
-    for (const target of extractWikiLinks(state.note.body)) {
-      statements.push(env.DB.prepare(`INSERT INTO note_links (owner_id, workspace_id, source_note_id, target_title)
-        VALUES (?, ?, ?, ?)`)
-        .bind(ownerId, normalized.targetWorkspaceId, state.note.id, target));
-    }
-    const comboCheck = state.conversation
-      ? `AND EXISTS (SELECT 1 FROM conversations WHERE id = ? AND owner_id = ? AND workspace_id = ? AND note_id = ?)
-        AND NOT EXISTS (SELECT 1 FROM conversations WHERE owner_id = ? AND note_id = ? AND id != ?)
-        AND ${pendingConditions()}`
-      : "AND NOT EXISTS (SELECT 1 FROM conversations WHERE owner_id = ? AND note_id = ?)";
-    statements.push(env.DB.prepare(`UPDATE notes SET workspace_id = CASE WHEN workspace_id = ? AND version = ?
-        AND (SELECT count(*) FROM note_links WHERE owner_id = ? AND source_note_id = ? AND workspace_id = ?) = ?
-        AND NOT EXISTS (SELECT 1 FROM note_links WHERE owner_id = ? AND source_note_id = ? AND workspace_id != ?)
-        ${comboCheck} THEN workspace_id ELSE NULL END
-      WHERE id = ? AND owner_id = ?`)
-      .bind(normalized.targetWorkspaceId, state.note.version + 1, ownerId, state.note.id, normalized.targetWorkspaceId,
-        extractWikiLinks(state.note.body).length, ownerId, state.note.id, normalized.targetWorkspaceId,
-        ...(state.conversation ? [state.conversation.id, ownerId, normalized.targetWorkspaceId, state.note.id,
-          ownerId, state.note.id, state.conversation.id, ...bindPending(state.conversation.id, now)] : [ownerId, state.note.id]),
-        state.note.id, ownerId));
   } else if (state.conversation) {
+    const statements: D1PreparedStatement[] = [];
     statements.push(env.DB.prepare(`UPDATE conversations SET workspace_id = ?, updated_at = datetime('now')
       WHERE id = ? AND owner_id = ? AND workspace_id = ? AND note_id IS NULL
         AND ${pendingConditions()}`)
@@ -244,13 +329,12 @@ export async function handleManualWorkspaceMove(request: Request, env: Env, cont
     statements.push(env.DB.prepare(`UPDATE conversations SET workspace_id = CASE WHEN workspace_id = ?
         AND ${pendingConditions()} THEN workspace_id ELSE NULL END WHERE id = ? AND owner_id = ?`)
       .bind(normalized.targetWorkspaceId, ...bindPending(state.conversation.id, now), state.conversation.id, ownerId));
-  }
-
-  try {
-    const results = await env.DB.batch(statements);
-    if (!results.length || !results[results.length - 1]?.meta.changes) return failure("項目在移動期間已變更，請重新預覽。", 409);
-  } catch {
-    return failure("項目在移動期間已變更或無法完整更新；未完成任何移動，請重新預覽。", 409);
+    try {
+      const results = await env.DB.batch(statements);
+      if (!results.length || !results[results.length - 1]?.meta.changes) return failure("項目在移動期間已變更，請重新預覽。", 409);
+    } catch {
+      return failure("項目在移動期間已變更或無法完整更新；未完成任何移動，請重新預覽。", 409);
+    }
   }
 
   if (state.note) {
