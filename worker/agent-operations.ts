@@ -306,6 +306,24 @@ export const AGENT_OPERATION_CATALOG: AgentOperation[] = [
   }
 ];
 
+export function buildAgentOperationDescription() {
+  const modes: Record<AgentOperationMode, string> = {
+    agent: "Agent 工具操作",
+    confirm: "Agent 工具操作，須逐次取得使用者確認",
+    "ui-guide": "僅提供 UI 指引，不代替使用者操作"
+  };
+  const statuses: Record<AgentOperationStatus, string> = {
+    available: "已實作",
+    planned: "規劃中",
+    excluded: "Agent 排除",
+    native: "原生流程"
+  };
+  return [
+    `操作目錄（${AGENT_OPERATION_CATALOG_VERSION}）：模式表示 Agent 如何參與，實作狀態表示產品支援狀態；兩者不代表本輪權限或成功。實際工具呼叫仍受模型、能力開關、逐次確認及 Worker 驗證限制。`,
+    ...AGENT_OPERATION_CATALOG.map((operation) => `- ${operation.area}／${operation.action}：模式 ${modes[operation.mode]}；實作狀態 ${statuses[operation.status]}。${operation.toolName ? `工具 ${operation.toolName}。` : ""}`)
+  ].join("\n");
+}
+
 export function findAgentOperations(query: string, limit = 6) {
   const terms = query.toLocaleLowerCase().split(/[\s、，。！？；：]+/u).filter(Boolean).flatMap((term) => {
     if (!/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u.test(term)) return [term];

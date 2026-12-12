@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { TOOL_CATALOG } from "./capabilities";
-import { AGENT_OPERATION_CATALOG, AGENT_OPERATION_CATALOG_VERSION, buildAgentUIGuide, findAgentOperations, sanitizeAgentUIContext } from "./agent-operations";
+import { getToolCapability, TOOL_CATALOG } from "./capabilities";
+import { AGENT_OPERATION_CATALOG, AGENT_OPERATION_CATALOG_VERSION, buildAgentOperationDescription, buildAgentUIGuide, findAgentOperations, sanitizeAgentUIContext } from "./agent-operations";
 
 describe("trusted Agent operation inventory", () => {
   it("has a version, unique IDs, and complete intent/target/scope/result/UI fields", () => {
@@ -22,6 +22,24 @@ describe("trusted Agent operation inventory", () => {
     expect(available.every((operation) => operation.toolName)).toBe(true);
     expect([...new Set(available.map((operation) => operation.toolName))].sort()).toEqual(Object.keys(TOOL_CATALOG).sort());
     expect(available.find((operation) => operation.toolName === "get_ui_guide")?.mode).toBe("ui-guide");
+    for (const operation of available) {
+      expect(TOOL_CATALOG[operation.toolName!], operation.id).toBeDefined();
+      expect(getToolCapability(operation.toolName!), operation.id).toBe(TOOL_CATALOG[operation.toolName!]!.capability);
+    }
+    for (const name of Object.keys(TOOL_CATALOG)) {
+      expect(available.some((operation) => operation.toolName === name), name).toBe(true);
+    }
+  });
+
+  it("renders operation mode separately from implementation status", () => {
+    const description = buildAgentOperationDescription();
+    expect(description).toContain("模式表示 Agent 如何參與，實作狀態表示產品支援狀態");
+    expect(description).toContain("筆記／建立筆記：模式 Agent 工具操作；實作狀態 已實作。工具 create_note。");
+    expect(description).toContain("筆記／套用筆記提案：模式 Agent 工具操作，須逐次取得使用者確認；實作狀態 已實作。工具 apply_note_edit。");
+    expect(description).toContain("筆記／直接編輯筆記正文：模式 僅提供 UI 指引，不代替使用者操作；實作狀態 Agent 排除。");
+    expect(description).toContain("筆記／另存筆記副本：模式 Agent 工具操作；實作狀態 規劃中。");
+    expect(description).toContain("AI 設定／管理 API 憑證：模式 僅提供 UI 指引，不代替使用者操作；實作狀態 Agent 排除。");
+    expect(description).not.toContain("另存筆記副本：模式 Agent 可執行");
   });
 
   it("keeps permanent deletion and credentials UI-only and proposals separate from writes", () => {
@@ -56,6 +74,7 @@ describe("trusted Agent operation inventory", () => {
     const guide = buildAgentUIGuide("筆記操作在哪裡", context);
     expect(guide).toContain('"catalogVersion":"1.0.0"');
     expect(guide).toContain('"platform":"android"');
+    expect(guide).toContain("不代表身份、資源所有權、授權或動作已完成");
     expect(guide).not.toContain("private body");
     expect(guide).not.toContain("secret");
     expect(guide).not.toContain("entire page");

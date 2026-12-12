@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { buildCapabilityDescription, CAPABILITY_CATALOG, detectExplicitCapabilityIntents, needsCapabilityConsent, nextConsentPosition, TOOL_CATALOG, updateCapabilitySystemPrompt, validateToolArguments } from "./capabilities";
+import { APPLICATION_VERSION, buildCapabilityDescription, CAPABILITY_CATALOG, detectExplicitCapabilityIntents, needsCapabilityConsent, nextConsentPosition, TOOL_CATALOG, updateCapabilitySystemPrompt, validateToolArguments } from "./capabilities";
 
 describe("Agent capability catalog", () => {
   it("describes every provider tool and maps it to a known capability", () => {
@@ -22,6 +22,24 @@ describe("Agent capability catalog", () => {
     expect(unsupported).toContain("不能執行多步 Agent");
     expect(unsupported).toContain("無法查詢可信 UI 目錄或即時狀態");
     expect(unsupported).toContain("無法執行互動式多步工具或筆記修改提案");
+  });
+
+  it("includes trusted runtime metadata without identifying the developer", () => {
+    const prompt = buildCapabilityDescription({ notesEnabled: true, webEnabled: false, supportsTools: true,
+      hasAnchor: true, tavilyConfigured: false, applicationVersion: APPLICATION_VERSION,
+      modelId: "provider/model-id", modelName: "Catalog Model Name", permittedWorkspaceCount: 2 });
+    expect(prompt).toContain(`應用版本 ${APPLICATION_VERSION}`);
+    expect(prompt).toContain('本輪模型 ID "provider/model-id"，模型目錄名稱 "Catalog Model Name"');
+    expect(prompt).toContain("Worker 已驗證 2 個此對話允許的自有工作區");
+    expect(prompt).toContain("已驗證登入者是本軟體開發者");
+    expect(prompt).not.toContain("email");
+    expect(prompt).not.toContain("owner ID");
+
+    const unknown = buildCapabilityDescription({ notesEnabled: false, webEnabled: false, supportsTools: false,
+      hasAnchor: false, tavilyConfigured: false, applicationVersion: null, modelId: null, modelName: null });
+    expect(unknown).toContain("應用版本 未知");
+    expect(unknown).toContain('本輪模型 ID "未知"，模型目錄名稱 "未知"');
+    expect(unknown).toContain("tool calling 不支援");
   });
 
   it("requests consent only for clear tool intent, not topic mentions", () => {
@@ -47,10 +65,16 @@ describe("Agent capability catalog", () => {
 
   it("updates only the newly approved or denied capability in a resumed Agent prompt", () => {
     const messages = [{ role: "system", content: buildCapabilityDescription({ notesEnabled: false, webEnabled: false,
-      supportsTools: true, hasAnchor: true, tavilyConfigured: true }) }];
+      supportsTools: true, hasAnchor: true, tavilyConfigured: true, applicationVersion: "0.1.0",
+      modelId: "provider/model-id", modelName: "Catalog Name" }) }];
     updateCapabilitySystemPrompt(messages, new Set(["notes"]), new Set());
     expect(messages[0]!.content).toContain("筆記工具：在目前對話允許的工作區內搜尋或讀取私人 Markdown 筆記，或建立錨定筆記的可檢視修改提案。狀態：本輪已取得使用者的一次性授權，不會改變對話開關。");
     expect(messages[0]!.content).toContain("網路搜尋：使用 Tavily 搜尋公開網頁以查證即時或最新資訊。狀態：本對話開關關閉");
+    expect(messages[0]!.content).toContain('本輪模型 ID "provider/model-id"，模型目錄名稱 "Catalog Name"');
+
+    updateCapabilitySystemPrompt(messages, new Set(["notes"]), new Set(["web"]));
+    expect(messages[0]!.content).toContain("本輪已拒絕，不可使用或再次請求");
+    expect(messages[0]!.content).toContain("筆記工具：在目前對話允許的工作區內搜尋或讀取私人 Markdown 筆記，或建立錨定筆記的可檢視修改提案。狀態：本輪已取得使用者的一次性授權");
   });
 
   it("validates runtime arguments against the provider schemas", () => {
