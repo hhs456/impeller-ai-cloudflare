@@ -160,13 +160,13 @@ export function isExplicitAgentManagementIntent(toolName: string, userMessage: s
 
 export function isExplicitAgentNoteIntent(toolName: string, userMessage: string) {
   const text = userMessage.toLocaleLowerCase();
-  if (/(?:怎麼|如何|哪裡|要不要|該不該|可以嗎|能不能|how\s+to|where\s+(?:do|can)|should\s+i)/iu.test(text)) return false;
+  if (/(?:怎麼|怎樣|怎麼樣|如何|哪裡|要不要|該不該|可否|能否|是否|可以嗎|能不能|(?:可以|能)[^。！？?!\n]{0,40}(?:嗎|么|\?|？)|how\s+to|where\s+(?:do|can)|should\s+i)/iu.test(text)) return false;
   if (toolName === "create_note") return /(?:建立|新增|寫一篇|建一篇|create|write)/iu.test(text) && /(?:筆記|note)/iu.test(text);
   if (toolName === "rename_note") return /(?:(?:重新命名|改名|移動|搬移|rename|move).{0,30}(?:筆記|note)|(?:筆記|note).{0,30}(?:重新命名|改名|移動|搬移|rename|move))/iu.test(text);
   if (toolName === "apply_note_edit") return /(?:套用|批准|接受|採用|apply|accept).{0,30}(?:提案|修改|筆記|proposal)|(?:提案|修改|筆記|proposal).{0,30}(?:套用|批准|接受|採用|apply|accept)|(?:確認|就)?\s*(?:套用吧|apply\s+it)/iu.test(text);
   if (["import_notes", "preview_import"].includes(toolName)) return /(?:匯入|import)/iu.test(text) && /(?:ZIP|筆記|notes?)/iu.test(text);
   if (toolName === "export_workspace") return /(?:匯出|export)/iu.test(text) && /(?:筆記|工作區|聊天|notes?|workspace|chats?)/iu.test(text);
-  if (toolName === "transfer_notes") return /(?:移轉|轉移|搬移|複製|搬到|copy|move|transfer)/iu.test(text) && /(?:筆記|note)/iu.test(text);
+  if (toolName === "transfer_notes") return /(?:移轉|轉移|搬移|移動|複製|搬到|copy|move|transfer)/iu.test(text) && /(?:筆記|note)/iu.test(text);
   if (toolName === "propose_note_edit") return /(?:修改|編輯|更新|改寫|整理|edit|rewrite|update)/iu.test(text) && /(?:筆記|這篇|該篇|note)/iu.test(text);
   return false;
 }

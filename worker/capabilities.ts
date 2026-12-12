@@ -359,15 +359,19 @@ export function detectExplicitCapabilityIntents(text: string): Array<{ capabilit
   const noteEdit = /(?:修改|編輯|更新|改寫|整理)\s*[^。！？\n]{0,24}(?:筆記|這篇|該篇)/iu.exec(text);
   const noteCreate = /(?:建立|新增|寫一篇|建一篇)\s*[^。！？\n]{0,24}(?:筆記|notes?)(?:\s*(?:叫|命名為|標題為)\s*[^。！？\n]{1,50})?/iu.exec(text)
     ?? /(?:筆記|notes?)\s*(?:請)?(?:建立|新增)/iu.exec(text);
-  const noteRename = /(?:重新命名|改名|移動|搬移)\s*[^。！？\n]{0,24}(?:筆記|這篇|該篇)/iu.exec(text)
-    ?? /(?:筆記|這篇|該篇)\s*[^。！？\n]{0,24}(?:重新命名|改名|移動|搬移)/iu.exec(text);
+  const asksAboutNoteTransfer = /(?:怎麼|怎樣|怎麼樣|如何|哪裡|要不要|該不該|可否|能否|是否|可以嗎|能不能|(?:可以|能)[^。！？?!\n]{0,40}(?:嗎|么|\?|？)|how\s+to|where\s+(?:do|can)|should\s+i)/iu.test(text);
   const noteApply = /(?:套用|批准|接受|採用)\s*[^。！？\n]{0,30}(?:筆記|修改|提案)/iu.exec(text)
     ?? /(?:筆記|修改|提案)\s*[^。！？\n]{0,30}(?:套用|批准|接受|採用)/iu.exec(text)
     ?? /(?:確認|就)?\s*套用吧/iu.exec(text);
   const noteImport = /(?:匯入|import)\s*[^。！？\n]{0,24}(?:ZIP|筆記|notes?)/iu.exec(text)
     ?? /(?:ZIP|筆記|notes?)\s*[^。！？\n]{0,24}(?:匯入|import)/iu.exec(text);
-  const noteTransfer = /(?:移轉|轉移|搬移|複製|copy|move|transfer)\s*[^。！？\n]{0,24}(?:筆記|notes?)/iu.exec(text)
-    ?? /(?:筆記|notes?)\s*[^。！？\n]{0,24}(?:移轉|轉移|搬移|複製|copy|move|transfer)/iu.exec(text);
+  const noteTransfer = asksAboutNoteTransfer ? null
+    : /(?:移轉|轉移|搬移|移動|複製|copy|move|transfer)\s*[^。！？\n]{0,24}(?:筆記|notes?)/iu.exec(text)
+      ?? /(?:筆記|notes?)\s*[^。！？\n]{0,24}(?:移轉|轉移|搬移|移動|複製|copy|move|transfer)/iu.exec(text);
+  const noteRename = asksAboutNoteTransfer ? null
+    : noteTransfer && /(?:工作區|workspaces?)/iu.test(text) ? null
+      : /(?:重新命名|改名|移動|搬移)\s*[^。！？\n]{0,24}(?:筆記|這篇|該篇)/iu.exec(text)
+        ?? /(?:筆記|這篇|該篇)\s*[^。！？\n]{0,24}(?:重新命名|改名|移動|搬移)/iu.exec(text);
   const noteExport = /(?:匯出|export)\s*[^。！？\n]{0,24}(?:筆記|工作區|notes?|workspace)/iu.exec(text)
     ?? /(?:筆記|工作區|notes?|workspace)\s*[^。！？\n]{0,24}(?:匯出|export)/iu.exec(text);
   const web = /(?:搜尋網路|上網搜尋|搜尋網頁|網路搜尋|查網路|查詢網路|搜尋最新|查最新資訊|最新資訊|即時資訊|目前資訊|(?:今天|現在|目前|最新|即時).{0,16}(?:天氣|股價|匯率|新聞|比分|狀況)|(?:天氣|股價|匯率|新聞|比分|狀況).{0,16}(?:今天|現在|目前|最新|即時))/iu.exec(text);

@@ -73,6 +73,10 @@ describe("Agent capability catalog", () => {
     expect(detectExplicitCapabilityIntents("幫我找一下工作區筆記")).toHaveLength(1);
     expect(detectExplicitCapabilityIntents("幫我建立筆記 Plan.md").map((item) => item.capability)).toEqual(["notes"]);
     expect(detectExplicitCapabilityIntents("把 Plan.md 筆記重新命名").map((item) => item.capability)).toEqual(["notes"]);
+    expect(detectExplicitCapabilityIntents("將研究計畫筆記移動到產品規劃工作區")).toMatchObject([
+      { capability: "notes", purpose: "依你的要求移轉或複製指定筆記" }
+    ]);
+    expect(detectExplicitCapabilityIntents("如何移動這篇筆記到產品規劃工作區")).toEqual([]);
     expect(detectExplicitCapabilityIntents("套用剛才的筆記修改提案").map((item) => item.capability)).toEqual(["notes"]);
     expect(detectExplicitCapabilityIntents("確認套用吧").map((item) => item.capability)).toEqual(["notes"]);
     expect(detectExplicitCapabilityIntents("我在想筆記整理和網路資訊的差異")).toEqual([]);

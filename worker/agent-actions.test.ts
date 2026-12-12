@@ -108,5 +108,13 @@ describe("Agent action confirmation binding", () => {
     expect(isExplicitAgentNoteIntent("create_note", "如何建立一篇筆記？")).toBe(false);
     expect(isExplicitNoteAnchorIntent("建立筆記並錨定目前對話")).toBe(true);
     expect(isExplicitNoteAnchorIntent("建立筆記")).toBe(false);
+    expect(isExplicitAgentNoteIntent("rename_note", "將研究計畫筆記移動到產品規劃資料夾")).toBe(true);
+    expect(isExplicitAgentNoteIntent("transfer_notes", "如何移動這篇筆記？")).toBe(false);
+    expect(isExplicitAgentNoteIntent("transfer_notes", "可以把筆記移動到研究工作區嗎？")).toBe(false);
+    expect(isExplicitAgentNoteIntent("transfer_notes", "能不能移動這篇筆記？")).toBe(false);
+  });
+
+  it("recognizes direct transfer requests phrased as moving a note", () => {
+    expect(isExplicitAgentNoteIntent("transfer_notes", "將「研究/計畫.md」這篇筆記移動到「產品規劃」工作區")).toBe(true);
   });
 });
