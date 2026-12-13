@@ -24,8 +24,10 @@ export function normalizeWikiTarget(value: string) {
 }
 
 type Range = { start: number; end: number };
+export type NoteTagOccurrence = Range & { label: string; key: string; safeToRewrite: boolean; counted: boolean };
 type NoteTag = Range & { label: string; key: string };
 type WikiLink = Range & { target: string; label: string };
+type TagCandidate = NoteTagOccurrence & { legacy: boolean; reported: boolean };
 type PositionedNode = {
   type: string;
   position?: { start: { offset?: number }; end: { offset?: number } };
@@ -222,15 +224,17 @@ function escapedAt(source: string, offset: number) {
   return (offset - before) % 2 !== 0;
 }
 
-export function parseNoteMarkdown(body: string) {
+function parseNoteMarkdownDocument(body: string) {
   const { aliases: aliasMap, metadataError, textStart } = readMetadata(body);
   const aliases = Array.from(aliasMap.values());
   const contentStart = metadataError ? 0 : textStart;
   const source = body.slice(textStart);
   const candidates = [...source.matchAll(/\[\[([^\[\]|#\r\n]+)(?:#[^\[\]|\r\n]+)?(?:\|([^\[\]\r\n]+))?\]\]/g)]
     .filter(({ index }) => !escapedAt(source, index) && (source[index - 1] !== "!" || escapedAt(source, index - 1)));
-  const tags: NoteTag[] = [], links: WikiLink[] = [];
-  if (!candidates.length && !/#[\p{L}\p{N}_-]/u.test(source)) return { aliases, metadataError, contentStart, tags, links };
+  const links: WikiLink[] = [];
+  if (!candidates.length && !/#[\p{L}\p{N}_-]/u.test(source)) {
+    return { aliases, metadataError, contentStart, tags: [] as NoteTag[], tagOccurrences: [] as NoteTagOccurrence[], links };
+  }
   // Keep wiki labels and targets opaque to GFM (e.g. pipes and bare URLs),
   // without hiding delimiters that can close surrounding code or HTML.
   let markdown = "";
@@ -241,6 +245,7 @@ export function parseNoteMarkdown(body: string) {
   }
   const tree = fromMarkdown(markdown + source.slice(cursor), markdownOptions);
   const blocks: Range[] = [], excluded: Range[] = [], text: Range[] = [];
+  const linkLabels: Range[] = [], autoLinks: Range[] = [], images: Range[] = [];
   const pending: PositionedNode[] = [tree];
   while (pending.length) {
     const node = pending.pop()!;
@@ -249,6 +254,10 @@ export function parseNoteMarkdown(body: string) {
       if (node.type === "paragraph" || node.type === "heading" || node.type === "tableCell") blocks.push({ start, end });
       if (["link", "linkReference", "image", "imageReference", "inlineCode", "html"].includes(node.type)) excluded.push({ start, end });
       if (node.type === "text") text.push({ start, end });
+      if (node.type === "link" || node.type === "linkReference") {
+        (source[start] === "[" ? linkLabels : autoLinks).push({ start, end });
+      }
+      if (node.type === "image" || node.type === "imageReference") images.push({ start, end });
     }
     if (node.children) for (let index = node.children.length - 1; index >= 0; index--) pending.push(node.children[index]!);
   }
@@ -264,21 +273,68 @@ export function parseNoteMarkdown(body: string) {
     links.push({ target, label: match[2] ?? target, start: start + textStart, end: end + textStart });
   }
 
-  const seen = new Set<string>();
+  const tagCandidates: TagCandidate[] = [];
+  const seenPositions = new Set<string>();
+  const addTag = (label: string, start: number, safeToRewrite: boolean, legacy: boolean, reported = true) => {
+    const key = noteTagKey(label), end = start + label.length + 1;
+    const position = `${start}:${end}`;
+    if (!key || escapedAt(body, start) || seenPositions.has(position)) return;
+    seenPositions.add(position);
+    tagCandidates.push({ label, key, start, end, safeToRewrite, counted: legacy, legacy, reported });
+  };
   let link = 0;
   for (const range of text) {
     for (const match of source.slice(range.start, range.end).matchAll(/(?:^|[\s([{])#([\p{L}\p{N}\p{M}_-]+)/gu)) {
       const label = match[1]!;
       const start = textStart + range.start + match.index + match[0].length - label.length - 1;
       const end = start + label.length + 1;
-      const key = noteTagKey(label);
       while (links[link] && links[link]!.end <= start) link++;
-      if (!key || seen.has(key) || escapedAt(body, start) || (links[link] && links[link]!.start < end)) continue;
-      seen.add(key);
-      tags.push({ label, key, start, end });
+      if (links[link] && links[link]!.start < end) continue;
+      const isAutoLink = autoLinks.some(({ start: linkStart, end: linkEnd }) => linkStart < end && start < linkEnd);
+      const isLinkLabel = linkLabels.some(({ start: labelStart, end: labelEnd }) => labelStart <= range.start && range.end <= labelEnd);
+      addTag(label, start, !isLinkLabel && !isAutoLink, true, !isAutoLink);
     }
   }
-  return { aliases, metadataError, contentStart, tags, links };
+
+  // Image alt text is visible label content, but its Markdown delimiters and
+  // surrounding destination make source replacement unsafe.
+  for (const image of images) {
+    const imageSource = source.slice(image.start, image.end);
+    if (!imageSource.startsWith("![")) continue;
+    let depth = 1, close = -1;
+    for (let index = 2; index < imageSource.length; index++) {
+      if (escapedAt(imageSource, index)) continue;
+      if (imageSource[index] === "[") depth++;
+      else if (imageSource[index] === "]" && --depth === 0) { close = index; break; }
+    }
+    if (close < 0) continue;
+    const alt = imageSource.slice(2, close);
+    for (const match of alt.matchAll(/(?:^|[\s([{])#([\p{L}\p{N}\p{M}_-]+)/gu)) {
+      const label = match[1]!;
+      const start = textStart + image.start + 2 + match.index + match[0].length - label.length - 1;
+      addTag(label, start, false, false);
+    }
+  }
+
+  tagCandidates.sort((a, b) => a.start - b.start);
+  const seen = new Set<string>();
+  const tags: NoteTag[] = [];
+  for (const { label, key, start, end, legacy } of tagCandidates) {
+    if (!legacy || seen.has(key)) continue;
+    seen.add(key);
+    tags.push({ label, key, start, end });
+  }
+  const tagOccurrences = tagCandidates.filter(({ reported }) => reported)
+    .map(({ legacy, reported: _reported, ...occurrence }) => ({ ...occurrence, counted: legacy }));
+  return { aliases, metadataError, contentStart, tags, tagOccurrences, links };
+}
+
+export function parseNoteTagOccurrences(body: string): NoteTagOccurrence[] {
+  return parseNoteMarkdownDocument(body).tagOccurrences;
+}
+
+export function parseNoteMarkdown(body: string) {
+  return parseNoteMarkdownDocument(body);
 }
 
 export type WikiResolution<T> = { status: "invalid" } | { status: "missing"; path: string }

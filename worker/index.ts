@@ -17,8 +17,12 @@ import { handleManualWorkspaceMove } from "./manual-workspace-moves";
 import { createAssistantAnswerBuffer, replaySavedToolEvents } from "./chat-stream";
 import { ChatTimelineBuilder, MAX_REASONING_LENGTH, parseChatTimeline } from "./chat-timeline";
 import { openRouterAttributionHeaders } from "./openrouter-attribution";
-import { readNoteAliasKeys } from "../shared/note-markdown";
+import { noteTagKey, parseNoteMarkdown, readNoteAliasKeys } from "../shared/note-markdown";
 import { checkWikiNoteChange, loadWikiSnapshot, renameAgentWikiNote, wikiBacklinks, WIKI_ALIAS_LINK_ERROR, WIKI_RENAME_LINK_ERROR, WIKI_SNAPSHOT_ERRORS, writeWikiNoteChange } from "./wiki-links";
+import { addTagAlias, commitTagDelete, commitTagMerge, commitTagNameRemoval, commitTagRename, createTagPage, getTagPage,
+  indexTagNote, listTagNotes, listTagPages, previewTagDelete, previewTagMerge, previewTagNameRemoval, previewTagRename,
+  commitTagRewrite, getTagIndexState, parseTagPageMarkdown, previewTagRewrite, serializeTagPage, TAG_DESCRIPTION_MAX_BYTES,
+  applyTagPageImports, updateTagDescription } from "./tag-index";
 import type { AppContext, Env, Identity } from "./types";
 import type { ChatTimelineEntry } from "../src/lib/types";
 
@@ -35,7 +39,9 @@ type NoteRow = {
   updated_at: string;
 };
 
-type ImportItem = { path: string; content: string; conflict: boolean; existingNoteId?: string; existingVersion?: number };
+type ImportItem = { path: string; content: string; conflict: boolean; unchanged?: boolean; blockedByTags?: string[]; existingNoteId?: string; existingVersion?: number };
+type TagImportItem = { id: string; path: string; content: string; name: string; aliases: string[]; description: string;
+  conflict: "content" | "name" | "tombstone" | null; unchanged: boolean; existingVersion?: number; conflictingNames: string[]; blockedNotes: string[] };
 
 const jsonHeaders = { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" };
 const MAX_BODY_BYTES = 15 * 1024 * 1024;
@@ -269,7 +275,9 @@ async function updateLinks(env: Env, note: Pick<NoteRow, "id" | "workspace_id" |
     statements.push(env.DB.prepare(`INSERT OR IGNORE INTO tags (owner_id, note_id, tag) SELECT ?, ?, ? WHERE ${current}`)
       .bind(note.owner_id, note.id, tag, ...guard));
   }
-  await env.DB.batch(statements);
+  const [legacy, tagIndex] = await Promise.allSettled([env.DB.batch(statements), indexTagNote(env.DB, note, note)]);
+  if (tagIndex.status === "rejected") console.error("Failed to update note tag index", note.id, tagIndex.reason);
+  if (legacy.status === "rejected") throw legacy.reason;
 }
 
 async function refreshEmbedding(env: Env, note: Pick<NoteRow, "id" | "owner_id" | "workspace_id" | "path" | "title" | "body" | "version">) {
@@ -487,12 +495,33 @@ async function graphNeighbors(env: Env, ownerId: string, workspaceId: string, se
     for (const row of incoming.results) add(row, "反向連結");
   }
 
-  const shared = await env.DB.prepare(`SELECT n.id, n.path, n.title, GROUP_CONCAT(DISTINCT candidate.tag) AS shared_tags
-    FROM tags seed JOIN tags candidate ON candidate.owner_id = seed.owner_id AND candidate.tag = seed.tag
-    JOIN notes n ON n.id = candidate.note_id AND n.owner_id = candidate.owner_id AND n.workspace_id = ?
-    WHERE seed.owner_id = ? AND seed.note_id IN (${params}) AND candidate.note_id NOT IN (${params})
-    GROUP BY n.id ORDER BY count(DISTINCT candidate.tag) DESC, n.updated_at DESC LIMIT 60`)
-    .bind(workspaceId, ownerId, ...ids, ...ids).all<{ id: string; path: string; title: string; shared_tags: string | null }>();
+  const tagIndex = await getTagIndexState(env.DB, { owner_id: ownerId, workspace_id: workspaceId }).catch(() => ({ status: "failed" as const }));
+  const loadLegacySharedTags = () => env.DB.prepare(`SELECT n.id, n.path, n.title, GROUP_CONCAT(DISTINCT candidate.tag) AS shared_tags
+      FROM tags seed JOIN tags candidate ON candidate.owner_id = seed.owner_id AND candidate.tag = seed.tag
+      JOIN notes n ON n.id = candidate.note_id AND n.owner_id = candidate.owner_id AND n.workspace_id = ?
+      WHERE seed.owner_id = ? AND seed.note_id IN (${params}) AND candidate.note_id NOT IN (${params})
+      GROUP BY n.id ORDER BY count(DISTINCT candidate.tag) DESC, n.updated_at DESC LIMIT 60`)
+      .bind(workspaceId, ownerId, ...ids, ...ids).all<{ id: string; path: string; title: string; shared_tags: string | null }>();
+  let shared;
+  try {
+    shared = tagIndex.status === "ready"
+      ? await env.DB.prepare(`SELECT n.id, n.path, n.title, GROUP_CONCAT(DISTINCT primary_name.label) AS shared_tags
+        FROM note_tag_tokens seed
+        JOIN note_tag_index seed_index ON seed_index.owner_id = seed.owner_id AND seed_index.workspace_id = seed.workspace_id
+          AND seed_index.note_id = seed.note_id AND seed_index.indexed_version = (SELECT version FROM notes WHERE id = seed.note_id AND owner_id = seed.owner_id AND workspace_id = seed.workspace_id)
+        JOIN note_tag_tokens candidate ON candidate.owner_id = seed.owner_id AND candidate.workspace_id = seed.workspace_id AND candidate.tag_id = seed.tag_id
+        JOIN notes n ON n.id = candidate.note_id AND n.owner_id = candidate.owner_id AND n.workspace_id = seed.workspace_id
+        JOIN note_tag_index candidate_index ON candidate_index.owner_id = n.owner_id AND candidate_index.workspace_id = n.workspace_id
+          AND candidate_index.note_id = n.id AND candidate_index.indexed_version = n.version
+        JOIN tag_names primary_name ON primary_name.owner_id = candidate.owner_id AND primary_name.workspace_id = candidate.workspace_id
+          AND primary_name.tag_id = candidate.tag_id AND primary_name.is_primary = 1
+        WHERE seed.owner_id = ? AND seed.workspace_id = ? AND seed.note_id IN (${params}) AND candidate.note_id NOT IN (${params})
+        GROUP BY n.id ORDER BY count(DISTINCT candidate.tag_id) DESC, n.updated_at DESC LIMIT 60`)
+        .bind(ownerId, workspaceId, ...ids, ...ids).all<{ id: string; path: string; title: string; shared_tags: string | null }>()
+      : await loadLegacySharedTags();
+  } catch {
+    shared = await loadLegacySharedTags();
+  }
   for (const row of shared.results) {
     add(row, "共享標籤");
     const node = nodes.get(row.id);
@@ -526,9 +555,22 @@ export async function assembleNoteContext(
     return { anchorText: "", graphText: "", excerpts: retrieved.sources as Array<Record<string, unknown>>, omitted: 0, graphNodes: 0, retrievalUnavailable: retrieved.unavailable };
   }
 
-  const [anchorTags, outgoing, backlinks] = await Promise.all([
-    env.DB.prepare("SELECT tag FROM tags WHERE owner_id = ? AND note_id = ? ORDER BY tag LIMIT 40")
-      .bind(ownerId, anchor.id).all<{ tag: string }>(),
+  const tagIndex = await getTagIndexState(env.DB, { owner_id: ownerId, workspace_id: anchor.workspace_id }).catch(() => ({ status: "failed" as const }));
+  const loadLegacyAnchorTags = () => env.DB.prepare("SELECT tag FROM tags WHERE owner_id = ? AND note_id = ? ORDER BY tag LIMIT 40")
+    .bind(ownerId, anchor.id).all<{ tag: string }>();
+  let anchorTags;
+  if (tagIndex.status === "ready") {
+    try {
+      anchorTags = await env.DB.prepare(`SELECT DISTINCT primary_name.label AS tag FROM note_tag_tokens t
+          JOIN note_tag_index i ON i.owner_id = t.owner_id AND i.workspace_id = t.workspace_id AND i.note_id = t.note_id
+            AND i.indexed_version = (SELECT version FROM notes WHERE id = t.note_id AND owner_id = t.owner_id AND workspace_id = t.workspace_id)
+          JOIN tag_names primary_name ON primary_name.owner_id = t.owner_id AND primary_name.workspace_id = t.workspace_id
+            AND primary_name.tag_id = t.tag_id AND primary_name.is_primary = 1
+          WHERE t.owner_id = ? AND t.workspace_id = ? AND t.note_id = ? ORDER BY tag LIMIT 40`)
+        .bind(ownerId, anchor.workspace_id, anchor.id).all<{ tag: string }>();
+    } catch { anchorTags = await loadLegacyAnchorTags(); }
+  } else anchorTags = await loadLegacyAnchorTags();
+  const [outgoing, backlinks] = await Promise.all([
     env.DB.prepare(`SELECT DISTINCT l.target_title, n.id, n.path, n.title, n.body FROM note_links l JOIN notes n
       ON n.workspace_id = l.workspace_id AND n.owner_id = l.owner_id
         AND (lower(n.title) = lower(l.target_title) OR lower(n.path) = lower(l.target_title || '.md'))
@@ -2283,12 +2325,49 @@ async function handleChat(request: Request, env: Env, context: AppContext, ident
   return new Response(stream, { headers: { "content-type": "text/event-stream; charset=utf-8", "cache-control": "no-cache, no-transform", "x-accel-buffering": "no" } });
 }
 
+function inspectZipCentralDirectory(buffer: ArrayBuffer): "duplicate" | "unsupported" | null {
+  const view = new DataView(buffer);
+  const bytes = new Uint8Array(buffer);
+  const earliest = Math.max(0, bytes.length - 22 - 0xffff);
+  let end = -1;
+  for (let offset = bytes.length - 22; offset >= earliest; offset--) {
+    if (view.getUint32(offset, true) === 0x06054b50
+      && offset + 22 + view.getUint16(offset + 20, true) === bytes.length) { end = offset; break; }
+  }
+  if (end < 0) return null;
+  const disk = view.getUint16(end + 4, true);
+  const centralDisk = view.getUint16(end + 6, true);
+  const diskEntries = view.getUint16(end + 8, true);
+  const entryCount = view.getUint16(end + 10, true);
+  let offset = view.getUint32(end + 16, true);
+  if (disk || centralDisk || diskEntries !== entryCount) return "unsupported";
+  if (entryCount === 0xffff || offset === 0xffffffff) return "unsupported";
+  const names = new Set<string>();
+  for (let index = 0; index < entryCount; index++) {
+    if (offset + 46 > end || view.getUint32(offset, true) !== 0x02014b50) return null;
+    const nameLength = view.getUint16(offset + 28, true);
+    const extraLength = view.getUint16(offset + 30, true);
+    const commentLength = view.getUint16(offset + 32, true);
+    const nameStart = offset + 46;
+    const nameEnd = nameStart + nameLength;
+    if (nameEnd > end) return null;
+    const name = Array.from(bytes.subarray(nameStart, nameEnd), (byte) => byte.toString(16).padStart(2, "0")).join("");
+    if (names.has(name)) return "duplicate";
+    names.add(name);
+    offset = nameEnd + extraLength + commentLength;
+  }
+  return null;
+}
+
 async function previewImport(request: Request, env: Env, ownerId: string, workspaceId: string) {
   if (!await ownsWorkspace(env, ownerId, workspaceId)) return error("找不到工作區。", 404);
   const length = Number(request.headers.get("content-length") ?? 0);
   if (length > 15 * 1024 * 1024) return error("ZIP 壓縮檔超過 15 MB。", 413);
   const archive = await request.arrayBuffer();
   if (archive.byteLength > 15 * 1024 * 1024) return error("ZIP 壓縮檔超過 15 MB。", 413);
+  const duplicateCheck = inspectZipCentralDirectory(archive);
+  if (duplicateCheck === "duplicate") return error("ZIP 含重複原始 entry path，已取消匯入。", 409);
+  if (duplicateCheck === "unsupported") return error("不支援 ZIP64 或多磁碟 ZIP；請重新壓縮為標準 ZIP 格式。", 413);
   let zip: JSZip;
   try {
     zip = await JSZip.loadAsync(archive, { checkCRC32: false });
@@ -2298,24 +2377,32 @@ async function previewImport(request: Request, env: Env, ownerId: string, worksp
   const files = Object.values(zip.files).filter((entry) => !entry.dir);
   if (files.length > MAX_IMPORT_FILES) return error(`ZIP 檔案數不可超過 ${MAX_IMPORT_FILES} 個。`, 413);
   const markdownEntries: Array<{ entry: JSZip.JSZipObject; path: string }> = [];
+  const tagEntries: Array<{ entry: JSZip.JSZipObject; path: string; id: string }> = [];
   let totalSize = 0;
   let skippedUnsupported = 0;
   for (const entry of files) {
     const originalName = (entry as JSZip.JSZipObject & { unsafeOriginalName?: string }).unsafeOriginalName ?? entry.name;
+    const tagPath = /^\.impeller\/tags\/([0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})\.md$/u.exec(originalName);
     const classification = classifyImportArchivePath(originalName);
     const dataSize = (entry as JSZip.JSZipObject & { _data?: { uncompressedSize?: number } })._data?.uncompressedSize;
-    if (classification.kind === "unsafe") {
+    if (classification.kind === "unsafe" && !tagPath) {
+      if (originalName.toLocaleLowerCase().startsWith(".impeller")) return error("ZIP 標籤路徑格式錯誤；僅接受 `.impeller/tags/<小寫 UUID>.md`。", 400);
       return error("ZIP 含有不安全路徑，已取消匯入。", 400);
     }
     if (dataSize === undefined) return error("ZIP 缺少可驗證的檔案大小。", 400);
     if (dataSize > MAX_IMPORT_FILE_BYTES) return error(`單一 Markdown 檔不可超過 ${MAX_IMPORT_FILE_BYTES / 1024 / 1024} MB。`, 413);
     totalSize += dataSize;
     if (totalSize > MAX_IMPORT_TOTAL_BYTES) return error("ZIP 解壓後總大小超過 25 MB。", 413);
+    if (tagPath) {
+      tagEntries.push({ entry, path: originalName, id: tagPath[1]! });
+      continue;
+    }
     if (classification.kind === "unsupported") { skippedUnsupported++; continue; }
+    if (classification.kind !== "markdown") return error("ZIP 含有不安全路徑，已取消匯入。", 400);
     markdownEntries.push({ entry, path: classification.path });
   }
-  const existing = await env.DB.prepare("SELECT id, path, version FROM notes WHERE owner_id = ? AND workspace_id = ?")
-    .bind(ownerId, workspaceId).all<{ id: string; path: string; version: number }>();
+  const existing = await env.DB.prepare("SELECT id, path, body, version FROM notes WHERE owner_id = ? AND workspace_id = ?")
+    .bind(ownerId, workspaceId).all<{ id: string; path: string; body: string; version: number }>();
   const existingPaths = new Map(existing.results.map((row) => [row.path, row]));
   const seen = new Set<string>();
   const items: ImportItem[] = [];
@@ -2323,16 +2410,89 @@ async function previewImport(request: Request, env: Env, ownerId: string, worksp
     if (seen.has(path)) return error(`ZIP 內有重複路徑：${path}`, 409);
     seen.add(path);
     const match = existingPaths.get(path);
-    items.push({ path, content: await entry.async("string"), conflict: Boolean(match),
+    const content = await entry.async("string");
+    const unchanged = Boolean(match && match.body === content);
+    items.push({ path, content, conflict: Boolean(match && !unchanged), unchanged,
       ...(match ? { existingNoteId: match.id, existingVersion: match.version } : {}) });
   }
-  return json({ items, summary: { files: items.length, conflicts: items.filter((item) => item.conflict).length, skippedUnsupported, totalBytes: totalSize } });
+  const seenTagIds = new Set<string>();
+  const tagFiles: Array<{ path: string; id: string; content: string; page: NonNullable<ReturnType<typeof parseTagPageMarkdown>> }> = [];
+  for (const { entry, path, id: tagId } of tagEntries) {
+    if (seen.has(path) || seenTagIds.has(tagId)) return error(`ZIP 內有重複標籤路徑或 UUID：${path}`, 409);
+    seen.add(path); seenTagIds.add(tagId);
+    const content = await entry.async("string");
+    const page = parseTagPageMarkdown(content, tagId);
+    if (!page) return error(`標籤頁 metadata 無效：${path}`, 400);
+    tagFiles.push({ path, id: tagId, content, page });
+  }
+
+  const existingTags = await env.DB.prepare(`SELECT p.id, p.status, p.merged_into, p.description_md, p.version,
+      n.key, n.label, n.is_primary FROM tag_pages p LEFT JOIN tag_names n
+      ON n.owner_id = p.owner_id AND n.workspace_id = p.workspace_id AND n.tag_id = p.id
+      WHERE p.owner_id = ? AND p.workspace_id = ?`).bind(ownerId, workspaceId)
+    .all<{ id: string; status: "active" | "merged" | "deleted"; merged_into: string | null; description_md: string; version: number;
+      key: string | null; label: string | null; is_primary: number | null }>();
+  const existingById = new Map<string, { status: string; merged_into: string | null; description: string; version: number; names: Array<{ key: string; label: string; primary: boolean }> }>();
+  const existingByKey = new Map<string, string>();
+  for (const row of existingTags.results) {
+    const page = existingById.get(row.id) ?? { status: row.status, merged_into: row.merged_into, description: row.description_md, version: row.version, names: [] };
+    if (row.key && row.label) {
+      page.names.push({ key: row.key, label: row.label, primary: row.is_primary === 1 });
+      if (row.status === "active") existingByKey.set(row.key, row.id);
+    }
+    existingById.set(row.id, page);
+  }
+  const incomingKeyOwners = new Map<string, Set<string>>();
+  for (const { id: tagId, page } of tagFiles) {
+    for (const label of [page.name, ...page.aliases]) {
+      const key = noteTagKey(label)!;
+      const owners = incomingKeyOwners.get(key) ?? new Set<string>();
+      owners.add(tagId); incomingKeyOwners.set(key, owners);
+    }
+  }
+  const tags: TagImportItem[] = tagFiles.map(({ id: tagId, path, content, page }) => {
+    const existingPage = existingById.get(tagId);
+    const importedNames = [{ key: noteTagKey(page.name)!, label: page.name, primary: true },
+      ...page.aliases.map((label) => ({ key: noteTagKey(label)!, label, primary: false }))];
+    const conflictingNames = new Set<string>();
+    for (const name of importedNames) {
+      const occupiedBy = existingByKey.get(name.key);
+      if (occupiedBy && occupiedBy !== tagId) conflictingNames.add(name.label);
+      if ([...(incomingKeyOwners.get(name.key) ?? [])].some((otherId) => otherId !== tagId)) conflictingNames.add(name.label);
+    }
+    let unchanged = false;
+    let conflict: TagImportItem["conflict"] = null;
+    if (existingPage && existingPage.status !== "active") conflict = "tombstone";
+    else if (conflictingNames.size) conflict = "name";
+    else if (existingPage) {
+      const oldNames = [...existingPage.names].sort((a, b) => a.key.localeCompare(b.key));
+      const newNames = [...importedNames].sort((a, b) => a.key.localeCompare(b.key));
+      unchanged = existingPage.description === page.description && JSON.stringify(oldNames) === JSON.stringify(newNames);
+      if (!unchanged) conflict = "content";
+    }
+    return { id: tagId, path, content, name: page.name, aliases: page.aliases, description: page.description,
+      conflict, unchanged, ...(existingPage ? { existingVersion: existingPage.version } : {}),
+      conflictingNames: [...conflictingNames], blockedNotes: [] };
+  });
+  for (const item of items) {
+    const noteKeys = new Set(parseNoteMarkdown(item.content).tags.map((tag) => tag.key));
+    const blocked = tags.filter((tag) => [tag.name, ...tag.aliases].some((name) => {
+      const key = noteTagKey(name)!;
+      return noteKeys.has(key) && existingByKey.get(key) !== tag.id;
+    }));
+    item.blockedByTags = blocked.map((tag) => tag.name);
+    for (const tag of blocked) tag.blockedNotes.push(item.path);
+  }
+  const noteConflicts = items.filter((item) => item.conflict).length;
+  return json({ items, tags, summary: { files: items.length + tags.length, noteFiles: items.length, tagFiles: tags.length,
+    conflicts: noteConflicts, tagConflicts: tags.filter((tag) => tag.conflict).length, skippedUnsupported, totalBytes: totalSize } });
 }
 
 async function createAgentFileHandoff(request: Request, env: Env, ownerId: string, workspaceId: string) {
   const previewResponse = await previewImport(request.clone() as unknown as Request, env, ownerId, workspaceId);
   if (!previewResponse.ok) return previewResponse;
-  const preview = await previewResponse.json() as { items: ImportItem[]; summary: { files: number; conflicts: number; skippedUnsupported: number; totalBytes: number } };
+  const preview = await previewResponse.json() as { items: ImportItem[]; tags?: TagImportItem[]; summary: { files: number; conflicts: number; skippedUnsupported: number; totalBytes: number } };
+  if (preview.tags?.length) return error("此 ZIP 含有標籤頁；標籤定義僅支援手動工作區匯入，請在標籤分頁確認後匯入。", 409);
   if (preview.items.length > 100) return error("Agent 短效檔案交接最多 100 個 Markdown 檔；較大的 ZIP 請使用一般匯入流程。", 413);
   if (preview.summary.conflicts > 20 || preview.items.some((item) => item.path.length > 220)) {
     return error("Agent 覆寫確認最多列出 20 個衝突，路徑最多 220 字元；請使用一般匯入流程處理此 ZIP。", 413);
@@ -2561,6 +2721,170 @@ async function routeApi(request: Request, env: Env, context: AppContext, identit
     return json({ notes: notes.results });
   }
 
+  const workspaceTagsMatch = path.match(/^\/api\/workspaces\/([^/]+)\/tags$/);
+  if (workspaceTagsMatch) {
+    const workspaceId = decodeURIComponent(workspaceTagsMatch[1]!);
+    if (!await ownsWorkspace(env, identity.ownerId, workspaceId)) return error("找不到工作區。", 404);
+    const scope = { owner_id: identity.ownerId, workspace_id: workspaceId };
+    if (method === "GET") {
+      const query = (url.searchParams.get("q") ?? "").trim().slice(0, 100);
+      return json(await listTagPages(env.DB, scope, query));
+    }
+    if (method === "POST") {
+      const input = await readJson<{ name?: unknown; description?: unknown }>(request);
+      const result = await createTagPage(env.DB, scope, input?.name, input?.description ?? "");
+      if (result.status === "invalid") return error("標籤名稱或說明格式錯誤；名稱最多 80 個字元，說明最多 128 KiB。");
+      if (result.status === "conflict") return error("標籤名稱剛被其他操作使用，請重新載入。", 409);
+      return json({ tag: result.tag, existing: result.status === "existing" }, result.status === "created" ? 201 : 200);
+    }
+  }
+
+  const workspaceTagMatch = path.match(/^\/api\/workspaces\/([^/]+)\/tags\/([^/]+)(?:\/(notes|rename-preview|rename|aliases|alias-remove-preview|alias-remove|merge-preview|merge|delete-preview|delete|rewrite-preview|rewrite))?$/);
+  if (workspaceTagMatch) {
+    const workspaceId = decodeURIComponent(workspaceTagMatch[1]!);
+    const tagId = decodeURIComponent(workspaceTagMatch[2]!);
+    if (!await ownsWorkspace(env, identity.ownerId, workspaceId)) return error("找不到工作區。", 404);
+    const scope = { owner_id: identity.ownerId, workspace_id: workspaceId };
+    const action = workspaceTagMatch[3];
+    if (action === "notes" && method === "GET") {
+      const parsedLimit = Math.max(1, Math.min(100, Number(url.searchParams.get("limit")) || 40));
+      const result = await listTagNotes(env.DB, scope, tagId, url.searchParams.get("cursor") ?? "", parsedLimit);
+      if (!await getTagPage(env.DB, scope, tagId)) return error("找不到標籤。", 404);
+      return json(result);
+    }
+    if (action === "rename-preview" && method === "POST") {
+      const input = await readJson<{ name?: unknown }>(request, 16 * 1024);
+      const result = await previewTagRename(env.DB, scope, tagId, input?.name);
+      if (result.status === "invalid") return error("標籤名稱格式錯誤。", 400);
+      if (result.status === "missing") return error("找不到標籤。", 404);
+      if (result.status === "failed" || result.status === "pending") return json({ error: "標籤索引整理中，完成後才能預覽此操作。", index: result }, 503);
+      if (result.status === "conflict") return json({ error: `此名稱已屬於「${result.occupied.primary_name}」標籤頁。`, occupied: result.occupied }, 409);
+      return json(result);
+    }
+    if (action === "rename" && method === "POST") {
+      const input = await readJson<{ version?: number; name?: unknown; expectedReferences?: Array<{ id?: string; version?: number }> }>(request, 128 * 1024);
+      if (!input || !Number.isInteger(input.version) || typeof input.name !== "string" || !Array.isArray(input.expectedReferences)
+        || input.expectedReferences.length > 500 || input.expectedReferences.some((row) => typeof row.id !== "string" || !Number.isInteger(row.version))) {
+        return error("標籤改名提交格式錯誤。");
+      }
+      const result = await commitTagRename(env.DB, scope, tagId, input.version!, input.name,
+        input.expectedReferences.map((row) => ({ id: row.id!, version: row.version! })));
+      if (result === "invalid") return error("標籤名稱格式錯誤。");
+      if (result === "missing") return error("找不到標籤。", 404);
+      if (result === "pending" || result === "failed") return error("標籤索引整理中，完成後才能改名。", 503);
+      if (result === "stale") return error("標籤、名稱或引用已變更，請重新預覽。", 409);
+      return json({ ok: true, tag: await getTagPage(env.DB, scope, tagId) });
+    }
+    if (action === "rewrite-preview" && method === "POST") {
+      const input = await readJson<{ alias?: unknown }>(request, 16 * 1024);
+      const result = await previewTagRewrite(env.DB, scope, tagId, input?.alias);
+      if (result.status === "invalid") return error("別名格式錯誤。");
+      if (result.status === "missing") return error("找不到標籤或別名。", 404);
+      if (result.status === "primary") return error("正名不能改寫為自身。");
+      if (result.status === "pending" || result.status === "failed") return error("標籤索引整理中，完成後才能安全改寫。", 503);
+      return json(result);
+    }
+    if (action === "rewrite" && method === "POST") {
+      const input = await readJson<{ alias?: unknown; version?: number; fingerprint?: string }>(request, 32 * 1024);
+      if (!input || !Number.isInteger(input.version) || typeof input.alias !== "string" || typeof input.fingerprint !== "string") {
+        return error("標籤批次改寫提交格式錯誤。");
+      }
+      const result = await commitTagRewrite(env.DB, scope, tagId, input.version!, input.alias, input.fingerprint);
+      if (result.status === "invalid") return error("標籤批次改寫提交格式錯誤。");
+      if (result.status === "pending" || result.status === "failed" || result.status === "limit"
+        || result.status === "rewrite-limit" || result.status === "payload-limit") return error("標籤索引或安全限制已變更，請重新預覽。", 409);
+      if (result.status === "unsafe") return error("含有無法安全改寫的 Markdown 標籤位置；請保留別名或手動處理。", 409);
+      if (result.status !== "rewritten") return error("工作區或標籤在預覽後已變更，請重新預覽。", 409);
+      for (const row of result.notes) {
+        const saved = await env.DB.prepare("SELECT * FROM notes WHERE id = ? AND owner_id = ? AND workspace_id = ?")
+          .bind(row.id, identity.ownerId, workspaceId).first<NoteRow>();
+        if (saved) await refreshSavedNote(env, context, saved);
+      }
+      return json({ ok: true, rewritten: result.notes.length, notes: result.notes.map(({ id, version }) => ({ id, version })) });
+    }
+    if (action === "aliases" && method === "POST") {
+      const input = await readJson<{ version?: number; name?: unknown }>(request, 16 * 1024);
+      if (!input || !Number.isInteger(input.version)) return error("標籤版本格式錯誤。");
+      const result = await addTagAlias(env.DB, scope, tagId, input.version!, input.name);
+      if (result.status === "invalid") return error("別名格式錯誤；名稱最多 80 個字元。");
+      if (result.status === "missing") return error("找不到標籤。", 404);
+      if (result.status === "limit") return error("每個標籤頁最多有 64 個別名。");
+      if (result.status === "pending" || result.status === "failed") return error("標籤索引整理中，完成後才能管理別名。", 503);
+      if (result.status === "conflict") return json({ error: `此名稱已屬於「${result.occupied.primary_name}」標籤頁，請先開啟該頁或使用明確合併。`, occupied: result.occupied }, 409);
+      if (result.status === "stale") return error("標籤版本或索引狀態已變更，請重新載入。", 409);
+      return json(await getTagPage(env.DB, scope, tagId));
+    }
+    if (action === "alias-remove-preview" && method === "POST") {
+      const input = await readJson<{ name?: unknown }>(request, 16 * 1024);
+      const result = await previewTagNameRemoval(env.DB, scope, tagId, input?.name);
+      if (result.status === "invalid") return error("標籤名稱格式錯誤。");
+      if (result.status === "missing") return error("找不到此別名。", 404);
+      if (result.status === "primary") return error("正名不可當作別名移除；請使用改名操作。", 409);
+      if (result.status === "pending" || result.status === "failed") return error("標籤索引整理中，完成後才能檢查別名引用。", 503);
+      return json(result);
+    }
+    if (action === "alias-remove" && method === "POST") {
+      const input = await readJson<{ version?: number; name?: unknown }>(request, 16 * 1024);
+      if (!input || !Number.isInteger(input.version)) return error("標籤版本格式錯誤。");
+      const result = await commitTagNameRemoval(env.DB, scope, tagId, input.version!, input.name);
+      if (result === "invalid") return error("標籤名稱格式錯誤。");
+      if (result === "stale") return error("別名仍有引用，或標籤版本／索引已變更；請重新預覽。", 409);
+      return json(await getTagPage(env.DB, scope, tagId));
+    }
+    if (action === "merge-preview" && method === "POST") {
+      const input = await readJson<{ targetId?: unknown; appendSourceDescription?: unknown }>(request, 16 * 1024);
+      const result = await previewTagMerge(env.DB, scope, tagId, typeof input?.targetId === "string" ? input.targetId : "",
+        input?.appendSourceDescription === true);
+      if (result.status === "invalid") return error("合併目標無效。");
+      if (result.status === "missing") return error("找不到來源或目標標籤。", 404);
+      if (result.status === "alias-limit") return json({ error: "合併後別名數超過 64 個。", aliasCount: result.aliasCount }, 409);
+      if (result.status === "pending" || result.status === "failed") return error("標籤索引整理中，完成後才能預覽合併。", 503);
+      return json(result);
+    }
+    if (action === "merge" && method === "POST") {
+      const input = await readJson<{ targetId?: unknown; sourceVersion?: number; targetVersion?: number; appendSourceDescription?: boolean;
+        sourceReferences?: Array<{ id?: string; version?: number }>; targetReferences?: Array<{ id?: string; version?: number }> }>(request, 128 * 1024);
+      const validReferences = (references: typeof input extends null ? never : NonNullable<typeof input>["sourceReferences"]) =>
+        Array.isArray(references) && references.length <= 500 && references.every((row) => typeof row.id === "string" && Number.isInteger(row.version));
+      if (!input || typeof input.targetId !== "string" || !Number.isInteger(input.sourceVersion) || !Number.isInteger(input.targetVersion)
+        || !validReferences(input.sourceReferences) || !validReferences(input.targetReferences)) return error("標籤合併提交格式錯誤。");
+      const result = await commitTagMerge(env.DB, scope, tagId, input.targetId, input.sourceVersion!, input.targetVersion!,
+        input.appendSourceDescription === true,
+        input.sourceReferences!.map((row) => ({ id: row.id!, version: row.version! })),
+        input.targetReferences!.map((row) => ({ id: row.id!, version: row.version! })));
+      if (result === "invalid") return error("不能將標籤合併至自身。");
+      if (result === "missing") return error("找不到來源或目標標籤。", 404);
+      if (result === "limit") return error("合併後說明或別名數超出限制。", 409);
+      if (result === "stale") return error("標籤、筆記引用或版本已變更，請重新預覽。", 409);
+      return json({ ok: true, source: await getTagPage(env.DB, scope, tagId), target: await getTagPage(env.DB, scope, input.targetId) });
+    }
+    if (action === "delete-preview" && method === "POST") {
+      const result = await previewTagDelete(env.DB, scope, tagId);
+      if (result.status === "missing") return error("找不到標籤。", 404);
+      if (result.status !== "ready") return error("標籤索引整理中，完成後才能檢查刪除影響。", 503);
+      return json({ ...result, deletable: result.references.length === 0 && result.tagPageReferences.length === 0 });
+    }
+    if (action === "delete" && method === "POST") {
+      const input = await readJson<{ version?: number }>(request, 16 * 1024);
+      if (!input || !Number.isInteger(input.version)) return error("標籤版本格式錯誤。");
+      const result = await commitTagDelete(env.DB, scope, tagId, input.version!);
+      if (result === "stale") return error("標籤仍有引用，或版本／索引已變更；請重新預覽。", 409);
+      return json({ ok: true });
+    }
+    if (!action && method === "GET") {
+      const result = await getTagPage(env.DB, scope, tagId);
+      return result ? json(result) : error("找不到標籤。", 404);
+    }
+    if (!action && method === "PATCH") {
+      const input = await readJson<{ version?: number; description?: unknown }>(request, TAG_DESCRIPTION_MAX_BYTES + 1024);
+      if (!input || !Number.isInteger(input.version)) return error("標籤版本格式錯誤。");
+      const result = await updateTagDescription(env.DB, scope, tagId, input.version!, input.description);
+      if (result === "invalid") return error("標籤說明格式錯誤或超過 128 KiB。");
+      if (result === "stale") return error("標籤版本或索引狀態已變更，請重新載入。", 409);
+      return json(await getTagPage(env.DB, scope, tagId));
+    }
+  }
+
   const noteIndexStatusMatch = path.match(/^\/api\/workspaces\/([^/]+)\/notes\/index-status$/);
   if (noteIndexStatusMatch && method === "GET") {
     const workspaceId = decodeURIComponent(noteIndexStatusMatch[1]!);
@@ -2584,57 +2908,171 @@ async function routeApi(request: Request, env: Env, context: AppContext, identit
   if (applyImportMatch && method === "POST") {
     const workspaceId = decodeURIComponent(applyImportMatch[1]!);
     if (!await ownsWorkspace(env, identity.ownerId, workspaceId)) return error("找不到工作區。", 404);
-    const input = await readJson<{ items?: Array<{ path: string; content: string }>; conflicts?: Record<string, "replace" | "skip"> }>(request, MAX_IMPORT_TOTAL_BYTES + 1024 * 1024);
-    if (!input?.items || input.items.length > MAX_IMPORT_FILES) return error("匯入內容格式錯誤或超過檔案數限制。");
-    const prepared = [] as Array<{ path: string; body: string; existing: NoteRow | null }>;
+    const input = await readJson<{ items?: Array<ImportItem>; conflicts?: Record<string, "replace" | "skip">;
+      tags?: TagImportItem[]; tagDecisions?: Record<string, "apply" | "replace" | "skip"> }>(request, MAX_IMPORT_TOTAL_BYTES + 1024 * 1024);
+    if (!input || !Array.isArray(input.items) || !Array.isArray(input.tags ?? [])
+      || input.items.length + (input.tags?.length ?? 0) > MAX_IMPORT_FILES) return error("匯入內容格式錯誤或超過 500 個檔案限制。");
+    if (input.tagDecisions && Object.values(input.tagDecisions).some((value) => value !== "apply" && value !== "replace" && value !== "skip")) return error("標籤匯入選擇格式錯誤。");
+    const prepared: Array<{ path: string; body: string; existing: NoteRow | null; unchanged: boolean }> = [];
     const seen = new Set<string>();
     let totalBytes = 0;
     for (const item of input.items) {
       const normalized = normalizeNotePath(item.path);
-      if (!normalized || typeof item.content !== "string" || seen.has(normalized)) return error("匯入項目含無效或重複路徑。");
+      if (!normalized || normalized !== item.path || typeof item.content !== "string" || seen.has(normalized)) return error("匯入項目含無效或重複路徑。");
       if (new TextEncoder().encode(item.content).byteLength > MAX_IMPORT_FILE_BYTES) return error(`檔案超過 ${MAX_IMPORT_FILE_BYTES / 1024 / 1024} MB。`, 413);
       totalBytes += new TextEncoder().encode(item.content).byteLength;
       if (totalBytes > MAX_IMPORT_TOTAL_BYTES) return error("匯入總大小超過 25 MB。", 413);
       seen.add(normalized);
       const existing = await env.DB.prepare("SELECT * FROM notes WHERE owner_id = ? AND workspace_id = ? AND path = ?")
         .bind(identity.ownerId, workspaceId, normalized).first<NoteRow>();
-      prepared.push({ path: normalized, body: item.content, existing });
+      if (existing && (item.existingNoteId !== existing.id || item.existingVersion !== existing.version)) return error(`筆記在預覽後已變更：${normalized}`, 409);
+      if (!existing && (item.existingNoteId || item.existingVersion !== undefined)) return error(`筆記在預覽後已移除：${normalized}`, 409);
+      prepared.push({ path: normalized, body: item.content, existing, unchanged: Boolean(existing && existing.body === item.content) });
+    }
+
+    const tagRequests = (input.tags ?? []).map((tag) => ({ id: tag.id, path: tag.path, content: tag.content, existingVersion: tag.existingVersion }));
+    for (const tag of tagRequests) {
+      if (typeof tag.content !== "string") return error("標籤檔案內容格式錯誤。");
+      const bytes = new TextEncoder().encode(tag.content).byteLength;
+      if (bytes > MAX_IMPORT_FILE_BYTES) return error("標籤檔超過 2 MiB。", 413);
+      totalBytes += bytes;
+      if (totalBytes > MAX_IMPORT_TOTAL_BYTES) return error("筆記與標籤總大小超過 25 MiB。", 413);
+    }
+    const importedTagPages = tagRequests.map((tag) => ({ id: tag.id, page: parseTagPageMarkdown(tag.content, tag.id) }));
+    if (importedTagPages.some((tag) => !tag.page)) return error("標籤頁 metadata 或檔案 UUID 無效。", 400);
+    const tagApply = await applyTagPageImports(env.DB, { owner_id: identity.ownerId, workspace_id: workspaceId }, tagRequests, input.tagDecisions ?? {});
+    if (tagApply.status !== "applied") {
+      if (tagApply.status === "pending" || tagApply.status === "failed") return error("標籤索引尚未完成，無法安全檢查 ZIP 標籤衝突；筆記尚未匯入。", 503);
+      if (tagApply.status === "name-conflict") return error(`標籤名稱 #${tagApply.name} 已屬於其他標籤，請先在管理頁合併；筆記尚未匯入。`, 409);
+      if (tagApply.status === "alias-limit") return error("更新標籤後別名超過 64 個，筆記尚未匯入。", 409);
+      if (tagApply.status === "payload-limit") return error("標籤定義超出安全 D1 批次大小，筆記尚未匯入。", 413);
+      if (tagApply.status === "tombstone") return error("已刪除或合併的標籤 UUID 不可復活，筆記尚未匯入。", 409);
+      if (tagApply.status === "invalid") return error("標籤定義匯入格式錯誤。", 400);
+      return json({ complete: false, stage: "tags", error: "標籤定義套用期間資料已變更；筆記尚未開始匯入。",
+        imported: 0, skipped: 0, unchanged: 0, blocked: 0, tagsImported: tagApply.applied,
+        tagsSkipped: tagApply.skipped, remainingPaths: prepared.map((item) => item.path) });
+    }
+    const incomingNames = new Map<string, string>();
+    for (const item of importedTagPages) if (item.page) {
+      for (const label of [item.page.name, ...item.page.aliases]) incomingNames.set(noteTagKey(label)!, item.id);
+    }
+    const currentNamesResult = await env.DB.prepare(`SELECT n.key, n.tag_id FROM tag_names n JOIN tag_pages p
+      ON p.owner_id = n.owner_id AND p.workspace_id = n.workspace_id AND p.id = n.tag_id
+      WHERE n.owner_id = ? AND n.workspace_id = ? AND p.status = 'active'`)
+      .bind(identity.ownerId, workspaceId).all<{ key: string; tag_id: string }>();
+    const currentNames = new Map(currentNamesResult.results.map((row) => [row.key, row.tag_id]));
+    const blockedNotes = new Map<string, string[]>();
+    for (const item of prepared) {
+      const keys = new Set(parseNoteMarkdown(item.body).tags.map((tag) => tag.key));
+      const blocked = [...incomingNames].filter(([key, intendedId]) => keys.has(key) && currentNames.get(key) !== intendedId)
+        .map(([key]) => `#${key}`);
+      if (blocked.length) blockedNotes.set(item.path, blocked);
     }
     let imported = 0;
     let skipped = 0;
-    for (const item of prepared) {
+    let unchanged = 0;
+    let blocked = 0;
+    for (const [itemIndex, item] of prepared.entries()) {
+      if (item.unchanged) { unchanged++; continue; }
+      if (blockedNotes.has(item.path)) { blocked++; skipped++; continue; }
       if (item.existing && input.conflicts?.[item.path] !== "replace") {
         skipped++;
         continue;
       }
-      if (item.existing) {
-        const result = await env.DB.prepare(`UPDATE notes SET body = ?, title = ?, version = version + 1, embedding_status = 'pending', updated_at = datetime('now')
-          WHERE id = ? AND owner_id = ? AND version = ?`)
-          .bind(item.body, noteTitle(item.path), item.existing.id, identity.ownerId, item.existing.version).run();
-        if (!result.meta.changes) return error(`匯入期間筆記已變更：${item.path}`, 409);
-        const updated = await getOwnedNote(env, identity.ownerId, item.existing.id);
-        if (updated) { await updateLinks(env, updated); context.waitUntil(refreshEmbedding(env, updated)); }
-      } else {
-        const noteId = id();
-        await env.DB.prepare("INSERT INTO notes (id, workspace_id, owner_id, path, title, body) VALUES (?, ?, ?, ?, ?, ?)")
-          .bind(noteId, workspaceId, identity.ownerId, item.path, noteTitle(item.path), item.body).run();
-        const created = await getOwnedNote(env, identity.ownerId, noteId);
-        if (created) { await updateLinks(env, created); context.waitUntil(refreshEmbedding(env, created)); }
+      try {
+        let savedId: string;
+        if (item.existing) {
+          const result = await env.DB.prepare(`UPDATE notes SET body = ?, title = ?, version = version + 1, embedding_status = 'pending', updated_at = datetime('now')
+            WHERE id = ? AND owner_id = ? AND workspace_id = ? AND path = ? AND version = ? AND body = ?`)
+            .bind(item.body, noteTitle(item.path), item.existing.id, identity.ownerId, workspaceId, item.path, item.existing.version, item.existing.body).run();
+          if (!result.meta.changes) return json({ complete: false, stage: "notes", error: `筆記在預覽後已變更：${item.path}`,
+            imported, skipped, unchanged, blocked, tagsImported: tagApply.applied, tagsSkipped: tagApply.skipped,
+            failedPath: item.path, remainingPaths: prepared.slice(itemIndex).map((remaining) => remaining.path) });
+          savedId = item.existing.id;
+        } else {
+          savedId = id();
+          const result = await env.DB.prepare(`INSERT INTO notes (id, workspace_id, owner_id, path, title, body)
+            SELECT ?, ?, ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM notes WHERE owner_id = ? AND workspace_id = ? AND path = ?)`)
+            .bind(savedId, workspaceId, identity.ownerId, item.path, noteTitle(item.path), item.body, identity.ownerId, workspaceId, item.path).run();
+          if (!result.meta.changes) return json({ complete: false, stage: "notes", error: `匯入期間路徑已被建立：${item.path}`,
+            imported, skipped, unchanged, blocked, tagsImported: tagApply.applied, tagsSkipped: tagApply.skipped,
+            failedPath: item.path, remainingPaths: prepared.slice(itemIndex).map((remaining) => remaining.path) });
+        }
+        imported++;
+        const saved = await getOwnedNote(env, identity.ownerId, savedId);
+        if (saved) {
+          await updateLinks(env, saved).catch((cause) => console.error("Failed to update imported note indexes", saved.id, cause));
+          context.waitUntil(refreshEmbedding(env, saved));
+        } else {
+          console.error("Imported note is unavailable for index refresh", savedId);
+        }
+      } catch (cause) {
+        console.error("Workspace import stopped after a partial result", item.path, cause);
+        return json({ complete: false, stage: "notes", error: `匯入於「${item.path}」中止。`, imported, skipped,
+          unchanged, blocked, tagsImported: tagApply.applied, tagsSkipped: tagApply.skipped,
+          failedPath: item.path, remainingPaths: prepared.slice(itemIndex).map((remaining) => remaining.path) });
       }
-      imported++;
     }
-    return json({ imported, skipped });
+    return json({ complete: true, imported, skipped, unchanged, blocked, tagsImported: tagApply.applied, tagsSkipped: tagApply.skipped,
+      tagsBlocked: tagApply.blockedTagPages, preservedAliases: tagApply.preservedAliases });
   }
 
   const exportMatch = path.match(/^\/api\/workspaces\/([^/]+)\/export\.zip$/);
   if (exportMatch && method === "GET") {
     const workspaceId = decodeURIComponent(exportMatch[1]!);
     if (!await ownsWorkspace(env, identity.ownerId, workspaceId)) return error("找不到工作區。", 404);
-    const notes = await env.DB.prepare("SELECT path, body FROM notes WHERE owner_id = ? AND workspace_id = ? ORDER BY path")
-      .bind(identity.ownerId, workspaceId).all<{ path: string; body: string }>();
+    const [noteCount, noteRows, tagCount, tagRows, stale] = await env.DB.batch([
+      env.DB.prepare("SELECT count(*) AS count FROM notes WHERE owner_id = ? AND workspace_id = ?").bind(identity.ownerId, workspaceId),
+      env.DB.prepare("SELECT path, body FROM notes WHERE owner_id = ? AND workspace_id = ? ORDER BY path LIMIT 501").bind(identity.ownerId, workspaceId),
+      env.DB.prepare("SELECT count(*) AS count FROM tag_pages WHERE owner_id = ? AND workspace_id = ? AND status = 'active'").bind(identity.ownerId, workspaceId),
+      env.DB.prepare(`SELECT p.id, p.description_md, n.key, n.label, n.is_primary FROM tag_pages p
+        LEFT JOIN tag_names n ON n.owner_id = p.owner_id AND n.workspace_id = p.workspace_id AND n.tag_id = p.id
+        WHERE p.owner_id = ? AND p.workspace_id = ? AND p.status = 'active' ORDER BY p.id, n.is_primary DESC, n.key LIMIT 32501`)
+        .bind(identity.ownerId, workspaceId),
+      env.DB.prepare(`SELECT 1 AS stale WHERE
+        EXISTS (SELECT 1 FROM notes n LEFT JOIN note_tag_index i ON i.owner_id = n.owner_id
+          AND i.workspace_id = n.workspace_id AND i.note_id = n.id WHERE n.owner_id = ? AND n.workspace_id = ?
+          AND (i.note_id IS NULL OR i.indexed_version != n.version))
+        OR EXISTS (SELECT 1 FROM tag_pages p LEFT JOIN tag_page_tag_index i ON i.owner_id = p.owner_id
+          AND i.workspace_id = p.workspace_id AND i.source_tag_id = p.id WHERE p.owner_id = ? AND p.workspace_id = ?
+          AND p.status = 'active' AND (i.source_tag_id IS NULL OR i.indexed_version != p.version)) LIMIT 1`)
+        .bind(identity.ownerId, workspaceId, identity.ownerId, workspaceId)
+    ]);
+    const noteTotal = Number((noteCount as D1Result<{ count: number }>).results[0]?.count ?? 0);
+    const tagTotal = Number((tagCount as D1Result<{ count: number }>).results[0]?.count ?? 0);
+    if ((stale as D1Result).results.length) return error("標籤索引尚未完成；完成回填後再匯出，避免遺漏隱含標籤頁。", 503);
+    if (noteTotal + tagTotal > MAX_IMPORT_FILES) return error(`筆記與標籤頁合計超過 ${MAX_IMPORT_FILES} 個 ZIP 項目，無法完整往返。`, 413);
+    const notes = (noteRows as D1Result<{ path: string; body: string }>).results;
+    const names = (tagRows as D1Result<{ id: string; description_md: string; key: string | null; label: string | null; is_primary: number | null }>).results;
+    const tagPages = new Map<string, { description: string; name?: string; aliases: Array<{ key: string; label: string }> }>();
+    for (const row of names) {
+      const page = tagPages.get(row.id) ?? { description: row.description_md, aliases: [] };
+      if (row.label && row.key) {
+        if (row.is_primary === 1) page.name = row.label;
+        else page.aliases.push({ key: row.key, label: row.label });
+      }
+      tagPages.set(row.id, page);
+    }
+    if (tagPages.size !== tagTotal || notes.length !== noteTotal) return error("ZIP 項目超出完整匯出限制，沒有產生截斷檔案。", 413);
     const zip = new JSZip();
-    for (const note of notes.results) zip.file(note.path, note.body);
+    let totalBytes = 0;
+    const encoder = new TextEncoder();
+    for (const note of notes) {
+      const bytes = encoder.encode(note.body).byteLength;
+      if (bytes > MAX_IMPORT_FILE_BYTES) return error(`單一檔案超過 ${MAX_IMPORT_FILE_BYTES / 1024 / 1024} MiB，無法完整 ZIP 往返。`, 413);
+      totalBytes += bytes; zip.file(note.path, note.body);
+    }
+    for (const [tagId, page] of tagPages) {
+      if (!page.name) return error("標籤頁缺少正名，無法安全匯出。", 409);
+      if (page.aliases.length > 64) return error(`標籤頁 ${tagId} 別名超過 64 個，無法完整 ZIP 往返。`, 413);
+      const content = serializeTagPage({ id: tagId, name: page.name, aliases: page.aliases.sort((a, b) => a.key.localeCompare(b.key)).map((name) => name.label), description: page.description });
+      const bytes = encoder.encode(content).byteLength;
+      if (bytes > MAX_IMPORT_FILE_BYTES) return error(`標籤頁 ${tagId} 超過單檔匯出限制。`, 413);
+      totalBytes += bytes; zip.file(`.impeller/tags/${tagId}.md`, content);
+    }
+    if (totalBytes > MAX_IMPORT_TOTAL_BYTES) return error("筆記與標籤頁合計解壓大小超過 25 MiB，無法完整 ZIP 往返。", 413);
     const data = await zip.generateAsync({ type: "uint8array", compression: "DEFLATE" });
+    if (data.byteLength > 15 * 1024 * 1024) return error("ZIP 壓縮後超過 15 MiB，無法完整匯出。", 413);
     const buffer = data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength) as ArrayBuffer;
     return new Response(buffer, { headers: { "content-type": "application/zip", "content-disposition": `attachment; filename="workspace-${workspaceId}.zip"`, "cache-control": "no-store" } });
   }

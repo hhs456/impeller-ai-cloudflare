@@ -5,6 +5,27 @@ export type Workspace = {
   note_count?: number;
 };
 
+export type TagIndexStatus = { status: "pending" | "ready" | "failed"; indexed: number; total: number };
+export type WorkspaceTag = {
+  id: string;
+  name: string;
+  description_md: string;
+  version: number;
+  aliases: string[];
+  use_count: number | null;
+};
+export type WorkspaceTagNote = Pick<Note, "id" | "path" | "title" | "version"> & {
+  matched_labels: string;
+  occurrences: number;
+};
+export type TagRenamePreview = {
+  tag: WorkspaceTag;
+  name: { key: string; label: string };
+  references: Array<WorkspaceTagNote>;
+  useCount: number;
+  totalOccurrences: number;
+};
+
 export type Note = {
   id: string;
   workspace_id: string;
@@ -149,7 +170,28 @@ export type AiCallUsage = {
   created_at: string;
 };
 
-export type ImportItem = { path: string; content: string; conflict: boolean };
+export type ImportItem = {
+  path: string;
+  content: string;
+  conflict: boolean;
+  unchanged?: boolean;
+  existingNoteId?: string;
+  existingVersion?: number;
+  blockedByTags?: string[];
+};
+export type ImportTagItem = {
+  id: string;
+  path: string;
+  content: string;
+  name: string;
+  aliases: string[];
+  description: string;
+  conflict: "content" | "name" | "tombstone" | null;
+  unchanged: boolean;
+  existingVersion?: number;
+  conflictingNames: string[];
+  blockedNotes: string[];
+};
 export type AgentImportHandoff = {
   id: string;
   workspaceId: string;

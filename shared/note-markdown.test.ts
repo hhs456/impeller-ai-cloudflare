@@ -1,7 +1,20 @@
 import { describe, expect, it } from "vitest";
-import { buildNoteIndex, parseNoteMarkdown, readNoteAliasDraft, readNoteAliasKeys, validateNoteAlias, writeNoteAliasDraft } from "./note-markdown";
+import { buildNoteIndex, parseNoteMarkdown, parseNoteTagOccurrences, readNoteAliasDraft, readNoteAliasKeys, validateNoteAlias, writeNoteAliasDraft } from "./note-markdown";
 
 describe("note Markdown", () => {
+  it.each(["\n", "\r\n"])("returns every tag occurrence with source offsets and rewrite safety (%j)", (newline) => {
+    const body = ["---", "topic: '#frontmatter'", "---", "", "#Repeat #repeat #Other",
+      "[label #Linked #linked](https://example.org/#destination)", "![#Image](https://example.org/#image-url)",
+      "<https://example.org/#autolink>", "https://example.org/#bare-url", "`#inline`", "```md", "#fenced", "```",
+      "[[Wiki #wiki|label #wikilabel]]"].join(newline);
+    const occurrences = parseNoteTagOccurrences(body);
+    expect(occurrences.map(({ key, label, start, end, safeToRewrite }) => [key, label, body.slice(start, end), safeToRewrite])).toEqual([
+      ["repeat", "Repeat", "#Repeat", true], ["repeat", "repeat", "#repeat", true], ["other", "Other", "#Other", true],
+      ["linked", "Linked", "#Linked", false], ["linked", "linked", "#linked", false], ["image", "Image", "#Image", false],
+    ]);
+    expect(parseNoteMarkdown(body).tags.map(({ label }) => label)).toEqual(["Repeat", "Other", "Linked"]);
+  });
+
   it("tracks source offsets and first spellings, ignoring non-body Markdown contexts", () => {
     const body = ["---", "topic: '#meta'", "---", "", "# heading", "`#inline [[Inline]]` \\#escaped \\[[Escaped]]",
       "```md", "#fenced [[Fenced]]", "```", "", "    #indented [[Indented]]", "", "[text #label](https://example.org/#destination)",

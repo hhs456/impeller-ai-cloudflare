@@ -150,7 +150,7 @@ export function EditorPanel({ app, aliasManageRef, onManageAliases }: {
                     {tags.map((tag) => (
                       <span className="tag-actions" key={tag.key}>
                         <button type="button" className="tag-chip" onClick={() => {
-                          app.setQuery(`#${tag.label}`); app.setMobilePanel("files");
+                          app.setTagTab("notes"); app.setQuery(`#${tag.label}`); app.setMobilePanel("files");
                         }}>#{tag.label}</button>
                         <IconButton size="sm" variant="ghost" label={`修改或移除 #${tag.label}（定位原文）`} icon={<PencilLine />} onClick={() => {
                           const offset = (index: number) => app.draft.slice(0, index).replace(/\r\n?/g, "\n").length;

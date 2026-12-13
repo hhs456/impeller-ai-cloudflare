@@ -86,20 +86,32 @@ export function ImportDialog({ app }: { app: AppController }) {
   if (!app.importPreview) return null;
 
   const conflicts = importConflicts(app.importPreview);
-  const fresh = app.importPreview.length - conflicts.length;
+  const tagConflicts = app.tagImportPreview.filter((item) => item.conflict);
+  const fresh = app.importPreview.filter((item) => !item.conflict && !item.unchanged).length;
+  const freshTags = app.tagImportPreview.filter((item) => !item.conflict && !item.unchanged
+    && app.tagImportChoices[item.id] !== "skip").length;
+  const skippedTags = app.tagImportPreview.filter((item) => app.tagImportChoices[item.id] === "skip").length;
+  const remainingBlockers = (note: NonNullable<AppController["importPreview"]>[number]) => (note.blockedByTags ?? []).filter((name) => {
+    const tag = app.tagImportPreview.find((item) => item.name === name);
+    if (!tag) return true;
+    const choice = app.tagImportChoices[tag.id] ?? (tag.conflict ? "skip" : "apply");
+    if (tag.conflict === "content") return choice !== "replace";
+    if (!tag.conflict) return choice === "skip";
+    return true;
+  });
 
   return (
     <Dialog
       size="lg"
       eyebrow="匯入預覽"
       title={app.importName}
-      description={`${app.importPreview.length} 個 Markdown 檔案準備匯入「${app.selectedWorkspace?.name ?? "工作區"}」。`}
-      onClose={() => app.setImportPreview(null)}
+      description={`${app.importPreview.length} 個筆記檔與 ${app.tagImportPreview.length} 個標籤頁準備匯入「${app.selectedWorkspace?.name ?? "工作區"}」。`}
+      onClose={app.closeImportPreview}
       footer={<>
-        <Button variant="ghost" onClick={() => app.setImportPreview(null)}>取消</Button>
-        <Button variant="secondary" icon={<Bot size={14} strokeWidth={2} aria-hidden="true" />} loading={app.importBusy}
+        <Button variant="ghost" onClick={app.closeImportPreview}>取消</Button>
+        <Button variant="secondary" icon={<Bot size={14} strokeWidth={2} aria-hidden="true" />} loading={app.importBusy} disabled={app.tagImportPreview.length > 0}
           onClick={() => void app.createAgentImportHandoff()}>交給 Agent 處理</Button>
-        {conflicts.length > 0 && (
+        {(conflicts.length > 0 || tagConflicts.length > 0) && (
           <Button variant="secondary" loading={app.importBusy} onClick={() => void app.runImport("skip")}>略過衝突並匯入</Button>
         )}
         <Button variant={conflicts.length > 0 ? "danger" : "primary"} icon={<FileArchive />} loading={app.importBusy} onClick={() => void app.runImport(conflicts.length > 0 ? "replace" : "skip")}>
@@ -110,9 +122,13 @@ export function ImportDialog({ app }: { app: AppController }) {
       <div className="review-bar">
         <Badge tone="success"><Diff size={12} strokeWidth={2.1} aria-hidden="true" />{fresh} 個新頁面</Badge>
         {conflicts.length > 0 && <Badge tone="danger"><AlertTriangle size={12} strokeWidth={2.1} aria-hidden="true" />{conflicts.length} 個路徑衝突</Badge>}
+        {freshTags > 0 && <Badge tone="success">{freshTags} 個新標籤頁</Badge>}
+        {tagConflicts.length > 0 && <Badge tone="warning">{tagConflicts.length} 個標籤衝突需確認</Badge>}
+        {skippedTags > 0 && <Badge tone="warning">{skippedTags} 個標籤頁將略過</Badge>}
         {app.importSkipped > 0 && <Badge tone="warning">{app.importSkipped} 個非 Markdown 檔被略過</Badge>}
       </div>
-      <p className="review-note">Worker 會將 Markdown 暫存最多 5 分鐘；Agent 只會看到檔名與衝突摘要，不會收到正文。短效交接最多 900 KB，超限請使用一般匯入。</p>
+      <p className="review-note">Worker 會將 Markdown 暫存最多 5 分鐘；Agent 只會看到筆記檔名與衝突摘要，不會收到正文。短效交接最多 900 KB，超限請使用一般匯入。</p>
+      {app.tagImportPreview.length > 0 && <p className="review-note is-warning">含標籤定義的 ZIP 僅能由此手動流程匯入；標籤頁不會交給 Agent。</p>}
       {app.importSkipped > 0 && (
         <p className="review-note is-warning">
           附件（圖片、PDF 等非 .md 檔案）不會隨 ZIP 匯入。筆記中的附件連結會保留，但在本工作區可能無法顯示。
@@ -125,13 +141,37 @@ export function ImportDialog({ app }: { app: AppController }) {
           {conflicts.length > 40 && <small>還有其他 {conflicts.length - 40} 個衝突路徑。</small>}
         </div>
       )}
+      {app.tagImportPreview.length > 0 && (
+        <div className="import-files tag-import-review">
+          <span className="link-head">標籤頁（標籤定義只會手動匯入）</span>
+          <ul>{app.tagImportPreview.map((item) => {
+            const choice = app.tagImportChoices[item.id] ?? (item.conflict ? "skip" : "apply");
+            const blocked = (app.importPreview ?? []).filter((note) => remainingBlockers(note).includes(item.name)).length;
+            return <li key={item.id} className={item.conflict ? "is-conflict" : ""}>
+              <div><b>{item.name}</b><small>{item.path}</small>
+                {item.aliases.length > 0 && <small>別名：{item.aliases.join("、")}</small>}
+                {blocked > 0 && <small className="is-warning">若略過此頁，ZIP 內 {blocked} 篇筆記將略過以避免標籤錯配。</small>}
+              </div>
+              {item.unchanged ? <small>無變更</small> : item.conflict === "content" ? <button type="button" className="tag-import-choice"
+                disabled={app.importBusy} aria-pressed={choice === "replace"}
+                onClick={() => app.setTagImportChoices((current) => ({ ...current, [item.id]: choice === "replace" ? "skip" : "replace" }))}>
+                {choice === "replace" ? "更新已確認" : "內容不同，預設略過 · 點擊確認更新"}
+              </button> : item.conflict ? <small>{item.conflict === "name" ? `名稱衝突：${item.conflictingNames.join("、")}` : "UUID 已刪除或合併；禁止復活"} · 略過</small> : <button type="button" className="tag-import-choice"
+                disabled={app.importBusy} aria-pressed={choice === "skip"}
+                onClick={() => app.setTagImportChoices((current) => ({ ...current, [item.id]: choice === "skip" ? "apply" : "skip" }))}>
+                {choice === "skip" ? "略過此頁 · 點擊匯入" : "預設匯入 · 點擊略過"}
+              </button>}
+            </li>;
+          })}</ul>
+        </div>
+      )}
       <div className="import-files">
         <span className="link-head">檔案清單</span>
         <ul>
           {app.importPreview.slice(0, 60).map((item) => (
             <li key={item.path} className={item.conflict ? "is-conflict" : ""}>
               <b>{item.path}</b>
-              <small>{item.conflict ? "衝突" : "新檔"}</small>
+              <small>{remainingBlockers(item).length ? `標籤衝突略過：${remainingBlockers(item).join("、")}` : item.conflict ? "衝突" : item.unchanged ? "無變更" : "新檔"}</small>
             </li>
           ))}
         </ul>

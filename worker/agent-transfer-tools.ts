@@ -1,5 +1,6 @@
 import { extractWikiLinks } from "./domain";
 import { findMoveBlockers, moveManualWorkspaceNoteGroups } from "./manual-workspace-moves";
+import { indexTagNote } from "./tag-index";
 import type { Env } from "./types";
 
 export type AgentTransferConversation = { id: string; title: string };
@@ -20,6 +21,7 @@ export type AgentTransferPlan = {
   mode: "move" | "copy";
   notes: AgentTransferNote[];
   conflicts: string[];
+  conflictPaths: string[];
   linkImpacts: AgentTransferLinkImpact[];
   linkImpactCount: number;
   linkImpactsTruncated: boolean;
@@ -76,12 +78,12 @@ export async function prepareAgentTransfer(env: Env, ownerId: string, args: Reco
   const targetNotes = await env.DB.prepare("SELECT id, path, title, version FROM notes WHERE owner_id = ? AND workspace_id = ?")
     .bind(ownerId, targetWorkspaceId).all<TransferTargetMetadata>();
   const targetByPath = new Map(targetNotes.results.map((note) => [note.path, note]));
-  const conflicts = ownedNotes.filter((note) => targetByPath.has(note.path))
-    .map((note) => `${note.path}@${targetByPath.get(note.path)!.version}`);
+  const conflictPaths = ownedNotes.filter((note) => targetByPath.has(note.path)).map((note) => note.path);
+  const conflicts = conflictPaths.map((path) => `${path}@${targetByPath.get(path)!.version}`);
   if (conflicts.length !== expectedConflicts.length || conflicts.some((value, index) => value !== expectedConflicts[index])) return null;
 
-  const conflictPaths = new Set(ownedNotes.filter((note) => conflicts.some((conflict) => conflict.startsWith(`${note.path}@`))).map((note) => note.path));
-  const movable = ownedNotes.filter((note) => !conflictPaths.has(note.path));
+  const conflictPathSet = new Set(conflictPaths);
+  const movable = ownedNotes.filter((note) => !conflictPathSet.has(note.path));
   const anchors = movable.length ? await env.DB.prepare(`SELECT id, workspace_id, note_id, title FROM conversations
     WHERE owner_id = ? AND note_id IN (${movable.map(() => "?").join(",")})`)
     .bind(ownerId, ...movable.map((note) => note.id)).all<TransferConversationRow>() : { results: [] as TransferConversationRow[] };
@@ -145,7 +147,7 @@ export async function prepareAgentTransfer(env: Env, ownerId: string, args: Reco
     const conversation = conversationByNoteId.get(note.id);
     return { ...note, conversation: conversation ? { id: conversation.id, title: conversation.title } : null };
   });
-  return { source, target, mode, notes: plannedNotes, conflicts, linkImpacts: uniqueImpacts.slice(0, 20),
+  return { source, target, mode, notes: plannedNotes, conflicts, conflictPaths, linkImpacts: uniqueImpacts.slice(0, 20),
     linkImpactCount: uniqueImpacts.length, linkImpactsTruncated: uniqueImpacts.length > 20, blocked };
 }
 
@@ -160,8 +162,7 @@ export type AgentTransferExecution = {
 };
 
 export async function executeAgentTransfer(env: Env, ownerId: string, plan: AgentTransferPlan): Promise<AgentTransferExecution> {
-  const conflictPaths = new Set(plan.notes.filter((note) => plan.conflicts.some((conflict) => conflict.startsWith(`${note.path}@`)))
-    .map((note) => note.path));
+  const conflictPaths = new Set(plan.conflictPaths);
   const skippedConflicts = [...conflictPaths];
   const eligible = plan.notes.filter((note) => !conflictPaths.has(note.path));
   const emptyResult = { moved: [], copied: [], skippedConflicts, failedPaths: [] };
@@ -238,14 +239,17 @@ export async function executeAgentTransfer(env: Env, ownerId: string, plan: Agen
         : []);
       if (!copied.length) return { ok: false, stateChanged: false, ...emptyResult, failedPaths: eligible.map((note) => note.path),
         error: "來源版本或目標路徑在確認後已變更；回復檢查確認未留下副本，請重新預覽。" };
+      for (const note of copied) await indexTagNote(env.DB, note, note).catch((cause) => console.error("Failed to index transferred note tags", note.id, cause));
       return { ok: false, stateChanged: copied.length > 0, moved: [], copied, skippedConflicts,
         failedPaths: eligible.filter((_, index) => !remainingIds.has(copyIds[index]!)).map((note) => note.path),
         error: "複製只完成部分回復；請核對目標副本後再重試。" };
     }
   }
+  const copied = eligible.map((note, index) => ({ ...note, id: copyIds[index]!, owner_id: ownerId, workspace_id: plan.target.id, version: 1 }));
+  for (const note of copied) await indexTagNote(env.DB, note, note).catch((cause) => console.error("Failed to index transferred note tags", note.id, cause));
   return {
     ok: true, stateChanged: true, moved: [], skippedConflicts,
     failedPaths: [],
-    copied: eligible.map((note, index) => ({ ...note, id: copyIds[index]!, owner_id: ownerId, workspace_id: plan.target.id, version: 1 }))
+    copied
   };
 }

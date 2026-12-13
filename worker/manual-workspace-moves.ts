@@ -1,4 +1,5 @@
 import { extractWikiLinks, splitIntoChunks } from "./domain";
+import { indexTagNote } from "./tag-index";
 import type { AppContext, Env } from "./types";
 
 type MoveKind = "note" | "conversation";
@@ -73,12 +74,22 @@ export async function moveManualWorkspaceNoteGroups(
       AND target_note.id != moved_note.id
     WHERE moved_note.owner_id = ? AND moved_note.workspace_id = ? AND moved_note.id IN (${noteIdsSql}))`;
   const movedTargetConflictValues = [targetWorkspaceId, ownerId, targetWorkspaceId, ...noteIds];
-  const statements: D1PreparedStatement[] = [env.DB.prepare(`UPDATE notes SET workspace_id = ?, version = version + 1,
+  const statements: D1PreparedStatement[] = [
+    env.DB.prepare(`DELETE FROM note_tag_tokens WHERE owner_id = ? AND workspace_id = ? AND note_id IN (${noteIdsSql})
+      AND EXISTS (SELECT 1 FROM notes n WHERE n.id = note_tag_tokens.note_id AND n.owner_id = ? AND n.workspace_id = ?
+        AND (n.id, n.version) IN (${versionPairs}))`)
+      .bind(ownerId, sourceWorkspaceId, ...noteIds, ownerId, sourceWorkspaceId, ...versionValues),
+    env.DB.prepare(`DELETE FROM note_tag_index WHERE owner_id = ? AND workspace_id = ? AND note_id IN (${noteIdsSql})
+      AND EXISTS (SELECT 1 FROM notes n WHERE n.id = note_tag_index.note_id AND n.owner_id = ? AND n.workspace_id = ?
+        AND (n.id, n.version) IN (${versionPairs}))`)
+      .bind(ownerId, sourceWorkspaceId, ...noteIds, ownerId, sourceWorkspaceId, ...versionValues),
+    env.DB.prepare(`UPDATE notes SET workspace_id = ?, version = version + 1,
     embedding_status = 'pending', updated_at = datetime('now')
     WHERE owner_id = ? AND workspace_id = ? AND id IN (${noteIdsSql}) AND (id, version) IN (${versionPairs})
       AND EXISTS (SELECT 1 FROM workspaces WHERE id = ? AND owner_id = ?) AND ${targetConflict}`)
     .bind(targetWorkspaceId, ownerId, sourceWorkspaceId, ...noteIds, ...versionValues,
-      targetWorkspaceId, ownerId, ...targetConflictValues)];
+      targetWorkspaceId, ownerId, ...targetConflictValues)
+  ];
 
   const anchorGroups = groups.filter((group): group is WorkspaceNoteMoveGroup & { conversationId: string } => Boolean(group.conversationId));
   const anchorIds = anchorGroups.map((group) => group.conversationId);
@@ -142,7 +153,14 @@ export async function moveManualWorkspaceNoteGroups(
     .bind(...guardValues));
 
   const results = await env.DB.batch(statements);
-  return Number(results.at(-1)?.meta.changes ?? 0) === groups.length;
+  const moved = Number(results.at(-1)?.meta.changes ?? 0) === groups.length;
+  if (!moved) return false;
+  for (const group of groups) {
+    const note = await env.DB.prepare("SELECT id, owner_id, workspace_id, version, body FROM notes WHERE id = ? AND owner_id = ? AND workspace_id = ?")
+      .bind(group.noteId, ownerId, targetWorkspaceId).first<{ id: string; owner_id: string; workspace_id: string; version: number; body: string }>();
+    if (note) await indexTagNote(env.DB, note, note).catch((cause) => console.error("Failed to update moved note tag index", note.id, cause));
+  }
+  return true;
 }
 
 async function readInput(request: Request): Promise<MoveInput | null> {

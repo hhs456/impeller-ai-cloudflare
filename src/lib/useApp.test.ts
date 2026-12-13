@@ -15,6 +15,7 @@ const second: Note = { ...first, id: "second", path: "Second.md", title: "Second
 const draft = "# First\n\nLocal draft\n";
 const newer = "# First\n\nNewer edit\n";
 const aliases = `---\naliases: [Alternative]\n---\n${draft}`;
+const tagPage = { id: "tag-id", name: "canonical", description_md: "#method", version: 2, aliases: ["legacy"], use_count: 1 };
 
 function deferredResponse() {
   let resolve!: (response: Response) => void;
@@ -40,6 +41,11 @@ describe("useApp explicit note saves", () => {
       settings: { credentials: { openrouter: { configured: false } }, preferences: {} }
     });
     if (path === "/api/workspaces/workspace/notes") return list();
+    if (path === "/api/workspaces/workspace/tags") return Response.json({ tags: [tagPage], index: { status: "ready", indexed: 2, total: 2 } });
+    if (path.startsWith("/api/workspaces/workspace/tags/tag-id/notes")) return Response.json({
+      notes: [{ id: first.id, path: first.path, title: first.title, version: first.version, matched_labels: "legacy", occurrences: 2 }],
+      hasMore: false, nextCursor: null
+    });
     if (path.endsWith("/conversation")) return Response.json({ conversation: null });
     if (path.endsWith("/backlinks")) return Response.json({ backlinks: [] });
     throw new Error(`Unexpected GET ${path}`);
@@ -117,6 +123,32 @@ describe("useApp explicit note saves", () => {
     expect(mutations()).toHaveLength(1);
     expect(put).toHaveBeenCalledExactlyOnceWith({ body: draft, version: first.version });
     expect(app).toMatchObject({ draft: serverBody, savedBody: serverBody, version: 5, dirty: false, saveState: "saved" });
+  });
+
+  it("filters the same note IDs through both a canonical tag name and its alias", async () => {
+    await act(async () => { await vi.waitFor(() => expect(app.workspaceTags).toHaveLength(1), { timeout: 100 }); });
+    await act(async () => {
+      app.setQuery("#canonical");
+      for (let i = 0; i < 10; i++) await Promise.resolve();
+    });
+    expect(app.visibleNotes.map((note) => note.id)).toEqual([first.id]);
+    await act(async () => {
+      app.setQuery("#legacy");
+      for (let i = 0; i < 10; i++) await Promise.resolve();
+    });
+    expect(app.visibleNotes.map((note) => note.id)).toEqual([first.id]);
+    expect(fetchMock.mock.calls.some(([path]) => path === "/api/workspaces/workspace/tags/tag-id/notes?limit=100")).toBe(true);
+  });
+
+  it("opens a selected tag in the central editor and keeps its Markdown draft there", async () => {
+    await act(async () => { await vi.waitFor(() => expect(app.workspaceTags).toHaveLength(1), { timeout: 100 }); });
+    await act(async () => { app.selectWorkspaceTag("tag-id"); for (let i = 0; i < 12; i++) await Promise.resolve(); });
+    expect(app.tagTab).toBe("tags");
+    expect(app.mobilePanel).toBe("edit");
+    expect(app.selectedTag?.id).toBe("tag-id");
+    expect(app.tagDraft).toBe("#method");
+    await act(async () => { app.setTagDraft("#method\n\nDescription"); });
+    expect(app.tagDirty).toBe(true);
   });
 
   it("saves with the desktop shortcut, but does not submit when the key auto-repeats", async () => {

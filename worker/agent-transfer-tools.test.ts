@@ -410,6 +410,25 @@ describe("cross-workspace transfer preflight", () => {
     expect(plan?.conflicts).toEqual(["Guides/Plan.md@5"]);
   });
 
+  it("matches transfer conflicts by exact path when another path starts with the conflict path", async () => {
+    const { db, env } = setup();
+    db.notes[0]!.path = "foo.md";
+    db.notes[0]!.title = "foo";
+    db.notes[1]!.path = "foo.md@5.md";
+    db.notes[1]!.title = "foo@5";
+    db.notes.push({ id: "target-conflict", owner_id: "owner-a", workspace_id: "target", path: "foo.md@5.md",
+      title: "foo@5", version: 5, body: "" });
+    const plan = await prepareAgentTransfer(env, "owner-a", {
+      ...args, notePaths: ["foo.md", "foo.md@5.md"], expectedConflicts: ["foo.md@5.md@5"]
+    });
+
+    expect(plan?.conflicts).toEqual(["foo.md@5.md@5"]);
+    expect(plan?.conflictPaths).toEqual(["foo.md@5.md"]);
+    const result = await executeAgentTransfer(env, "owner-a", plan!);
+    expect(result.skippedConflicts).toEqual(["foo.md@5.md"]);
+    expect(result.copied.map((note) => note.path)).toEqual(["foo.md"]);
+  });
+
   it("allows an anchored note move as a grouped note and conversation operation", async () => {
     const { db, env } = setup();
     db.conversations.push({ id: "conversation-1", owner_id: "owner-a", workspace_id: "source", note_id: "n1", title: "Plan chat" });

@@ -6,6 +6,7 @@ import { AliasManager } from "./AliasManager";
 import { ChatPanel } from "./ChatPanel";
 import { EditorPanel } from "./EditorPanel";
 import { FilesPanel } from "./FilesPanel";
+import { TagEditorPanel } from "./TagEditorPanel";
 import { ImportDialog, ManualMoveDialog, ProposalDialog } from "./ReviewDialogs";
 import type { AppController } from "../../lib/useApp";
 import type { MobilePanel } from "../../lib/types";
@@ -47,7 +48,7 @@ export function WorkspaceView({ app }: { app: AppController }) {
         ariaLabel="調整筆記面板寬度（方向鍵調整，Enter 重設）"
       />
       <div className={`workspace-col workspace-col-mid ${active("edit")}`}>
-        {showAliases && note
+        {app.tagTab === "tags" ? <TagEditorPanel app={app} /> : showAliases && note
           ? <AliasManager key={note.id} app={app} note={note} onBack={() => {
             restoreAliasFocus.current = true;
             setAliasNoteId(undefined);

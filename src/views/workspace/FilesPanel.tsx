@@ -8,6 +8,7 @@ import { Menu, MenuItem, MenuLabel, MenuSeparator } from "../../ui/overlay";
 import { buildNoteTree, fileNameOf, relativeTime } from "../../lib/utils";
 import type { NoteTree } from "../../lib/utils";
 import type { AppController } from "../../lib/useApp";
+import { TagPanel } from "./TagPanel";
 
 export function FilesPanel({ app }: { app: AppController }) {
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
@@ -24,13 +25,28 @@ export function FilesPanel({ app }: { app: AppController }) {
   return (
     <div className="panel files-panel">
       <div className="panel-head">
-        <div className="panel-title">
-          <h2>筆記</h2>
-          <Badge tone="neutral">{app.notes.length}</Badge>
+        <div className="files-section-tabs" role="tablist" aria-label="工作區內容">
+          <button type="button" role="tab" aria-selected={app.tagTab === "notes"} className={app.tagTab === "notes" ? "is-active" : ""}
+            onClick={() => app.setTagTab("notes")}>筆記 <Badge tone="neutral">{app.notes.length}</Badge></button>
+          <button type="button" role="tab" aria-selected={app.tagTab === "tags"} className={app.tagTab === "tags" ? "is-active" : ""}
+            onClick={() => app.setTagTab("tags")}>標籤 <Badge tone="neutral">{app.workspaceTags.length}</Badge></button>
         </div>
-        <IconButton label="建立筆記" icon={<Plus />} size="sm" variant="secondary" onClick={() => void app.createNote()} />
+        {app.tagTab === "notes" && <IconButton label="建立筆記" icon={<Plus />} size="sm" variant="secondary" onClick={() => void app.createNote()} />}
       </div>
 
+      {app.tagTab === "tags" ? (
+        <TagPanel
+          tags={app.workspaceTags.filter((tag) => `${tag.name} ${tag.aliases.join(" ")}`.toLocaleLowerCase().includes(app.tagSearch.trim().toLocaleLowerCase()))}
+          indexStatus={app.tagIndexStatus}
+          loading={app.tagLoading}
+          query={app.tagSearch}
+          onQueryChange={app.setTagSearch}
+          selectedTagId={app.selectedTagId || null}
+          onSelectTag={app.selectWorkspaceTag}
+          onCreate={app.createWorkspaceTag}
+          onRetryIndex={app.refreshTagIndex}
+        />
+      ) : <>
       <div className="files-search">
         <Search size={14} strokeWidth={2} aria-hidden="true" />
         <input
@@ -126,6 +142,7 @@ export function FilesPanel({ app }: { app: AppController }) {
           </Menu>
         </div>
       )}
+      </>}
     </div>
   );
 }
