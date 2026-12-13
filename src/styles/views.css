@@ -438,6 +438,10 @@
 .link-row b { color: var(--accent-strong); font-weight: 600; }
 .link-row small { color: var(--text-4); font-family: var(--font-mono); font-size: var(--fs-2xs); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 45%; }
 .tag-row { display: flex; flex-wrap: wrap; gap: 5px; }
+.tag-actions { display: inline-flex; align-items: center; max-width: 100%; }
+.tag-actions .tag-chip { overflow-wrap: anywhere; }
+.note-link-warning { padding: var(--sp-2) var(--sp-4); max-height: 180px; overflow: auto; overflow-wrap: anywhere; }
+.note-link-warning ul { margin-block: var(--sp-1); padding-inline-start: var(--sp-5); }
 .tag-chip {
   padding: 3px 9px;
   border: 1px solid var(--line);

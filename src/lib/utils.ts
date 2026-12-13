@@ -1,25 +1,28 @@
 import type { DiffLine, ImportItem, Note, Source } from "./types";
+import { normalizeWikiTarget, noteTagKey, parseNoteMarkdown } from "../../shared/note-markdown";
 
-export function wikiMarkdown(body: string) {
-  return body.replace(/\[\[([^\]|#]+)(?:#[^\]|]+)?(?:\|([^\]]+))?\]\]/g, (_match, target: string, alias?: string) =>
-    `[${alias ?? target}](wiki:${encodeURIComponent(target.trim())})`
-  );
+export function wikiMarkdown(body: string, { links, contentStart } = parseNoteMarkdown(body)) {
+  let result = "", cursor = contentStart;
+  for (const { start, end, label, target } of links) {
+    if (!normalizeWikiTarget(target)) continue;
+    const encoded = encodeURIComponent(target).replace(/[()]/g, (character) => character === "(" ? "%28" : "%29");
+    const escapedLabel = label.replace(/[\\`*_{}\[\]()<>#!~|&]/g, "\\$&");
+    result += body.slice(cursor, start) + `[${escapedLabel}](wiki:${encoded})`;
+    cursor = end;
+  }
+  return result + body.slice(cursor);
 }
 
-export function normalizeWikiTarget(value: string) {
-  let decoded: string;
-  try { decoded = decodeURIComponent(value); } catch { return null; }
-  const target = decoded.split("#", 1)[0]?.trim().replaceAll("\\", "/") ?? "";
-  const segments = target.split("/");
-  if (!target || target.includes(":") || /[\u0000-\u001f\u007f]/.test(target)
-    || segments.length > 12 || segments.some((segment) => !segment || segment === "." || segment === ".." || segment.startsWith(".") || segment.length > 180)) return null;
-  const withoutExtension = target.replace(/\.md$/i, "");
-  if (!withoutExtension) return null;
-  return { target: withoutExtension, path: `${withoutExtension}.md`, title: withoutExtension.split("/").at(-1)! };
+export function decodeWikiTarget(value: string) {
+  try { return decodeURIComponent(value); } catch { return null; }
 }
 
-export function markdownTags(body: string) {
-  return [...new Set([...body.matchAll(/(?:^|[\s([{])#([\p{L}\p{N}_-]+)/gu)].map((match) => match[1] ?? "").filter(Boolean))];
+export function filterNotes<T extends Pick<Note, "path" | "title" | "body">>(notes: T[], query: string) {
+  const term = query.trim();
+  if (!term) return notes;
+  const tag = term.startsWith("#") && noteTagKey(term.slice(1));
+  if (tag) return notes.filter((note) => parseNoteMarkdown(note.body).tags.some(({ key }) => key === tag));
+  return notes.filter((note) => `${note.path} ${note.title} ${note.body}`.toLowerCase().includes(term.toLowerCase()));
 }
 
 export function parseSources(input?: string | Source[]): Source[] {

@@ -6,7 +6,7 @@ import { isCurrentAgentApproval } from "./agent-approval";
 import { buildAgentActionConfirmation, hashAgentToolArguments, isApprovedAgentAction, isCurrentAgentActionApproval, isExplicitAgentManagementIntent, isExplicitAgentNoteIntent, isExplicitNoteAnchorIntent, matchesAgentActionApproval, type AgentActionApprovalBinding, type AgentActionApprovalRow } from "./agent-actions";
 import { buildAgentOperationDescription, buildAgentUIGuide, findAgentOperations, sanitizeAgentUIContext } from "./agent-operations";
 import { executeAgentWorkspaceTool, type AgentWorkspaceToolName } from "./agent-workspace-tools";
-import { findOwnedNoteBacklinks, findSimilarOwnedNotes } from "./agent-note-tools";
+import { findSimilarOwnedNotes } from "./agent-note-tools";
 import { classifyImportArchivePath, loadAgentImportPreview, sameOrderedStrings, type AgentFileHandoff } from "./agent-file-tools";
 import { buildAgentTransferConfirmation, executeAgentTransfer, prepareAgentTransfer } from "./agent-transfer-tools";
 import { executeAgentMessageAction, resolveAgentMessageAction } from "./agent-message-tools";
@@ -17,6 +17,7 @@ import { handleManualWorkspaceMove } from "./manual-workspace-moves";
 import { createAssistantAnswerBuffer, replaySavedToolEvents } from "./chat-stream";
 import { ChatTimelineBuilder, MAX_REASONING_LENGTH, parseChatTimeline } from "./chat-timeline";
 import { openRouterAttributionHeaders } from "./openrouter-attribution";
+import { checkWikiRename, loadWikiSnapshot, renameAgentWikiNote, wikiBacklinks, WIKI_RENAME_LINK_ERROR, WIKI_SNAPSHOT_ERRORS, writeWikiRename } from "./wiki-links";
 import type { AppContext, Env, Identity } from "./types";
 import type { ChatTimelineEntry } from "../src/lib/types";
 
@@ -1867,60 +1868,18 @@ async function handleChat(request: Request, env: Env, context: AppContext, ident
                   const newPath = typeof args.newPath === "string" ? normalizeNotePath(args.newPath) : null;
                   if (!reference || !newPath || !await ownsWorkspace(env, identity.ownerId, workspaceId)) {
                     result = JSON.stringify({ error: "筆記目標、路徑或工作區無效；未重新命名。" });
+                    toolFailure = true;
                     emitTool(call.name, "參數無效", reference, traceId, order);
                   } else {
-                    const notes = await env.DB.prepare("SELECT id, path, title FROM notes WHERE owner_id = ? AND workspace_id = ?")
-                      .bind(identity.ownerId, workspaceId).all<{ id: string; path: string; title: string }>();
-                    const match = matchNoteReference(notes.results, reference);
-                    if (match.status === "ambiguous") {
-                      result = JSON.stringify({ error: "筆記名稱不唯一；請使用者選擇其中一條路徑。", matches: match.matches.map((note) => ({ id: note.id, path: note.path })) });
-                      emitTool(call.name, "需要指定筆記", reference, traceId, order);
-                    } else if (match.status === "not_found") {
-                      result = JSON.stringify({ error: "指定工作區中找不到此筆記。" });
-                      emitTool(call.name, "沒有找到", reference, traceId, order);
-                    } else {
-                      const note = await getOwnedNote(env, identity.ownerId, match.note.id);
-                      const pathClash = await env.DB.prepare("SELECT id FROM notes WHERE owner_id = ? AND workspace_id = ? AND path = ? AND id != ?")
-                        .bind(identity.ownerId, workspaceId, newPath, match.note.id).first();
-                      const titleClash = await env.DB.prepare("SELECT id, path FROM notes WHERE owner_id = ? AND workspace_id = ? AND lower(title) = lower(?) AND id != ? LIMIT 5")
-                        .bind(identity.ownerId, workspaceId, noteTitle(newPath), match.note.id).all<{ id: string; path: string }>();
-                      const anchoredNote = await env.DB.prepare("SELECT id FROM conversations WHERE owner_id = ? AND note_id = ? LIMIT 1")
-                        .bind(identity.ownerId, match.note.id).first();
-                      const backlinks = note ? await findOwnedNoteBacklinks(env, note) : { results: [] };
-                      if (!note) {
-                        result = JSON.stringify({ error: "筆記已不存在；未重新命名。" });
-                        emitTool(call.name, "筆記已不存在", reference, traceId, order);
-                      } else if (anchoredNote) {
-                        result = JSON.stringify({ error: "錨定筆記不可由一般對話改名；請在編輯面板直接操作。" });
-                        emitTool(call.name, "錨定筆記受保護", note.path, traceId, order);
-                      } else if (pathClash || titleClash.results.length) {
-                        result = JSON.stringify({ error: "新路徑或標題已有筆記；未覆寫或重新命名。", existing: titleClash.results });
-                        emitTool(call.name, "名稱衝突", newPath, traceId, order);
-                      } else if (backlinks.results.length) {
-                        result = JSON.stringify({ error: "此筆記有反向連結，無法安全自動更新；未重新命名。請先手動更新下列筆記中的舊連結後重試。",
-                          affectedLinks: backlinks.results.slice(0, 50), hasMore: backlinks.results.length > 50 });
-                        emitTool(call.name, "反向連結需手動處理", note.path, traceId, order);
-                      } else if (newPath === note.path) {
-                        result = JSON.stringify({ renamed: false, note: { id: note.id, title: note.title, path: note.path, version: note.version }, message: "路徑未變更。" });
-                        emitTool(call.name, "路徑未變更", note.path, traceId, order);
-                      } else {
-                        const updated = await env.DB.prepare(`UPDATE notes SET path = ?, title = ?, version = version + 1,
-                          embedding_status = 'pending', updated_at = datetime('now') WHERE id = ? AND owner_id = ? AND workspace_id = ? AND version = ?`)
-                          .bind(newPath, noteTitle(newPath), note.id, identity.ownerId, workspaceId, note.version).run();
-                        if (!updated.meta.changes) {
-                          result = JSON.stringify({ error: "筆記版本已變更；未重新命名，請重新讀取後再試。" });
-                          emitTool(call.name, "版本衝突", note.path, traceId, order);
-                        } else {
-                          const renamed = await getOwnedNote(env, identity.ownerId, note.id);
-                          if (!renamed) throw new Error("筆記改名後無法重新驗證所有權。");
-                          await updateLinks(env, renamed);
-                          context.waitUntil(refreshEmbedding(env, renamed));
-                          stateChanged = true;
-                          result = JSON.stringify({ renamed: true, note: { id: renamed.id, title: renamed.title, path: renamed.path, version: renamed.version } });
-                          emitTool(call.name, "已重新命名", renamed.path, traceId, order);
-                        }
-                      }
+                    const rename = await renameAgentWikiNote<NoteRow>(env.DB, { owner_id: identity.ownerId, workspace_id: workspaceId }, reference, newPath);
+                    if (rename.renamed) {
+                      stateChanged = true;
+                      await updateLinks(env, rename.renamed);
+                      context.waitUntil(refreshEmbedding(env, rename.renamed));
                     }
+                    result = JSON.stringify(rename.payload);
+                    toolFailure = typeof rename.payload.error === "string";
+                    emitTool(call.name, rename.label, rename.detail, traceId, order);
                   }
                 } else if (call.name === "apply_note_edit") {
                   const proposalId = typeof args.proposalId === "string" ? args.proposalId : "";
@@ -2758,28 +2717,34 @@ async function routeApi(request: Request, env: Env, context: AppContext, identit
   if (noteMatch && method === "PUT") {
     const noteId = decodeURIComponent(noteMatch[1]!);
     const input = await readJson<{ body?: string; version?: number; path?: string }>(request);
-    if (typeof input?.body !== "string" || !Number.isInteger(input.version)) return error("筆記內容或版本號格式錯誤。");
+    if (typeof input?.body !== "string" || !Number.isInteger(input.version) || (input.path !== undefined && typeof input.path !== "string")) {
+      return error("筆記內容、版本號或路徑格式錯誤。");
+    }
     const note = await getOwnedNote(env, identity.ownerId, noteId);
     if (!note) return error("找不到筆記。", 404);
-    if (input.path && input.path !== note.path) {
-      const newPath = normalizeNotePath(input.path);
-      if (!newPath) return error("筆記路徑不安全或不是 Markdown 檔案。");
-      const clash = await env.DB.prepare("SELECT id FROM notes WHERE owner_id = ? AND workspace_id = ? AND path = ? AND id != ?")
-        .bind(identity.ownerId, note.workspace_id, newPath, noteId).first();
-      if (clash) return error("此路徑已有筆記。", 409);
-      const backlinks = await findOwnedNoteBacklinks(env, note);
-      if (backlinks.results.length) return json({ error: "此筆記有反向連結；目前無法安全自動更新，請先手動更新受影響筆記再重新命名。",
-        affectedLinks: backlinks.results.slice(0, 50), hasMore: backlinks.results.length > 50 }, 409);
-      const result = await env.DB.prepare(`UPDATE notes SET path = ?, title = ?, body = ?, version = version + 1, embedding_status = 'pending', updated_at = datetime('now')
-        WHERE id = ? AND owner_id = ? AND version = ?`).bind(newPath, noteTitle(newPath), input.body, noteId, identity.ownerId, input.version).run();
-      if (!result.meta.changes) return json({ error: "筆記版本已變更。", current: await getOwnedNote(env, identity.ownerId, noteId) }, 409);
-    } else {
-      const updated = await verifyNoteProposal(env, context, identity.ownerId, noteId, input.version!, input.body);
-      if (updated.status !== 200) return updated;
-      return updated;
+    const newPath = input.path && input.path !== note.path ? normalizeNotePath(input.path) : note.path;
+    if (!newPath) return error("筆記路徑不安全或不是 Markdown 檔案。");
+    if (newPath === note.path) return verifyNoteProposal(env, context, identity.ownerId, noteId, input.version!, input.body);
+    if (note.version !== input.version) return json({ error: "筆記版本已變更。", current: note }, 409);
+
+    const loaded = await loadWikiSnapshot(env.DB, note);
+    if (loaded.status !== "ready") return error(WIKI_SNAPSHOT_ERRORS[loaded.status], loaded.status === "changed" ? 409 : 503);
+    const { snapshot } = loaded;
+    const original = snapshot.notes.find(({ id }) => id === noteId);
+    if (!original || original.version !== input.version) {
+      return json({ error: WIKI_SNAPSHOT_ERRORS.changed, current: await getOwnedNote(env, identity.ownerId, noteId) }, 409);
     }
-    const updated = await getOwnedNote(env, identity.ownerId, noteId);
-    if (updated) { await updateLinks(env, updated); context.waitUntil(refreshEmbedding(env, updated)); }
+    if (snapshot.notes.some(({ id, path }) => id !== noteId && path === newPath)) return error("此路徑已有筆記。", 409);
+    const newTitle = noteTitle(newPath);
+    const impact = checkWikiRename(snapshot, original, newPath, newTitle, input.body);
+    if (impact.status === "limit") return error(WIKI_SNAPSHOT_ERRORS.limit, 503);
+    if (impact.status === "affected") {
+      return json({ error: WIKI_RENAME_LINK_ERROR, affectedLinks: impact.affectedLinks, hasMore: impact.hasMore }, 409);
+    }
+    const updated = await writeWikiRename<NoteRow>(env.DB, snapshot, original, newPath, newTitle, input.body);
+    if (!updated) return json({ error: WIKI_SNAPSHOT_ERRORS.changed, current: await getOwnedNote(env, identity.ownerId, noteId) }, 409);
+    await updateLinks(env, updated);
+    context.waitUntil(refreshEmbedding(env, updated));
     return json({ note: updated });
   }
   if (noteMatch && method === "DELETE") {
@@ -2793,12 +2758,14 @@ async function routeApi(request: Request, env: Env, context: AppContext, identit
 
   const backlinkMatch = path.match(/^\/api\/notes\/([^/]+)\/backlinks$/);
   if (backlinkMatch && method === "GET") {
-    const note = await getOwnedNote(env, identity.ownerId, decodeURIComponent(backlinkMatch[1]!));
-    if (!note) return error("找不到筆記。", 404);
-    const links = await env.DB.prepare(`SELECT n.id, n.path, n.title FROM note_links l JOIN notes n ON n.id = l.source_note_id
-      WHERE l.owner_id = ? AND l.workspace_id = ? AND (lower(l.target_title) = lower(?) OR lower(l.target_title) = lower(replace(?, '.md', ''))) ORDER BY n.path`)
-      .bind(identity.ownerId, note.workspace_id, note.title, note.path).all();
-    return json({ backlinks: links.results });
+    const noteId = decodeURIComponent(backlinkMatch[1]!);
+    const scope = await env.DB.prepare("SELECT owner_id, workspace_id FROM notes WHERE id = ? AND owner_id = ?")
+      .bind(noteId, identity.ownerId).first<{ owner_id: string; workspace_id: string }>();
+    if (!scope) return error("找不到筆記。", 404);
+    const loaded = await loadWikiSnapshot(env.DB, scope);
+    if (loaded.status !== "ready") return error(WIKI_SNAPSHOT_ERRORS[loaded.status], loaded.status === "changed" ? 409 : 503);
+    if (!loaded.snapshot.notes.some(({ id }) => id === noteId)) return error(WIKI_SNAPSHOT_ERRORS.changed, 409);
+    return json({ backlinks: wikiBacklinks(loaded.snapshot.notes, noteId) });
   }
 
   const searchMatch = path.match(/^\/api\/workspaces\/([^/]+)\/search$/);

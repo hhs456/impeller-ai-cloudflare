@@ -1,44 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
-import { findOwnedNoteBacklinks, findSimilarOwnedNotes, SIMILAR_NOTE_THRESHOLD } from "./agent-note-tools";
+import { findSimilarOwnedNotes, SIMILAR_NOTE_THRESHOLD } from "./agent-note-tools";
 import type { Env } from "./types";
-
-class BacklinkStatement {
-  private values: unknown[] = [];
-  constructor(private readonly db: BacklinkDb, private readonly sql: string) {}
-  bind(...values: unknown[]) { this.values = values; return this; }
-  async all<T>() { return { results: this.db.query<T>(this.sql, this.values) }; }
-}
-
-class BacklinkDb {
-  prepare(sql: string) { return new BacklinkStatement(this, sql); }
-  query<T>(sql: string, values: unknown[]) {
-    expect(sql).toContain("links.owner_id = ? AND links.workspace_id = ?");
-    expect(sql).toContain("LIMIT 51");
-    const [ownerId, workspaceId, ...targets] = values.map(String);
-    const links = [
-      { source: { id: "linked-title", owner_id: "owner-a", workspace_id: "workspace-a", path: "Docs/By-title.md", title: "By title" }, target: "Plan" },
-      { source: { id: "linked-path", owner_id: "owner-a", workspace_id: "workspace-a", path: "Docs/By-path.md", title: "By path" }, target: "Docs/Plan" },
-      { source: { id: "other-owner", owner_id: "owner-b", workspace_id: "workspace-a", path: "Private.md", title: "Private" }, target: "Plan" },
-      { source: { id: "other-workspace", owner_id: "owner-a", workspace_id: "workspace-b", path: "Other.md", title: "Other" }, target: "Plan" }
-    ];
-    const sources = new Map(links.filter(({ source, target }) => source.owner_id === ownerId && source.workspace_id === workspaceId
-      && targets.includes(target.toLocaleLowerCase())).map(({ source }) => [source.id, source]));
-    return [...sources.values()].slice(0, 51) as T[];
-  }
-}
-
-describe("note rename backlink safety", () => {
-  it("scopes inbound links by owner and workspace and matches legacy title references", async () => {
-    const env = { DB: new BacklinkDb() } as unknown as Env;
-    const result = await findOwnedNoteBacklinks(env, {
-      id: "target", owner_id: "owner-a", workspace_id: "workspace-a", path: "Docs/Plan.md", title: "Plan"
-    });
-    expect(result.results.map(({ id, path }) => ({ id, path }))).toEqual([
-      { id: "linked-title", path: "Docs/By-title.md" },
-      { id: "linked-path", path: "Docs/By-path.md" }
-    ]);
-  });
-});
 
 class SimilarityStatement {
   private values: unknown[] = [];

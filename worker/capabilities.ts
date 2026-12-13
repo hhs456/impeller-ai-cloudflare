@@ -116,7 +116,7 @@ export const TOOL_CATALOG: Record<string, ToolSchema & { capability: Capability 
   },
   rename_note: {
     capability: "notes", label: "重新命名筆記", type: "function",
-    function: { name: "rename_note", description: "只依使用者明確要求變更指定自有筆記路徑。目標不唯一或有反向連結時不得執行；永久刪除與正文直接改寫不可由此工具執行。",
+    function: { name: "rename_note", description: "只依使用者明確要求變更指定自有筆記路徑。目標不唯一、受錨定保護，或改名會改變既有 Wiki 連結指向時不得執行；不自動改寫正文或連結。",
       parameters: { type: "object", properties: {
         workspaceId: stringParameter("工作區識別碼", 100), note: stringParameter("唯一筆記標題、路徑或識別碼", 300),
         newPath: stringParameter("新的相對 Markdown 路徑", 2200)

@@ -95,9 +95,9 @@ export const AGENT_OPERATION_CATALOG: AgentOperation[] = [
   },
   {
     id: "notes.rename", area: "筆記", action: "重新命名筆記", mode: "agent", status: "available", toolName: "rename_note",
-    intent: "變更筆記路徑或名稱並維護連結", target: "筆記識別碼、目前版本與新路徑",
-    preconditions: "使用者明確指定唯一筆記及新路徑；檢查路徑衝突、反向連結及錨定規則。有反向連結時列出影響並拒絕改名，需先手動處理。",
-    scope: "僅限同一自有工作區；不得改名一般對話所錨定筆記。", result: "回報新路徑、版本及連結處理結果。",
+    intent: "變更筆記路徑或名稱，不改寫連結", target: "筆記識別碼、目前版本與新路徑",
+    preconditions: "使用者明確指定唯一筆記及新路徑；檢查名稱衝突、錨定規則及既有 Wiki 連結。改名會讓連結失效、產生歧義或指向其他筆記時，列出影響並拒絕改名。",
+    scope: "僅限同一自有工作區；不得改名一般對話所錨定筆記。", result: "回報新路徑與版本，或拒絕改名的原因。",
     desktop: "中央編輯面板「筆記操作」選單中的重新命名。", android: "底部「編輯」面板「筆記操作」選單中的重新命名。"
   },
   {

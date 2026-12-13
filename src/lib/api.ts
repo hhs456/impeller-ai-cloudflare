@@ -1,10 +1,13 @@
 import type { Note } from "./types";
 
+export type AffectedWikiLink = { id: string; path: string; target: string };
+
 export class ApiError extends Error {
   status?: number;
   current?: Note;
 
-  constructor(message: string, status?: number, current?: Note) {
+  constructor(message: string, status?: number, current?: Note,
+    readonly affectedLinks?: AffectedWikiLink[], readonly hasMore?: boolean) {
     super(message);
     this.name = "ApiError";
     this.status = status;
@@ -33,9 +36,11 @@ export async function api<T>(path: string, init?: RequestInit): Promise<T> {
   }
 
   if (!response.ok) {
-    const payload = await response.json().catch(() => ({})) as { error?: string; current?: Note };
+    const payload = await response.json().catch(() => ({})) as {
+      error?: string; current?: Note; affectedLinks?: AffectedWikiLink[]; hasMore?: boolean;
+    };
     const message = response.status === 401 ? "Access 驗證失敗，請重新登入。" : payload.error ?? `請求失敗 (${response.status})`;
-    throw new ApiError(message, response.status, payload.current);
+    throw new ApiError(message, response.status, payload.current, payload.affectedLinks, payload.hasMore);
   }
 
   if (!response.headers.get("content-type")?.includes("application/json")) {

@@ -392,6 +392,16 @@ export function DialogHost({
 }) {
   if (!request) return null;
   if (request.kind === "prompt") return <PromptDialog request={request} settle={settle} />;
+  if (request.kind === "choice") return (
+    <Dialog eyebrow="Wiki 連結" title={request.title} description={request.description} onClose={() => settle(null)}
+      footer={<Button variant="ghost" onClick={() => settle(null)}>取消</Button>}>
+      <div className="wiki-choices">
+        {request.options.map(({ id, path }, index) => (
+          <Button key={id} variant="secondary" data-autofocus={index === 0 ? true : undefined} onClick={() => settle(id)}>{path}</Button>
+        ))}
+      </div>
+    </Dialog>
+  );
   return <ConfirmDialog request={request} settle={settle} />;
 }
 

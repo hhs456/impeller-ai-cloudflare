@@ -21,7 +21,14 @@ export type ConfirmRequest = {
   tone?: "neutral" | "danger";
 };
 
-export type DialogRequest = PromptRequest | ConfirmRequest;
+export type ChoiceRequest = {
+  kind: "choice";
+  title: string;
+  description: string;
+  options: Array<{ id: string; path: string }>;
+};
+
+export type DialogRequest = PromptRequest | ConfirmRequest | ChoiceRequest;
 
 type Resolve = (value: string | boolean | null) => void;
 
@@ -37,6 +44,7 @@ export function useDialogs() {
   }, []);
 
   const open = useCallback((next: DialogRequest) => {
+    resolver.current?.(null);
     setRequest(next);
     return new Promise<string | boolean | null>((resolve) => { resolver.current = resolve; });
   }, []);
@@ -50,5 +58,10 @@ export function useDialogs() {
     return (await open({ ...options, kind: "confirm" })) === true;
   }, [open]);
 
-  return { request, settle, prompt, confirm };
+  const choose = useCallback(async (options: Omit<ChoiceRequest, "kind">) => {
+    const value = await open({ ...options, kind: "choice" });
+    return typeof value === "string" ? value : null;
+  }, [open]);
+
+  return { request, settle, prompt, confirm, choose };
 }

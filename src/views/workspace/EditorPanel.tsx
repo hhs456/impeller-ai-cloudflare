@@ -1,11 +1,13 @@
 import {
   AlertTriangle, Check, Eye, Columns2, FileCode2, Globe, Link2, Loader2,
-  FolderInput, MoreHorizontal, PencilLine, Save, Sparkles, Trash2, Wand2
+  FolderInput, MoreHorizontal, PencilLine, Plus, Save, Sparkles, Trash2, Wand2
 } from "lucide-react";
-import { Badge, Button, EmptyState, Segmented } from "../../ui/primitives";
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Badge, Button, EmptyState, IconButton, Segmented } from "../../ui/primitives";
 import { Menu, MenuItem, MenuSeparator } from "../../ui/overlay";
 import { MarkdownBody } from "../../ui/markdown";
-import { countWords, fileNameOf, markdownTags, relativeTime, wikiMarkdown } from "../../lib/utils";
+import { countWords, fileNameOf, relativeTime, wikiMarkdown } from "../../lib/utils";
+import { parseNoteMarkdown } from "../../../shared/note-markdown";
 import type { AppController } from "../../lib/useApp";
 
 const MODES = [
@@ -16,7 +18,19 @@ const MODES = [
 
 export function EditorPanel({ app }: { app: AppController }) {
   const note = app.selectedNote;
-  const tags = note ? markdownTags(app.draft) : [];
+  const parsed = useMemo(() => parseNoteMarkdown(app.draft), [app.draft]);
+  const { tags } = parsed;
+  const backlinks = app.currentBacklinks?.backlinks ?? [];
+  const backlinkSummary = app.currentBacklinks?.error ? "反向連結不可用"
+    : app.currentBacklinks ? `${backlinks.length} 個反向連結` : "載入反向連結中";
+  const source = useRef<HTMLTextAreaElement>(null);
+  const [selection, setSelection] = useState<{ start: number; end: number } | null>(null);
+  useLayoutEffect(() => {
+    if (!source.current || !selection) return;
+    source.current.focus();
+    source.current.setSelectionRange(selection.start, selection.end);
+    setSelection(null);
+  }, [selection, app.editorMode]);
   const words = countWords(app.draft);
 
   const status = app.saveState === "conflict"
@@ -70,6 +84,16 @@ export function EditorPanel({ app }: { app: AppController }) {
         </div>
       )}
 
+      {app.renameIssue && (
+        <div className="note-link-warning" role="alert">
+          <div><strong>{app.renameIssue.message}</strong> <Button size="sm" variant="ghost" onClick={app.dismissRenameIssue}>關閉</Button></div>
+          <ul>{app.renameIssue.affectedLinks?.map(({ id, path, target }) => (
+            <li key={JSON.stringify([id, target])}>{path}：<code>[[{target}]]</code></li>
+          ))}</ul>
+          {app.renameIssue.hasMore && <p>另有其他受影響的連結未列出。</p>}
+        </div>
+      )}
+
       {!note ? (
         <EmptyState
           icon={<FileCode2 />}
@@ -79,9 +103,13 @@ export function EditorPanel({ app }: { app: AppController }) {
         />
       ) : (
         <>
+          {parsed.metadataError && (
+            <div className="note-link-warning" role="status">無法讀取檔首 YAML。原文仍保留，但不會使用這段的別名。</div>
+          )}
           <div className={`editor-body mode-${app.editorMode}`}>
             {app.editorMode !== "preview" && (
               <textarea
+                ref={source}
                 className="md-source"
                 aria-label="Markdown 原始碼"
                 value={app.draft}
@@ -91,23 +119,23 @@ export function EditorPanel({ app }: { app: AppController }) {
             )}
             {app.editorMode !== "edit" && (
               <div className="md-render">
-                <MarkdownBody source={wikiMarkdown(app.draft)} onWikiLink={(target) => void app.openWikiTarget(target)} />
+                <MarkdownBody source={wikiMarkdown(app.draft, parsed)} onWikiLink={(target) => void app.openWikiTarget(target)} />
               </div>
             )}
           </div>
 
           <div className="editor-links">
-            <details open={app.backlinks.length > 0 || tags.length > 0}>
+            <details key={note.id} open>
               <summary>
                 <Link2 size={14} strokeWidth={2} aria-hidden="true" />
                 <b>連結與標籤</b>
-                <small>{app.backlinks.length} 個反向連結 · {tags.length} 個標籤</small>
+                <small>{backlinkSummary} · {tags.length} 個標籤</small>
               </summary>
               <div className="links-body">
-                {app.backlinks.length > 0 ? (
+                {backlinks.length > 0 ? (
                   <div className="link-group">
                     <span className="link-head">其他頁面引用這裡</span>
-                    {app.backlinks.map((backlink) => (
+                    {backlinks.map((backlink) => (
                       <button
                         key={backlink.id}
                         type="button"
@@ -122,17 +150,27 @@ export function EditorPanel({ app }: { app: AppController }) {
                       </button>
                     ))}
                   </div>
-                ) : <span className="link-none">還沒有其他頁面連結到這裡。</span>}
-                {tags.length > 0 && (
-                  <div className="link-group">
-                    <span className="link-head">本頁標籤</span>
-                    <div className="tag-row">
-                      {tags.map((tag) => (
-                        <button key={tag} type="button" className="tag-chip" onClick={() => app.setQuery(tag)}>#{tag}</button>
-                      ))}
-                    </div>
+                ) : <span className="link-none" role="status">{app.currentBacklinks?.error
+                  ? `無法載入反向連結：${app.currentBacklinks.error}`
+                  : app.currentBacklinks ? "還沒有其他頁面連結到這裡。" : "正在載入反向連結…"}</span>}
+                <div className="link-group">
+                  <span className="link-head">本頁標籤</span>
+                  <div className="tag-row">
+                    {tags.map((tag) => (
+                      <span className="tag-actions" key={tag.key}>
+                        <button type="button" className="tag-chip" onClick={() => {
+                          app.setQuery(`#${tag.label}`); app.setMobilePanel("files");
+                        }}>#{tag.label}</button>
+                        <IconButton size="sm" variant="ghost" label={`修改或移除 #${tag.label}（定位原文）`} icon={<PencilLine />} onClick={() => {
+                          const offset = (index: number) => app.draft.slice(0, index).replace(/\r\n?/g, "\n").length;
+                          if (app.editorMode === "preview") app.setEditorMode("edit");
+                          setSelection({ start: offset(tag.start), end: offset(tag.end) });
+                        }} />
+                      </span>
+                    ))}
+                    <Button size="sm" variant="ghost" icon={<Plus />} onClick={() => void app.addNoteTag()}>新增標籤</Button>
                   </div>
-                )}
+                </div>
               </div>
             </details>
           </div>

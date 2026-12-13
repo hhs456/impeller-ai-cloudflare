@@ -1,7 +1,7 @@
 import { Check, Copy } from "lucide-react";
 import { memo, useMemo, useState } from "react";
 import type { AnchorHTMLAttributes, ReactNode } from "react";
-import ReactMarkdown from "react-markdown";
+import ReactMarkdown, { defaultUrlTransform } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { safeMarkdownUrl } from "./markdown-url";
 
@@ -57,7 +57,7 @@ export const MarkdownBody = memo(function MarkdownBody({
         return (
           <a
             {...rest}
-            href={href}
+            href="#"
             className="wiki-link"
             onClick={(event) => { event.preventDefault(); onWikiLink?.(href.slice(5)); }}
           >
@@ -82,7 +82,7 @@ export const MarkdownBody = memo(function MarkdownBody({
     <div className={`prose ${className}`}>
       <ReactMarkdown
         remarkPlugins={markdownPlugins}
-        urlTransform={safeMarkdownUrl}
+        urlTransform={onWikiLink ? safeMarkdownUrl : defaultUrlTransform}
         components={components}
       >
         {source}

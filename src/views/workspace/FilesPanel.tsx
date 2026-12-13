@@ -35,7 +35,7 @@ export function FilesPanel({ app }: { app: AppController }) {
         <Search size={14} strokeWidth={2} aria-hidden="true" />
         <input
           value={app.query}
-          placeholder="篩選本工作區…"
+          placeholder="篩選筆記或輸入 #標籤"
           aria-label="篩選筆記"
           onChange={(event) => app.setQuery(event.target.value)}
         />

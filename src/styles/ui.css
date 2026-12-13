@@ -510,6 +510,8 @@ input[type="range"]:hover::-webkit-slider-thumb { transform: scale(1.14); }
 .dialog-head h2 { font-family: var(--font-display); font-size: var(--fs-xl); font-weight: 500; letter-spacing: -0.02em; margin-top: 3px; }
 .dialog-head p { margin-top: 6px; max-width: 62ch; color: var(--text-3); font-size: var(--fs-sm); line-height: 1.65; }
 .dialog-body { padding: 18px; overflow: auto; }
+.wiki-choices { display: grid; gap: 8px; }
+.wiki-choices button { justify-content: flex-start; text-align: start; white-space: normal; overflow-wrap: anywhere; }
 .dialog-foot {
   display: flex;
   align-items: center;
