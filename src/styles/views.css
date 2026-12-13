@@ -532,6 +532,7 @@
 .link-group { display: grid; gap: 5px; }
 .link-head { color: var(--text-4); font-size: var(--fs-2xs); font-weight: 600; letter-spacing: 0.07em; text-transform: uppercase; }
 .link-none { color: var(--text-4); font-size: var(--fs-xs); }
+.link-items { display: grid; gap: 5px; max-height: 9rem; overflow-y: auto; overscroll-behavior: contain; scrollbar-gutter: stable; }
 .link-row {
   display: flex;
   align-items: baseline;
@@ -549,6 +550,7 @@
 .link-row b { color: var(--accent-strong); font-weight: 600; }
 .link-row small { color: var(--text-4); font-family: var(--font-mono); font-size: var(--fs-2xs); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 45%; }
 .tag-row { display: flex; flex-wrap: wrap; gap: 5px; }
+.tag-row-scroll { align-content: flex-start; max-height: 6.5rem; overflow-y: auto; overscroll-behavior: contain; scrollbar-gutter: stable; padding: 2px; }
 .tag-actions { display: inline-flex; align-items: center; max-width: 100%; }
 .tag-actions .tag-chip { overflow-wrap: anywhere; }
 .note-link-warning { padding: var(--sp-2) var(--sp-4); max-height: 180px; overflow: auto; overflow-wrap: anywhere; }

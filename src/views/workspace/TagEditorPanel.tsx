@@ -142,16 +142,18 @@ export function TagEditorPanel({ app }: { app: AppController }) {
         <div className="links-body tag-relationships">
           <div className="link-group">
             <span className="link-head">使用筆記</span>
-            {app.tagNotes.length ? app.tagNotes.map((note) => <button key={note.id} type="button" className="link-row" onClick={() => void app.openTagNote(note.id)}>
-              <b>{note.title}</b><small>{note.path} · {note.matched_labels} · {note.occurrences} 次</small>
-            </button>) : <span className="link-none" role="status">{app.tagNotesLoading ? "載入使用筆記…" : tag.use_count === 0 ? "目前沒有筆記使用此標籤。" : "尚無可顯示的使用筆記。"}</span>}
-            {app.tagNotesHasMore && <Button size="sm" variant="ghost" disabled={app.tagNotesLoading} onClick={() => void app.loadMoreTagNotes()}>
-              {app.tagNotesLoading ? "載入中…" : "載入更多筆記"}
-            </Button>}
+            {app.tagNotes.length ? <div className="link-items">
+              {app.tagNotes.map((note) => <button key={note.id} type="button" className="link-row" onClick={() => void app.openTagNote(note.id)}>
+                <b>{note.title}</b><small>{note.path} · {note.matched_labels} · {note.occurrences} 次</small>
+              </button>)}
+              {app.tagNotesHasMore && <Button size="sm" variant="ghost" disabled={app.tagNotesLoading} onClick={() => void app.loadMoreTagNotes()}>
+                {app.tagNotesLoading ? "載入中…" : "載入更多筆記"}
+              </Button>}
+            </div> : <span className="link-none" role="status">{app.tagNotesLoading ? "載入使用筆記…" : tag.use_count === 0 ? "目前沒有筆記使用此標籤。" : "尚無可顯示的使用筆記。"}</span>}
           </div>
           <div className="link-group">
             <span className="link-head">本標籤的標籤</span>
-            <div className="tag-row">
+            <div className="tag-row tag-row-scroll">
               {relatedTags.length ? relatedTags.map(({ key, label, target }) => <button key={key} type="button" className="tag-chip"
                 title={target ? `開啟 #${target.name}` : "此名稱尚未索引為標籤頁"}
                 onClick={() => target ? app.selectWorkspaceTag(target.id) : app.openTagByName(label)}>

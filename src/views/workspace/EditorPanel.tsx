@@ -126,27 +126,29 @@ export function EditorPanel({ app, aliasManageRef, onManageAliases }: {
                 {backlinks.length > 0 ? (
                   <div className="link-group">
                     <span className="link-head">其他頁面引用這裡</span>
-                    {backlinks.map((backlink) => (
-                      <button
-                        key={backlink.id}
-                        type="button"
-                        className="link-row"
-                        onClick={() => {
-                          const target = app.notes.find((item) => item.id === backlink.id);
-                          if (target) void app.selectNote(target);
-                        }}
-                      >
-                        <b>{backlink.title}</b>
-                        <small>{backlink.path}</small>
-                      </button>
-                    ))}
+                    <div className="link-items">
+                      {backlinks.map((backlink) => (
+                        <button
+                          key={backlink.id}
+                          type="button"
+                          className="link-row"
+                          onClick={() => {
+                            const target = app.notes.find((item) => item.id === backlink.id);
+                            if (target) void app.selectNote(target);
+                          }}
+                        >
+                          <b>{backlink.title}</b>
+                          <small>{backlink.path}</small>
+                        </button>
+                      ))}
+                    </div>
                   </div>
                 ) : <span className="link-none" role="status">{app.currentBacklinks?.error
                   ? `無法載入反向連結：${app.currentBacklinks.error}`
                   : app.currentBacklinks ? "還沒有其他頁面連結到這裡。" : "正在載入反向連結…"}</span>}
                 <div className="link-group">
                   <span className="link-head">本頁標籤</span>
-                  <div className="tag-row">
+                  <div className="tag-row tag-row-scroll">
                     {tags.map((tag) => (
                       <span className="tag-actions" key={tag.key}>
                         <button type="button" className="tag-chip" onClick={() => {
