@@ -1,7 +1,8 @@
-import { CloudOff, FolderPlus, Moon, RefreshCw, Search, Settings, Sun } from "lucide-react";
+import { CloudOff, FolderPlus, LogIn, Moon, RefreshCw, Search, Settings, Sun } from "lucide-react";
 import { Badge, IconButton, Kbd } from "../ui/primitives";
 import { LogoMark } from "../ui/Logo";
 import { Menu, MenuItem, MenuLabel, MenuSeparator, Select } from "../ui/overlay";
+import { restartAccessSession } from "../lib/api";
 import { initialsOf, modKeyLabel } from "../lib/utils";
 import type { AppController } from "../lib/useApp";
 
@@ -79,6 +80,12 @@ export function Topbar({ app }: { app: AppController }) {
             <MenuLabel>已登入</MenuLabel>
             <span className="menu-email">{app.bootstrap?.identity.email}</span>
             <MenuSeparator />
+            <MenuItem
+              icon={<LogIn size={15} strokeWidth={1.9} aria-hidden="true" />}
+              onClick={() => { close(); restartAccessSession(); }}
+            >
+              重新登入 Cloudflare Access
+            </MenuItem>
             <MenuItem
               icon={<RefreshCw size={15} strokeWidth={1.9} aria-hidden="true" />}
               onClick={() => { close(); void app.refreshWorkspace(); }}

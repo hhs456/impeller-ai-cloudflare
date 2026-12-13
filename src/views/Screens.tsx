@@ -1,7 +1,7 @@
 import { LockKeyhole } from "lucide-react";
 import { Button, Skeleton } from "../ui/primitives";
 import { LogoMark } from "../ui/Logo";
-import { redirectToAccess } from "../lib/api";
+import { restartAccessSession } from "../lib/api";
 
 export function LoadingScreen() {
   return (
@@ -43,9 +43,9 @@ export function AuthScreen({ message }: { message?: string }) {
     <main className="center-screen">
       <div className="auth-card">
         <span className="auth-icon"><LockKeyhole size={22} strokeWidth={1.8} aria-hidden="true" /></span>
-        <h1>請透過 Cloudflare Access 登入</h1>
-        <p>{message ?? "此工作區只允許已設定的信箱使用。通過 Access 驗證後，筆記與 AI 對話會立即還原。"}</p>
-        <Button variant="primary" size="lg" onClick={redirectToAccess}>前往 Access 登入</Button>
+        <h1>無法確認 Cloudflare Access 工作階段</h1>
+        <p>{message ?? "此瀏覽器可能需要重新驗證。按下方按鈕可手動前往 Access 登入；完成驗證後會返回目前頁面。"}</p>
+        <Button variant="primary" size="lg" onClick={restartAccessSession}>重新登入 Cloudflare Access</Button>
         <small className="auth-foot">Impeller AI · Private workspace · Single identity per mailbox</small>
       </div>
     </main>

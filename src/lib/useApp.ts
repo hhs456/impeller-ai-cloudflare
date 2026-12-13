@@ -207,7 +207,7 @@ export function useApp(dialogs: DialogActions) {
       .then((data) => { if (data.settings.credentials.openrouter.configured) void refreshModelCatalog(); })
       .catch((cause: unknown) => {
         const message = cause instanceof Error ? cause.message : "載入工作區失敗";
-        if (isAccessFailure(message)) setAccessBlocked(true);
+        if (isAccessFailure(message) || (cause instanceof ApiError && cause.status === undefined)) setAccessBlocked(true);
         else toast({ tone: "error", title: "載入工作區失敗", detail: message });
       })
       .finally(() => setLoading(false));

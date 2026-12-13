@@ -20,6 +20,13 @@ export function redirectToAccess() {
   window.location.assign(`/api/auth/start?returnTo=${encodeURIComponent(returnTo)}`);
 }
 
+export function restartAccessSession() {
+  const { origin, pathname, search, hash } = window.location;
+  const logoutUrl = new URL("/cdn-cgi/access/logout", origin);
+  logoutUrl.searchParams.set("returnTo", `${origin}${pathname}${search}${hash}` || `${origin}/`);
+  window.location.assign(logoutUrl.toString());
+}
+
 export function isAccessFailure(message: string) {
   return message.includes("Access") || message.includes("401");
 }
@@ -29,10 +36,16 @@ export async function api<T>(path: string, init?: RequestInit): Promise<T> {
   try {
     response = await fetch(path, {
       ...init,
+      redirect: "manual",
       headers: { ...(init?.body instanceof FormData ? {} : { "content-type": "application/json" }), ...init?.headers }
     });
   } catch {
     throw new ApiError("無法連線到伺服器。請檢查網路連線，以及瀏覽器是否封鎖此網站的請求。");
+  }
+
+  if (response.type === "opaqueredirect") {
+    redirectToAccess();
+    throw new ApiError("Access 工作階段已過期，正在重新驗證。");
   }
 
   if (!response.ok) {
