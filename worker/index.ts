@@ -16,6 +16,7 @@ import { extractExplicitNoteReference, isNextNoteOffset, matchNoteReference, sli
 import { handleManualWorkspaceMove } from "./manual-workspace-moves";
 import { createAssistantAnswerBuffer, replaySavedToolEvents } from "./chat-stream";
 import { ChatTimelineBuilder, MAX_REASONING_LENGTH, parseChatTimeline } from "./chat-timeline";
+import { openRouterAttributionHeaders } from "./openrouter-attribution";
 import type { AppContext, Env, Identity } from "./types";
 import type { ChatTimelineEntry } from "../src/lib/types";
 
@@ -683,11 +684,12 @@ async function requestProposalBody(
   modelId: string,
   requestMessages: Array<{ role: string; content: string }>,
   signal: AbortSignal,
-  maxTokens = 4096
+  maxTokens = 4096,
+  referer?: string
 ) {
   const response = await fetch("https://openrouter.ai/api/v1/chat/completions", {
     method: "POST",
-    headers: { authorization: `Bearer ${apiKey}`, "content-type": "application/json", "X-Title": "Impeller AI" },
+    headers: { authorization: `Bearer ${apiKey}`, "content-type": "application/json", ...openRouterAttributionHeaders(referer) },
     body: JSON.stringify({ model: modelId, max_tokens: maxTokens, temperature: 0.2, messages: requestMessages }),
     signal: AbortSignal.any([signal, AbortSignal.timeout(90000)])
   });
@@ -1239,7 +1241,7 @@ async function handleChat(request: Request, env: Env, context: AppContext, ident
     upstream = await fetch("https://openrouter.ai/api/v1/chat/completions", {
       method: "POST",
       headers: { authorization: `Bearer ${openRouterKey}`, "content-type": "application/json",
-        ...(env.OPENROUTER_REFERER ? { "HTTP-Referer": env.OPENROUTER_REFERER } : {}), "X-Title": "Impeller AI" },
+        ...openRouterAttributionHeaders(env.OPENROUTER_REFERER) },
       body: JSON.stringify({ model: conversation.model, messages, stream: true, stream_options: { include_usage: true },
         max_tokens: maxTokens, temperature: preferences.temperature, ...(tools ? { tools, tool_choice: "auto" } : {}) }),
       signal: AbortSignal.any([request.signal, AbortSignal.timeout(90000)])
@@ -2079,7 +2081,7 @@ async function handleChat(request: Request, env: Env, context: AppContext, ident
                     if (!proposalFits) {
                       result = "錨定筆記全文與必要修改指示超出模型上下文上限，未產生提案。";
                     } else {
-                      const generated = await requestProposalBody(openRouterKey, model, conversation.model, proposalMessages, request.signal, proposalMaxTokens);
+                      const generated = await requestProposalBody(openRouterKey, model, conversation.model, proposalMessages, request.signal, proposalMaxTokens, env.OPENROUTER_REFERER);
                       pendingProposalUsage = { providerUsage: generated.usage, promptText: JSON.stringify(proposalMessages), outputText: generated.outputText };
                       const current = generated.body ? await getOwnedNote(env, identity.ownerId, anchor.id) : null;
                       if (!generated.body) result = "AI 未回傳有效 Markdown 提案格式；筆記未變更。";
@@ -2126,7 +2128,7 @@ async function handleChat(request: Request, env: Env, context: AppContext, ident
             followup = await fetch("https://openrouter.ai/api/v1/chat/completions", {
               method: "POST",
               headers: { authorization: `Bearer ${openRouterKey}`, "content-type": "application/json",
-                ...(env.OPENROUTER_REFERER ? { "HTTP-Referer": env.OPENROUTER_REFERER } : {}), "X-Title": "Impeller AI" },
+                ...openRouterAttributionHeaders(env.OPENROUTER_REFERER) },
               body: JSON.stringify({ model: conversation.model, messages: currentMessages, stream: true,
                 stream_options: { include_usage: true }, max_tokens: maxTokens, temperature: preferences.temperature,
                 ...((toolCount < maxToolCalls && !limitReached && !toolChainStopped && tools) ? { tools, tool_choice: "auto" } : {}) }),
@@ -2738,7 +2740,7 @@ async function routeApi(request: Request, env: Env, context: AppContext, identit
           conversationId = conversationIdNew;
         }
       }
-      const generated = await requestProposalBody(openRouterKey, model, proposalModel, proposalMessages, request.signal, maxTokens);
+      const generated = await requestProposalBody(openRouterKey, model, proposalModel, proposalMessages, request.signal, maxTokens, env.OPENROUTER_REFERER);
       const usage = await saveAiCall(env, { conversationId, ownerId: identity.ownerId, callType: "proposal", model,
         providerUsage: generated.usage, promptText: JSON.stringify(proposalMessages), outputText: generated.outputText });
       if (!generated.body) return json({ error: "AI 未回傳有效的 Markdown 提案格式；筆記未變更。", usage }, 502);
