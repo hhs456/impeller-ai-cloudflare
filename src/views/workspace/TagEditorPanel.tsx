@@ -8,7 +8,7 @@ import { MarkdownBody } from "../../ui/markdown";
 import { Menu, MenuItem, MenuSeparator } from "../../ui/overlay";
 import { countWords, wikiMarkdown } from "../../lib/utils";
 import type { AppController } from "../../lib/useApp";
-import { noteTagKey, parseNoteMarkdown } from "../../../shared/note-markdown";
+import { parseNoteMarkdown } from "../../../shared/note-markdown";
 
 const MODES = [
   { value: "edit" as const, label: <PencilLine size={14} aria-hidden="true" />, title: "編輯 Markdown" },
@@ -19,11 +19,7 @@ const MODES = [
 export function TagEditorPanel({ app }: { app: AppController }) {
   const tag = app.selectedTag;
   const parsed = useMemo(() => parseNoteMarkdown(app.tagDraft), [app.tagDraft]);
-  const relatedTags = parsed.tags.map((reference) => ({
-    ...reference,
-    target: app.workspaceTags.find((candidate) => [candidate.name, ...candidate.aliases]
-      .some((name) => noteTagKey(name) === reference.key))
-  }));
+  const relatedTags = parsed.tags;
   const [addingAlias, setAddingAlias] = useState(false);
   const [aliasValue, setAliasValue] = useState("");
   const [renaming, setRenaming] = useState(false);
@@ -47,6 +43,8 @@ export function TagEditorPanel({ app }: { app: AppController }) {
     catch (cause) { setActionError(cause instanceof Error ? cause.message : "標籤操作失敗"); }
     finally { setBusyAction(""); }
   }
+
+  if (app.tagTargetsAvailable && app.selectedTagTarget) return <TagTargetEditor app={app} />;
 
   if (!tag) return <div className="panel editor-panel tag-editor-empty">
     <EmptyState icon={<Hash />} title="選取標籤頁" description="從左側標籤清單選取一個標籤，說明與使用關係會在中央顯示。" />
@@ -154,10 +152,9 @@ export function TagEditorPanel({ app }: { app: AppController }) {
           <div className="link-group">
             <span className="link-head">本標籤的標籤</span>
             <div className="tag-row tag-row-scroll">
-              {relatedTags.length ? relatedTags.map(({ key, label, target }) => <button key={key} type="button" className="tag-chip"
-                title={target ? `開啟 #${target.name}` : "此名稱尚未索引為標籤頁"}
-                onClick={() => target ? app.selectWorkspaceTag(target.id) : app.openTagByName(label)}>
-                #{label}{target ? "" : " · 未解析"}
+              {relatedTags.length ? relatedTags.map(({ key, label }) => <button key={key} type="button" className="tag-chip"
+                 title={`開啟管理標籤頁 #${label}`} onClick={() => void app.openWorkspaceTagByName(label)}>
+                #{label}
               </button>) : <span className="link-none">在說明正文加入 #標籤即可連結至其他標籤頁。</span>}
             </div>
           </div>
@@ -177,5 +174,55 @@ export function TagEditorPanel({ app }: { app: AppController }) {
           onClick={() => void perform("merge", () => app.mergeWorkspaceTag(tag.id, mergeTarget))}>合併</Button>
       </div>}
     </div>
+  </div>;
+}
+
+function TagTargetEditor({ app }: { app: AppController }) {
+  const target = app.selectedTagTarget!;
+  const note = target.kind === "note" ? app.notes.find((item) => item.id === (target.note?.id ?? target.id)) : undefined;
+  const title = target.kind === "note" ? target.note?.title || target.name : `#${target.name}`;
+  const adminTags = (target.admin_tag_ids ?? []).map((id) => app.workspaceTags.find((tag) => tag.id === id)).filter(Boolean);
+
+  return <div className="panel editor-panel tag-editor-panel">
+    <div className="editor-head">
+      <div className="editor-identity">
+        <div className="breadcrumbs"><span>{app.selectedWorkspace?.name ?? "工作區"}</span><i aria-hidden="true">/</i>
+          <span>標籤目標</span><i aria-hidden="true">/</i><strong title={title}>{title}</strong></div>
+        {target.kind === "note" && <div className="tag-editor-aliases">
+          <span className="tag-editor-primary">筆記標籤目標<small>保存引用</small></span>
+          {target.aliases.map((alias) => <span className="tag-editor-alias" key={alias}>#{alias}</span>)}
+          {target.note?.path && <span className="tag-editor-alias">{target.note.path}</span>}
+        </div>}
+      </div>
+      <div className="editor-tools"><Badge tone="neutral" className="save-pill">{target.use_count} 個保存引用</Badge>
+        {note && <Button size="sm" variant="secondary" onClick={() => void app.openTagNote(note.id)}>開啟筆記</Button>}
+      </div>
+    </div>
+    {adminTags.length > 0 && <div className="tag-list-status tag-target-admin-links">
+      <span className="link-head">相關管理標籤頁</span>
+      {adminTags.map((tag) => tag && <Button key={tag.id} size="sm" variant="ghost" onClick={() => app.selectWorkspaceTag(tag.id)}>#{tag.name}</Button>)}
+    </div>}
+    <div className="editor-links tag-editor-links">
+      <details open>
+        <summary><Link2 size={14} aria-hidden="true" /><b>作為標籤的使用筆記</b>
+          <small>{target.use_count} 篇保存筆記</small></summary>
+        <div className="links-body tag-relationships">
+          <div className="link-group">
+            <span className="link-head">引用這個目標</span>
+            {app.selectedTagTargetNotes.length ? <div className="link-items">
+              {app.selectedTagTargetNotes.map((source) => <button key={source.id} type="button" className="link-row" onClick={() => void app.openTagNote(source.id)}>
+                <b>{source.title}</b><small>{source.path} · {source.matched_labels} · {source.occurrences} 次</small>
+              </button>)}
+              {app.tagTargetNotesHasMore && <Button size="sm" variant="ghost" disabled={app.tagTargetNotesLoading}
+                onClick={() => void app.loadMoreTagTargetNotes()}>{app.tagTargetNotesLoading ? "載入中…" : "載入更多筆記"}</Button>}
+            </div> : <span className="link-none" role="status">
+              {app.tagTargetNotesStatus !== "ready" ? app.tagTargetNotesStatus === "failed" ? "使用筆記載入失敗，稍後重試。" : "正在載入使用筆記…"
+                : target.use_count === 0 ? "目前沒有保存筆記引用這個目標。" : "索引中沒有可顯示的使用筆記。"}
+            </span>}
+          </div>
+        </div>
+      </details>
+    </div>
+    {target.kind === "note" && note && <div className="editor-foot"><span className="foot-meta">{note.path} · v{note.version}</span></div>}
   </div>;
 }

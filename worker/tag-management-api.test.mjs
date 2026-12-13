@@ -14,7 +14,7 @@ function setup() {
   const sql = new DatabaseSync(":memory:");
   databases.push(sql);
   sql.exec("PRAGMA foreign_keys = ON");
-  for (const file of ["0001_initial.sql", "0020_workspace_tag_management.sql", "0021_tag_page_tag_index.sql"]) {
+  for (const file of ["0001_initial.sql", "0020_workspace_tag_management.sql", "0021_tag_page_tag_index.sql", "0022_note_hashtag_targets.sql"]) {
     sql.exec(readFileSync(new URL(`../migrations/${file}`, import.meta.url), "utf8"));
   }
   sql.exec(`INSERT INTO users (owner_id, email) VALUES ('${owner}', 'tags@example.com');
@@ -91,6 +91,64 @@ function duplicateCentralEntry(source) {
 }
 
 describe("workspace tag management Worker API", () => {
+  it("exposes guarded hashtag indexing, target resolution, and reverse note usage", async () => {
+    const { note, request } = setup();
+    note("target", "Target.md", "");
+    note("source", "Source.md", "#Target #target");
+
+    await request("/api/workspaces/mine/tags");
+    expect(await request("/api/workspaces/mine/tag-targets/index", undefined, "POST")).toMatchObject({
+      status: 200, payload: { status: "ready", indexed: 2, total: 2, enabled: false }
+    });
+    expect(await request("/api/workspaces/mine/tag-targets/resolve?key=TARGET")).toMatchObject({
+      status: 200, payload: { status: "ready", enabled: false, resolution: "note",
+        note: { id: "target", title: "Target", path: "Target.md" } }
+    });
+    expect(await request("/api/workspaces/mine/tag-targets?q=target")).toMatchObject({
+      status: 200, payload: { status: "ready", enabled: false, total: 1,
+        targets: [{ kind: "note", id: "target", name: "Target", use_count: 1 }] }
+    });
+    expect(await request("/api/workspaces/mine/tag-targets/note/target/notes")).toMatchObject({
+      status: 200, payload: { status: "ready", notes: [{ id: "source", matched_labels: "Target", occurrences: 2 }] }
+    });
+    expect((await request("/api/workspaces/foreign/tag-targets/resolve?key=target")).status).toBe(404);
+  });
+
+  it("loads general-tag source notes through indexed tokens and validates the tag scope", async () => {
+    const { sql, note, request } = setup();
+    note("first", "Collision.md", "");
+    note("second", "Other.md", "---\naliases: [Collision]\n---\n");
+    note("source", "Source.md", "#collision #COLLISION");
+    await request("/api/workspaces/mine/tags");
+    await request("/api/workspaces/mine/tag-targets/index", undefined, "POST");
+    const tagId = sql.prepare("SELECT tag_id FROM tag_names WHERE owner_id = ? AND workspace_id = ? AND key = 'collision'")
+      .get(owner, workspace).tag_id;
+    expect(await request(`/api/workspaces/mine/tag-targets/tag/${tagId}/notes`)).toMatchObject({
+      status: 200, payload: { status: "ready", notes: [{ id: "source", matched_labels: "collision", occurrences: 2 }] }
+    });
+    expect((await request("/api/workspaces/mine/tag-targets/tag/foreign/notes")).status).toBe(404);
+  });
+
+  it("enables semantic targets only after all indices are ready and every fallback resolves", async () => {
+    const { sql, note, request } = setup();
+    note("target", "Target.md", "");
+    note("source", "Source.md", "#target #missing");
+    await request("/api/workspaces/mine/tags");
+    await request("/api/workspaces/mine/tag-targets/index", undefined, "POST");
+    const fallback = sql.prepare("SELECT tag_id, label FROM tag_names WHERE owner_id = ? AND workspace_id = ? AND key = 'missing'")
+      .get(owner, workspace);
+    sql.prepare("DELETE FROM tag_names WHERE owner_id = ? AND workspace_id = ? AND key = 'missing'").run(owner, workspace);
+    expect(await request("/api/workspaces/mine/tag-targets/enable", {}, "POST")).toMatchObject({
+      status: 409, payload: { ok: false, enabled: false, status: "unresolved" }
+    });
+
+    sql.prepare("INSERT INTO tag_names (owner_id, workspace_id, key, tag_id, label, is_primary) VALUES (?, ?, 'missing', ?, ?, 1)")
+      .run(owner, workspace, fallback.tag_id, fallback.label);
+    expect(await request("/api/workspaces/mine/tag-targets/enable", {}, "POST")).toMatchObject({
+      status: 200, payload: { ok: true, enabled: true, status: "ready" }
+    });
+  });
+
   it("creates, lists, renames, merges, deletes and scopes tag pages", async () => {
     const { note, request, sql } = setup();
     note("one", "one.md", "#old #old");

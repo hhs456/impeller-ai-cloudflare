@@ -266,6 +266,7 @@
 .files-section-tabs button:hover { background: var(--surface-2); color: var(--text); }
 .files-section-tabs button.is-active { background: var(--accent-soft); color: var(--accent-strong); }
 .tag-panel { display: flex; flex: 1 1 auto; min-height: 0; flex-direction: column; overflow: hidden; border: 0; }
+.tag-panel-head-actions { display: flex; align-items: center; gap: 4px; }
 .tag-list-status { padding: 0 12px 8px; }
 .tag-index-inline { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .tag-index-inline small, .tag-index-ready { color: var(--text-4); font-size: var(--fs-2xs); }
@@ -288,6 +289,8 @@
 .tag-list-labels strong { overflow: hidden; color: var(--text); font-size: var(--fs-sm); font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
 .tag-list-labels small { overflow: hidden; color: var(--text-4); font-size: var(--fs-2xs); text-overflow: ellipsis; white-space: nowrap; }
 .tag-list-use-count { min-width: 28px; color: var(--text-4); font-family: var(--font-mono); font-size: var(--fs-2xs); text-align: right; }
+.tree-note-target-badge { flex: 0 0 auto; font-size: var(--fs-2xs); white-space: nowrap; }
+.tag-target-admin-links { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; }
 .tag-list-empty { margin: auto 8px; padding: 22px 10px; }
 .tag-editor-empty { display: grid; place-items: center; }
 .tag-editor-panel .editor-head { align-items: flex-start; }

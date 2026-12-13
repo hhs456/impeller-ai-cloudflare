@@ -29,20 +29,27 @@ export function FilesPanel({ app }: { app: AppController }) {
           <button type="button" role="tab" aria-selected={app.tagTab === "notes"} className={app.tagTab === "notes" ? "is-active" : ""}
             onClick={() => app.setTagTab("notes")}>筆記 <Badge tone="neutral">{app.notes.length}</Badge></button>
           <button type="button" role="tab" aria-selected={app.tagTab === "tags"} className={app.tagTab === "tags" ? "is-active" : ""}
-            onClick={() => app.setTagTab("tags")}>標籤 <Badge tone="neutral">{app.workspaceTags.length}</Badge></button>
+            onClick={() => app.setTagTab("tags")}>標籤 <Badge tone="neutral">{!app.tagTargetsAvailable ? app.workspaceTags.length
+              : app.tagTargetsStatus.status === "ready" ? app.tagTargets.length : "…"}</Badge></button>
         </div>
         {app.tagTab === "notes" && <IconButton label="建立筆記" icon={<Plus />} size="sm" variant="secondary" onClick={() => void app.createNote()} />}
       </div>
 
       {app.tagTab === "tags" ? (
         <TagPanel
-          tags={app.workspaceTags.filter((tag) => `${tag.name} ${tag.aliases.join(" ")}`.toLocaleLowerCase().includes(app.tagSearch.trim().toLocaleLowerCase()))}
+          available={app.tagTargetsAvailable}
+          tags={app.workspaceTags}
+          targets={app.tagTargets}
           indexStatus={app.tagIndexStatus}
+          targetsStatus={app.tagTargetsStatus}
           loading={app.tagLoading}
+          targetsLoading={app.tagTargetsLoading}
           query={app.tagSearch}
           onQueryChange={app.setTagSearch}
           selectedTagId={app.selectedTagId || null}
+          selectedTarget={app.selectedTagTarget}
           onSelectTag={app.selectWorkspaceTag}
+          onSelectTarget={app.selectTagTarget}
           onCreate={app.createWorkspaceTag}
           onRetryIndex={app.refreshTagIndex}
         />
@@ -61,6 +68,7 @@ export function FilesPanel({ app }: { app: AppController }) {
           </button>
         )}
       </div>
+      {app.tagResolveMessage && <div className="note-link-warning" role="status">{app.tagResolveMessage}</div>}
 
       <div className="file-tree" role="tree" aria-label="筆記清單">
         {app.visibleNotes.length === 0 && (
@@ -92,6 +100,7 @@ export function FilesPanel({ app }: { app: AppController }) {
               <b>{note.title}</b>
               <small>{note.path}</small>
             </span>
+            {app.noteTargetIds.has(note.id) && <Badge tone="neutral" className="tree-note-target-badge">標籤筆記</Badge>}
           </button>
         ))}
       </div>
@@ -174,6 +183,7 @@ function TreeNode({
             ? <small>{relativeTime(node.note.updated_at) || fileNameOf(node.note.path)}</small>
             : null}
         </span>
+        {app.noteTargetIds.has(node.note.id) && <Badge tone="neutral" className="tree-note-target-badge">標籤筆記</Badge>}
         {node.note.embedding_status === "pending" && <span className="tree-flag" title="索引重建中" />}
         {node.note.embedding_status === "failed" && <span className="tree-flag is-failed" title="索引建立失敗，儲存筆記可重新建立索引" />}
       </button>

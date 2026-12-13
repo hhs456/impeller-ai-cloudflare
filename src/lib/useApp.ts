@@ -8,7 +8,7 @@ import { buildNoteIndex, noteTagKey, parseNoteMarkdown, readNoteAliasKeys } from
 import type {
   AiCallUsage, AgentActionApproval, AgentImportHandoff, Bootstrap, BrowserDownloadAction, ChatTimelineEntry, Conversation, ConversationPage, EditorMode, ImportItem, ImportTagItem, ManualMoveKind, ManualMovePreview, ManualMoveState, Message, MessageVariant, MobilePanel, ModelInfo,
   Note, Preferences, Provider, SaveState, SearchHit, SettingsPayload, Source, TagIndexStatus, TagRenamePreview,
-  ToolConsent, ToolEvent, WorkspaceTag, WorkspaceTagNote
+  TagTarget, TagTargetNote, TagTargetNotesPage, TagTargetResolution, TagTargetsPage, ToolConsent, ToolEvent, WorkspaceTag, WorkspaceTagNote
 } from "./types";
 import { useToast } from "../ui/toast";
 import type { useDialogs } from "./useDialogs";
@@ -22,6 +22,7 @@ type NoteCandidate = { body: string; version: number; path?: string };
 
 const SIDEBAR_KEY = "impeller.sidebarWidth";
 const CHAT_KEY = "impeller.chatWidth";
+const TAG_TARGETS_RECHECK_MS = 60_000;
 
 function isVariantCarrier(message: Message, anchor: string) {
   return message.role === "assistant" && !message.is_control && !message.id.startsWith("pending-")
@@ -69,6 +70,17 @@ export function useApp(dialogs: DialogActions) {
   const [notes, setNotes] = useState<Note[]>([]);
   const [workspaceTags, setWorkspaceTags] = useState<WorkspaceTag[]>([]);
   const [tagIndexStatus, setTagIndexStatus] = useState<TagIndexStatus>({ status: "pending", indexed: 0, total: 0 });
+  const [tagTargetsEnabled, setTagTargetsEnabled] = useState(false);
+  const [tagTargetsProbeTick, setTagTargetsProbeTick] = useState(0);
+  const [tagTargets, setTagTargets] = useState<TagTarget[]>([]);
+  const [tagTargetsStatus, setTagTargetsStatus] = useState<TagIndexStatus>({ status: "pending", indexed: 0, total: 0 });
+  const [tagTargetsLoading, setTagTargetsLoading] = useState(false);
+  const [selectedTagTarget, setSelectedTagTarget] = useState<TagTarget | null>(null);
+  const [tagTargetNotes, setTagTargetNotes] = useState<TagTargetNote[]>([]);
+  const [tagTargetNotesStatus, setTagTargetNotesStatus] = useState<"pending" | "failed" | "ready">("pending");
+  const [tagTargetNotesLoading, setTagTargetNotesLoading] = useState(false);
+  const [tagTargetNotesHasMore, setTagTargetNotesHasMore] = useState(false);
+  const [tagTargetNotesCursor, setTagTargetNotesCursor] = useState<string | null>(null);
   const [tagLoading, setTagLoading] = useState(false);
   const [tagSearch, setTagSearch] = useState("");
   const [tagRefresh, setTagRefresh] = useState(0);
@@ -78,7 +90,9 @@ export function useApp(dialogs: DialogActions) {
   const [tagNotesLoading, setTagNotesLoading] = useState(false);
   const [tagNotesHasMore, setTagNotesHasMore] = useState(false);
   const [tagNotesCursor, setTagNotesCursor] = useState<string | null>(null);
-  const [tagFilterResult, setTagFilterResult] = useState<{ tagId: string; ids: Set<string> | null } | null>(null);
+  const [tagFilterResult, setTagFilterResult] = useState<{
+    key: string; status: "pending" | "failed" | "ready"; resolution?: TagTargetResolution; tagId?: string; ids: Set<string> | null;
+  } | null>(null);
   const [tagDraft, setTagDraftState] = useState("");
   const [tagSavedDescription, setTagSavedDescription] = useState("");
   const [tagSaving, setTagSaving] = useState(false);
@@ -154,6 +168,8 @@ export function useApp(dialogs: DialogActions) {
   const noteIdRef = useRef(noteId);
   const conversationIdRef = useRef(conversationId);
   const workspaceIdRef = useRef(workspaceId);
+  const tagTargetsDisabledWorkspaceRef = useRef("");
+  const tagTargetsProbeTimerRef = useRef<{ workspaceId: string; timer: number } | null>(null);
   const tagDraftRef = useRef("");
   const tagSavedDescriptionRef = useRef("");
   const tagDraftTagIdRef = useRef("");
@@ -167,6 +183,26 @@ export function useApp(dialogs: DialogActions) {
   const messagesViewport = useRef<HTMLDivElement>(null);
   const suppressAutoScroll = useRef(false);
   const pendingPreviousAnswers = useRef(new Map<string, Message>());
+
+  const cancelTagTargetsProbe = useCallback((targetWorkspaceId?: string) => {
+    const scheduled = tagTargetsProbeTimerRef.current;
+    if (!scheduled || targetWorkspaceId && scheduled.workspaceId !== targetWorkspaceId) return;
+    window.clearTimeout(scheduled.timer);
+    tagTargetsProbeTimerRef.current = null;
+  }, []);
+
+  const scheduleTagTargetsProbe = useCallback((targetWorkspaceId: string) => {
+    if (tagTargetsProbeTimerRef.current?.workspaceId === targetWorkspaceId) return;
+    cancelTagTargetsProbe();
+    const timer = window.setTimeout(() => {
+      if (tagTargetsProbeTimerRef.current?.timer !== timer) return;
+      tagTargetsProbeTimerRef.current = null;
+      if (workspaceIdRef.current !== targetWorkspaceId) return;
+      if (tagTargetsDisabledWorkspaceRef.current === targetWorkspaceId) tagTargetsDisabledWorkspaceRef.current = "";
+      setTagTargetsProbeTick((tick) => tick + 1);
+    }, TAG_TARGETS_RECHECK_MS);
+    tagTargetsProbeTimerRef.current = { workspaceId: targetWorkspaceId, timer };
+  }, [cancelTagTargetsProbe]);
 
   const selectedWorkspace = bootstrap?.workspaces.find((workspace) => workspace.id === workspaceId);
   const selectedNote = notes.find((note) => note.id === noteId);
@@ -185,6 +221,7 @@ export function useApp(dialogs: DialogActions) {
 
   useEffect(() => { if (noteIdRef.current === selectedNote?.id) selectedNoteRef.current = selectedNote; }, [selectedNote]);
   useEffect(() => { conversationIdRef.current = conversationId; }, [conversationId]);
+  useEffect(() => () => cancelTagTargetsProbe(), [cancelTagTargetsProbe]);
 
   const setDraft = useCallback((next: string) => {
     if (next === draftRef.current) return;
@@ -238,18 +275,29 @@ export function useApp(dialogs: DialogActions) {
 
   const setWorkspaceId = useCallback((next: string) => {
     if (workspaceIdRef.current === next) return;
+    cancelTagTargetsProbe();
     workspaceIdRef.current = next;
+    tagTargetsDisabledWorkspaceRef.current = "";
     loadNote();
     setNotes([]);
     setWorkspaceTags([]);
     setTagIndexStatus({ status: "pending", indexed: 0, total: 0 });
+    setTagTargetsEnabled(false);
+    setTagTargets([]);
+    setTagTargetsStatus({ status: "pending", indexed: 0, total: 0 });
+    setSelectedTagTarget(null);
+    setTagTargetNotes([]);
+    setTagTargetNotesStatus("pending");
+    setTagTargetNotesHasMore(false);
+    setTagTargetNotesCursor(null);
+    setTagFilterResult(null);
     setSelectedTagId("");
     setTagNotes([]);
     setTagSearch("");
     setTagTab("notes");
     syncTagDraft();
     setWorkspaceIdState(next);
-  }, [loadNote, syncTagDraft]);
+  }, [cancelTagTargetsProbe, loadNote, syncTagDraft]);
 
   const hasDirtyDraft = useCallback(() => draftRef.current !== savedBodyRef.current, []);
 
@@ -362,6 +410,109 @@ export function useApp(dialogs: DialogActions) {
   }, [tagNoteFingerprint, tagRefresh, workspaceId]);
 
   useEffect(() => {
+    if (!workspaceId) {
+      setTagTargets([]);
+      setTagTargetsStatus({ status: "ready", indexed: 0, total: 0 });
+      setTagTargetsLoading(false);
+      return;
+    }
+    if (tagTargetsDisabledWorkspaceRef.current === workspaceId) {
+      setTagTargetsLoading(false);
+      return;
+    }
+    const requestedWorkspaceId = workspaceId;
+    let active = true;
+    let timer = 0;
+    const load = async () => {
+      setTagTargetsLoading(true);
+      setTagTargetsStatus((current) => ({ ...current, status: "pending" }));
+      setTagTargets([]);
+      const collected: TagTarget[] = [];
+      let progress = { indexed: 0, total: 0 };
+      let cursor = "";
+      try {
+        do {
+          const params = new URLSearchParams({ limit: "100" });
+          if (cursor) params.set("cursor", cursor);
+          const result = await api<TagTargetsPage>(
+            `/api/workspaces/${encodeURIComponent(requestedWorkspaceId)}/tag-targets?${params}`);
+          if (!active || workspaceIdRef.current !== requestedWorkspaceId) return;
+          if (tagTargetsDisabledWorkspaceRef.current === requestedWorkspaceId) return;
+          setTagTargetsEnabled(result.enabled);
+          progress = { indexed: result.indexed, total: result.total };
+          if (!result.enabled) {
+            setTagTargetsStatus({ status: result.status, ...progress });
+            tagTargetsDisabledWorkspaceRef.current = requestedWorkspaceId;
+            scheduleTagTargetsProbe(requestedWorkspaceId);
+            setTagTargets([]);
+            setTagTargetNotes([]);
+            setTagTargetNotesStatus("pending");
+            setTagTargetNotesHasMore(false);
+            setTagTargetNotesCursor(null);
+            setTagTargetsLoading(false);
+            return;
+          }
+          cancelTagTargetsProbe(requestedWorkspaceId);
+          if (result.status !== "ready") {
+            setTagTargetsStatus({ status: result.status, ...progress });
+            setTagTargets([]);
+            setTagTargetsLoading(false);
+            timer = window.setTimeout(() => void load(), result.status === "failed" ? 4000 : 900);
+            return;
+          }
+          setTagTargetsStatus({ status: "pending", ...progress });
+          collected.push(...result.targets);
+          cursor = result.next_cursor ?? "";
+        } while (cursor);
+        if (!active || workspaceIdRef.current !== requestedWorkspaceId) return;
+        setTagTargetsStatus({ status: "ready", ...progress });
+        const unique = collected.filter((target, index) => collected.findIndex((item) => item.kind === target.kind && item.id === target.id) === index);
+        const noteTargets = unique.filter((target) => target.kind === "note");
+        const mergedTagIds = new Set<string>();
+        const mergedNotes = noteTargets.map((noteTarget) => {
+          const relatedTags = unique.filter((target) => target.kind === "tag" && (
+            (noteTarget.admin_tag_ids ?? []).includes(target.id)
+            || (target.admin_tag_ids ?? []).some((id) => (noteTarget.admin_tag_ids ?? []).includes(id))));
+          relatedTags.forEach((target) => mergedTagIds.add(target.id));
+          return { ...noteTarget, admin_tag_ids: [...new Set([...(noteTarget.admin_tag_ids ?? []), ...relatedTags.flatMap((target) => target.admin_tag_ids ?? [])])] };
+        });
+        const remainingTags = unique.filter((target) => target.kind === "tag" && !mergedTagIds.has(target.id));
+        setTagTargets([...mergedNotes, ...remainingTags]);
+      } catch {
+        if (active && workspaceIdRef.current === requestedWorkspaceId) {
+          tagTargetsDisabledWorkspaceRef.current = requestedWorkspaceId;
+          scheduleTagTargetsProbe(requestedWorkspaceId);
+          setTagTargets([]);
+          setTagTargetsStatus((current) => ({ ...current, status: "failed" }));
+        }
+      } finally {
+        if (active && workspaceIdRef.current === requestedWorkspaceId) setTagTargetsLoading(false);
+      }
+    };
+    void load();
+    return () => { active = false; window.clearTimeout(timer); };
+  }, [cancelTagTargetsProbe, scheduleTagTargetsProbe, tagNoteFingerprint, tagRefresh, tagTargetsProbeTick, workspaceId]);
+
+  useEffect(() => {
+    if ((tagTargetsEnabled && tagTargetsStatus.status === "ready") || !selectedTagTarget) return;
+    const target = selectedTagTarget;
+    setSelectedTagTarget(null);
+    if (target.kind === "note") {
+      setTagTab("notes");
+      return;
+    }
+    const adminTag = workspaceTags.find((tag) => tag.id === target.id
+      || (target.admin_tag_ids ?? []).includes(tag.id));
+    if (adminTag) {
+      syncTagDraft(adminTag);
+      setSelectedTagId(adminTag.id);
+    } else {
+      setSelectedTagId("");
+    }
+    setTagTab("tags");
+  }, [selectedTagTarget, syncTagDraft, tagTargetsEnabled, tagTargetsStatus.status, workspaceTags]);
+
+  useEffect(() => {
     if (!selectedTagId) {
       if (tagDraftTagIdRef.current) syncTagDraft();
       return;
@@ -401,34 +552,175 @@ export function useApp(dialogs: DialogActions) {
 
   useEffect(() => {
     const raw = /^#([^\s#]+)$/.exec(query.trim())?.[1];
-    const key = raw ? noteTagKey(raw) : "";
-    const match = key && tagIndexStatus.status === "ready"
-      ? workspaceTags.find((tag) => [tag.name, ...tag.aliases].some((name) => noteTagKey(name) === key)) : undefined;
-    if (!match || !workspaceId) { setTagFilterResult(null); return; }
+    const key = raw ? noteTagKey(raw) : null;
+    if (!key || !workspaceId) { setTagFilterResult(null); return; }
     const requestedWorkspaceId = workspaceId;
-    const requestedTagId = match.id;
     let active = true;
-    setTagFilterResult({ tagId: requestedTagId, ids: null });
-    const load = async () => {
-      const ids = new Set<string>();
-      let cursor = "";
+    let timer = 0;
+    if (!tagTargetsEnabled || tagTargetsStatus.status !== "ready"
+      || tagTargetsDisabledWorkspaceRef.current === requestedWorkspaceId) {
+      const match = tagIndexStatus.status === "ready" ? workspaceTags.find((tag) =>
+        [tag.name, ...tag.aliases].some((name) => noteTagKey(name) === key)) : undefined;
+      if (!match) { setTagFilterResult(null); return () => { active = false; }; }
+      const requestedTagId = match.id;
+      setTagFilterResult({ key, tagId: requestedTagId, status: "pending", ids: null });
+      const loadLegacyReferences = async () => {
+        const ids = new Set<string>();
+        let cursor = "";
+        try {
+          do {
+            const params = new URLSearchParams({ limit: "100" });
+            if (cursor) params.set("cursor", cursor);
+            const result = await api<{ notes: WorkspaceTagNote[]; hasMore: boolean; nextCursor: string | null }>(
+              `/api/workspaces/${encodeURIComponent(requestedWorkspaceId)}/tags/${encodeURIComponent(requestedTagId)}/notes?${params}`);
+            if (!active || workspaceIdRef.current !== requestedWorkspaceId) return;
+            result.notes.forEach((note) => ids.add(note.id));
+            cursor = result.nextCursor ?? "";
+            if (!result.hasMore) break;
+          } while (cursor);
+          if (active && workspaceIdRef.current === requestedWorkspaceId) setTagFilterResult({ key, tagId: requestedTagId, status: "ready", ids });
+        } catch {
+          if (active && workspaceIdRef.current === requestedWorkspaceId) setTagFilterResult({ key, tagId: requestedTagId, status: "failed", ids: null });
+        }
+      };
+      void loadLegacyReferences();
+      return () => { active = false; };
+    }
+    setTagFilterResult({ key, status: "pending", ids: null });
+    const resolve = async () => {
       try {
-        do {
-          const params = new URLSearchParams({ limit: "100" });
-          if (cursor) params.set("cursor", cursor);
-          const result = await api<{ notes: WorkspaceTagNote[]; hasMore: boolean; nextCursor: string | null }>(
-            `/api/workspaces/${encodeURIComponent(requestedWorkspaceId)}/tags/${encodeURIComponent(requestedTagId)}/notes?${params}`);
-          if (!active || workspaceIdRef.current !== requestedWorkspaceId) return;
-          for (const note of result.notes) ids.add(note.id);
-          cursor = result.nextCursor ?? "";
-          if (!result.hasMore) break;
-        } while (cursor);
-        if (active && workspaceIdRef.current === requestedWorkspaceId) setTagFilterResult({ tagId: requestedTagId, ids });
-      } catch { if (active) setTagFilterResult(null); }
+        const params = new URLSearchParams({ key });
+        const result = await api<TagTargetResolution>(
+          `/api/workspaces/${encodeURIComponent(requestedWorkspaceId)}/tag-targets/resolve?${params}`);
+        if (!active || workspaceIdRef.current !== requestedWorkspaceId) return;
+        if (!result.enabled) {
+          tagTargetsDisabledWorkspaceRef.current = requestedWorkspaceId;
+          scheduleTagTargetsProbe(requestedWorkspaceId);
+          setTagTargetsEnabled(false);
+          setTagTargets([]);
+          setTagTargetNotes([]);
+          setTagTargetNotesStatus("pending");
+          setTagTargetNotesHasMore(false);
+          setTagTargetNotesCursor(null);
+          setTagFilterResult(null);
+          return;
+        }
+        if (result.status !== "ready") {
+          setTagFilterResult({ key, status: result.status, resolution: result, ids: null });
+          timer = window.setTimeout(() => void resolve(), result.status === "failed" ? 4000 : 900);
+          return;
+        }
+        const sourceTarget = result.resolution === "note" && result.note
+          ? { kind: "note" as const, id: result.note.id }
+          : (result.resolution === "tag" || result.resolution === "ambiguous") && result.tag
+            ? { kind: "tag" as const, id: result.tag.id } : null;
+        if (sourceTarget) {
+          const ids = new Set<string>();
+          let cursor = "";
+          do {
+            const page = new URLSearchParams({ limit: "100" });
+            if (cursor) page.set("cursor", cursor);
+            const references = await api<TagTargetNotesPage>(
+              `/api/workspaces/${encodeURIComponent(requestedWorkspaceId)}/tag-targets/${sourceTarget.kind}/${encodeURIComponent(sourceTarget.id)}/notes?${page}`);
+            if (!active || workspaceIdRef.current !== requestedWorkspaceId) return;
+            if (!references.enabled) {
+              tagTargetsDisabledWorkspaceRef.current = requestedWorkspaceId;
+              scheduleTagTargetsProbe(requestedWorkspaceId);
+              setTagTargetsEnabled(false);
+              setTagTargets([]);
+              setTagTargetNotes([]);
+              setTagTargetNotesStatus("pending");
+              setTagTargetNotesHasMore(false);
+              setTagTargetNotesCursor(null);
+              setTagFilterResult(null);
+              return;
+            }
+            if (references.status !== "ready") {
+              setTagFilterResult({ key, status: references.status, resolution: result, ids: null });
+              timer = window.setTimeout(() => void resolve(), references.status === "failed" ? 4000 : 900);
+              return;
+            }
+            for (const note of references.notes) ids.add(note.id);
+            cursor = references.next_cursor ?? "";
+          } while (cursor);
+          if (active && workspaceIdRef.current === requestedWorkspaceId) setTagFilterResult({ key, status: "ready", resolution: result, ids });
+          return;
+        }
+        if (active && workspaceIdRef.current === requestedWorkspaceId) {
+          setTagFilterResult({ key, status: "ready", resolution: result, ids: new Set<string>() });
+        }
+      } catch {
+        if (active && workspaceIdRef.current === requestedWorkspaceId) setTagFilterResult({ key, status: "failed", ids: null });
+      }
+    };
+    void resolve();
+    return () => { active = false; window.clearTimeout(timer); };
+  }, [query, scheduleTagTargetsProbe, tagIndexStatus.status, tagTargetsEnabled, tagTargetsStatus.status, workspaceId, workspaceTags]);
+
+  useEffect(() => {
+    const target = selectedTagTarget;
+    if (!workspaceId || !tagTargetsEnabled || tagTargetsStatus.status !== "ready"
+      || tagTargetsDisabledWorkspaceRef.current === workspaceId || !target) {
+      setTagTargetNotes([]);
+      setTagTargetNotesHasMore(false);
+      setTagTargetNotesCursor(null);
+      setTagTargetNotesStatus("pending");
+      setTagTargetNotesLoading(false);
+      return;
+    }
+    const requestedWorkspaceId = workspaceId;
+    const requestedTargetKind = target.kind;
+    const requestedTargetId = target.id;
+    let active = true;
+    let timer = 0;
+    const load = async () => {
+      setTagTargetNotesLoading(true);
+      setTagTargetNotes([]);
+      setTagTargetNotesStatus("pending");
+      setTagTargetNotesHasMore(false);
+      setTagTargetNotesCursor(null);
+      try {
+        const params = new URLSearchParams({ limit: "100" });
+        const result = await api<TagTargetNotesPage>(
+          `/api/workspaces/${encodeURIComponent(requestedWorkspaceId)}/tag-targets/${requestedTargetKind}/${encodeURIComponent(requestedTargetId)}/notes?${params}`);
+        if (!active || workspaceIdRef.current !== requestedWorkspaceId
+          || selectedTagTarget?.kind !== requestedTargetKind || selectedTagTarget.id !== requestedTargetId) return;
+        if (!result.enabled) {
+          tagTargetsDisabledWorkspaceRef.current = requestedWorkspaceId;
+          scheduleTagTargetsProbe(requestedWorkspaceId);
+          setTagTargetsEnabled(false);
+          setTagTargets([]);
+          setTagTargetNotes([]);
+          setTagTargetNotesStatus("pending");
+          setTagTargetNotesHasMore(false);
+          setTagTargetNotesCursor(null);
+          return;
+        }
+        setTagTargetNotesStatus(result.status);
+        if (result.status !== "ready") {
+          setTagTargetNotes([]);
+          setTagTargetNotesHasMore(false);
+          setTagTargetNotesCursor(null);
+          timer = window.setTimeout(() => void load(), result.status === "failed" ? 4000 : 900);
+          return;
+        }
+        setTagTargetNotes(result.notes);
+        setTagTargetNotesHasMore(Boolean(result.next_cursor));
+        setTagTargetNotesCursor(result.next_cursor);
+      } catch {
+        if (active && workspaceIdRef.current === requestedWorkspaceId) {
+          setTagTargetNotes([]);
+          setTagTargetNotesStatus("failed");
+          setTagTargetNotesHasMore(false);
+          setTagTargetNotesCursor(null);
+        }
+      } finally {
+        if (active && workspaceIdRef.current === requestedWorkspaceId) setTagTargetNotesLoading(false);
+      }
     };
     void load();
-    return () => { active = false; };
-  }, [query, tagIndexStatus.status, workspaceId, workspaceTags]);
+    return () => { active = false; window.clearTimeout(timer); };
+  }, [scheduleTagTargetsProbe, selectedTagTarget, tagRefresh, tagTargetsEnabled, tagTargetsStatus.status, workspaceId]);
 
   useEffect(() => {
     if (!workspaceId || !hasPendingEmbeddings) return;
@@ -736,19 +1028,21 @@ export function useApp(dialogs: DialogActions) {
     return () => window.removeEventListener("beforeunload", guard);
   }, [hasDirtyDraft, tagDirty]);
 
-  const selectNote = useCallback(async (note: Note) => {
+  const selectNote = useCallback(async (note: Note, draftAlreadyGuarded = false) => {
     if (note.id === noteIdRef.current) {
       const noteConversation = conversations.find((conversation) => conversation.note_id === note.id);
       if (selectedConversation?.note_id !== note.id) setConversationId(noteConversation?.id ?? "");
+      setSelectedTagTarget(null);
       setTagTab("notes");
       setMobilePanel("edit");
       return true;
     }
     if (note.workspace_id !== workspaceIdRef.current) return false;
-    const proceed = await guardDraft();
+    const proceed = draftAlreadyGuarded ? () => true : await guardDraft();
     if (!proceed?.()) return false;
     abortActiveChat();
     loadNote(note);
+    setSelectedTagTarget(null);
     setTagTab("notes");
     const noteConversation = conversations.find((conversation) => conversation.note_id === note.id);
     setConversationId(noteConversation?.id ?? "");
@@ -1104,27 +1398,105 @@ export function useApp(dialogs: DialogActions) {
     } catch (cause) { void fail(cause, "刪除標籤失敗"); throw cause; }
   }, [dialogs, fail, tagDirty, toast, workspaceTags]);
 
+  const selectTagTarget = useCallback((target: TagTarget) => {
+    if (!tagTargetsEnabled || tagTargetsStatus.status !== "ready"
+      || tagTargetsDisabledWorkspaceRef.current === workspaceIdRef.current) return;
+    void (async () => {
+      if (selectedTagTarget?.kind === target.kind && selectedTagTarget.id === target.id) {
+        setTagTab(target.kind === "note" ? "notes" : "tags"); setMobilePanel("edit"); return;
+      }
+      const noteProceed = await guardDraft();
+      if (!noteProceed?.() || !await guardTagDraft() || !noteProceed()) return;
+      setSelectedTagId("");
+      if (target.kind === "note") {
+        const note = notes.find((item) => item.id === (target.note?.id ?? target.id));
+        if (note && !await selectNote(note, true)) return;
+        setSelectedTagTarget(target);
+        setTagTab("notes"); setMobilePanel("edit");
+        return;
+      }
+      setSelectedTagTarget(target);
+      setTagTab("tags"); setMobilePanel("edit");
+    })();
+  }, [guardDraft, guardTagDraft, notes, selectNote, selectedTagTarget, tagTargetsEnabled, tagTargetsStatus.status]);
+
   const selectWorkspaceTag = useCallback((tagId: string) => {
     void (async () => {
-      if (tagId === selectedTagId) { setTagTab("tags"); setMobilePanel("edit"); return; }
+      if (tagId === selectedTagId && !selectedTagTarget) { setTagTab("tags"); setMobilePanel("edit"); return; }
       const noteProceed = await guardDraft();
       if (!noteProceed?.() || !await guardTagDraft()) return;
       const tag = workspaceTags.find((item) => item.id === tagId);
       if (!tag) return;
       syncTagDraft(tag);
-      setTagTab("tags"); setSelectedTagId(tagId); setMobilePanel("edit");
+      setSelectedTagTarget(null); setTagTab("tags"); setSelectedTagId(tagId); setMobilePanel("edit");
     })();
-  }, [guardDraft, guardTagDraft, selectedTagId, syncTagDraft, workspaceTags]);
+  }, [guardDraft, guardTagDraft, selectedTagId, selectedTagTarget, syncTagDraft, workspaceTags]);
 
-  const openTagByName = useCallback((rawName: string) => {
+  const openLegacyTagByName = useCallback((rawName: string) => {
     const key = noteTagKey(rawName);
-    const tag = workspaceTags.find((item) => [item.name, ...item.aliases].some((name) => noteTagKey(name) === key));
+    const tag = key && workspaceTags.find((item) => [item.name, ...item.aliases].some((name) => noteTagKey(name) === key));
     if (tag) selectWorkspaceTag(tag.id);
     else {
       setTagTab("tags"); setTagSearch(rawName); setMobilePanel("files");
       toast({ tone: "info", title: `正在尋找標籤 #${rawName}` });
     }
   }, [selectWorkspaceTag, toast, workspaceTags]);
+
+  const openTagByName = useCallback(async (rawName: string) => {
+    if (!tagTargetsEnabled || tagTargetsStatus.status !== "ready"
+      || tagTargetsDisabledWorkspaceRef.current === workspaceIdRef.current) { openLegacyTagByName(rawName); return; }
+    const key = noteTagKey(rawName);
+    const requestedWorkspaceId = workspaceIdRef.current;
+    if (!key || !requestedWorkspaceId) return;
+    try {
+      const result = await api<TagTargetResolution>(
+        `/api/workspaces/${encodeURIComponent(requestedWorkspaceId)}/tag-targets/resolve?${new URLSearchParams({ key })}`);
+      if (workspaceIdRef.current !== requestedWorkspaceId) return;
+      if (!result.enabled) {
+        tagTargetsDisabledWorkspaceRef.current = requestedWorkspaceId;
+        scheduleTagTargetsProbe(requestedWorkspaceId);
+        setTagTargetsEnabled(false);
+        setTagTargets([]);
+        setTagTargetNotes([]);
+        setTagTargetNotesStatus("pending");
+        setTagTargetNotesHasMore(false);
+        setTagTargetNotesCursor(null);
+        openLegacyTagByName(rawName);
+        return;
+      }
+      if (result.status !== "ready") {
+        toast({ tone: "info", title: `正在解析 #${rawName}` });
+        return;
+      }
+      if (result.resolution === "note" && result.note) {
+        const note = notes.find((item) => item.id === result.note!.id);
+        const target = tagTargets.find((item) => item.kind === "note" && item.id === result.note!.id);
+        if (target) selectTagTarget(target);
+        else if (note) await selectNote(note);
+        else {
+          setTagTab("notes"); setQuery(`#${rawName}`); setMobilePanel("files");
+        }
+        return;
+      }
+      if (result.resolution === "ambiguous") {
+        toast({ tone: "warning", title: `#${rawName} 有多個筆記候選`, detail: "不會自動開啟候選筆記；改顯示一般標籤目標。" });
+      }
+      if ((result.resolution === "tag" || result.resolution === "ambiguous") && result.tag) {
+        const target = tagTargets.find((item) => item.kind === "tag" && item.id === result.tag!.id);
+        if (target) { selectTagTarget(target); return; }
+        const adminTag = workspaceTags.find((item) => item.id === result.tag!.id
+          || [item.name, ...item.aliases].some((name) => noteTagKey(name) === key));
+        if (adminTag) { selectWorkspaceTag(adminTag.id); return; }
+      }
+      if (result.resolution === "ambiguous") {
+        setTagTab("tags"); setTagSearch(rawName); setMobilePanel("files");
+        return;
+      }
+      setTagTab("tags"); setTagSearch(rawName); setMobilePanel("files");
+      toast({ tone: "info", title: `找不到 #${rawName} 的有效目標` });
+    } catch (cause) { void fail(cause, `解析 #${rawName} 失敗`); }
+  }, [fail, notes, openLegacyTagByName, scheduleTagTargetsProbe, selectNote, selectTagTarget, selectWorkspaceTag, tagTargets, tagTargetsEnabled,
+    tagTargetsStatus.status, toast, workspaceTags]);
 
   const loadMoreTagNotes = useCallback(async () => {
     if (!workspaceId || !selectedTagId || !tagNotesHasMore || !tagNotesCursor || tagNotesLoading) return;
@@ -1145,6 +1517,45 @@ export function useApp(dialogs: DialogActions) {
     const note = notes.find((item) => item.id === id);
     if (note) await selectNote(note);
   }, [notes, selectNote]);
+
+  const loadMoreTagTargetNotes = useCallback(async () => {
+    const target = selectedTagTarget;
+    if (!workspaceId || !tagTargetsEnabled || tagTargetsStatus.status !== "ready"
+      || tagTargetsDisabledWorkspaceRef.current === workspaceId || !target
+      || !tagTargetNotesHasMore || !tagTargetNotesCursor || tagTargetNotesLoading) return;
+    const requestedWorkspaceId = workspaceId, requestedTargetId = target.id, requestedTargetKind = target.kind, cursor = tagTargetNotesCursor;
+    setTagTargetNotesLoading(true);
+    try {
+      const params = new URLSearchParams({ cursor, limit: "100" });
+      const result = await api<TagTargetNotesPage>(
+        `/api/workspaces/${encodeURIComponent(requestedWorkspaceId)}/tag-targets/${requestedTargetKind}/${encodeURIComponent(requestedTargetId)}/notes?${params}`);
+      if (workspaceIdRef.current !== requestedWorkspaceId || selectedTagTarget?.kind !== requestedTargetKind
+        || selectedTagTarget.id !== requestedTargetId) return;
+      if (!result.enabled) {
+        tagTargetsDisabledWorkspaceRef.current = requestedWorkspaceId;
+        scheduleTagTargetsProbe(requestedWorkspaceId);
+        setTagTargetsEnabled(false);
+        setTagTargets([]);
+        setTagTargetNotes([]);
+        setTagTargetNotesStatus("pending");
+        setTagTargetNotesHasMore(false);
+        setTagTargetNotesCursor(null);
+        return;
+      }
+      setTagTargetNotesStatus(result.status);
+      if (result.status !== "ready") {
+        setTagTargetNotes([]);
+        setTagTargetNotesHasMore(false);
+        setTagTargetNotesCursor(null);
+        return;
+      }
+      setTagTargetNotes((current) => [...current, ...result.notes.filter((row) => !current.some((item) => item.id === row.id))]);
+      setTagTargetNotesHasMore(Boolean(result.next_cursor)); setTagTargetNotesCursor(result.next_cursor);
+    } catch (cause) { if (workspaceIdRef.current === requestedWorkspaceId) void fail(cause, "載入更多使用筆記失敗"); }
+    finally { if (workspaceIdRef.current === requestedWorkspaceId && selectedTagTarget?.kind === requestedTargetKind
+      && selectedTagTarget.id === requestedTargetId) setTagTargetNotesLoading(false); }
+  }, [fail, scheduleTagTargetsProbe, selectedTagTarget, tagTargetNotesCursor, tagTargetNotesHasMore, tagTargetNotesLoading, tagTargetsEnabled,
+    tagTargetsStatus.status, workspaceId]);
 
   const renameOrMoveNote = useCallback(async () => {
     if (!selectedNote) return;
@@ -2177,15 +2588,31 @@ export function useApp(dialogs: DialogActions) {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [saveNote, selectedNote, settingsOpen, workspaceId]);
 
+  const tagTargetsAvailable = tagTargetsEnabled && tagTargetsStatus.status === "ready";
+
   const visibleNotes = useMemo(() => {
     const raw = /^#([^\s#]+)$/.exec(query.trim())?.[1];
-    const key = raw ? noteTagKey(raw) : "";
-    const match = key && tagIndexStatus.status === "ready"
-      ? workspaceTags.find((tag) => [tag.name, ...tag.aliases].some((name) => noteTagKey(name) === key)) : undefined;
-    if (match) return tagFilterResult?.tagId === match.id && tagFilterResult.ids
+    const key = raw ? noteTagKey(raw) : null;
+    if (key && tagTargetsAvailable) return tagFilterResult?.key === key && tagFilterResult.status === "ready" && tagFilterResult.ids
       ? notes.filter((note) => tagFilterResult.ids!.has(note.id)) : [];
+    if (key) {
+      const match = tagIndexStatus.status === "ready" ? workspaceTags.find((tag) =>
+        [tag.name, ...tag.aliases].some((name) => noteTagKey(name) === key)) : undefined;
+      if (match) return tagFilterResult?.key === key && tagFilterResult.tagId === match.id
+        && tagFilterResult.status === "ready" && tagFilterResult.ids
+        ? notes.filter((note) => tagFilterResult.ids!.has(note.id)) : [];
+    }
     return filterNotes(notes, query);
-  }, [notes, query, tagFilterResult, tagIndexStatus.status, workspaceTags]);
+  }, [notes, query, tagFilterResult, tagIndexStatus.status, tagTargetsAvailable, workspaceTags]);
+
+  const selectedTagTargetNotes = tagTargetNotes;
+
+  const noteTargetIds = useMemo(() => new Set(tagTargetsAvailable ? tagTargets.filter((target) => target.kind === "note")
+    .map((target) => target.note?.id ?? target.id) : []), [tagTargets, tagTargetsAvailable]);
+  const tagResolveMessage = tagTargetsAvailable && /^#([^\s#]+)$/.test(query.trim()) ? tagFilterResult?.status === "pending" ? "正在解析標籤目標…"
+    : tagFilterResult?.status === "failed" ? "標籤目標索引暫時不可用。"
+      : tagFilterResult?.resolution?.resolution === "ambiguous" ? "名稱對應多篇筆記，請使用完整標題或路徑；不會自動開啟筆記。"
+        : tagFilterResult?.resolution?.resolution === "missing" ? "沒有保存的筆記或標籤使用這個名稱。" : "" : "";
 
   const workspaceConversations = useMemo(
     () => conversations.filter((conversation) => conversation.workspace_id === workspaceId),
@@ -2226,11 +2653,14 @@ export function useApp(dialogs: DialogActions) {
     workspaceId, switchWorkspace, selectedWorkspace,
     notes, visibleNotes, noteId, selectNote, createNote, selectedNote,
     workspaceTags, tagIndexStatus, tagLoading, tagSearch, setTagSearch, tagTab, setTagTab, selectedTag, selectedTagId,
+    tagTargetsEnabled, tagTargetsAvailable, tagTargets, tagTargetsStatus, tagTargetsLoading, noteTargetIds, selectedTagTarget, selectedTagTargetNotes,
+    tagTargetNotesStatus, tagTargetNotesLoading, tagTargetNotesHasMore, loadMoreTagTargetNotes, tagResolveMessage,
     tagDraft, setTagDraft, tagDirty, tagSaving, tagEditConflict, reloadWorkspaceTagDescription,
     tagNotes, tagNotesLoading, tagNotesHasMore, createWorkspaceTag, saveWorkspaceTagDescription,
     renameWorkspaceTag, addWorkspaceTagAlias, removeWorkspaceTagAlias, mergeWorkspaceTag, deleteWorkspaceTag,
     rewriteWorkspaceTagAlias,
-    selectWorkspaceTag, openTagByName, openTagNote, loadMoreTagNotes, refreshTagIndex: () => setTagRefresh((value) => value + 1),
+    selectTagTarget, selectWorkspaceTag, openTagByName, openWorkspaceTagByName: openLegacyTagByName, openTagNote,
+    loadMoreTagNotes, refreshTagIndex: () => setTagRefresh((value) => value + 1),
     draft, getDraft, setDraft, savedBody, version, saveState, saveError, dirty, saveNote, reloadRemoteNote, addNoteTag,
     wikiImpact, checkWikiImpact,
     saveDraftAsCopy, renameOrMoveNote, deleteNote, currentBacklinks,

@@ -1,5 +1,6 @@
 import { isMap, isScalar, isSeq, parseDocument, visit } from "yaml";
 import { noteTagKey, parseNoteMarkdown, parseNoteTagOccurrences } from "../shared/note-markdown";
+import { indexNoteHashtags } from "./note-hashtag-index";
 
 export const TAG_INDEX_PAGE_SIZE = 24;
 export const TAG_SNAPSHOT_MAX_NOTES = 500;
@@ -1175,6 +1176,10 @@ export async function commitTagRewrite(db: D1Database, scope: TagScope, tagId: s
   );
   try {
     await db.batch(statements);
+    for (const change of preview.changes) {
+      await indexNoteHashtags(db, scope, { id: change.id, version: change.version + 1, title: change.title, body: change.after })
+        .catch((cause) => console.error("Failed to update rewritten note hashtag index", change.id, cause));
+    }
     return { status: "rewritten" as const, notes: preview.changes.map(({ id, version, after }) => ({ id, version: version + 1, body: after })) };
   } catch {
     return { status: "stale" as const };

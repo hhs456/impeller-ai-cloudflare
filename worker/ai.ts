@@ -83,8 +83,8 @@ export function fitContext<T extends { role: string; content: string }>(
   return { messages, inputTokenEstimate: estimate };
 }
 
-export function rankGraphNodes<T extends { depth: number; relation: Set<string>; sharedTags: Set<string> }>(nodes: T[], limit: number): T[] {
+export function rankGraphNodes<T extends { depth: number; relation: Set<string>; sharedTags: Set<string>; sharedTargetIds?: Set<string> }>(nodes: T[], limit: number): T[] {
   return [...nodes].sort((a, b) => a.depth - b.depth
     || Number(b.relation.has("正向連結") || b.relation.has("反向連結")) - Number(a.relation.has("正向連結") || a.relation.has("反向連結"))
-    || b.sharedTags.size - a.sharedTags.size).slice(0, Math.max(0, limit));
+    || (b.sharedTargetIds?.size ?? b.sharedTags.size) - (a.sharedTargetIds?.size ?? a.sharedTags.size)).slice(0, Math.max(0, limit));
 }

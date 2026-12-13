@@ -9,13 +9,15 @@ vi.mock("../ui/toast", () => ({ useToast: () => toast }));
 const toast = vi.fn();
 const first: Note = {
   id: "first", workspace_id: "workspace", path: "First.md", title: "First",
-  body: "# First\n", version: 3, embedding_status: "ready"
+  body: "# First\n\n#canonical #legacy\n", version: 3, embedding_status: "ready"
 };
 const second: Note = { ...first, id: "second", path: "Second.md", title: "Second", body: "# Second\n", version: 9 };
 const draft = "# First\n\nLocal draft\n";
 const newer = "# First\n\nNewer edit\n";
 const aliases = `---\naliases: [Alternative]\n---\n${draft}`;
 const tagPage = { id: "tag-id", name: "canonical", description_md: "#method", version: 2, aliases: ["legacy"], use_count: 1 };
+let semanticEnabled = true;
+let semanticStatus: "pending" | "failed" | "ready" = "ready";
 
 function deferredResponse() {
   let resolve!: (response: Response) => void;
@@ -42,6 +44,27 @@ describe("useApp explicit note saves", () => {
     });
     if (path === "/api/workspaces/workspace/notes") return list();
     if (path === "/api/workspaces/workspace/tags") return Response.json({ tags: [tagPage], index: { status: "ready", indexed: 2, total: 2 } });
+    if (path.includes("/tag-targets/resolve?")) {
+      const key = new URL(`https://local${path}`).searchParams.get("key");
+      if (key === "same") return Response.json({ enabled: semanticEnabled, status: semanticStatus, resolution: "ambiguous", key,
+        candidates: [{ id: first.id, path: first.path, title: first.title }, { id: second.id, path: second.path, title: second.title }] });
+      if (key === "first-note") return Response.json({ enabled: semanticEnabled, status: semanticStatus, resolution: "note", key,
+        note: { id: first.id, path: first.path, title: first.title } });
+      if (key === "canonical" || key === "legacy") return Response.json({ enabled: semanticEnabled, status: semanticStatus, resolution: "tag", key,
+        tag: { id: "tag-id", name: "canonical" } });
+      return Response.json({ enabled: semanticEnabled, status: semanticStatus, resolution: "missing", key });
+    }
+    if (path.includes("/tag-targets/tag/tag-id/notes")) return Response.json({ enabled: semanticEnabled, status: semanticStatus, notes: [
+      { id: second.id, path: second.path, title: second.title, version: second.version, matched_labels: "#legacy", occurrences: 2 }
+    ], next_cursor: null });
+    if (path.includes("/tag-targets/note/first/notes")) return Response.json({ enabled: semanticEnabled, status: semanticStatus, notes: [
+      { id: second.id, path: second.path, title: second.title, version: second.version, matched_labels: "#first-note", occurrences: 1 }
+    ], next_cursor: null });
+    if (path.startsWith("/api/workspaces/workspace/tag-targets?")) return Response.json({ enabled: semanticEnabled, status: semanticStatus, indexed: 2, total: 2, targets: [
+      { kind: "note", id: first.id, name: first.title, aliases: ["first-note"], use_count: 1,
+        note: { id: first.id, path: first.path, title: first.title } },
+      { kind: "tag", id: "tag-id", name: "canonical", aliases: ["legacy"], use_count: 1, admin_tag_ids: ["tag-id"] }
+    ], next_cursor: null });
     if (path.startsWith("/api/workspaces/workspace/tags/tag-id/notes")) return Response.json({
       notes: [{ id: first.id, path: first.path, title: first.title, version: first.version, matched_labels: "legacy", occurrences: 2 }],
       hasMore: false, nextCursor: null
@@ -63,6 +86,8 @@ describe("useApp explicit note saves", () => {
   beforeEach(async () => {
     vi.useFakeTimers();
     vi.clearAllMocks();
+    semanticEnabled = true;
+    semanticStatus = "ready";
     dialogs.choose.mockReset().mockResolvedValue(null);
     dialogs.prompt.mockReset().mockResolvedValue(null);
     list.mockReset().mockImplementation(() => Response.json({ notes: [first, second] }));
@@ -125,19 +150,147 @@ describe("useApp explicit note saves", () => {
     expect(app).toMatchObject({ draft: serverBody, savedBody: serverBody, version: 5, dirty: false, saveState: "saved" });
   });
 
-  it("filters the same note IDs through both a canonical tag name and its alias", async () => {
+  it("filters saved tag references through exact resolution and indexed tag sources", async () => {
     await act(async () => { await vi.waitFor(() => expect(app.workspaceTags).toHaveLength(1), { timeout: 100 }); });
     await act(async () => {
       app.setQuery("#canonical");
       for (let i = 0; i < 10; i++) await Promise.resolve();
     });
-    expect(app.visibleNotes.map((note) => note.id)).toEqual([first.id]);
+    expect(app.visibleNotes.map((note) => note.id)).toEqual([second.id]);
     await act(async () => {
       app.setQuery("#legacy");
       for (let i = 0; i < 10; i++) await Promise.resolve();
     });
+    expect(app.visibleNotes.map((note) => note.id)).toEqual([second.id]);
+    expect(fetchMock.mock.calls.some(([path]) => path === "/api/workspaces/workspace/tag-targets/resolve?key=legacy")).toBe(true);
+    expect(fetchMock.mock.calls.some(([path]) => String(path).includes("/tag-targets/tag/tag-id/notes?limit=100"))).toBe(true);
+    expect(fetchMock.mock.calls.some(([path]) => String(path).includes("/tags/tag-id/notes?limit=100"))).toBe(false);
+  });
+
+  it("shows note-target usage from the saved index without counting draft edits", async () => {
+    await act(async () => { await vi.waitFor(() => expect(app.tagTargets).toHaveLength(2), { timeout: 100 }); });
+    const target = app.tagTargets.find((item) => item.kind === "note")!;
+    await act(async () => { app.selectTagTarget(target); for (let i = 0; i < 12; i++) await Promise.resolve(); });
+    expect(app.selectedTagTarget?.id).toBe(first.id);
+    expect(app.selectedNote?.id).toBe(first.id);
+    expect(app.tagTab).toBe("notes");
+    expect(app.selectedTagTargetNotes.map((item) => item.id)).toEqual([second.id]);
+    await act(() => app.setDraft(`${app.draft}\n#new-reference`));
+    expect(app.tagTargets.find((item) => item.id === first.id)?.use_count).toBe(1);
+  });
+
+  it("loads tag-target sources from the semantic source API rather than parsing note bodies", async () => {
+    await act(async () => { await vi.waitFor(() => expect(app.tagTargetsAvailable).toBe(true), { timeout: 100 }); });
+    const target = app.tagTargets.find((item) => item.kind === "tag")!;
+    await act(async () => { app.selectTagTarget(target); for (let i = 0; i < 12; i++) await Promise.resolve(); });
+    expect(app.selectedTagTarget?.kind).toBe("tag");
+    expect(app.selectedTagTargetNotes.map((item) => item.id)).toEqual([second.id]);
+    expect(fetchMock.mock.calls.some(([path]) => String(path).includes("/tag-targets/tag/tag-id/notes?limit=100"))).toBe(true);
+  });
+
+  it.each(["pending", "failed"] as const)("hides partial note and tag source pages when status is %s", async (status) => {
+    await act(async () => { await vi.waitFor(() => expect(app.tagTargetsAvailable).toBe(true), { timeout: 100 }); });
+    semanticStatus = status;
+    for (const kind of ["note", "tag"] as const) {
+      const target = app.tagTargets.find((item) => item.kind === kind)!;
+      await act(async () => { app.selectTagTarget(target); for (let i = 0; i < 12; i++) await Promise.resolve(); });
+      expect(app.tagTargetNotesStatus).toBe(status);
+      expect(app.selectedTagTargetNotes).toEqual([]);
+    }
+  });
+
+  it("does not navigate when an exact hashtag resolves ambiguously", async () => {
+    const selectedId = app.noteId;
+    await act(async () => {
+      app.setQuery("#same");
+      for (let i = 0; i < 12; i++) await Promise.resolve();
+    });
+    expect(app.noteId).toBe(selectedId);
+    expect(app.visibleNotes).toEqual([]);
+    expect(app.tagResolveMessage).toContain("名稱對應多篇筆記");
+    expect(fetchMock.mock.calls.some(([path]) => String(path).includes("tag-targets/resolve?key=same"))).toBe(true);
+  });
+
+  it("resolves a hashtag chip to its note target without opening an admin tag page", async () => {
+    await act(async () => { await app.openTagByName("first-note"); for (let i = 0; i < 12; i++) await Promise.resolve(); });
+    expect(app.selectedNote?.id).toBe(first.id);
+    expect(app.selectedTagTarget?.kind).toBe("note");
+    expect(app.tagTab).toBe("notes");
+    expect(app.selectedTagId).toBe("");
+  });
+
+  it("falls back atomically to the management list and legacy chip APIs when semantic targets are disabled", async () => {
+    await act(async () => { await vi.waitFor(() => expect(app.tagTargetsEnabled).toBe(true), { timeout: 100 }); });
+    semanticEnabled = false;
+    await act(async () => { app.refreshTagIndex(); for (let i = 0; i < 12; i++) await Promise.resolve(); });
+    expect(app.tagTargetsEnabled).toBe(false);
+    expect(app.tagTargets).toEqual([]);
+
+    fetchMock.mockClear();
+    await act(async () => { app.setQuery("#legacy"); for (let i = 0; i < 12; i++) await Promise.resolve(); });
     expect(app.visibleNotes.map((note) => note.id)).toEqual([first.id]);
-    expect(fetchMock.mock.calls.some(([path]) => path === "/api/workspaces/workspace/tags/tag-id/notes?limit=100")).toBe(true);
+    expect(fetchMock.mock.calls.some(([path]) => String(path).includes("/tags/tag-id/notes?limit=100"))).toBe(true);
+    expect(fetchMock.mock.calls.some(([path]) => String(path).includes("tag-targets/resolve"))).toBe(false);
+
+    await act(async () => { await app.openTagByName("legacy"); for (let i = 0; i < 12; i++) await Promise.resolve(); });
+    expect(app.selectedTagId).toBe("tag-id");
+    expect(fetchMock.mock.calls.some(([path]) => String(path).includes("tag-targets/resolve"))).toBe(false);
+
+    fetchMock.mockClear();
+    await act(async () => { app.refreshTagIndex(); for (let i = 0; i < 12; i++) await Promise.resolve(); });
+    expect(fetchMock.mock.calls.some(([path]) => String(path).includes("/tag-targets?"))).toBe(false);
+
+    semanticEnabled = true;
+    await act(async () => { await vi.advanceTimersByTimeAsync(60_000); for (let i = 0; i < 12; i++) await Promise.resolve(); });
+    expect(app.tagTargetsAvailable).toBe(true);
+    expect(app.tagTargets).toHaveLength(2);
+  });
+
+  it("switches back to legacy hashtag filtering if resolve reports disabled", async () => {
+    await act(async () => { await vi.waitFor(() => expect(app.tagTargetsEnabled).toBe(true), { timeout: 100 }); });
+    semanticEnabled = false;
+    fetchMock.mockClear();
+    await act(async () => { app.setQuery("#legacy"); for (let i = 0; i < 16; i++) await Promise.resolve(); });
+    expect(app.tagTargetsEnabled).toBe(false);
+    expect(app.visibleNotes.map((note) => note.id)).toEqual([first.id]);
+    expect(fetchMock.mock.calls.some(([path]) => String(path).includes("tag-targets/resolve?key=legacy"))).toBe(true);
+    expect(fetchMock.mock.calls.some(([path]) => String(path).includes("/tags/tag-id/notes?limit=100"))).toBe(true);
+    expect(fetchMock.mock.calls.some(([path]) => String(path).includes("tag-targets/note/"))).toBe(false);
+
+    semanticEnabled = true;
+    await act(async () => { await vi.advanceTimersByTimeAsync(60_000); for (let i = 0; i < 12; i++) await Promise.resolve(); });
+    expect(app.tagTargetsAvailable).toBe(true);
+  });
+
+  it("discards semantic source results and restores the note editor when a source response disables the feature", async () => {
+    await act(async () => { await vi.waitFor(() => expect(app.tagTargetsEnabled).toBe(true), { timeout: 100 }); });
+    semanticEnabled = false;
+    const target = app.tagTargets.find((item) => item.kind === "note")!;
+    await act(async () => { app.selectTagTarget(target); for (let i = 0; i < 16; i++) await Promise.resolve(); });
+    expect(app.tagTargetsEnabled).toBe(false);
+    expect(app.selectedTagTarget).toBeNull();
+    expect(app.tagTab).toBe("notes");
+    expect(app.selectedTagTargetNotes).toEqual([]);
+
+    semanticEnabled = true;
+    await act(async () => { await vi.advanceTimersByTimeAsync(60_000); for (let i = 0; i < 12; i++) await Promise.resolve(); });
+    expect(app.tagTargetsAvailable).toBe(true);
+  });
+
+  it("uses the legacy list and chip path while an enabled target index is pending", async () => {
+    await act(async () => { await vi.waitFor(() => expect(app.tagTargetsEnabled).toBe(true), { timeout: 100 }); });
+    semanticStatus = "pending";
+    await act(async () => { app.refreshTagIndex(); for (let i = 0; i < 12; i++) await Promise.resolve(); });
+    expect(app.tagTargetsEnabled).toBe(true);
+    expect(app.tagTargetsStatus.status).toBe("pending");
+    expect(app.tagTargetsAvailable).toBe(false);
+    expect(app.tagTargets).toEqual([]);
+
+    fetchMock.mockClear();
+    await act(async () => { app.setQuery("#legacy"); for (let i = 0; i < 12; i++) await Promise.resolve(); });
+    expect(app.visibleNotes.map((note) => note.id)).toEqual([first.id]);
+    expect(fetchMock.mock.calls.some(([path]) => String(path).includes("/tags/tag-id/notes?limit=100"))).toBe(true);
+    expect(fetchMock.mock.calls.some(([path]) => String(path).includes("tag-targets/resolve"))).toBe(false);
   });
 
   it("opens a selected tag in the central editor and keeps its Markdown draft there", async () => {
@@ -149,6 +302,14 @@ describe("useApp explicit note saves", () => {
     expect(app.tagDraft).toBe("#method");
     await act(async () => { app.setTagDraft("#method\n\nDescription"); });
     expect(app.tagDirty).toBe(true);
+  });
+
+  it("keeps tag-page description hashtags linked to management pages", async () => {
+    await act(async () => { await vi.waitFor(() => expect(app.workspaceTags).toHaveLength(1), { timeout: 100 }); });
+    fetchMock.mockClear();
+    await act(async () => { app.openWorkspaceTagByName("legacy"); for (let i = 0; i < 12; i++) await Promise.resolve(); });
+    expect(app.selectedTag?.id).toBe("tag-id");
+    expect(fetchMock.mock.calls.some(([path]) => String(path).includes("tag-targets/resolve"))).toBe(false);
   });
 
   it("saves with the desktop shortcut, but does not submit when the key auto-repeats", async () => {

@@ -1,5 +1,6 @@
 import { extractWikiLinks, splitIntoChunks } from "./domain";
 import { indexTagNote } from "./tag-index";
+import { indexNoteHashtags } from "./note-hashtag-index";
 import type { AppContext, Env } from "./types";
 
 type MoveKind = "note" | "conversation";
@@ -75,6 +76,18 @@ export async function moveManualWorkspaceNoteGroups(
     WHERE moved_note.owner_id = ? AND moved_note.workspace_id = ? AND moved_note.id IN (${noteIdsSql}))`;
   const movedTargetConflictValues = [targetWorkspaceId, ownerId, targetWorkspaceId, ...noteIds];
   const statements: D1PreparedStatement[] = [
+    env.DB.prepare(`DELETE FROM note_hashtag_tokens WHERE owner_id = ? AND workspace_id = ? AND source_note_id IN (${noteIdsSql})
+      AND EXISTS (SELECT 1 FROM notes n WHERE n.id = note_hashtag_tokens.source_note_id AND n.owner_id = ? AND n.workspace_id = ?
+        AND (n.id, n.version) IN (${versionPairs}))`)
+      .bind(ownerId, sourceWorkspaceId, ...noteIds, ownerId, sourceWorkspaceId, ...versionValues),
+    env.DB.prepare(`DELETE FROM note_hashtag_names WHERE owner_id = ? AND workspace_id = ? AND note_id IN (${noteIdsSql})
+      AND EXISTS (SELECT 1 FROM notes n WHERE n.id = note_hashtag_names.note_id AND n.owner_id = ? AND n.workspace_id = ?
+        AND (n.id, n.version) IN (${versionPairs}))`)
+      .bind(ownerId, sourceWorkspaceId, ...noteIds, ownerId, sourceWorkspaceId, ...versionValues),
+    env.DB.prepare(`DELETE FROM note_hashtag_index WHERE owner_id = ? AND workspace_id = ? AND note_id IN (${noteIdsSql})
+      AND EXISTS (SELECT 1 FROM notes n WHERE n.id = note_hashtag_index.note_id AND n.owner_id = ? AND n.workspace_id = ?
+        AND (n.id, n.version) IN (${versionPairs}))`)
+      .bind(ownerId, sourceWorkspaceId, ...noteIds, ownerId, sourceWorkspaceId, ...versionValues),
     env.DB.prepare(`DELETE FROM note_tag_tokens WHERE owner_id = ? AND workspace_id = ? AND note_id IN (${noteIdsSql})
       AND EXISTS (SELECT 1 FROM notes n WHERE n.id = note_tag_tokens.note_id AND n.owner_id = ? AND n.workspace_id = ?
         AND (n.id, n.version) IN (${versionPairs}))`)
@@ -156,9 +169,10 @@ export async function moveManualWorkspaceNoteGroups(
   const moved = Number(results.at(-1)?.meta.changes ?? 0) === groups.length;
   if (!moved) return false;
   for (const group of groups) {
-    const note = await env.DB.prepare("SELECT id, owner_id, workspace_id, version, body FROM notes WHERE id = ? AND owner_id = ? AND workspace_id = ?")
-      .bind(group.noteId, ownerId, targetWorkspaceId).first<{ id: string; owner_id: string; workspace_id: string; version: number; body: string }>();
+    const note = await env.DB.prepare("SELECT id, owner_id, workspace_id, version, title, body FROM notes WHERE id = ? AND owner_id = ? AND workspace_id = ?")
+      .bind(group.noteId, ownerId, targetWorkspaceId).first<{ id: string; owner_id: string; workspace_id: string; version: number; title: string; body: string }>();
     if (note) await indexTagNote(env.DB, note, note).catch((cause) => console.error("Failed to update moved note tag index", note.id, cause));
+    if (note) await indexNoteHashtags(env.DB, note, note).catch((cause) => console.error("Failed to update moved note hashtag index", note.id, cause));
   }
   return true;
 }

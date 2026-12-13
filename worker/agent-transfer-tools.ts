@@ -1,6 +1,7 @@
 import { extractWikiLinks } from "./domain";
 import { findMoveBlockers, moveManualWorkspaceNoteGroups } from "./manual-workspace-moves";
 import { indexTagNote } from "./tag-index";
+import { indexNoteHashtags } from "./note-hashtag-index";
 import type { Env } from "./types";
 
 export type AgentTransferConversation = { id: string; title: string };
@@ -239,14 +240,20 @@ export async function executeAgentTransfer(env: Env, ownerId: string, plan: Agen
         : []);
       if (!copied.length) return { ok: false, stateChanged: false, ...emptyResult, failedPaths: eligible.map((note) => note.path),
         error: "來源版本或目標路徑在確認後已變更；回復檢查確認未留下副本，請重新預覽。" };
-      for (const note of copied) await indexTagNote(env.DB, note, note).catch((cause) => console.error("Failed to index transferred note tags", note.id, cause));
+      for (const note of copied) {
+        await indexTagNote(env.DB, note, note).catch((cause) => console.error("Failed to index transferred note tags", note.id, cause));
+        await indexNoteHashtags(env.DB, note, note).catch((cause) => console.error("Failed to index transferred note hashtags", note.id, cause));
+      }
       return { ok: false, stateChanged: copied.length > 0, moved: [], copied, skippedConflicts,
         failedPaths: eligible.filter((_, index) => !remainingIds.has(copyIds[index]!)).map((note) => note.path),
         error: "複製只完成部分回復；請核對目標副本後再重試。" };
     }
   }
   const copied = eligible.map((note, index) => ({ ...note, id: copyIds[index]!, owner_id: ownerId, workspace_id: plan.target.id, version: 1 }));
-  for (const note of copied) await indexTagNote(env.DB, note, note).catch((cause) => console.error("Failed to index transferred note tags", note.id, cause));
+  for (const note of copied) {
+    await indexTagNote(env.DB, note, note).catch((cause) => console.error("Failed to index transferred note tags", note.id, cause));
+    await indexNoteHashtags(env.DB, note, note).catch((cause) => console.error("Failed to index transferred note hashtags", note.id, cause));
+  }
   return {
     ok: true, stateChanged: true, moved: [], skippedConflicts,
     failedPaths: [],

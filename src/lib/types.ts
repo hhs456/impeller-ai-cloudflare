@@ -6,6 +6,31 @@ export type Workspace = {
 };
 
 export type TagIndexStatus = { status: "pending" | "ready" | "failed"; indexed: number; total: number };
+export type TagTarget = {
+  kind: "note" | "tag";
+  id: string;
+  name: string;
+  aliases: string[];
+  use_count: number;
+  note?: { id: string; path: string; title: string };
+  admin_tag_ids?: string[];
+};
+export type TagTargetsPage = TagIndexStatus & { enabled: boolean; targets: TagTarget[]; next_cursor: string | null };
+export type TagTargetResolution = {
+  enabled: boolean;
+  status: "pending" | "failed" | "ready";
+  resolution: "note" | "tag" | "missing" | "ambiguous";
+  key: string;
+  note?: { id: string; path: string; title: string };
+  tag?: { id: string; name: string };
+  candidates?: Array<{ id: string; path: string; title: string }>;
+};
+export type TagTargetNotesPage = {
+  enabled: boolean;
+  status: "pending" | "failed" | "ready";
+  notes: TagTargetNote[];
+  next_cursor: string | null;
+};
 export type WorkspaceTag = {
   id: string;
   name: string;
@@ -18,6 +43,7 @@ export type WorkspaceTagNote = Pick<Note, "id" | "path" | "title" | "version"> &
   matched_labels: string;
   occurrences: number;
 };
+export type TagTargetNote = WorkspaceTagNote;
 export type TagRenamePreview = {
   tag: WorkspaceTag;
   name: { key: string; label: string };

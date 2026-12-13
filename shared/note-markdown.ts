@@ -6,6 +6,7 @@ import { isMap, isScalar, isSeq, parseDocument, visit } from "yaml";
 const markdownOptions = { extensions: [gfm()], mdastExtensions: [gfmFromMarkdown()] };
 const tagName = /^[\p{L}\p{N}_-]+$/u;
 const nameKey = (value: string) => value.normalize("NFC").toLowerCase().normalize("NFC");
+const voidHtmlTags = new Set(["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"]);
 
 export function noteTagKey(value: string) {
   const name = value.normalize("NFC");
@@ -25,9 +26,10 @@ export function normalizeWikiTarget(value: string) {
 
 type Range = { start: number; end: number };
 export type NoteTagOccurrence = Range & { label: string; key: string; safeToRewrite: boolean; counted: boolean };
+export type NoteHashtagOccurrence = Range & { label: string; key: string; safeToRewrite: boolean; counted: true };
 type NoteTag = Range & { label: string; key: string };
 type WikiLink = Range & { target: string; label: string };
-type TagCandidate = NoteTagOccurrence & { legacy: boolean; reported: boolean };
+type TagCandidate = NoteTagOccurrence & { legacy: boolean; reported: boolean; hashtagCounted: boolean };
 type PositionedNode = {
   type: string;
   position?: { start: { offset?: number }; end: { offset?: number } };
@@ -233,7 +235,8 @@ function parseNoteMarkdownDocument(body: string) {
     .filter(({ index }) => !escapedAt(source, index) && (source[index - 1] !== "!" || escapedAt(source, index - 1)));
   const links: WikiLink[] = [];
   if (!candidates.length && !/#[\p{L}\p{N}_-]/u.test(source)) {
-    return { aliases, metadataError, contentStart, tags: [] as NoteTag[], tagOccurrences: [] as NoteTagOccurrence[], links };
+    return { aliases, metadataError, contentStart, tags: [] as NoteTag[], tagOccurrences: [] as NoteTagOccurrence[],
+      hashtagOccurrences: [] as NoteHashtagOccurrence[], hashtags: [] as NoteTag[], links };
   }
   // Keep wiki labels and targets opaque to GFM (e.g. pipes and bare URLs),
   // without hiding delimiters that can close surrounding code or HTML.
@@ -245,7 +248,7 @@ function parseNoteMarkdownDocument(body: string) {
   }
   const tree = fromMarkdown(markdown + source.slice(cursor), markdownOptions);
   const blocks: Range[] = [], excluded: Range[] = [], text: Range[] = [];
-  const linkLabels: Range[] = [], autoLinks: Range[] = [], images: Range[] = [];
+  const linkLabels: Range[] = [], autoLinks: Range[] = [], images: Range[] = [], htmlNodes: Range[] = [];
   const pending: PositionedNode[] = [tree];
   while (pending.length) {
     const node = pending.pop()!;
@@ -254,6 +257,7 @@ function parseNoteMarkdownDocument(body: string) {
       if (node.type === "paragraph" || node.type === "heading" || node.type === "tableCell") blocks.push({ start, end });
       if (["link", "linkReference", "image", "imageReference", "inlineCode", "html"].includes(node.type)) excluded.push({ start, end });
       if (node.type === "text") text.push({ start, end });
+      if (node.type === "html") htmlNodes.push({ start, end });
       if (node.type === "link" || node.type === "linkReference") {
         (source[start] === "[" ? linkLabels : autoLinks).push({ start, end });
       }
@@ -261,6 +265,26 @@ function parseNoteMarkdownDocument(body: string) {
     }
     if (node.children) for (let index = node.children.length - 1; index >= 0; index--) pending.push(node.children[index]!);
   }
+
+  const htmlRanges: Range[] = [];
+  const htmlStack: Array<{ name: string; start: number }> = [];
+  for (const range of htmlNodes.sort((a, b) => a.start - b.start)) {
+    const token = source.slice(range.start, range.end);
+    const match = /^<\s*(\/?)\s*([A-Za-z][\w:-]*)\b/u.exec(token);
+    if (!match) { htmlRanges.push(range); continue; }
+    const [, closing, rawName] = match;
+    const name = rawName!.toLowerCase();
+    if (closing) {
+      let index = -1;
+      for (let cursor = htmlStack.length - 1; cursor >= 0; cursor--) {
+        if (htmlStack[cursor]!.name === name) { index = cursor; break; }
+      }
+      if (index >= 0) htmlRanges.push({ start: htmlStack.splice(index, 1)[0]!.start, end: range.end });
+    } else if (!/\/\s*>$/u.test(token) && !voidHtmlTags.has(name)) {
+      htmlStack.push({ name, start: range.start });
+    } else htmlRanges.push(range);
+  }
+  for (const open of htmlStack) htmlRanges.push({ start: open.start, end: source.length });
 
   let block = 0, exclusion = 0;
   for (const match of candidates) {
@@ -275,12 +299,12 @@ function parseNoteMarkdownDocument(body: string) {
 
   const tagCandidates: TagCandidate[] = [];
   const seenPositions = new Set<string>();
-  const addTag = (label: string, start: number, safeToRewrite: boolean, legacy: boolean, reported = true) => {
+  const addTag = (label: string, start: number, safeToRewrite: boolean, legacy: boolean, reported = true, hashtagCounted = legacy) => {
     const key = noteTagKey(label), end = start + label.length + 1;
     const position = `${start}:${end}`;
     if (!key || escapedAt(body, start) || seenPositions.has(position)) return;
     seenPositions.add(position);
-    tagCandidates.push({ label, key, start, end, safeToRewrite, counted: legacy, legacy, reported });
+    tagCandidates.push({ label, key, start, end, safeToRewrite, counted: legacy, legacy, reported, hashtagCounted });
   };
   let link = 0;
   for (const range of text) {
@@ -290,9 +314,13 @@ function parseNoteMarkdownDocument(body: string) {
       const end = start + label.length + 1;
       while (links[link] && links[link]!.end <= start) link++;
       if (links[link] && links[link]!.start < end) continue;
-      const isAutoLink = autoLinks.some(({ start: linkStart, end: linkEnd }) => linkStart < end && start < linkEnd);
-      const isLinkLabel = linkLabels.some(({ start: labelStart, end: labelEnd }) => labelStart <= range.start && range.end <= labelEnd);
-      addTag(label, start, !isLinkLabel && !isAutoLink, true, !isAutoLink);
+      const tokenStart = start - textStart;
+      const tokenEnd = end - textStart;
+      const isAutoLink = autoLinks.some(({ start: linkStart, end: linkEnd }) => linkStart < tokenEnd && tokenStart < linkEnd);
+      const isLinkLabel = linkLabels.some(({ start: labelStart, end: labelEnd }) => labelStart <= tokenStart && tokenEnd <= labelEnd);
+      const isHtml = htmlRanges.some(({ start: htmlStart, end: htmlEnd }) => htmlStart < tokenEnd && tokenStart < htmlEnd);
+      addTag(label, start, !isLinkLabel && !isAutoLink && !isHtml, true, !isAutoLink,
+        !isLinkLabel && !isAutoLink && !isHtml);
     }
   }
 
@@ -312,7 +340,7 @@ function parseNoteMarkdownDocument(body: string) {
     for (const match of alt.matchAll(/(?:^|[\s([{])#([\p{L}\p{N}\p{M}_-]+)/gu)) {
       const label = match[1]!;
       const start = textStart + image.start + 2 + match.index + match[0].length - label.length - 1;
-      addTag(label, start, false, false);
+      addTag(label, start, false, false, false, false);
     }
   }
 
@@ -326,11 +354,23 @@ function parseNoteMarkdownDocument(body: string) {
   }
   const tagOccurrences = tagCandidates.filter(({ reported }) => reported)
     .map(({ legacy, reported: _reported, ...occurrence }) => ({ ...occurrence, counted: legacy }));
-  return { aliases, metadataError, contentStart, tags, tagOccurrences, links };
+  const hashtagOccurrences = tagCandidates.filter(({ hashtagCounted }) => hashtagCounted)
+    .map(({ hashtagCounted: _hashtagCounted, legacy: _legacy, reported: _reported, ...occurrence }) => ({ ...occurrence, counted: true as const }));
+  const hashtagKeys = new Set<string>();
+  const hashtags = hashtagOccurrences.filter(({ key }) => {
+    if (hashtagKeys.has(key)) return false;
+    hashtagKeys.add(key);
+    return true;
+  }).map(({ key, label, start, end }) => ({ key, label, start, end }));
+  return { aliases, metadataError, contentStart, tags, tagOccurrences, hashtagOccurrences, hashtags, links };
 }
 
 export function parseNoteTagOccurrences(body: string): NoteTagOccurrence[] {
   return parseNoteMarkdownDocument(body).tagOccurrences;
+}
+
+export function parseNoteHashtagOccurrences(body: string): NoteHashtagOccurrence[] {
+  return parseNoteMarkdownDocument(body).hashtagOccurrences;
 }
 
 export function parseNoteMarkdown(body: string) {

@@ -18,11 +18,14 @@ import { createAssistantAnswerBuffer, replaySavedToolEvents } from "./chat-strea
 import { ChatTimelineBuilder, MAX_REASONING_LENGTH, parseChatTimeline } from "./chat-timeline";
 import { openRouterAttributionHeaders } from "./openrouter-attribution";
 import { noteTagKey, parseNoteMarkdown, readNoteAliasKeys } from "../shared/note-markdown";
+import { enableNoteHashtagTargets, getNoteHashtagIndexState, indexNoteHashtags, runNoteHashtagIndexPage } from "./note-hashtag-index";
+import { loadNoteHashtagGraphNeighbors, loadNoteHashtagTargetsForNote } from "./note-hashtag-graph";
+import { listNoteHashtagSources, listNoteHashtagTagSources, listNoteHashtagTargets, resolveNoteHashtagTarget } from "./note-hashtag-targets";
 import { checkWikiNoteChange, loadWikiSnapshot, renameAgentWikiNote, wikiBacklinks, WIKI_ALIAS_LINK_ERROR, WIKI_RENAME_LINK_ERROR, WIKI_SNAPSHOT_ERRORS, writeWikiNoteChange } from "./wiki-links";
 import { addTagAlias, commitTagDelete, commitTagMerge, commitTagNameRemoval, commitTagRename, createTagPage, getTagPage,
   indexTagNote, listTagNotes, listTagPages, previewTagDelete, previewTagMerge, previewTagNameRemoval, previewTagRename,
-  commitTagRewrite, getTagIndexState, parseTagPageMarkdown, previewTagRewrite, serializeTagPage, TAG_DESCRIPTION_MAX_BYTES,
-  applyTagPageImports, updateTagDescription } from "./tag-index";
+  commitTagRewrite, getTagIndexState, getTagPageTagIndexState, parseTagPageMarkdown, previewTagRewrite, serializeTagPage, TAG_DESCRIPTION_MAX_BYTES,
+  applyTagPageImports, runTagIndexPage, runTagPageTagIndexPage, updateTagDescription } from "./tag-index";
 import type { AppContext, Env, Identity } from "./types";
 import type { ChatTimelineEntry } from "../src/lib/types";
 
@@ -258,7 +261,7 @@ async function getOwnedNote(env: Env, ownerId: string, noteId: string): Promise<
     .bind(noteId, ownerId).first<NoteRow>();
 }
 
-async function updateLinks(env: Env, note: Pick<NoteRow, "id" | "workspace_id" | "owner_id" | "body" | "version">) {
+async function updateLinks(env: Env, note: Pick<NoteRow, "id" | "workspace_id" | "owner_id" | "title" | "body" | "version">) {
   const links = extractWikiLinks(note.body);
   const tags = extractTags(note.body);
   const current = "EXISTS (SELECT 1 FROM notes WHERE id = ? AND owner_id = ? AND workspace_id = ? AND version = ?)";
@@ -275,9 +278,21 @@ async function updateLinks(env: Env, note: Pick<NoteRow, "id" | "workspace_id" |
     statements.push(env.DB.prepare(`INSERT OR IGNORE INTO tags (owner_id, note_id, tag) SELECT ?, ?, ? WHERE ${current}`)
       .bind(note.owner_id, note.id, tag, ...guard));
   }
-  const [legacy, tagIndex] = await Promise.allSettled([env.DB.batch(statements), indexTagNote(env.DB, note, note)]);
+  const [legacy, tagIndex, hashtagIndex] = await Promise.allSettled([
+    env.DB.batch(statements), indexTagNote(env.DB, note, note), indexNoteHashtags(env.DB, note, note)
+  ]);
   if (tagIndex.status === "rejected") console.error("Failed to update note tag index", note.id, tagIndex.reason);
+  if (hashtagIndex.status === "rejected") console.error("Failed to update note hashtag index", note.id, hashtagIndex.reason);
   if (legacy.status === "rejected") throw legacy.reason;
+}
+
+async function getTagDefinitionIndexStatus(db: D1Database, scope: { owner_id: string; workspace_id: string }) {
+  const [notes, pages] = await Promise.all([
+    getTagIndexState(db, scope).catch(() => ({ status: "failed" as const })),
+    getTagPageTagIndexState(db, scope).catch(() => ({ status: "failed" as const }))
+  ]);
+  return notes.status === "failed" || pages.status === "failed" ? "failed"
+    : notes.status === "ready" && pages.status === "ready" ? "ready" : "pending";
 }
 
 async function refreshEmbedding(env: Env, note: Pick<NoteRow, "id" | "owner_id" | "workspace_id" | "path" | "title" | "body" | "version">) {
@@ -465,7 +480,7 @@ export async function loadNoteSources(env: Env, ownerId: string, workspaceIds: s
   return { context, sources, unavailable: semantic.unavailable };
 }
 
-type GraphNode = { id: string; path: string; title: string; relation: Set<string>; sharedTags: Set<string> };
+type GraphNode = { id: string; path: string; title: string; relation: Set<string>; sharedTags: Set<string>; sharedTargetIds: Set<string> };
 
 async function graphNeighbors(env: Env, ownerId: string, workspaceId: string, seedNotes: NoteRow[]) {
   if (!seedNotes.length) return [] as GraphNode[];
@@ -474,7 +489,8 @@ async function graphNeighbors(env: Env, ownerId: string, workspaceId: string, se
   const nodes = new Map<string, GraphNode>();
   const add = (row: { id: string; path: string; title: string }, relation: string) => {
     if (ids.includes(row.id)) return;
-    const node = nodes.get(row.id) ?? { ...row, relation: new Set<string>(), sharedTags: new Set<string>() };
+    const node = nodes.get(row.id) ?? { id: row.id, path: row.path, title: row.title,
+      relation: new Set<string>(), sharedTags: new Set<string>(), sharedTargetIds: new Set<string>() };
     node.relation.add(relation);
     nodes.set(row.id, node);
   };
@@ -495,7 +511,28 @@ async function graphNeighbors(env: Env, ownerId: string, workspaceId: string, se
     for (const row of incoming.results) add(row, "反向連結");
   }
 
-  const tagIndex = await getTagIndexState(env.DB, { owner_id: ownerId, workspace_id: workspaceId }).catch(() => ({ status: "failed" as const }));
+  const hashtagIndex = await getNoteHashtagIndexState(env.DB, { owner_id: ownerId, workspace_id: workspaceId })
+    .catch(() => ({ status: "failed" as const, enabled: false, indexed: 0, total: 0 }));
+  const [tagIndex, tagPageIndex] = await Promise.all([
+    getTagIndexState(env.DB, { owner_id: ownerId, workspace_id: workspaceId }).catch(() => ({ status: "failed" as const })),
+    getTagPageTagIndexState(env.DB, { owner_id: ownerId, workspace_id: workspaceId }).catch(() => ({ status: "failed" as const }))
+  ]);
+  if (hashtagIndex.enabled && hashtagIndex.status === "ready" && tagIndex.status === "ready" && tagPageIndex.status === "ready") {
+    try {
+      const shared = await loadNoteHashtagGraphNeighbors(env.DB, { owner_id: ownerId, workspace_id: workspaceId }, seedNotes);
+      if ((await getNoteHashtagIndexState(env.DB, { owner_id: ownerId, workspace_id: workspaceId })).status !== "ready") {
+        throw new Error("Hashtag index changed during graph lookup.");
+      }
+      for (const row of shared) {
+        add(row, "共享標籤");
+        nodes.get(row.id)?.sharedTargetIds.add(row.targetId);
+        nodes.get(row.id)?.sharedTags.add(row.targetId.startsWith("note:") ? `${row.label} → ${row.targetName}` : row.targetName);
+      }
+      return [...nodes.values()];
+    } catch {
+      // A stale shadow query must fall back as a whole rather than mix graph edges.
+    }
+  }
   const loadLegacySharedTags = () => env.DB.prepare(`SELECT n.id, n.path, n.title, GROUP_CONCAT(DISTINCT candidate.tag) AS shared_tags
       FROM tags seed JOIN tags candidate ON candidate.owner_id = seed.owner_id AND candidate.tag = seed.tag
       JOIN notes n ON n.id = candidate.note_id AND n.owner_id = candidate.owner_id AND n.workspace_id = ?
@@ -525,7 +562,10 @@ async function graphNeighbors(env: Env, ownerId: string, workspaceId: string, se
   for (const row of shared.results) {
     add(row, "共享標籤");
     const node = nodes.get(row.id);
-    for (const tag of row.shared_tags?.split(",") ?? []) if (tag) node?.sharedTags.add(tag);
+    for (const tag of row.shared_tags?.split(",") ?? []) if (tag) {
+      node?.sharedTags.add(tag);
+      node?.sharedTargetIds.add(`legacy:${tag}`);
+    }
   }
   return [...nodes.values()];
 }
@@ -555,11 +595,31 @@ export async function assembleNoteContext(
     return { anchorText: "", graphText: "", excerpts: retrieved.sources as Array<Record<string, unknown>>, omitted: 0, graphNodes: 0, retrievalUnavailable: retrieved.unavailable };
   }
 
-  const tagIndex = await getTagIndexState(env.DB, { owner_id: ownerId, workspace_id: anchor.workspace_id }).catch(() => ({ status: "failed" as const }));
+  const hashtagScope = { owner_id: ownerId, workspace_id: anchor.workspace_id };
+  const hashtagIndex = await getNoteHashtagIndexState(env.DB, hashtagScope)
+    .catch(() => ({ status: "failed" as const, enabled: false, indexed: 0, total: 0 }));
+  const [tagIndex, tagPageIndex] = await Promise.all([
+    getTagIndexState(env.DB, hashtagScope).catch(() => ({ status: "failed" as const })),
+    getTagPageTagIndexState(env.DB, hashtagScope).catch(() => ({ status: "failed" as const }))
+  ]);
   const loadLegacyAnchorTags = () => env.DB.prepare("SELECT tag FROM tags WHERE owner_id = ? AND note_id = ? ORDER BY tag LIMIT 40")
     .bind(ownerId, anchor.id).all<{ tag: string }>();
   let anchorTags;
-  if (tagIndex.status === "ready") {
+  if (hashtagIndex.enabled && hashtagIndex.status === "ready" && tagIndex.status === "ready" && tagPageIndex.status === "ready") {
+    try {
+      const targets = await loadNoteHashtagTargetsForNote(env.DB, hashtagScope, anchor.id);
+      if ((await getNoteHashtagIndexState(env.DB, hashtagScope)).status !== "ready") {
+        throw new Error("Hashtag index changed during anchor lookup.");
+      }
+      const labels = targets.map(({ targetTitle, labels }) => targetTitle
+        ? `${labels.map((label) => `#${label}`).join(", ")} → ${targetTitle}`
+        : labels.map((label) => `#${label}`).join(", "));
+      anchorTags = { results: labels.slice(0, 40).map((tag) => ({ tag })) };
+    } catch {
+      anchorTags = undefined;
+    }
+  }
+  if (!anchorTags && tagIndex.status === "ready") {
     try {
       anchorTags = await env.DB.prepare(`SELECT DISTINCT primary_name.label AS tag FROM note_tag_tokens t
           JOIN note_tag_index i ON i.owner_id = t.owner_id AND i.workspace_id = t.workspace_id AND i.note_id = t.note_id
@@ -569,7 +629,7 @@ export async function assembleNoteContext(
           WHERE t.owner_id = ? AND t.workspace_id = ? AND t.note_id = ? ORDER BY tag LIMIT 40`)
         .bind(ownerId, anchor.workspace_id, anchor.id).all<{ tag: string }>();
     } catch { anchorTags = await loadLegacyAnchorTags(); }
-  } else anchorTags = await loadLegacyAnchorTags();
+  } else if (!anchorTags) anchorTags = await loadLegacyAnchorTags();
   const [outgoing, backlinks] = await Promise.all([
     env.DB.prepare(`SELECT DISTINCT l.target_title, n.id, n.path, n.title, n.body FROM note_links l JOIN notes n
       ON n.workspace_id = l.workspace_id AND n.owner_id = l.owner_id
@@ -2721,6 +2781,119 @@ async function routeApi(request: Request, env: Env, context: AppContext, identit
     return json({ notes: notes.results });
   }
 
+  const noteHashtagIndexMatch = path.match(/^\/api\/workspaces\/([^/]+)\/tag-targets\/index$/);
+  if (noteHashtagIndexMatch && (method === "GET" || method === "POST")) {
+    const workspaceId = decodeURIComponent(noteHashtagIndexMatch[1]!);
+    if (!await ownsWorkspace(env, identity.ownerId, workspaceId)) return error("找不到工作區。", 404);
+    const scope = { owner_id: identity.ownerId, workspace_id: workspaceId };
+    return json(method === "POST"
+      ? await runNoteHashtagIndexPage(env.DB, scope)
+      : await getNoteHashtagIndexState(env.DB, scope));
+  }
+
+  const noteHashtagEnableMatch = path.match(/^\/api\/workspaces\/([^/]+)\/tag-targets\/enable$/);
+  if (noteHashtagEnableMatch && method === "POST") {
+    const workspaceId = decodeURIComponent(noteHashtagEnableMatch[1]!);
+    if (!await ownsWorkspace(env, identity.ownerId, workspaceId)) return error("找不到工作區。", 404);
+    const scope = { owner_id: identity.ownerId, workspace_id: workspaceId };
+    const [hashtagIndex, legacyTagIndex, tagPageIndex] = await Promise.all([
+      getNoteHashtagIndexState(env.DB, scope),
+      getTagIndexState(env.DB, scope),
+      getTagPageTagIndexState(env.DB, scope)
+    ]);
+    if (hashtagIndex.status !== "ready" || legacyTagIndex.status !== "ready" || tagPageIndex.status !== "ready") {
+      return json({ ok: false, enabled: false, status: hashtagIndex.status !== "ready" ? hashtagIndex.status : "pending",
+        indexed: hashtagIndex.indexed, total: hashtagIndex.total }, 409);
+    }
+    const activated = await enableNoteHashtagTargets(env.DB, scope);
+    const current = await getNoteHashtagIndexState(env.DB, scope);
+    if (current.enabled && current.status === "ready") return json({ ok: true, enabled: true, status: "ready" });
+    if (current.enabled) return json({ ok: false, enabled: true, status: current.status,
+      indexed: current.indexed, total: current.total }, 409);
+    return json({ ok: false, enabled: false, status: current.status !== "ready" ? current.status : activated ? "ready" : "unresolved",
+      error: "仍有 hashtag 尚未解析或索引版本已變更。" }, 409);
+  }
+
+  const hashtagTargetsMatch = path.match(/^\/api\/workspaces\/([^/]+)\/tag-targets$/);
+  const hashtagResolveMatch = path.match(/^\/api\/workspaces\/([^/]+)\/tag-targets\/resolve$/);
+  const hashtagSourcesMatch = path.match(/^\/api\/workspaces\/([^/]+)\/tag-targets\/note\/([^/]+)\/notes$/);
+  const hashtagTagSourcesMatch = path.match(/^\/api\/workspaces\/([^/]+)\/tag-targets\/tag\/([^/]+)\/notes$/);
+  if (method === "GET" && (hashtagTargetsMatch || hashtagResolveMatch || hashtagSourcesMatch || hashtagTagSourcesMatch)) {
+    const workspaceId = decodeURIComponent((hashtagTargetsMatch ?? hashtagResolveMatch ?? hashtagSourcesMatch ?? hashtagTagSourcesMatch)![1]!);
+    if (!await ownsWorkspace(env, identity.ownerId, workspaceId)) return error("找不到工作區。", 404);
+    const scope = { owner_id: identity.ownerId, workspace_id: workspaceId };
+    const url = new URL(request.url);
+    const limit = Number(url.searchParams.get("limit")) || 50;
+    const parsedCursor = Number.parseInt(url.searchParams.get("cursor") ?? "0", 10);
+    const offset = Number.isFinite(parsedCursor) ? Math.max(0, parsedCursor) : 0;
+    if (hashtagResolveMatch) {
+      const result = await resolveNoteHashtagTarget(env.DB, scope, url.searchParams.get("key") ?? "");
+      const indexState = await getNoteHashtagIndexState(env.DB, scope);
+      if (result.status !== "ready") return json({ status: result.status, enabled: indexState.enabled, indexed: result.index.indexed, total: result.index.total });
+      if (indexState.status !== "ready") return json({ status: indexState.status, enabled: indexState.enabled,
+        indexed: indexState.indexed, total: indexState.total });
+      const target = result.target;
+      if (target.type !== "note") {
+        const fallbackStatus = await getTagDefinitionIndexStatus(env.DB, scope);
+        if (fallbackStatus !== "ready") return json({ status: fallbackStatus, enabled: indexState.enabled,
+          indexed: indexState.indexed, total: indexState.total });
+      }
+      if (target.type === "note") return json({ status: "ready", resolution: "note", key: target.key,
+        enabled: indexState.enabled, note: { id: target.id, path: target.path, title: target.name } });
+      if (target.type === "ambiguous") return json({ status: "ready", resolution: "ambiguous", key: target.key,
+        enabled: indexState.enabled, candidates: target.candidates });
+      if (target.type === "tag") return json({ status: "ready", resolution: "tag", key: target.key,
+        enabled: indexState.enabled, tag: { id: target.id, name: target.name } });
+      return json({ status: "ready", resolution: "missing", key: target.key, enabled: indexState.enabled });
+    }
+    if (hashtagSourcesMatch) {
+      const noteId = decodeURIComponent(hashtagSourcesMatch[2]!);
+      const exists = await env.DB.prepare("SELECT 1 FROM notes WHERE id = ? AND owner_id = ? AND workspace_id = ?")
+        .bind(noteId, identity.ownerId, workspaceId).first();
+      if (!exists) return error("找不到筆記。", 404);
+      const result = await listNoteHashtagSources(env.DB, scope, noteId, { limit, offset });
+      const indexState = await getNoteHashtagIndexState(env.DB, scope);
+      if (result.status !== "ready") return json({ status: result.status, enabled: indexState.enabled, indexed: result.index.indexed, total: result.index.total });
+      if (indexState.status !== "ready") return json({ status: indexState.status, enabled: indexState.enabled,
+        indexed: indexState.indexed, total: indexState.total });
+      return json({ status: "ready", enabled: indexState.enabled, notes: result.sources, total: result.total,
+        next_cursor: offset + result.sources.length < result.total ? String(offset + result.sources.length) : null });
+    }
+    if (hashtagTagSourcesMatch) {
+      const tagId = decodeURIComponent(hashtagTagSourcesMatch[2]!);
+      const exists = await env.DB.prepare(`SELECT 1 FROM tag_pages WHERE id = ? AND owner_id = ? AND workspace_id = ? AND status = 'active'`)
+        .bind(tagId, identity.ownerId, workspaceId).first();
+      if (!exists) return error("找不到標籤頁。", 404);
+      const indexState = await getNoteHashtagIndexState(env.DB, scope);
+      if (indexState.status !== "ready") return json({ status: indexState.status, enabled: indexState.enabled,
+        indexed: indexState.indexed, total: indexState.total });
+      const fallbackStatus = await getTagDefinitionIndexStatus(env.DB, scope);
+      if (fallbackStatus !== "ready") return json({ status: fallbackStatus, enabled: indexState.enabled,
+        indexed: indexState.indexed, total: indexState.total });
+      const result = await listNoteHashtagTagSources(env.DB, scope, tagId, { limit, offset });
+      if (result.status !== "ready") return json({ status: result.status, enabled: indexState.enabled, indexed: result.index.indexed, total: result.index.total });
+      if (indexState.status !== "ready") return json({ status: indexState.status, enabled: indexState.enabled,
+        indexed: indexState.indexed, total: indexState.total });
+      return json({ status: "ready", enabled: indexState.enabled, notes: result.sources, total: result.total,
+        next_cursor: offset + result.sources.length < result.total ? String(offset + result.sources.length) : null });
+    }
+    const result = await listNoteHashtagTargets(env.DB, scope, { limit, offset, query: url.searchParams.get("q") ?? "" });
+    const indexState = await getNoteHashtagIndexState(env.DB, scope);
+    if (result.status !== "ready") return json({ status: result.status, enabled: indexState.enabled, indexed: result.index.indexed, total: result.index.total });
+    if (indexState.status !== "ready") return json({ status: indexState.status, enabled: indexState.enabled,
+      indexed: indexState.indexed, total: indexState.total });
+    const fallbackStatus = await getTagDefinitionIndexStatus(env.DB, scope);
+    if (fallbackStatus !== "ready") return json({ status: fallbackStatus, enabled: indexState.enabled,
+      indexed: indexState.indexed, total: indexState.total });
+    const targets = result.targets.map((target) => target.type === "note"
+      ? { kind: "note", id: target.id, name: target.name, aliases: target.keys, use_count: target.use_count,
+        note: { id: target.id, path: target.path, title: target.name } }
+      : { kind: "tag", id: target.type === "missing" ? target.key : target.id,
+        name: target.type === "missing" ? target.key : target.name, aliases: target.keys, use_count: target.use_count });
+    return json({ status: "ready", enabled: indexState.enabled, indexed: indexState.indexed, total: result.total, targets,
+      next_cursor: offset + targets.length < result.total ? String(offset + targets.length) : null });
+  }
+
   const workspaceTagsMatch = path.match(/^\/api\/workspaces\/([^/]+)\/tags$/);
   if (workspaceTagsMatch) {
     const workspaceId = decodeURIComponent(workspaceTagsMatch[1]!);
@@ -3585,11 +3758,31 @@ async function routeApi(request: Request, env: Env, context: AppContext, identit
 
 export default {
   scheduled(_controller: ScheduledController, env: Env, context: AppContext) {
+    const hashtagRepair = env.DB.prepare(`SELECT w.owner_id, w.id AS workspace_id FROM workspaces w
+      LEFT JOIN note_hashtag_index_state s ON s.owner_id = w.owner_id AND s.workspace_id = w.id
+      LEFT JOIN tag_index_state legacy ON legacy.owner_id = w.owner_id AND legacy.workspace_id = w.id
+      LEFT JOIN tag_page_tag_index_state pages ON pages.owner_id = w.owner_id AND pages.workspace_id = w.id
+      WHERE s.status IS NULL OR s.status != 'ready' OR s.enabled = 0
+        OR legacy.status IS NULL OR legacy.status != 'ready' OR pages.status IS NULL OR pages.status != 'ready'
+        OR EXISTS (SELECT 1 FROM notes n LEFT JOIN note_hashtag_index i
+        ON i.owner_id = n.owner_id AND i.workspace_id = n.workspace_id AND i.note_id = n.id
+        WHERE n.owner_id = w.owner_id AND n.workspace_id = w.id AND (i.note_id IS NULL OR i.indexed_version != n.version))
+      ORDER BY coalesce(s.updated_at, '') LIMIT 20`).all<{ owner_id: string; workspace_id: string }>()
+      .then(({ results }) => Promise.all(results.map(async (scope) => {
+        const hashtag = await runNoteHashtagIndexPage(env.DB, scope);
+        const legacy = await runTagIndexPage(env.DB, scope);
+        const pages = await runTagPageTagIndexPage(env.DB, scope);
+        if (hashtag.status === "ready" && legacy.status === "ready" && pages.status === "ready") {
+          await enableNoteHashtagTargets(env.DB, scope);
+        }
+      })))
+      .then(() => undefined).catch((cause) => console.error("Failed to repair workspace hashtag indexes", cause));
     context.waitUntil(Promise.all([
       env.DB.prepare(`UPDATE agent_file_handoffs SET status = 'expired', payload_json = '', summary_json = ''
         WHERE expires_at <= ? AND status IN ('pending', 'bound')`).bind(Date.now()).run(),
       env.DB.prepare(`UPDATE agent_action_approvals SET status = 'expired', target = '', impact = ''
-        WHERE expires_at <= ? AND status IN ('pending', 'approved')`).bind(Date.now()).run()
+        WHERE expires_at <= ? AND status IN ('pending', 'approved')`).bind(Date.now()).run(),
+      hashtagRepair
     ]).then(() => undefined).catch(() => {}));
   },
   async fetch(request: Request, env: Env, context: AppContext): Promise<Response> {

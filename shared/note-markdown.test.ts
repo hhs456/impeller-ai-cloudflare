@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { buildNoteIndex, parseNoteMarkdown, parseNoteTagOccurrences, readNoteAliasDraft, readNoteAliasKeys, validateNoteAlias, writeNoteAliasDraft } from "./note-markdown";
+import { buildNoteIndex, parseNoteHashtagOccurrences, parseNoteMarkdown, parseNoteTagOccurrences, readNoteAliasDraft, readNoteAliasKeys, validateNoteAlias, writeNoteAliasDraft } from "./note-markdown";
 
 describe("note Markdown", () => {
   it.each(["\n", "\r\n"])("returns every tag occurrence with source offsets and rewrite safety (%j)", (newline) => {
@@ -10,9 +10,10 @@ describe("note Markdown", () => {
     const occurrences = parseNoteTagOccurrences(body);
     expect(occurrences.map(({ key, label, start, end, safeToRewrite }) => [key, label, body.slice(start, end), safeToRewrite])).toEqual([
       ["repeat", "Repeat", "#Repeat", true], ["repeat", "repeat", "#repeat", true], ["other", "Other", "#Other", true],
-      ["linked", "Linked", "#Linked", false], ["linked", "linked", "#linked", false], ["image", "Image", "#Image", false],
+      ["linked", "Linked", "#Linked", false], ["linked", "linked", "#linked", false],
     ]);
     expect(parseNoteMarkdown(body).tags.map(({ label }) => label)).toEqual(["Repeat", "Other", "Linked"]);
+    expect(parseNoteHashtagOccurrences(body).map(({ label }) => label)).toEqual(["Repeat", "repeat", "Other"]);
   });
 
   it("tracks source offsets and first spellings, ignoring non-body Markdown contexts", () => {
@@ -23,6 +24,7 @@ describe("note Markdown", () => {
     expect(tags.map(({ key, label, start, end }) => [key, label, body.slice(start, end)])).toEqual([
       ["label", "label", "#label"], ["research", "Research", "#Research"], ["café", "Cafe\u0301", "#Cafe\u0301"]
     ]);
+    expect(parseNoteMarkdown(body).hashtags.map(({ label }) => label)).toEqual(["Research", "Cafe\u0301"]);
     expect(links.map(({ target, label, start, end }) => [target, label, body.slice(start, end)])).toEqual([
       ["A/Plan.md", "title #not-a-tag", "[[A/Plan.md#part|title #not-a-tag]]"]
     ]);
@@ -31,6 +33,13 @@ describe("note Markdown", () => {
   it("treats GFM table wiki labels and URL-shaped targets as wiki text", () => {
     const body = "| Name | Note |\n| --- | --- |\n| [[www.example.com|Example]] | `[[No]]` |\n\n![[Unsupported embed]]";
     expect(parseNoteMarkdown(body).links).toMatchObject([{ target: "www.example.com", label: "Example" }]);
+  });
+
+  it("does not count hashtag-like text in links, images, HTML, or URLs", () => {
+    const body = ["---", "aliases: [Target]", "---", "", "[label #linked](https://example.org/#destination)",
+      "[#reference][ref]", "", "[ref]: https://example.org/#reference-destination", "![#image](https://example.org/#image-url)",
+      "<span data-value=\"#attribute\">text #html</span>", "https://example.org/#url", "#visible"].join("\r\n");
+    expect(parseNoteMarkdown(body).hashtags.map(({ key, label }) => [key, label])).toEqual([["visible", "visible"]]);
   });
 
   it("accepts only a YAML sequence of usable aliases and does not expand references or custom types", () => {

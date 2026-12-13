@@ -33,4 +33,12 @@ describe("OpenRouter usage normalization", () => {
     expect(ranked[0]?.relation.has("正向連結")).toBe(true);
     expect(ranked.some((node) => node.depth === 2)).toBe(false);
   });
+
+  it("ranks new graph edges by target ID rather than display labels", () => {
+    const oneTarget = { id: "one", depth: 1, relation: new Set(["共享標籤"]), sharedTags: new Set(["Same"]),
+      sharedTargetIds: new Set(["note:1"]) };
+    const twoTargetsSameLabel = { id: "two", depth: 1, relation: new Set(["共享標籤"]), sharedTags: new Set(["Same"]),
+      sharedTargetIds: new Set(["note:1", "tag:1"]) };
+    expect(rankGraphNodes([oneTarget, twoTargetsSameLabel], 2).map(({ id }) => id)).toEqual(["two", "one"]);
+  });
 });

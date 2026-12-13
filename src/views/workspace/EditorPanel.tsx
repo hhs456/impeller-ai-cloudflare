@@ -1,5 +1,5 @@
 import {
-  AlertTriangle, Check, Eye, Columns2, FileCode2, Globe, Link2, Loader2,
+  AlertTriangle, Check, Eye, Columns2, FileCode2, Globe, Hash, Link2, Loader2,
   FolderInput, MoreHorizontal, PencilLine, Plus, Save, Sparkles, Trash2, Wand2
 } from "lucide-react";
 import { useLayoutEffect, useMemo, useRef, useState } from "react";
@@ -26,7 +26,9 @@ export function EditorPanel({ app, aliasManageRef, onManageAliases }: {
 }) {
   const note = app.selectedNote;
   const parsed = useMemo(() => parseNoteMarkdown(app.draft), [app.draft]);
-  const { tags } = parsed;
+  const tags = app.tagTargetsAvailable ? parsed.hashtags : parsed.tags;
+  const noteTarget = app.tagTargetsAvailable && app.selectedTagTarget?.kind === "note"
+    && app.selectedTagTarget.id === note?.id ? app.selectedTagTarget : null;
   const backlinks = app.currentBacklinks?.backlinks ?? [];
   const backlinkSummary = app.currentBacklinks?.error ? "反向連結不可用"
     : app.currentBacklinks ? `${backlinks.length} 個反向連結` : "載入反向連結中";
@@ -166,6 +168,27 @@ export function EditorPanel({ app, aliasManageRef, onManageAliases }: {
                 </div>
               </div>
             </details>
+            {noteTarget && <details open>
+              <summary><Hash size={14} strokeWidth={2} aria-hidden="true" /><b>作為標籤的使用筆記</b>
+                <small>{noteTarget.use_count} 篇保存筆記</small></summary>
+              <div className="links-body">
+                <div className="link-group">
+                  <span className="link-head">引用這篇筆記的 hashtag</span>
+                  {app.selectedTagTargetNotes.length ? <div className="link-items">
+                    {app.selectedTagTargetNotes.map((sourceNote) => <button key={sourceNote.id} type="button" className="link-row"
+                      onClick={() => void app.openTagNote(sourceNote.id)}>
+                      <b>{sourceNote.title}</b><small>{sourceNote.path} · {sourceNote.matched_labels} · {sourceNote.occurrences} 次</small>
+                    </button>)}
+                    {app.tagTargetNotesHasMore && <Button size="sm" variant="ghost" disabled={app.tagTargetNotesLoading}
+                      onClick={() => void app.loadMoreTagTargetNotes()}>{app.tagTargetNotesLoading ? "載入中…" : "載入更多筆記"}</Button>}
+                  </div> : <span className="link-none" role="status">
+                    {app.tagTargetNotesStatus === "failed" ? "使用筆記載入失敗，稍後重試。"
+                      : app.tagTargetNotesStatus === "pending" ? "正在載入使用筆記…"
+                        : noteTarget.use_count === 0 ? "目前沒有保存筆記引用這裡。" : "索引中沒有可顯示的使用筆記。"}
+                  </span>}
+                </div>
+              </div>
+            </details>}
           </div>
 
           <div className="editor-foot">
