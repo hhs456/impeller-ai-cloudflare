@@ -23,6 +23,7 @@ export type ConfirmRequest = {
 
 export type ChoiceRequest = {
   kind: "choice";
+  eyebrow?: string;
   title: string;
   description: string;
   options: Array<{ id: string; path: string }>;

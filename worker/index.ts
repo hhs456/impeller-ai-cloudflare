@@ -17,7 +17,8 @@ import { handleManualWorkspaceMove } from "./manual-workspace-moves";
 import { createAssistantAnswerBuffer, replaySavedToolEvents } from "./chat-stream";
 import { ChatTimelineBuilder, MAX_REASONING_LENGTH, parseChatTimeline } from "./chat-timeline";
 import { openRouterAttributionHeaders } from "./openrouter-attribution";
-import { checkWikiRename, loadWikiSnapshot, renameAgentWikiNote, wikiBacklinks, WIKI_RENAME_LINK_ERROR, WIKI_SNAPSHOT_ERRORS, writeWikiRename } from "./wiki-links";
+import { readNoteAliasKeys } from "../shared/note-markdown";
+import { checkWikiNoteChange, loadWikiSnapshot, renameAgentWikiNote, wikiBacklinks, WIKI_ALIAS_LINK_ERROR, WIKI_RENAME_LINK_ERROR, WIKI_SNAPSHOT_ERRORS, writeWikiNoteChange } from "./wiki-links";
 import type { AppContext, Env, Identity } from "./types";
 import type { ChatTimelineEntry } from "../src/lib/types";
 
@@ -251,20 +252,22 @@ async function getOwnedNote(env: Env, ownerId: string, noteId: string): Promise<
     .bind(noteId, ownerId).first<NoteRow>();
 }
 
-async function updateLinks(env: Env, note: Pick<NoteRow, "id" | "workspace_id" | "owner_id" | "body">) {
+async function updateLinks(env: Env, note: Pick<NoteRow, "id" | "workspace_id" | "owner_id" | "body" | "version">) {
   const links = extractWikiLinks(note.body);
   const tags = extractTags(note.body);
+  const current = "EXISTS (SELECT 1 FROM notes WHERE id = ? AND owner_id = ? AND workspace_id = ? AND version = ?)";
+  const guard = [note.id, note.owner_id, note.workspace_id, note.version];
   const statements = [
-    env.DB.prepare("DELETE FROM note_links WHERE source_note_id = ? AND owner_id = ?").bind(note.id, note.owner_id),
-    env.DB.prepare("DELETE FROM tags WHERE note_id = ? AND owner_id = ?").bind(note.id, note.owner_id)
+    env.DB.prepare(`DELETE FROM note_links WHERE source_note_id = ? AND owner_id = ? AND ${current}`).bind(note.id, note.owner_id, ...guard),
+    env.DB.prepare(`DELETE FROM tags WHERE note_id = ? AND owner_id = ? AND ${current}`).bind(note.id, note.owner_id, ...guard)
   ];
   for (const target of links) {
-    statements.push(env.DB.prepare("INSERT OR IGNORE INTO note_links (owner_id, workspace_id, source_note_id, target_title) VALUES (?, ?, ?, ?)")
-      .bind(note.owner_id, note.workspace_id, note.id, target));
+    statements.push(env.DB.prepare(`INSERT OR IGNORE INTO note_links (owner_id, workspace_id, source_note_id, target_title) SELECT ?, ?, ?, ? WHERE ${current}`)
+      .bind(note.owner_id, note.workspace_id, note.id, target, ...guard));
   }
   for (const tag of tags) {
-    statements.push(env.DB.prepare("INSERT OR IGNORE INTO tags (owner_id, note_id, tag) VALUES (?, ?, ?)")
-      .bind(note.owner_id, note.id, tag));
+    statements.push(env.DB.prepare(`INSERT OR IGNORE INTO tags (owner_id, note_id, tag) SELECT ?, ?, ? WHERE ${current}`)
+      .bind(note.owner_id, note.id, tag, ...guard));
   }
   await env.DB.batch(statements);
 }
@@ -304,26 +307,85 @@ async function deleteEmbedding(env: Env, noteId: string) {
   await env.NOTE_INDEX.deleteByIds(Array.from({ length: MAX_CHUNKS_PER_NOTE }, (_, index) => `${noteId}-${index}`));
 }
 
-async function verifyNoteProposal(env: Env, context: AppContext, ownerId: string, noteId: string, expectedVersion: number, body: string) {
+async function refreshSavedNote(env: Env, context: AppContext, note: NoteRow) {
+  try {
+    await updateLinks(env, note);
+  } catch (cause) {
+    console.error("Failed to update derived note links", note.id, cause);
+  }
+  context.waitUntil(refreshEmbedding(env, note).catch((cause) => {
+    console.error("Failed to refresh note embedding", note.id, cause);
+  }));
+}
+
+export async function verifyNoteProposal(env: Env, context: AppContext, ownerId: string, noteId: string, expectedVersion: number, body: string,
+  { path, preview = false }: { path?: string; preview?: boolean } = {}) {
   const note = await getOwnedNote(env, ownerId, noteId);
   if (!note) return error("找不到筆記。", 404);
+  const versionError = "筆記已在其他裝置更新，請先重新載入。";
   if (note.version !== expectedVersion) {
-    return json({ error: "筆記已在其他裝置更新，請先重新載入。", current: note }, 409);
+    return json({ error: versionError, code: "note_version_conflict", current: note }, 409);
   }
-  const nextVersion = note.version + 1;
-  const result = await env.DB.prepare(`UPDATE notes SET body = ?, version = ?, title = ?, embedding_status = 'pending', updated_at = datetime('now')
-    WHERE id = ? AND owner_id = ? AND version = ?`)
-    .bind(body, nextVersion, noteTitle(note.path), noteId, ownerId, expectedVersion).run();
-  if (!result.meta.changes) {
+  const newPath = path && path !== note.path ? normalizeNotePath(path) : note.path;
+  if (!newPath) return error("筆記路徑不安全或不是 Markdown 檔案。");
+  const changedPath = newPath !== note.path;
+  const title = changedPath ? noteTitle(newPath) : note.title;
+  const oldKeys = readNoteAliasKeys(note.body).keys;
+  const candidate = body === note.body ? { keys: oldKeys, metadataError: false } : readNoteAliasKeys(body);
+  const addedAliases = new Set([...candidate.keys].filter((key) => !oldKeys.has(key)));
+  const removedAliases = [...oldKeys].some((key) => !candidate.keys.has(key));
+  if (removedAliases && candidate.metadataError) {
+    return json({ error: "無法從提交的 YAML 讀取原有別名；請先在 Markdown 原始碼中修正檔首 YAML。", code: "invalid_alias_metadata" }, 409);
+  }
+
+  const checkedConflict = async () => {
     const current = await getOwnedNote(env, ownerId, noteId);
-    return json({ error: "筆記已在其他裝置更新，草稿未套用。", current }, 409);
+    return current && current.version !== expectedVersion
+      ? json({ error: versionError, code: "note_version_conflict", current }, 409)
+      : json({ error: WIKI_SNAPSHOT_ERRORS.changed, code: "wiki_snapshot_changed", current }, 409);
+  };
+  let updated: NoteRow | null;
+  if (changedPath || addedAliases.size || removedAliases) {
+    const loaded = await loadWikiSnapshot(env.DB, note);
+    if (loaded.status === "changed") return checkedConflict();
+    if (loaded.status !== "ready") return json({ error: WIKI_SNAPSHOT_ERRORS[loaded.status], code: `wiki_snapshot_${loaded.status}` }, 503);
+    const { snapshot } = loaded;
+    const original = snapshot.notes.find(({ id }) => id === noteId);
+    if (!original || original.version !== expectedVersion) return checkedConflict();
+    if (changedPath && snapshot.notes.some(({ id, path }) => id !== noteId && path === newPath)) {
+      return json({ error: "此路徑已有筆記。", code: "note_path_conflict" }, 409);
+    }
+    const impact = checkWikiNoteChange(snapshot, original, newPath, title, body, addedAliases);
+    if (impact.status === "limit") return json({ error: WIKI_SNAPSHOT_ERRORS.limit, code: "wiki_snapshot_limit" }, 503);
+    if (impact.status === "names") {
+      return json({ error: "新增的別名與此工作區的筆記標題或別名重複。", code: "alias_name_conflict",
+        nameConflicts: impact.nameConflicts, hasMore: impact.hasMore }, 409);
+    }
+    if (impact.status === "affected") {
+      return json({ error: addedAliases.size || removedAliases ? WIKI_ALIAS_LINK_ERROR : WIKI_RENAME_LINK_ERROR,
+        code: "wiki_link_impact", affectedLinks: impact.affectedLinks, hasMore: impact.hasMore }, 409);
+    }
+    if (preview) return json({ ok: true });
+    updated = await writeWikiNoteChange<NoteRow>(env.DB, snapshot, original, newPath, title, body);
+    if (!updated) return checkedConflict();
+  } else {
+    if (preview) return json({ ok: true });
+    updated = await env.DB.prepare(`UPDATE notes SET body = ?, version = version + 1, embedding_status = 'pending', updated_at = datetime('now')
+      WHERE id = ? AND owner_id = ? AND version = ? RETURNING *`)
+      .bind(body, noteId, ownerId, expectedVersion).first<NoteRow>();
+    if (!updated) return json({ error: versionError, code: "note_version_conflict", current: await getOwnedNote(env, ownerId, noteId) }, 409);
   }
-  const updated = await getOwnedNote(env, ownerId, noteId);
-  if (updated) {
-    await updateLinks(env, updated);
-    context.waitUntil(refreshEmbedding(env, updated));
-  }
+
+  await refreshSavedNote(env, context, updated);
   return json({ note: updated });
+}
+
+async function handleNoteCandidate(request: Request, env: Env, context: AppContext, ownerId: string, noteId: string, preview = false) {
+  const input = await readJson<{ body?: string; version?: number; path?: string }>(request);
+  if (typeof input?.body !== "string" || !Number.isInteger(input.version) || (input.path !== undefined && typeof input.path !== "string")) {
+    return error("筆記內容、版本號或路徑格式錯誤。");
+  }
+  return verifyNoteProposal(env, context, ownerId, noteId, input.version!, input.body, { path: input.path, preview });
 }
 
 async function loadSemanticNoteSources(
@@ -1874,8 +1936,7 @@ async function handleChat(request: Request, env: Env, context: AppContext, ident
                     const rename = await renameAgentWikiNote<NoteRow>(env.DB, { owner_id: identity.ownerId, workspace_id: workspaceId }, reference, newPath);
                     if (rename.renamed) {
                       stateChanged = true;
-                      await updateLinks(env, rename.renamed);
-                      context.waitUntil(refreshEmbedding(env, rename.renamed));
+                      await refreshSavedNote(env, context, rename.renamed);
                     }
                     result = JSON.stringify(rename.payload);
                     toolFailure = typeof rename.payload.error === "string";
@@ -1901,15 +1962,17 @@ async function handleChat(request: Request, env: Env, context: AppContext, ident
                     emitTool(call.name, "提案或版本無效，未套用", proposalId, traceId, order);
                   } else {
                     const applied = await verifyNoteProposal(env, context, identity.ownerId, noteId, expectedVersion, proposal.body);
-                    const payload = await applied.json() as { note?: NoteRow; error?: string; current?: NoteRow };
-                    if (!applied.ok || !payload.note) {
-                      result = JSON.stringify({ error: payload.error ?? "提案未套用。", currentVersion: payload.current?.version });
+                    const { note: appliedNote, error: applyError, current, ...details } = await applied.json() as {
+                      note?: NoteRow; error?: string; current?: NoteRow;
+                    };
+                    if (!applied.ok || !appliedNote) {
+                      result = JSON.stringify({ ...details, error: applyError ?? "提案未套用。", currentVersion: current?.version });
                       toolFailure = true;
-                      emitTool(call.name, "套用失敗", payload.current ? `目前版本 V${payload.current.version}` : proposalId, traceId, order);
+                      emitTool(call.name, "套用失敗", current ? `目前版本 V${current.version}` : proposalId, traceId, order);
                     } else {
                       stateChanged = true;
-                      result = JSON.stringify({ applied: true, note: { id: payload.note.id, title: payload.note.title, path: payload.note.path, version: payload.note.version } });
-                      emitTool(call.name, "已套用提案", `${payload.note.path} V${payload.note.version}`, traceId, order);
+                      result = JSON.stringify({ applied: true, note: { id: appliedNote.id, title: appliedNote.title, path: appliedNote.path, version: appliedNote.version } });
+                      emitTool(call.name, "已套用提案", `${appliedNote.path} V${appliedNote.version}`, traceId, order);
                     }
                   }
                 } else if (call.name === "search_notes") {
@@ -2310,12 +2373,16 @@ async function createAgentFileHandoff(request: Request, env: Env, ownerId: strin
 }
 
 async function routeApi(request: Request, env: Env, context: AppContext, identity: Identity) {
-  await ensureUser(env, identity);
-  await env.DB.prepare(`UPDATE agent_file_handoffs SET status = 'expired', payload_json = '', summary_json = ''
-    WHERE owner_id = ? AND expires_at <= ? AND status IN ('pending', 'bound')`).bind(identity.ownerId, Date.now()).run().catch(() => {});
   const url = new URL(request.url);
   const path = url.pathname;
   const method = request.method;
+  const wikiImpactMatch = method === "POST" && path.match(/^\/api\/notes\/([^/]+)\/wiki-impact$/);
+  // Keep preflight read-only, including user registration and handoff expiry.
+  if (wikiImpactMatch) return handleNoteCandidate(request, env, context, identity.ownerId, decodeURIComponent(wikiImpactMatch[1]!), true);
+
+  await ensureUser(env, identity);
+  await env.DB.prepare(`UPDATE agent_file_handoffs SET status = 'expired', payload_json = '', summary_json = ''
+    WHERE owner_id = ? AND expires_at <= ? AND status IN ('pending', 'bound')`).bind(identity.ownerId, Date.now()).run().catch(() => {});
 
   if (path === "/api/workspace-moves/preview" && method === "POST") {
     return handleManualWorkspaceMove(request, env, context, identity.ownerId, false);
@@ -2715,37 +2782,7 @@ async function routeApi(request: Request, env: Env, context: AppContext, identit
     }
   }
   if (noteMatch && method === "PUT") {
-    const noteId = decodeURIComponent(noteMatch[1]!);
-    const input = await readJson<{ body?: string; version?: number; path?: string }>(request);
-    if (typeof input?.body !== "string" || !Number.isInteger(input.version) || (input.path !== undefined && typeof input.path !== "string")) {
-      return error("筆記內容、版本號或路徑格式錯誤。");
-    }
-    const note = await getOwnedNote(env, identity.ownerId, noteId);
-    if (!note) return error("找不到筆記。", 404);
-    const newPath = input.path && input.path !== note.path ? normalizeNotePath(input.path) : note.path;
-    if (!newPath) return error("筆記路徑不安全或不是 Markdown 檔案。");
-    if (newPath === note.path) return verifyNoteProposal(env, context, identity.ownerId, noteId, input.version!, input.body);
-    if (note.version !== input.version) return json({ error: "筆記版本已變更。", current: note }, 409);
-
-    const loaded = await loadWikiSnapshot(env.DB, note);
-    if (loaded.status !== "ready") return error(WIKI_SNAPSHOT_ERRORS[loaded.status], loaded.status === "changed" ? 409 : 503);
-    const { snapshot } = loaded;
-    const original = snapshot.notes.find(({ id }) => id === noteId);
-    if (!original || original.version !== input.version) {
-      return json({ error: WIKI_SNAPSHOT_ERRORS.changed, current: await getOwnedNote(env, identity.ownerId, noteId) }, 409);
-    }
-    if (snapshot.notes.some(({ id, path }) => id !== noteId && path === newPath)) return error("此路徑已有筆記。", 409);
-    const newTitle = noteTitle(newPath);
-    const impact = checkWikiRename(snapshot, original, newPath, newTitle, input.body);
-    if (impact.status === "limit") return error(WIKI_SNAPSHOT_ERRORS.limit, 503);
-    if (impact.status === "affected") {
-      return json({ error: WIKI_RENAME_LINK_ERROR, affectedLinks: impact.affectedLinks, hasMore: impact.hasMore }, 409);
-    }
-    const updated = await writeWikiRename<NoteRow>(env.DB, snapshot, original, newPath, newTitle, input.body);
-    if (!updated) return json({ error: WIKI_SNAPSHOT_ERRORS.changed, current: await getOwnedNote(env, identity.ownerId, noteId) }, 409);
-    await updateLinks(env, updated);
-    context.waitUntil(refreshEmbedding(env, updated));
-    return json({ note: updated });
+    return handleNoteCandidate(request, env, context, identity.ownerId, decodeURIComponent(noteMatch[1]!));
   }
   if (noteMatch && method === "DELETE") {
     const noteId = decodeURIComponent(noteMatch[1]!);

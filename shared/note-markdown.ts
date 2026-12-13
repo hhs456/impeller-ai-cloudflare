@@ -1,7 +1,7 @@
 import { fromMarkdown } from "mdast-util-from-markdown";
 import { gfmFromMarkdown } from "mdast-util-gfm";
 import { gfm } from "micromark-extension-gfm";
-import { isScalar, isSeq, parseDocument, visit } from "yaml";
+import { isMap, isScalar, isSeq, parseDocument, visit } from "yaml";
 
 const markdownOptions = { extensions: [gfm()], mdastExtensions: [gfmFromMarkdown()] };
 const tagName = /^[\p{L}\p{N}_-]+$/u;
@@ -32,36 +32,188 @@ type PositionedNode = {
   children?: PositionedNode[];
 };
 
-function readMetadata(body: string) {
-  const opening = /^\uFEFF?---[\t ]*(?:\r\n|\n|\r)/.exec(body);
-  const aliases: string[] = [];
-  if (!opening) return { aliases, metadataError: false, contentStart: 0, textStart: 0 };
-  const closing = /^---[\t ]*(?:\r\n|\n|\r|$)/m;
-  const rest = body.slice(opening[0].length);
-  const end = closing.exec(rest);
-  if (!end) return { aliases, metadataError: false, contentStart: 0, textStart: 0 };
-  const textStart = opening[0].length + end.index + end[0].length;
+function findFrontmatter(body: string) {
+  const opening = /^\uFEFF?---[\t ]*(\r\n|\n|\r|$)/.exec(body);
+  if (!opening) return { status: "missing" as const };
+  const start = opening[0].length;
+  const end = /^---[\t ]*(?:\r\n|\n|\r|$)/m.exec(body.slice(start));
+  if (!end) return { status: "unclosed" as const };
+  return { status: "closed" as const, start, source: body.slice(start, start + end.index),
+    textStart: start + end.index + end[0].length, newline: opening[1]! };
+}
+
+function parseMetadata(source: string, keepSourceTokens = false) {
   try {
-    const document = parseDocument(rest.slice(0, end.index), { schema: "core" });
-    let hasReference = false;
-    visit(document, { Alias: () => { hasReference = true; return visit.BREAK; } });
-    if (document.errors.length || document.warnings.length || hasReference) throw new Error("Unsupported metadata");
-    const values = document.get("aliases", true);
-    if (isSeq(values)) {
-      const seen = new Set<string>();
-      for (const item of values.items) {
-        if (!isScalar(item) || typeof item.value !== "string") continue;
-        const alias = item.value.trim();
-        const normalized = normalizeWikiTarget(alias);
-        if (normalized?.kind !== "title" || seen.has(normalized.key)) continue;
-        seen.add(normalized.key);
-        aliases.push(alias);
-      }
-    }
-    return { aliases, metadataError: false, contentStart: textStart, textStart };
+    const document = parseDocument(source, { schema: "core", keepSourceTokens });
+    if (document.errors.length || document.warnings.length) return null;
+    let reference = false;
+    visit(document, { Alias: () => { reference = true; return visit.BREAK; } });
+    return reference ? null : document;
   } catch {
-    return { aliases, metadataError: true, contentStart: 0, textStart };
+    return null;
   }
+}
+
+export function validateNoteAlias(input: string) {
+  const value = input.trim();
+  const normalized = normalizeWikiTarget(value);
+  if (normalized?.kind === "title") return { value, key: normalized.key, issue: null };
+  return { value, key: null, issue: !value ? "empty" as const : normalized ? "path" as const : "invalid" as const };
+}
+
+function readMetadata(body: string) {
+  const frontmatter = findFrontmatter(body);
+  const aliases = new Map<string, string>();
+  if (frontmatter.status !== "closed") {
+    return { aliases, metadataError: false, unclosed: frontmatter.status === "unclosed", textStart: 0 };
+  }
+  const document = parseMetadata(frontmatter.source);
+  const values = document?.get("aliases", true);
+  if (isSeq(values)) {
+    for (const item of values.items) {
+      if (!isScalar(item) || typeof item.value !== "string") continue;
+      const { key, value } = validateNoteAlias(item.value);
+      if (key !== null && !aliases.has(key)) aliases.set(key, value);
+    }
+  }
+  return { aliases, metadataError: !document, unclosed: false, textStart: frontmatter.textStart };
+}
+
+export function readNoteAliasKeys(body: string) {
+  const { aliases, metadataError, unclosed } = readMetadata(body);
+  return { keys: new Set(aliases.keys()), metadataError: metadataError || unclosed };
+}
+
+export type NoteAliasRow = { value: string; key: string | null;
+  issue: "empty" | "invalid" | "path" | "duplicate" | null };
+type AliasEditReason = "invalid-yaml" | "unsupported-aliases" | "unsafe-edit";
+type NoteAliasDraft = { status: "missing" | "empty" | "ready"; rows: NoteAliasRow[]; reason?: never }
+  | { status: "unsafe"; rows: NoteAliasRow[]; reason: AliasEditReason };
+type AliasSplice = { start: number; end: number; prefix: string; suffix: string };
+
+function inspectAliasDraft(body: string): { draft: NoteAliasDraft; context?: {
+  frontmatter: Extract<ReturnType<typeof findFrontmatter>, { status: "closed" }>;
+  edit: AliasSplice;
+  untouched: (string | null)[][];
+} } {
+  const frontmatter = findFrontmatter(body);
+  const fail = (reason: AliasEditReason) => ({ draft: { status: "unsafe" as const, rows: [], reason } });
+  if (frontmatter.status === "missing") return { draft: { status: "missing" as const, rows: [] } };
+  if (frontmatter.status === "unclosed") return fail("invalid-yaml");
+  const document = parseMetadata(frontmatter.source, true);
+  if (!document) return fail("invalid-yaml");
+  const map = document.contents;
+  if (map !== null && (!isMap(map) || (map.tag && map.tag !== "tag:yaml.org,2002:map"))) {
+    return fail("unsupported-aliases");
+  }
+  const pair = map?.items.find(({ key }) => isScalar(key) && key.value === "aliases");
+  const values = pair?.value;
+  const rows: NoteAliasRow[] = [];
+  if (pair && ((isScalar(pair.key) && pair.key.anchor)
+    || ((isSeq(values) || isScalar(values)) && (values.anchor || values.tag)))) {
+    return fail("unsupported-aliases");
+  }
+  if (isSeq(values)) {
+    const seen = new Set<string>();
+    for (const item of values.items) {
+      if (!isScalar(item) || typeof item.value !== "string" || item.anchor) return fail("unsupported-aliases");
+      const { key, issue } = validateNoteAlias(item.value);
+      rows.push({ value: item.value, key, issue: key !== null && seen.has(key) ? "duplicate" : issue });
+      if (key !== null) seen.add(key);
+    }
+  } else if (values != null && !(isScalar(values) && values.value === null)) {
+    return fail("unsupported-aliases");
+  }
+
+  const { source, newline } = frontmatter;
+  // The splice always preserves the source outside the aliases value and its delimiter trivia.
+  let edit: AliasSplice;
+  const colon = pair?.srcToken?.sep?.find((token) => token.type === "map-value-ind");
+  if (isSeq(values) && !values.flow) {
+    const start = colon && colon.offset + 1;
+    const last = values.items.at(-1);
+    const valueEnd = isScalar(last) ? last.range?.[1] : undefined;
+    if (start === undefined || valueEnd === undefined || !values.range || start > values.range[0]) return fail("unsafe-edit");
+    // A block collection range may include trailing standalone comments. Stop at the last item line.
+    const tail = /^(?:[\t ]*(?:#[^\r\n]*)?)(?:\r\n|\n|\r)/.exec(source.slice(valueEnd, values.range[2]));
+    const end = /[\r\n]/.test(source[valueEnd - 1] ?? "") ? valueEnd : valueEnd + (tail?.[0].length ?? 0);
+    edit = { start, end, prefix: " ", suffix: source.slice(start, values.range[0]).replace(/[\t ]*$/, "") };
+  } else if ((isSeq(values) || isScalar(values)) && values.range && values.range[0] < values.range[1]) {
+    edit = { start: values.range[0], end: values.range[1], prefix: "", suffix: "" };
+  } else if (pair) {
+    const start = colon ? colon.offset + 1 : isScalar(pair.key) ? pair.key.range?.[1] : undefined;
+    if (start === undefined) return fail("unsafe-edit");
+    const prefix = colon ? " " : ": ";
+    const suffix = source[start] === "#" ? " " : "";
+    edit = { start, end: start, prefix, suffix };
+  } else if (map?.flow) {
+    if (!map.range || source[map.range[0]] !== "{") return fail("unsafe-edit");
+    const start = map.range[0] + 1;
+    edit = { start, end: start, prefix: "aliases: ", suffix: map.items.length ? ", " : "" };
+  } else {
+    const start = map?.range?.[1] ?? source.length;
+    const indent = map?.srcToken?.indent ?? 0;
+    const prefix = (start && !/[\r\n]/.test(source[start - 1]!) ? newline : "") + " ".repeat(indent) + "aliases: ";
+    edit = { start, end: start, prefix, suffix: newline };
+  }
+
+  const draft: NoteAliasDraft = { status: rows.length ? "ready" : pair ? "empty" : "missing", rows };
+  // Verify untouched keys and values still parse from the same source, including block scalars.
+  const untouched = map?.items.filter((item) => item !== pair).map(({ key, value }) => [key, value].map((node) => {
+    if (!(isScalar(node) || isSeq(node) || isMap(node)) || !node.range) return null;
+    return source.slice(node.range[0], node.range[1]);
+  })) ?? [];
+  return { draft, context: { frontmatter, edit, untouched } };
+}
+
+export function readNoteAliasDraft(body: string): NoteAliasDraft {
+  return inspectAliasDraft(body).draft;
+}
+
+export function writeNoteAliasDraft(body: string, values: readonly string[]):
+  { ok: true; body: string } | { ok: false; reason: AliasEditReason | "invalid-aliases" } {
+  const current = inspectAliasDraft(body);
+  if (current.draft.status === "unsafe") return { ok: false, reason: current.draft.reason };
+
+  const remaining = new Map<string, number>();
+  for (const { value } of current.draft.rows) remaining.set(value, (remaining.get(value) ?? 0) + 1);
+  const rows = values.map((input) => {
+    const alias = validateNoteAlias(input);
+    const count = remaining.get(input) ?? 0;
+    if (count) remaining.set(input, count - 1);
+    return { ...alias, value: count ? input : alias.value, existing: count > 0 };
+  });
+  const seen = new Set(rows.flatMap(({ existing, key }) => existing && key !== null ? [key] : []));
+  for (const { existing, key } of rows) {
+    if (existing) continue;
+    if (key === null || seen.has(key)) return { ok: false, reason: "invalid-aliases" };
+    seen.add(key);
+  }
+  if (rows.length === current.draft.rows.length
+    && rows.every(({ value }, index) => value === current.draft.rows[index]!.value)) return { ok: true, body };
+
+  const serialized = `[${rows.map(({ value }) => JSON.stringify(value)).join(", ")}]`;
+  let next: string;
+  let originalText: string;
+  if (current.context) {
+    const { frontmatter: { start, textStart }, edit } = current.context;
+    next = body.slice(0, start + edit.start) + edit.prefix + serialized + edit.suffix + body.slice(start + edit.end);
+    originalText = body.slice(textStart);
+  } else {
+    const bom = body.startsWith("\uFEFF") ? "\uFEFF" : "";
+    const newline = /\r\n|\n|\r/.exec(body)?.[0] ?? "\n";
+    originalText = body.slice(bom.length);
+    next = `${bom}---${newline}aliases: ${serialized}${newline}---${newline}${originalText}`;
+  }
+  const parsed = inspectAliasDraft(next);
+  if (!parsed.context
+    || rows.length !== parsed.draft.rows.length
+    || rows.some(({ value }, index) => parsed.draft.rows[index]!.value !== value)
+    || next.slice(parsed.context.frontmatter.textStart) !== originalText
+    || JSON.stringify(parsed.context.untouched) !== JSON.stringify(current.context?.untouched ?? [])) {
+    return { ok: false, reason: "unsafe-edit" };
+  }
+  return { ok: true, body: next };
 }
 
 function escapedAt(source: string, offset: number) {
@@ -71,7 +223,9 @@ function escapedAt(source: string, offset: number) {
 }
 
 export function parseNoteMarkdown(body: string) {
-  const { aliases, metadataError, contentStart, textStart } = readMetadata(body);
+  const { aliases: aliasMap, metadataError, textStart } = readMetadata(body);
+  const aliases = Array.from(aliasMap.values());
+  const contentStart = metadataError ? 0 : textStart;
   const source = body.slice(textStart);
   const candidates = [...source.matchAll(/\[\[([^\[\]|#\r\n]+)(?:#[^\[\]|\r\n]+)?(?:\|([^\[\]\r\n]+))?\]\]/g)]
     .filter(({ index }) => !escapedAt(source, index) && (source[index - 1] !== "!" || escapedAt(source, index - 1)));

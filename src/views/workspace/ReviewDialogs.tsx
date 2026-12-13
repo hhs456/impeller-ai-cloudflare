@@ -30,7 +30,8 @@ export function ProposalDialog({ app }: { app: AppController }) {
         <Button variant="ghost" onClick={() => app.setProposal(null)}>關閉</Button>
       </> : <>
         <Button variant="ghost" onClick={() => app.setProposal(null)}>放棄提案</Button>
-        <Button variant="primary" icon={<Check />} onClick={() => void app.applyNoteProposal()}>套用並建立新版本</Button>
+        <Button variant="primary" icon={<Check />} loading={app.saveState === "saving"}
+          onClick={() => void app.applyNoteProposal()}>套用並建立新版本</Button>
       </>}
     >
       <div className="review-bar">
@@ -44,6 +45,9 @@ export function ProposalDialog({ app }: { app: AppController }) {
           <span>只顯示變動</span>
         </label>
       </div>
+      {!superseded && (app.conflictMessage || app.saveError) && (
+        <p className="review-note is-warning" role="alert">{app.conflictMessage || app.saveError}</p>
+      )}
       {superseded && (
         <p className={`review-note ${applied ? "is-success" : "is-warning"}`}>
           {applied

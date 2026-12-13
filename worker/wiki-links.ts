@@ -12,12 +12,14 @@ export const WIKI_SNAPSHOT_ERRORS = {
   unavailable: "無法完整讀取工作區筆記以檢查 Wiki 連結，請稍後再試。"
 };
 export const WIKI_RENAME_LINK_ERROR = "改名會讓既有 Wiki 連結失效、產生歧義或指向其他筆記；請先處理受影響的連結。";
+export const WIKI_ALIAS_LINK_ERROR = "這次筆記變更會讓既有 Wiki 連結失效、產生歧義或指向其他筆記；請保留舊別名，或先處理受影響的連結。";
 
 type NoteVersion = { id: string; version: number };
 type WikiNote = NoteVersion & { path: string; title: string; body: string };
 type Scope = { owner_id: string; workspace_id: string };
 type WorkspaceSnapshot = Scope & { notes: WikiNote[]; membership: string; bodyBytes: number };
 type LinkImpact = { id: string; path: string; title: string; target: string; status: "invalid" | "missing" | "ambiguous" | "redirected" };
+type NameConflict = { alias: string; path: string; reason: "self_title" | "other_title" | "other_alias" };
 
 function membership(notes: readonly NoteVersion[]) {
   return JSON.stringify(notes.map(({ id, version }) => [id, version]));
@@ -63,7 +65,8 @@ export async function loadWikiSnapshot(db: D1Database, scope: Scope): Promise<
     // Verify no note was added or removed between the membership read and the body pages.
     const verified = await db.prepare(`WITH membership(data) AS (VALUES (?)) SELECT (${exactMembership}) AS matched`)
       .bind(expected, owner_id, workspace_id, owner_id, workspace_id).first<{ matched: number }>();
-    return verified?.matched === 1
+    if (!verified) return { status: "unavailable" };
+    return verified.matched === 1
       ? { status: "ready", snapshot: { owner_id, workspace_id, notes: results.flatMap((page) => page.results), membership: expected, bodyBytes } }
       : { status: "changed" };
   } catch {
@@ -79,7 +82,7 @@ export function wikiBacklinks(notes: readonly WikiNote[], noteId: string) {
   })).map(({ id, path, title }) => ({ id, path, title }));
 }
 
-export function checkWikiRename(snapshot: WorkspaceSnapshot, note: WikiNote, path: string, title: string, body: string) {
+export function checkWikiNoteChange(snapshot: WorkspaceSnapshot, note: WikiNote, path: string, title: string, body: string, addedAliases?: ReadonlySet<string>) {
   const changedBody = body !== note.body;
   if (changedBody && (body.length > WIKI_SNAPSHOT_MAX_BYTES
     || snapshot.bodyBytes - new TextEncoder().encode(note.body).byteLength + new TextEncoder().encode(body).byteLength > WIKI_SNAPSHOT_MAX_BYTES)) {
@@ -87,8 +90,32 @@ export function checkWikiRename(snapshot: WorkspaceSnapshot, note: WikiNote, pat
   }
 
   const before = buildNoteIndex(snapshot.notes);
+  const document = changedBody ? parseNoteMarkdown(body) : before.documents.get(note.id)!;
+  if (addedAliases?.size) {
+    const added = new Map(document.aliases.flatMap((alias) => {
+      const key = normalizeWikiTarget(alias)?.key;
+      return key && addedAliases.has(key) ? [[key, alias] as const] : [];
+    }));
+    const nameConflicts: NameConflict[] = [];
+    const record = (name: string, path: string, reason: NameConflict["reason"]) => {
+      const key = normalizeWikiTarget(name)?.key;
+      const alias = key && added.get(key);
+      if (!alias) return false;
+      if (nameConflicts.length === MAX_AFFECTED_LINKS) return true;
+      nameConflicts.push({ alias, path, reason });
+      return false;
+    };
+    const overflow = { status: "names", nameConflicts, hasMore: true } as const;
+    record(title, path, "self_title");
+    for (const source of snapshot.notes) {
+      if (source.id === note.id) continue;
+      if (record(source.title, source.path, "other_title")
+        || before.documents.get(source.id)!.aliases.some((alias) => record(alias, source.path, "other_alias"))) return overflow;
+    }
+    if (nameConflicts.length) return { status: "names", nameConflicts, hasMore: false } as const;
+  }
   const after = buildNoteIndex(snapshot.notes.map((source) => source.id === note.id ? { ...source, path, title, body } : source),
-    (source) => changedBody && source.id === note.id ? parseNoteMarkdown(body) : before.documents.get(source.id)!);
+    (source) => source.id === note.id ? document : before.documents.get(source.id)!);
   const targetKey = (target: string) => {
     const normalized = normalizeWikiTarget(target);
     return normalized && `${normalized.kind}:${normalized.key}`;
@@ -113,7 +140,7 @@ export function checkWikiRename(snapshot: WorkspaceSnapshot, note: WikiNote, pat
   return affectedLinks.length ? { status: "affected", affectedLinks, hasMore: false } as const : { status: "clear" } as const;
 }
 
-export function writeWikiRename<T>(db: D1Database, snapshot: WorkspaceSnapshot, note: WikiNote, path: string, title: string, body: string, agent = false) {
+export function writeWikiNoteChange<T>(db: D1Database, snapshot: WorkspaceSnapshot, note: WikiNote, path: string, title: string, body: string, agent = false) {
   const { owner_id, workspace_id } = snapshot;
   return db.prepare(`WITH membership(data) AS (VALUES (?))
     UPDATE notes SET path = ?, title = ?, body = ?, version = version + 1,
@@ -160,7 +187,7 @@ export async function renameAgentWikiNote<T extends WikiNote>(db: D1Database, sc
     return { payload: { renamed: false, note: summary(note), message: "路徑未變更。" }, label: "路徑未變更", detail: note.path };
   }
 
-  const impact = checkWikiRename(snapshot, note, newPath, newTitle, note.body);
+  const impact = checkWikiNoteChange(snapshot, note, newPath, newTitle, note.body);
   if (impact.status === "affected") {
     return { payload: { error: WIKI_RENAME_LINK_ERROR, affectedLinks: impact.affectedLinks, hasMore: impact.hasMore },
       label: "Wiki 連結需手動處理", detail: note.path };
@@ -168,7 +195,7 @@ export async function renameAgentWikiNote<T extends WikiNote>(db: D1Database, sc
   if (impact.status === "limit") {
     return { payload: { error: WIKI_SNAPSHOT_ERRORS.limit }, label: "無法檢查 Wiki 連結", detail: note.path };
   }
-  const renamed = await writeWikiRename<T>(db, snapshot, note, newPath, newTitle, note.body, true);
+  const renamed = await writeWikiNoteChange<T>(db, snapshot, note, newPath, newTitle, note.body, true);
   if (!renamed) {
     return { payload: { error: "工作區筆記或錨定狀態已變更；未重新命名，請重新載入後再試。" }, label: "版本或錨定衝突", detail: note.path };
   }

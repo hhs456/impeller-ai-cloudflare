@@ -7,6 +7,11 @@ import type { ConfirmRequest, DialogRequest, PromptRequest } from "../lib/useDia
 
 const FOCUSABLE = 'a[href],button:not([disabled]),textarea:not([disabled]),input:not([disabled]),select:not([disabled]),[tabindex]:not([tabindex="-1"])';
 
+function isTopDialog(container: HTMLElement | null) {
+  const scrim = container?.closest(".dialog-scrim");
+  return !scrim || [...document.querySelectorAll(".dialog-scrim")].at(-1) === scrim;
+}
+
 function useFocusTrap(ref: RefObject<HTMLElement | null>, active: boolean) {
   useEffect(() => {
     if (!active) return;
@@ -16,7 +21,7 @@ function useFocusTrap(ref: RefObject<HTMLElement | null>, active: boolean) {
     target?.focus();
 
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Tab" || !container) return;
+      if (event.key !== "Tab" || !container || !isTopDialog(container)) return;
       const nodes = [...container.querySelectorAll<HTMLElement>(FOCUSABLE)].filter((node) => node.offsetParent !== null);
       if (!nodes.length) return;
       const first = nodes[0]!;
@@ -66,7 +71,9 @@ export function Dialog({
   useScrollLock(true);
 
   useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => { if (event.key === "Escape") { event.stopPropagation(); onClose(); } };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && isTopDialog(panel.current)) { event.stopPropagation(); onClose(); }
+    };
     document.addEventListener("keydown", onKeyDown);
     return () => document.removeEventListener("keydown", onKeyDown);
   }, [onClose]);
@@ -393,7 +400,7 @@ export function DialogHost({
   if (!request) return null;
   if (request.kind === "prompt") return <PromptDialog request={request} settle={settle} />;
   if (request.kind === "choice") return (
-    <Dialog eyebrow="Wiki 連結" title={request.title} description={request.description} onClose={() => settle(null)}
+    <Dialog eyebrow={request.eyebrow ?? "Wiki 連結"} title={request.title} description={request.description} onClose={() => settle(null)}
       footer={<Button variant="ghost" onClick={() => settle(null)}>取消</Button>}>
       <div className="wiki-choices">
         {request.options.map(({ id, path }, index) => (

@@ -1,0 +1,341 @@
+import { act, createElement } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { Note } from "./types";
+import { useApp } from "./useApp";
+
+vi.mock("../ui/toast", () => ({ useToast: () => toast }));
+
+const toast = vi.fn();
+const first: Note = {
+  id: "first", workspace_id: "workspace", path: "First.md", title: "First",
+  body: "# First\n", version: 3, embedding_status: "ready"
+};
+const second: Note = { ...first, id: "second", path: "Second.md", title: "Second", body: "# Second\n", version: 9 };
+const draft = "# First\n\nLocal draft\n";
+const newer = "# First\n\nNewer edit\n";
+const aliases = `---\naliases: [Alternative]\n---\n${draft}`;
+
+function deferredResponse() {
+  let resolve!: (response: Response) => void;
+  const promise = new Promise<Response>((done) => { resolve = done; });
+  return { promise, resolve };
+}
+
+describe("useApp explicit note saves", () => {
+  const dialogs = {
+    choose: vi.fn<Parameters<typeof useApp>[0]["choose"]>(),
+    confirm: vi.fn<Parameters<typeof useApp>[0]["confirm"]>(),
+    prompt: vi.fn<Parameters<typeof useApp>[0]["prompt"]>()
+  };
+  const list = vi.fn<() => Response | Promise<Response>>();
+  const put = vi.fn<(body: { body: string; version: number; path?: string }) => Response | Promise<Response>>();
+  const preflight = vi.fn<(body: { body: string; version: number }) => Response | Promise<Response>>();
+  const fetchMock = vi.fn(async (path: string, init?: RequestInit): Promise<Response> => {
+    if (init?.method === "PUT" && path === "/api/notes/first") return put(JSON.parse(String(init.body)));
+    if (init?.method === "POST" && path === "/api/notes/first/wiki-impact") return preflight(JSON.parse(String(init.body)));
+    if (init?.method && init.method !== "GET") throw new Error(`Unexpected ${init.method} ${path}`);
+    if (path === "/api/bootstrap") return Response.json({
+      workspaces: [{ id: "workspace", name: "Test", description: "" }], conversations: [],
+      settings: { credentials: { openrouter: { configured: false } }, preferences: {} }
+    });
+    if (path === "/api/workspaces/workspace/notes") return list();
+    if (path.endsWith("/conversation")) return Response.json({ conversation: null });
+    if (path.endsWith("/backlinks")) return Response.json({ backlinks: [] });
+    throw new Error(`Unexpected GET ${path}`);
+  });
+  const mutations = () => fetchMock.mock.calls.filter(([, init]) => init?.method && init.method !== "GET");
+  let app: ReturnType<typeof useApp>;
+  let root: Root;
+  let browser: EventTarget;
+
+  function Harness() {
+    app = useApp(dialogs);
+    return null;
+  }
+
+  beforeEach(async () => {
+    vi.useFakeTimers();
+    vi.clearAllMocks();
+    dialogs.choose.mockReset().mockResolvedValue(null);
+    dialogs.prompt.mockReset().mockResolvedValue(null);
+    list.mockReset().mockImplementation(() => Response.json({ notes: [first, second] }));
+    put.mockReset().mockImplementation(({ body, version }) => Response.json({ note: { ...first, body, version: version + 1 } }));
+    preflight.mockReset().mockImplementation(() => Response.json({ ok: true }));
+
+    // React renders no host nodes: only the root container's event targets and document are needed.
+    const document = Object.assign(new EventTarget(), { nodeType: 9, documentElement: { dataset: {} }, querySelector: () => null });
+    browser = Object.assign(new EventTarget(), { document, HTMLIFrameElement: class {}, setTimeout, clearTimeout });
+    const container = Object.assign(new EventTarget(), {
+      nodeType: 1, tagName: "DIV", namespaceURI: "http://www.w3.org/1999/xhtml", ownerDocument: document
+    });
+    vi.stubGlobal("window", browser);
+    vi.stubGlobal("document", document);
+    vi.stubGlobal("navigator", { onLine: true });
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    vi.stubGlobal("fetch", fetchMock);
+    root = createRoot(container as unknown as HTMLElement);
+    await act(() => root.render(createElement(Harness)));
+    expect(app.selectedNote?.id).toBe(first.id);
+  });
+
+  afterEach(async () => {
+    await act(() => root?.unmount());
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it("does not submit after the old debounce interval or on same-note panel switches", async () => {
+    fetchMock.mockClear();
+    await act(() => app.setDraft(draft));
+    await act(() => vi.advanceTimersByTimeAsync(3_000));
+    await act(() => {
+      app.setEditorMode("preview");
+      app.setMobilePanel("files");
+    });
+    await act(async () => { await app.selectNote(first); });
+
+    expect(app.editorMode).toBe("preview");
+    expect(app.mobilePanel).toBe("edit");
+    expect(app.draft).toBe(draft);
+    expect(app.dirty).toBe(true);
+    expect(dialogs.choose).not.toHaveBeenCalled();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("submits exactly one captured body and version on explicit save and accepts the server baseline", async () => {
+    const serverBody = `${draft}\n`;
+    put.mockReturnValueOnce(Response.json({ note: { ...first, body: serverBody, version: 5 } }));
+    await act(async () => {
+      app.setDraft(draft);
+      expect(app.getDraft()).toBe(draft);
+      expect(await app.saveNote()).toBe(true);
+    });
+    await act(async () => { await app.saveNote(); });
+    await act(() => vi.advanceTimersByTimeAsync(3_000));
+
+    expect(mutations()).toHaveLength(1);
+    expect(put).toHaveBeenCalledExactlyOnceWith({ body: draft, version: first.version });
+    expect(app).toMatchObject({ draft: serverBody, savedBody: serverBody, version: 5, dirty: false, saveState: "saved" });
+  });
+
+  it("saves with the desktop shortcut, but does not submit when the key auto-repeats", async () => {
+    await act(() => app.setDraft(draft));
+    const press = (repeat: boolean) => browser.dispatchEvent(Object.assign(new Event("keydown", { cancelable: true }), {
+      key: "s", ctrlKey: true, repeat
+    }));
+    await act(() => { expect(press(false)).toBe(false); });
+    await act(() => app.setDraft(newer));
+    await act(() => { expect(press(true)).toBe(false); });
+    expect(put).toHaveBeenCalledExactlyOnceWith({ body: draft, version: 3 });
+    expect(app).toMatchObject({ draft: newer, dirty: true });
+  });
+
+  it.each([
+    { action: null, leaves: false, writes: 0 },
+    { action: "discard", leaves: true, writes: 0 },
+    { action: "save", leaves: true, writes: 1 }
+  ])("leaves a dirty note according to $action", async ({ action, leaves, writes }) => {
+    dialogs.choose.mockResolvedValueOnce(action);
+    await act(() => app.setDraft(draft));
+    await act(async () => { expect(await app.selectNote(second)).toBe(leaves); });
+
+    expect(dialogs.choose).toHaveBeenCalledTimes(1);
+    expect(dialogs.choose.mock.calls[0][0].options.map(({ id }) => id)).toEqual(["save", "discard"]);
+    expect(mutations()).toHaveLength(writes);
+    if (writes) expect(put).toHaveBeenCalledWith({ body: draft, version: first.version });
+    expect(app.selectedNote?.id).toBe(leaves ? second.id : first.id);
+    expect(app.draft).toBe(leaves ? second.body : draft);
+    expect(app.dirty).toBe(!leaves);
+  });
+
+  it("keeps edits made during save-and-leave, blocks duplicates, and waits for a new explicit save", async () => {
+    const pending = deferredResponse();
+    put.mockReturnValueOnce(pending.promise);
+    dialogs.choose.mockResolvedValueOnce("save");
+    await act(() => app.setDraft(draft));
+    let leave!: Promise<boolean>;
+    await act(() => { leave = app.selectNote(second); });
+    expect(app.saveState).toBe("saving");
+    expect(put).toHaveBeenCalledExactlyOnceWith({ body: draft, version: first.version });
+
+    await act(async () => {
+      app.setDraft(newer);
+      expect(await app.saveNote()).toBe(false);
+      expect(await app.selectNote(second)).toBe(false);
+    });
+    await act(async () => {
+      pending.resolve(Response.json({ note: { ...first, body: draft, version: 4 } }));
+      expect(await leave).toBe(false);
+    });
+    await act(() => vi.advanceTimersByTimeAsync(3_000));
+
+    expect(mutations()).toHaveLength(1);
+    expect(app.selectedNote?.id).toBe(first.id);
+    expect(app).toMatchObject({ draft: newer, savedBody: draft, version: 4, dirty: true });
+    await act(async () => { expect(await app.saveNote()).toBe(true); });
+    expect(put).toHaveBeenNthCalledWith(2, { body: newer, version: 4 });
+    expect(app.dirty).toBe(false);
+  });
+
+  it("preserves edits made during proposal application without rebasing them on the proposal body", async () => {
+    const pending = deferredResponse();
+    const body = "# Independently generated proposal\n";
+    put.mockReturnValueOnce(pending.promise);
+    dialogs.choose.mockResolvedValueOnce("discard");
+    await act(() => {
+      app.setProposal({ base: first.body, body, version: first.version, instruction: "rewrite", noteId: first.id });
+      app.setDraft(draft);
+    });
+    let apply!: Promise<void>;
+    await act(() => { apply = app.applyNoteProposal(); });
+    await act(() => app.setDraft(newer));
+    await act(async () => {
+      pending.resolve(Response.json({ note: { ...first, body, version: 4 } }));
+      await apply;
+    });
+    expect(app.selectedNote).toMatchObject({ body, version: 4 });
+    expect(app).toMatchObject({ draft: newer, savedBody: first.body, version: first.version, dirty: true, saveState: "conflict" });
+    expect(put).toHaveBeenCalledExactlyOnceWith({ body, version: first.version });
+  });
+
+  it.each(["conflict", "error"] as const)("keeps the draft and does not leave or retry after a save %s", async (state) => {
+    if (state === "conflict") {
+      put.mockReturnValueOnce(Response.json({
+        error: "Remote version changed", code: "note_version_conflict", current: { ...first, body: "Remote edit", version: 4 }
+      }, { status: 409 }));
+    } else put.mockRejectedValueOnce(new TypeError("Failed to fetch"));
+    dialogs.choose.mockResolvedValueOnce("save");
+    await act(() => app.setDraft(draft));
+    await act(async () => { expect(await app.selectNote(second)).toBe(false); });
+    await act(() => vi.advanceTimersByTimeAsync(3_000));
+
+    expect(mutations()).toHaveLength(1);
+    expect(app.selectedNote?.id).toBe(first.id);
+    expect(app).toMatchObject({ draft, savedBody: first.body, version: first.version, dirty: true, saveState: state });
+    expect(state === "conflict" ? app.conflictMessage : app.saveError).not.toBe("");
+  });
+
+  it("requires a saved version before renaming rather than writing the dirty body", async () => {
+    dialogs.prompt.mockResolvedValueOnce("Renamed.md");
+    await act(() => app.setDraft(draft));
+    await act(async () => { await app.renameOrMoveNote(); });
+
+    expect(dialogs.prompt).toHaveBeenCalledTimes(1);
+    expect(mutations()).toHaveLength(0);
+    expect(app.selectedNote?.path).toBe(first.path);
+    expect(app).toMatchObject({ draft, dirty: true });
+  });
+
+  it("preflights and submits the same complete alias draft on explicit save", async () => {
+    await act(async () => {
+      app.setDraft(aliases);
+      expect(await app.saveNote()).toBe(true);
+    });
+
+    expect(mutations().map(([path, init]) => [path, init?.method, JSON.parse(String(init?.body))])).toEqual([
+      ["/api/notes/first/wiki-impact", "POST", { body: aliases, version: first.version }],
+      ["/api/notes/first", "PUT", { body: aliases, version: first.version }]
+    ]);
+    expect(app).toMatchObject({ draft: aliases, savedBody: aliases, dirty: false });
+  });
+
+  it("keeps an alias draft blocked without a write when preflight finds a broken link", async () => {
+    const affectedLinks = [{ id: second.id, path: second.path, target: "Alternative", status: "missing" }];
+    preflight.mockReturnValueOnce(Response.json({ error: "Broken link", code: "wiki_link_impact", affectedLinks }, { status: 409 }));
+    await act(async () => {
+      app.setDraft(aliases);
+      expect(await app.saveNote()).toBe(false);
+    });
+    await act(() => vi.advanceTimersByTimeAsync(3_000));
+
+    expect(mutations()).toHaveLength(1);
+    expect(put).not.toHaveBeenCalled();
+    expect(app).toMatchObject({ draft: aliases, savedBody: first.body, dirty: true, saveState: "blocked",
+      wikiImpact: { status: "blocked", error: { code: "wiki_link_impact", affectedLinks } } });
+  });
+
+  it("does not write an obsolete alias candidate after its save preflight returns", async () => {
+    const pending = deferredResponse();
+    preflight.mockReturnValueOnce(pending.promise);
+    let save!: Promise<boolean>;
+    await act(() => {
+      app.setDraft(aliases);
+      save = app.saveNote();
+    });
+    expect(preflight).toHaveBeenCalledExactlyOnceWith({ body: aliases, version: first.version });
+    await act(() => app.setDraft(newer));
+    await act(async () => {
+      pending.resolve(Response.json({ ok: true }));
+      expect(await save).toBe(false);
+    });
+    await act(() => vi.advanceTimersByTimeAsync(3_000));
+
+    expect(mutations()).toHaveLength(1);
+    expect(put).not.toHaveBeenCalled();
+    expect(app).toMatchObject({ draft: newer, savedBody: first.body, dirty: true, wikiImpact: null });
+  });
+
+  it("ignores a late read-only wiki impact response after switching notes", async () => {
+    const pending = deferredResponse();
+    preflight.mockReturnValueOnce(pending.promise);
+    let check!: Promise<void>;
+    await act(() => { check = app.checkWikiImpact(); });
+    await act(async () => { expect(await app.selectNote(second)).toBe(true); });
+    await act(() => app.setDraft(newer));
+    await act(async () => {
+      pending.resolve(Response.json({ error: "Outdated impact", code: "wiki_link_impact" }, { status: 409 }));
+      await check;
+    });
+
+    expect(put).not.toHaveBeenCalled();
+    expect(app.selectedNote?.id).toBe(second.id);
+    expect(app).toMatchObject({ draft: newer, savedBody: second.body, version: second.version, dirty: true, wikiImpact: null, saveError: "" });
+  });
+
+  it("preserves a newer draft when an explicitly requested remote reload arrives late", async () => {
+    const pending = deferredResponse();
+    list.mockReturnValueOnce(pending.promise);
+    dialogs.choose.mockResolvedValueOnce("discard");
+    await act(() => app.setDraft(draft));
+    let reload!: Promise<void>;
+    await act(() => { reload = app.reloadRemoteNote(); });
+    expect(list).toHaveBeenCalledTimes(2);
+    await act(() => app.setDraft(newer));
+    await act(async () => {
+      pending.resolve(Response.json({ notes: [{ ...first, body: "Late remote body", version: 4 }, second] }));
+      await reload;
+    });
+
+    expect(mutations()).toHaveLength(0);
+    expect(app.selectedNote?.id).toBe(first.id);
+    expect(app).toMatchObject({ draft: newer, savedBody: first.body, version: first.version, dirty: true });
+  });
+
+  it.each(["updated", "removed"])("preserves edits started during sync when the remote note was %s", async (change) => {
+    const pending = deferredResponse();
+    list.mockReturnValueOnce(pending.promise);
+    let sync!: Promise<void>;
+    await act(() => { sync = app.refreshWorkspace(); });
+    expect(list).toHaveBeenCalledTimes(2);
+    await act(() => app.setDraft(newer));
+    await act(async () => {
+      const notes = change === "updated" ? [{ ...first, body: "Remote edit", version: 4 }, second] : [second];
+      pending.resolve(Response.json({ notes }));
+      await sync;
+    });
+
+    expect(mutations()).toHaveLength(0);
+    expect(app.selectedNote?.id).toBe(first.id);
+    expect(app).toMatchObject({ draft: newer, savedBody: first.body, version: first.version, dirty: true, saveState: "conflict" });
+  });
+
+  it("only prevents unload while the current draft is dirty", async () => {
+    const unload = () => !browser.dispatchEvent(new Event("beforeunload", { cancelable: true }));
+    expect(unload()).toBe(false);
+    await act(() => app.setDraft(draft));
+    expect(unload()).toBe(true);
+    await act(async () => { await app.saveNote(); });
+    expect(unload()).toBe(false);
+  });
+});

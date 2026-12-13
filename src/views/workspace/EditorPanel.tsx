@@ -3,12 +3,15 @@ import {
   FolderInput, MoreHorizontal, PencilLine, Plus, Save, Sparkles, Trash2, Wand2
 } from "lucide-react";
 import { useLayoutEffect, useMemo, useRef, useState } from "react";
+import type { RefObject } from "react";
 import { Badge, Button, EmptyState, IconButton, Segmented } from "../../ui/primitives";
 import { Menu, MenuItem, MenuSeparator } from "../../ui/overlay";
 import { MarkdownBody } from "../../ui/markdown";
 import { countWords, fileNameOf, relativeTime, wikiMarkdown } from "../../lib/utils";
 import { parseNoteMarkdown } from "../../../shared/note-markdown";
 import type { AppController } from "../../lib/useApp";
+import { AliasHeader } from "./AliasControls";
+import { NoteSaveFeedback } from "./NoteSaveFeedback";
 
 const MODES = [
   { value: "edit" as const, label: <PencilLine size={14} strokeWidth={2} aria-hidden="true" />, title: "編輯原始碼" },
@@ -16,7 +19,11 @@ const MODES = [
   { value: "preview" as const, label: <Eye size={14} strokeWidth={2} aria-hidden="true" />, title: "預覽渲染結果" }
 ];
 
-export function EditorPanel({ app }: { app: AppController }) {
+export function EditorPanel({ app, aliasManageRef, onManageAliases }: {
+  app: AppController;
+  aliasManageRef: RefObject<HTMLButtonElement | null>;
+  onManageAliases: () => void;
+}) {
   const note = app.selectedNote;
   const parsed = useMemo(() => parseNoteMarkdown(app.draft), [app.draft]);
   const { tags } = parsed;
@@ -35,8 +42,8 @@ export function EditorPanel({ app }: { app: AppController }) {
 
   const status = app.saveState === "conflict"
     ? { tone: "danger" as const, icon: <AlertTriangle size={13} strokeWidth={2.1} aria-hidden="true" />, text: "版本衝突" }
-    : app.saveState === "error"
-      ? { tone: "danger" as const, icon: <AlertTriangle size={13} strokeWidth={2.1} aria-hidden="true" />, text: "未儲存" }
+    : app.saveState === "blocked" || app.saveState === "error"
+      ? { tone: "danger" as const, icon: <AlertTriangle size={13} strokeWidth={2.1} aria-hidden="true" />, text: app.saveState === "blocked" ? "儲存受阻" : "儲存失敗" }
       : app.saveState === "saving"
         ? { tone: "warning" as const, icon: <Loader2 size={13} strokeWidth={2.1} className="spin" aria-hidden="true" />, text: "儲存中" }
         : app.dirty
@@ -46,17 +53,20 @@ export function EditorPanel({ app }: { app: AppController }) {
   return (
     <div className="panel editor-panel">
       <div className="editor-head">
-        <div className="breadcrumbs">
-          <span>{app.selectedWorkspace?.name ?? "工作區"}</span>
-          <i aria-hidden="true">/</i>
-          <strong>{note ? fileNameOf(note.path) : "未選擇筆記"}</strong>
-          {note && <small title={note.path}>{note.path}</small>}
+        <div className="editor-identity">
+          <div className="breadcrumbs">
+            <span>{app.selectedWorkspace?.name ?? "工作區"}</span>
+            <i aria-hidden="true">/</i>
+            <strong title={note?.path}>{note ? fileNameOf(note.path) : "未選擇筆記"}</strong>
+            {note && <small title={note.path}>{note.path}</small>}
+          </div>
+          {note && <AliasHeader key={note.id} app={app} manageRef={aliasManageRef} onManage={onManageAliases} />}
         </div>
         <div className="editor-tools">
           <Badge tone={status.tone} className="save-pill">{status.icon}{status.text}</Badge>
           <Segmented ariaLabel="編輯器檢視模式" value={app.editorMode} options={MODES} onChange={app.setEditorMode} size="sm" />
           {app.dirty && (
-            <Button size="sm" variant="primary" icon={<Save />} onClick={() => void app.saveNote()}>儲存</Button>
+            <Button size="sm" variant="primary" icon={<Save />} disabled={app.saveState === "saving"} onClick={() => void app.saveNote()}>儲存</Button>
           )}
           {note && (
             <Menu ariaLabel="筆記操作" icon={<MoreHorizontal size={16} strokeWidth={2} aria-hidden="true" />} width={210}>
@@ -73,26 +83,7 @@ export function EditorPanel({ app }: { app: AppController }) {
         </div>
       </div>
 
-      {app.conflictMessage && (
-        <div className="conflict-bar" role="alert">
-          <AlertTriangle size={15} strokeWidth={2} aria-hidden="true" />
-          <span>{app.conflictMessage}</span>
-          <div>
-            <button type="button" onClick={app.reloadRemoteNote}>重新載入遠端</button>
-            <button type="button" onClick={() => void app.saveDraftAsCopy()}>另存副本</button>
-          </div>
-        </div>
-      )}
-
-      {app.renameIssue && (
-        <div className="note-link-warning" role="alert">
-          <div><strong>{app.renameIssue.message}</strong> <Button size="sm" variant="ghost" onClick={app.dismissRenameIssue}>關閉</Button></div>
-          <ul>{app.renameIssue.affectedLinks?.map(({ id, path, target }) => (
-            <li key={JSON.stringify([id, target])}>{path}：<code>[[{target}]]</code></li>
-          ))}</ul>
-          {app.renameIssue.hasMore && <p>另有其他受影響的連結未列出。</p>}
-        </div>
-      )}
+      <NoteSaveFeedback app={app} />
 
       {!note ? (
         <EmptyState

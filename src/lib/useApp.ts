@@ -4,7 +4,7 @@ import { createFrameBatcher, loadAndSelectVariant, mergeEmbeddingStatuses, merge
 import { applyTheme, readStoredNumber, readTheme, writeStoredNumber } from "./theme";
 import type { Theme } from "./theme";
 import { decodeWikiTarget, filterNotes, parseSourceIds, titleFromPath } from "./utils";
-import { buildNoteIndex, noteTagKey, parseNoteMarkdown } from "../../shared/note-markdown";
+import { buildNoteIndex, noteTagKey, parseNoteMarkdown, readNoteAliasKeys } from "../../shared/note-markdown";
 import type {
   AiCallUsage, AgentActionApproval, AgentImportHandoff, Bootstrap, BrowserDownloadAction, ChatTimelineEntry, Conversation, ConversationPage, EditorMode, ImportItem, ManualMoveKind, ManualMovePreview, ManualMoveState, Message, MessageVariant, MobilePanel, ModelInfo,
   Note, Preferences, Provider, SaveState, SearchHit, SettingsPayload, Source, ToolConsent, ToolEvent
@@ -16,6 +16,8 @@ export type SettingsTab = "providers" | "models" | "generation";
 
 type DialogActions = Pick<ReturnType<typeof useDialogs>, "prompt" | "confirm" | "choose">;
 type Backlink = Pick<Note, "id" | "path" | "title">;
+type WikiImpact = { status: "checking" | "clear" } | { status: "blocked"; error: ApiError };
+type NoteCandidate = { body: string; version: number; path?: string };
 
 const SIDEBAR_KEY = "impeller.sidebarWidth";
 const CHAT_KEY = "impeller.chatWidth";
@@ -62,13 +64,15 @@ export function useApp(dialogs: DialogActions) {
   const [accessBlocked, setAccessBlocked] = useState(false);
   const [conflictMessage, setConflictMessage] = useState("");
 
-  const [workspaceId, setWorkspaceId] = useState("");
+  const [workspaceId, setWorkspaceIdState] = useState("");
   const [notes, setNotes] = useState<Note[]>([]);
   const [noteId, setNoteId] = useState("");
-  const [draft, setDraft] = useState("");
+  const [draft, setDraftState] = useState("");
   const [savedBody, setSavedBody] = useState("");
   const [version, setVersion] = useState(0);
   const [saveState, setSaveState] = useState<SaveState>("saved");
+  const [saveError, setSaveError] = useState("");
+  const [wikiImpact, setWikiImpact] = useState<WikiImpact | null>(null);
   const [editorMode, setEditorMode] = useState<EditorMode>("edit");
   const [mobilePanel, setMobilePanel] = useState<MobilePanel>("edit");
   const [query, setQuery] = useState("");
@@ -97,7 +101,6 @@ export function useApp(dialogs: DialogActions) {
   const [manualMove, setManualMove] = useState<ManualMoveState | null>(null);
 
   const [backlinkResult, setBacklinkResult] = useState<{ key: string; backlinks?: Backlink[]; error?: string } | null>(null);
-  const [renameIssue, setRenameIssue] = useState<{ id: string; error: ApiError } | null>(null);
   const [proposal, setProposal] = useState<{ base: string; body: string; version: number; instruction: string; noteId?: string; sources?: Source[]; retrievalUnavailable?: boolean; webSearchPerformed?: boolean } | null>(null);
   const [proposalBusy, setProposalBusy] = useState(false);
   const [proposalWebEnabled, setProposalWebEnabledState] = useState(false);
@@ -120,8 +123,9 @@ export function useApp(dialogs: DialogActions) {
   const [online, setOnline] = useState(() => navigator.onLine);
   const [theme, setTheme] = useState<Theme>(() => readTheme());
 
-  const saveTimer = useRef<number | undefined>(undefined);
-  const saveInFlight = useRef<Promise<boolean> | null>(null);
+  const saveInFlight = useRef(new Set<string>());
+  const draftRevision = useRef(0);
+  const impactRequest = useRef(0);
   const draftRef = useRef(draft);
   const savedBodyRef = useRef(savedBody);
   const versionRef = useRef(version);
@@ -144,7 +148,7 @@ export function useApp(dialogs: DialogActions) {
   const selectedWorkspace = bootstrap?.workspaces.find((workspace) => workspace.id === workspaceId);
   const selectedNote = notes.find((note) => note.id === noteId);
   const selectedConversation = conversations.find((conversation) => conversation.id === conversationId);
-  const dirty = Boolean(selectedNote && draft !== savedBody);
+  const dirty = Boolean(noteId && draft !== savedBody);
   const openrouterReady = Boolean(bootstrap?.settings.credentials.openrouter.configured);
   const hasPendingEmbeddings = notes.some((note) => note.embedding_status === "pending");
 
@@ -153,9 +157,51 @@ export function useApp(dialogs: DialogActions) {
     setProposalWebEnabledState(enabled);
   }, []);
 
-  useEffect(() => { draftRef.current = draft; savedBodyRef.current = savedBody; versionRef.current = version; selectedNoteRef.current = selectedNote; },
-    [draft, savedBody, version, selectedNote]);
-  useEffect(() => { noteIdRef.current = noteId; conversationIdRef.current = conversationId; workspaceIdRef.current = workspaceId; }, [noteId, conversationId, workspaceId]);
+  useEffect(() => { if (noteIdRef.current === selectedNote?.id) selectedNoteRef.current = selectedNote; }, [selectedNote]);
+  useEffect(() => { conversationIdRef.current = conversationId; }, [conversationId]);
+
+  const setDraft = useCallback((next: string) => {
+    if (next === draftRef.current) return;
+    draftRef.current = next;
+    draftRevision.current++;
+    impactRequest.current++;
+    setDraftState(next);
+    setWikiImpact(null);
+    setSaveError("");
+    setSaveState((state) => state === "blocked" || state === "error" ? "saved" : state);
+  }, []);
+  const getDraft = useCallback(() => draftRef.current, []);
+
+  const setBaseline = useCallback((note: Note | undefined) => {
+    savedBodyRef.current = note?.body ?? "";
+    versionRef.current = note?.version ?? 0;
+    setSavedBody(savedBodyRef.current);
+    setVersion(versionRef.current);
+  }, []);
+
+  const loadNote = useCallback((note?: Note) => {
+    draftRevision.current++;
+    impactRequest.current++;
+    noteIdRef.current = note?.id ?? "";
+    selectedNoteRef.current = note;
+    setNoteId(noteIdRef.current);
+    setBaseline(note);
+    setDraft(savedBodyRef.current);
+    setSaveState("saved");
+    setConflictMessage("");
+    setSaveError("");
+    setWikiImpact(null);
+  }, [setBaseline, setDraft]);
+
+  const setWorkspaceId = useCallback((next: string) => {
+    if (workspaceIdRef.current === next) return;
+    workspaceIdRef.current = next;
+    loadNote();
+    setNotes([]);
+    setWorkspaceIdState(next);
+  }, [loadNote]);
+
+  const hasDirtyDraft = useCallback(() => draftRef.current !== savedBodyRef.current, []);
 
   useEffect(() => {
     if (proposalWebNoteIdRef.current === noteId) return;
@@ -176,9 +222,12 @@ export function useApp(dialogs: DialogActions) {
     setBootstrap(data);
     setSettingsDraft((current) => (settingsOpen ? current ?? data.settings.preferences : data.settings.preferences));
     setConversations(data.conversations);
-    setWorkspaceId((current) => (data.workspaces.some((workspace) => workspace.id === current) ? current : data.workspaces[0]?.id ?? ""));
+    if (!workspaceIdRef.current || (!data.workspaces.some((workspace) => workspace.id === workspaceIdRef.current)
+      && !hasDirtyDraft() && !saveInFlight.current.has(noteIdRef.current))) {
+      setWorkspaceId(data.workspaces[0]?.id ?? "");
+    }
     return data;
-  }, [settingsOpen]);
+  }, [hasDirtyDraft, setWorkspaceId, settingsOpen]);
 
   const refreshModelCatalog = useCallback(async () => {
     setModelLoading(true);
@@ -218,25 +267,18 @@ export function useApp(dialogs: DialogActions) {
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
-    if (!workspaceId) { setNotes([]); setNoteId(""); return; }
+    if (!workspaceId) return;
     const requestedWorkspaceId = workspaceId;
     let active = true;
     void api<{ notes: Note[] }>(`/api/workspaces/${encodeURIComponent(workspaceId)}/notes`)
       .then(({ notes: next }) => {
         if (!active || workspaceIdRef.current !== requestedWorkspaceId) return;
         setNotes(next);
-        const current = next.find((note) => note.id === noteId);
-        if (current) {
-          setDraft(current.body); setSavedBody(current.body); setVersion(current.version);
-        } else if (next[0]) {
-          setNoteId(next[0].id); setDraft(next[0].body); setSavedBody(next[0].body); setVersion(next[0].version); setSaveState("saved");
-        } else {
-          setNoteId(""); setDraft(""); setSavedBody(""); setVersion(0);
-        }
+        if (!noteIdRef.current) loadNote(next[0]);
       })
       .catch((cause: unknown) => { if (active && workspaceIdRef.current === requestedWorkspaceId) void fail(cause, "載入筆記失敗"); });
     return () => { active = false; };
-  }, [workspaceId]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [fail, loadNote, workspaceId]);
 
   useEffect(() => {
     if (!workspaceId || !hasPendingEmbeddings) return;
@@ -363,54 +405,163 @@ export function useApp(dialogs: DialogActions) {
     }
   }, [reasoningState, selectedConversation]);
 
-  const saveNote = useCallback(async (): Promise<boolean> => {
-    if (saveInFlight.current) {
-      const completed = await saveInFlight.current;
-      if (!completed) return false;
-      if (draftRef.current === savedBodyRef.current) return true;
-      return saveNote();
+  const updateStoredNote = useCallback((note: Note) => {
+    setNotes((current) => current.map((item) => item.id === note.id && item.version <= note.version ? note : item)
+      .sort((a, b) => a.path.localeCompare(b.path)));
+  }, []);
+
+  const reconcileNotes = useCallback((next: Note[], id: string, requestedVersion: number) => {
+    if (id !== noteIdRef.current || requestedVersion !== versionRef.current) return;
+    const remote = next.find((note) => note.id === id);
+    if (remote && remote.version < requestedVersion) return;
+    const editing = hasDirtyDraft();
+    const saving = saveInFlight.current.has(id);
+    const local = selectedNoteRef.current;
+    const preserveMissing = Boolean(id && !remote && local && (editing || saving));
+    setNotes((current) => {
+      const existing = new Map(current.map((note) => [note.id, note]));
+      return next.map((note) => {
+        const known = existing.get(note.id);
+        return known && known.version > note.version ? known : note;
+      }).concat(preserveMissing && local ? [local] : []);
+    });
+    if (!id || saving) return;
+    if (editing) {
+      if (!remote || remote.version !== requestedVersion) {
+        setSaveState("conflict");
+        setConflictMessage(remote ? "遠端已有更新版本。這份草稿仍保留，可重新載入或另存副本。"
+          : "遠端筆記已刪除或移動。這份草稿仍保留，可重新載入或另存副本。");
+      }
+    } else if (!remote || remote.version !== requestedVersion) loadNote(remote);
+  }, [hasDirtyDraft, loadNote]);
+
+  const writeError = useCallback((cause: unknown) => {
+    const error = cause instanceof ApiError ? cause : new ApiError(cause instanceof Error ? cause.message : "儲存失敗");
+    if (error.code === "note_version_conflict" || (error.status === 409 && error.current && !error.code) || error.status === 404) {
+      if (error.current) updateStoredNote(error.current);
+      setSaveState("conflict");
+      setConflictMessage(error.message);
+    } else {
+      const blocked = error.status === 409 || error.status === 503;
+      setSaveState(blocked ? "blocked" : "error");
+      setSaveError(error.message);
+      if (blocked) setWikiImpact({ status: "blocked", error });
     }
-    const note = selectedNoteRef.current;
-    const body = draftRef.current;
-    const currentVersion = versionRef.current;
-    if (!note || body === savedBodyRef.current) return true;
+    return error;
+  }, [updateStoredNote]);
+
+  const checkWikiImpact = useCallback(async () => {
+    const id = noteIdRef.current;
+    if (!id || saveInFlight.current.has(id)) return;
+    const request = ++impactRequest.current;
+    const candidate: NoteCandidate = { body: draftRef.current, version: versionRef.current };
+    setWikiImpact({ status: "checking" });
+    try {
+      await api(`/api/notes/${id}/wiki-impact`, { method: "POST", body: JSON.stringify(candidate) });
+      if (impactRequest.current === request) setWikiImpact({ status: "clear" });
+    } catch (cause) {
+      if (impactRequest.current === request) setWikiImpact({ status: "blocked", error: writeError(cause) });
+    }
+  }, [writeError]);
+
+  const submitNote = useCallback(async (id: string, candidate: NoteCandidate, onError?: (error: ApiError) => void) => {
+    if (id !== noteIdRef.current || saveInFlight.current.has(id)) return false;
+    const workspace = workspaceIdRef.current;
+    const revision = draftRevision.current;
+    const submittedDraft = draftRef.current;
+    const stillOpen = () => id === noteIdRef.current && workspace === workspaceIdRef.current;
+    const unchanged = () => stillOpen() && revision === draftRevision.current && candidate.version === versionRef.current;
+    const oldKeys = readNoteAliasKeys(savedBodyRef.current).keys;
+    const newKeys = readNoteAliasKeys(candidate.body).keys;
+    const preflight = oldKeys.size !== newKeys.size || [...oldKeys].some((key) => !newKeys.has(key));
+    const payload = JSON.stringify(candidate);
+    saveInFlight.current.add(id);
+    impactRequest.current++;
     setSaveState("saving");
-    const operation = (async () => {
-      try {
-        const result = await api<{ note: Note }>(`/api/notes/${note.id}`, {
-          method: "PUT", body: JSON.stringify({ body, version: currentVersion })
-        });
-        versionRef.current = result.note.version;
-        savedBodyRef.current = body;
-        setVersion(result.note.version);
-        setSavedBody(body);
-        setNotes((current) => current.map((item) => (item.id === result.note.id ? result.note : item)));
-        setSaveState("saved");
-        setConflictMessage("");
-        return true;
-      } catch (cause) {
-        const error = cause instanceof ApiError ? cause : new ApiError(cause instanceof Error ? cause.message : "儲存失敗");
-        if (error.status === 409) {
-          if (error.current) {
-            const remote = error.current;
-            setNotes((current) => current.map((item) => (item.id === remote.id ? remote : item)));
-          }
-          setSaveState("conflict");
-          setConflictMessage(error.message);
+    setSaveError("");
+    setWikiImpact(preflight ? { status: "checking" } : null);
+    let writing = false;
+    try {
+      if (preflight) {
+        await api(`/api/notes/${id}/wiki-impact`, { method: "POST", body: payload });
+        if (!unchanged()) {
+          if (stillOpen()) setSaveState("saved");
           return false;
         }
-        setSaveState("error");
-        toast({ tone: "error", title: "儲存筆記失敗", detail: error.message });
-        return false;
       }
-    })();
-    saveInFlight.current = operation;
-    const saved = await operation;
-    saveInFlight.current = null;
-    if (!saved) return false;
-    if (draftRef.current !== savedBodyRef.current) return saveNote();
-    return true;
-  }, [draft, savedBody, selectedNote, toast, version]);
+      writing = true;
+      const { note } = await api<{ note: Note }>(`/api/notes/${id}`, { method: "PUT", body: payload });
+      if (workspaceIdRef.current === workspace) updateStoredNote(note);
+      if (stillOpen()) {
+        if (revision !== draftRevision.current && note.body !== submittedDraft) {
+          // A replacement (e.g. a proposal) is not the base of edits made while it was in flight.
+          setSaveState("conflict");
+          setConflictMessage("已建立新版本，但儲存期間又編輯了舊草稿。這份草稿仍保留，可重新載入或另存副本。");
+          setWikiImpact(null);
+          return true;
+        }
+        if (revision === draftRevision.current) {
+          draftRef.current = note.body;
+          setDraftState(note.body);
+        }
+        selectedNoteRef.current = note;
+        setBaseline(note);
+        setSaveState("saved");
+        setConflictMessage("");
+        setWikiImpact(null);
+      }
+      return true;
+    } catch (cause) {
+      if (stillOpen()) {
+        if (writing || unchanged()) {
+          const error = writeError(cause);
+          onError?.(error);
+        }
+        else setSaveState("saved");
+        if (preflight && (unchanged() || writing)) {
+          const error = cause instanceof ApiError ? cause : new ApiError("Wiki 連結檢查失敗。");
+          setWikiImpact({ status: "blocked", error });
+        }
+      }
+      return false;
+    } finally {
+      saveInFlight.current.delete(id);
+    }
+  }, [setBaseline, updateStoredNote, writeError]);
+
+  const saveNote = useCallback(async () => {
+    const id = noteIdRef.current;
+    if (!id || !hasDirtyDraft()) return !saveInFlight.current.has(id);
+    return submitNote(id, { body: draftRef.current, version: versionRef.current },
+      (error) => toast({ tone: "error", title: "儲存筆記失敗", detail: error.message }));
+  }, [hasDirtyDraft, submitNote, toast]);
+
+  const requireSaved = useCallback(() => {
+    if (!hasDirtyDraft() && !saveInFlight.current.has(noteIdRef.current)) return true;
+    toast({ tone: "warning", title: "請先儲存目前筆記", detail: "這項操作需要已儲存的版本，不會自動寫入草稿。" });
+    return false;
+  }, [hasDirtyDraft, toast]);
+
+  const guardDraft = useCallback(async (): Promise<(() => boolean) | null> => {
+    const id = noteIdRef.current;
+    const workspace = workspaceIdRef.current;
+    const revision = draftRevision.current;
+    const stillHere = () => noteIdRef.current === id && workspaceIdRef.current === workspace;
+    if (saveInFlight.current.has(id)) {
+      toast({ tone: "warning", title: "請等候目前的儲存完成" });
+      return null;
+    }
+    if (hasDirtyDraft()) {
+      const action = await dialogs.choose({
+        eyebrow: "筆記草稿", title: "筆記尚未儲存", description: "接下來的操作會離開或換掉目前草稿。",
+        options: [{ id: "save", path: "儲存後繼續" }, { id: "discard", path: "捨棄" }]
+      });
+      if (!stillHere() || revision !== draftRevision.current || !action || saveInFlight.current.has(id)) return null;
+      if (action === "save" && (!(await saveNote()) || !stillHere() || draftRevision.current !== revision || hasDirtyDraft())) return null;
+    }
+    const version = versionRef.current;
+    return () => stillHere() && draftRevision.current === revision && versionRef.current === version && !saveInFlight.current.has(id);
+  }, [dialogs, hasDirtyDraft, saveNote, toast]);
 
   const abortActiveChat = useCallback(() => {
     if (!activeChatRequest.current) return;
@@ -422,60 +573,55 @@ export function useApp(dialogs: DialogActions) {
   }, []);
 
   useEffect(() => {
-    if (!selectedNote || draft === savedBody || saveState === "conflict") return;
-    setSaveState("saving");
-    window.clearTimeout(saveTimer.current);
-    saveTimer.current = window.setTimeout(() => { void saveNote(); }, 750);
-    return () => window.clearTimeout(saveTimer.current);
-  }, [draft, noteId]); // eslint-disable-line react-hooks/exhaustive-deps
-
-  useEffect(() => {
-    const guard = (event: BeforeUnloadEvent) => { if (dirty) { event.preventDefault(); event.returnValue = ""; } };
+    const guard = (event: BeforeUnloadEvent) => { if (hasDirtyDraft()) { event.preventDefault(); event.returnValue = ""; } };
     window.addEventListener("beforeunload", guard);
     return () => window.removeEventListener("beforeunload", guard);
-  }, [dirty]);
+  }, [hasDirtyDraft]);
 
   const selectNote = useCallback(async (note: Note) => {
-    abortActiveChat();
-    if (note.id === noteId) {
+    if (note.id === noteIdRef.current) {
       const noteConversation = conversations.find((conversation) => conversation.note_id === note.id);
       if (selectedConversation?.note_id !== note.id) setConversationId(noteConversation?.id ?? "");
       setMobilePanel("edit");
-      return;
+      return true;
     }
-    if (dirty && !(await saveNote())) return;
-    setNoteId(note.id); setDraft(note.body); setSavedBody(note.body); setVersion(note.version);
-    setSaveState("saved"); setConflictMessage("");
+    if (note.workspace_id !== workspaceIdRef.current) return false;
+    const proceed = await guardDraft();
+    if (!proceed?.()) return false;
+    abortActiveChat();
+    loadNote(note);
     const noteConversation = conversations.find((conversation) => conversation.note_id === note.id);
     setConversationId(noteConversation?.id ?? "");
     setMobilePanel("edit");
-  }, [abortActiveChat, conversations, dirty, noteId, saveNote, selectedConversation]);
+    return true;
+  }, [abortActiveChat, conversations, guardDraft, loadNote, selectedConversation]);
 
   const switchWorkspace = useCallback(async (next: string) => {
-    if (next === workspaceId) return;
+    if (next === workspaceIdRef.current) return;
+    const proceed = await guardDraft();
+    if (!proceed?.()) return;
     abortActiveChat();
-    if (dirty && !(await saveNote())) return;
     setWorkspaceId(next);
     setConversationId("");
     setQuery("");
-  }, [abortActiveChat, dirty, saveNote, workspaceId]);
+  }, [abortActiveChat, guardDraft, setWorkspaceId]);
 
   const createWorkspaceWithName = useCallback(async (name: string) => {
     const trimmed = name.trim();
     if (!trimmed) return false;
-    abortActiveChat();
-    if (dirty && !(await saveNote())) return false;
+    const proceed = await guardDraft();
+    if (!proceed?.()) return false;
     try {
       const result = await api<{ workspace: { id: string } }>("/api/workspaces", { method: "POST", body: JSON.stringify({ name: trimmed }) });
       await loadBootstrap();
-      setWorkspaceId(result.workspace.id);
+      if (proceed()) { abortActiveChat(); setWorkspaceId(result.workspace.id); }
       toast({ tone: "success", title: "工作區已建立", detail: trimmed });
       return true;
     } catch (cause) {
       void fail(cause, "建立工作區失敗");
       return false;
     }
-  }, [abortActiveChat, dirty, fail, loadBootstrap, saveNote, toast]);
+  }, [abortActiveChat, fail, guardDraft, loadBootstrap, setWorkspaceId, toast]);
 
   const createWorkspace = useCallback(async () => {
     const name = await dialogs.prompt({
@@ -520,15 +666,17 @@ export function useApp(dialogs: DialogActions) {
       description: `這會一併移除 ${selectedWorkspace.note_count ?? notes.length} 個筆記與相關對話，且無法復原。建議先匯出備份。`,
       confirmLabel: "刪除工作區", tone: "danger"
     });
-    if (!ok) return;
+    if (!ok || selectedWorkspace.id !== workspaceIdRef.current) return;
+    const proceed = await guardDraft();
+    if (!proceed?.()) return;
     abortActiveChat();
     try {
       await api<{ ok: true }>(`/api/workspaces/${encodeURIComponent(selectedWorkspace.id)}`, { method: "DELETE" });
-      setWorkspaceId("");
+      if (proceed()) setWorkspaceId("");
       await loadBootstrap();
       toast({ tone: "success", title: "工作區已刪除" });
     } catch (cause) { void fail(cause, "刪除工作區失敗"); }
-  }, [abortActiveChat, dialogs, fail, loadBootstrap, notes.length, selectedWorkspace, toast]);
+  }, [abortActiveChat, dialogs, fail, guardDraft, loadBootstrap, notes.length, selectedWorkspace, setWorkspaceId, toast]);
 
   const createNote = useCallback(async () => {
     if (!workspaceId) return;
@@ -536,21 +684,19 @@ export function useApp(dialogs: DialogActions) {
       title: "建立筆記", label: "筆記路徑", initialValue: "新筆記.md",
       placeholder: "專案/想法.md", hint: "使用 / 建立資料夾，路徑需以 .md 結尾。", maxLength: 300
     });
-    if (!path) return;
-    abortActiveChat();
-    if (dirty && !(await saveNote())) return;
+    if (!path || workspaceId !== workspaceIdRef.current) return;
+    const proceed = await guardDraft();
+    if (!proceed?.()) return;
     const title = titleFromPath(path);
     try {
       const result = await api<{ note: Note }>("/api/notes", {
         method: "POST", body: JSON.stringify({ workspaceId, path, body: `# ${title}\n\n` })
       });
-      setNotes((current) => [...current, result.note].sort((a, b) => a.path.localeCompare(b.path)));
-      setNoteId(result.note.id); setDraft(result.note.body); setSavedBody(result.note.body);
-      setVersion(result.note.version); setSaveState("saved"); setConflictMessage("");
-      setMobilePanel("edit");
+      if (workspaceIdRef.current === workspaceId) setNotes((current) => [...current, result.note].sort((a, b) => a.path.localeCompare(b.path)));
+      if (proceed()) { abortActiveChat(); loadNote(result.note); setMobilePanel("edit"); }
       toast({ tone: "success", title: "筆記已建立", detail: result.note.path });
     } catch (cause) { void fail(cause, "建立筆記失敗"); }
-  }, [abortActiveChat, dialogs, dirty, fail, saveNote, toast, workspaceId]);
+  }, [abortActiveChat, dialogs, fail, guardDraft, loadNote, toast, workspaceId]);
 
   const addNoteTag = useCallback(async () => {
     if (!noteId) return;
@@ -571,40 +717,20 @@ export function useApp(dialogs: DialogActions) {
       toast({ tone: "warning", title: "無法在正文末尾新增標籤", detail: "請先關閉尚未結束的 Markdown 區塊。" }); return;
     }
     setDraft(next);
-  }, [dialogs, noteId, toast]);
+  }, [dialogs, noteId, setDraft, toast]);
 
   const renameOrMoveNote = useCallback(async () => {
     if (!selectedNote) return;
-    setRenameIssue(null);
     const path = await dialogs.prompt({
       title: "重新命名或移動筆記", label: "新路徑", initialValue: selectedNote.path,
       hint: "保留 .md 副檔名；使用 / 可移動到其他資料夾。", maxLength: 300
     });
     if (!path || path === selectedNote.path || noteIdRef.current !== selectedNote.id) return;
-    if (saveInFlight.current && !(await saveInFlight.current)) return;
-    if (noteIdRef.current !== selectedNote.id) return;
-    const body = draftRef.current;
-    try {
-      const result = await api<{ note: Note }>(`/api/notes/${selectedNote.id}`, {
-        method: "PUT", body: JSON.stringify({ path, body, version: versionRef.current })
-      });
-      setNotes((current) => current.map((note) => (note.id === result.note.id ? result.note : note)).sort((a, b) => a.path.localeCompare(b.path)));
-      if (noteIdRef.current === selectedNote.id) {
-        if (draftRef.current === body) setDraft(result.note.body);
-        savedBodyRef.current = result.note.body; versionRef.current = result.note.version;
-        setSavedBody(result.note.body); setVersion(result.note.version);
-        setSaveState("saved"); setConflictMessage("");
-      }
-      toast({ tone: "success", title: "筆記已移動", detail: result.note.path });
-    } catch (cause) {
-      if (cause instanceof ApiError && cause.status === 409 && cause.affectedLinks?.length) {
-        setRenameIssue({ id: selectedNote.id, error: cause });
-      } else if (cause instanceof ApiError && cause.status === 409 && cause.message.includes("版本已變更") && noteIdRef.current === selectedNote.id) {
-        if (cause.current) setNotes((current) => current.map((note) => note.id === cause.current?.id ? cause.current : note));
-        setSaveState("conflict"); setConflictMessage(cause.message);
-      } else void fail(cause, "移動筆記失敗");
-    }
-  }, [dialogs, fail, selectedNote, toast]);
+    if (!requireSaved()) return;
+    const moved = await submitNote(selectedNote.id, { path, body: savedBodyRef.current, version: versionRef.current },
+      (error) => { if (!error.affectedLinks?.length) void fail(error, "移動筆記失敗"); });
+    if (moved) toast({ tone: "success", title: "筆記已移動", detail: path });
+  }, [dialogs, fail, requireSaved, selectedNote, submitNote, toast]);
 
   const saveDraftAsCopy = useCallback(async () => {
     if (!selectedNote || !workspaceId) return;
@@ -612,22 +738,36 @@ export function useApp(dialogs: DialogActions) {
       title: "另存草稿副本", label: "副本路徑",
       initialValue: selectedNote.path.replace(/\.md$/i, "-draft.md"), maxLength: 300
     });
-    if (!path) return;
+    if (!path || noteIdRef.current !== selectedNote.id || workspaceIdRef.current !== workspaceId) return;
+    const body = draftRef.current;
+    const revision = draftRevision.current;
+    const baseVersion = versionRef.current;
     try {
-      const result = await api<{ note: Note }>("/api/notes", { method: "POST", body: JSON.stringify({ workspaceId, path, body: draft }) });
-      setNotes((current) => [...current, result.note].sort((a, b) => a.path.localeCompare(b.path)));
-      setNoteId(result.note.id); setDraft(result.note.body); setSavedBody(result.note.body);
-      setVersion(result.note.version); setSaveState("saved"); setConflictMessage("");
+      const result = await api<{ note: Note }>("/api/notes", { method: "POST", body: JSON.stringify({ workspaceId, path, body }) });
+      if (workspaceIdRef.current === workspaceId) {
+        setNotes((current) => [...current, result.note].sort((a, b) => a.path.localeCompare(b.path)));
+        if (noteIdRef.current === selectedNote.id && draftRevision.current === revision && versionRef.current === baseVersion
+          && !saveInFlight.current.has(selectedNote.id)) loadNote(result.note);
+      }
       toast({ tone: "success", title: "草稿已另存副本", detail: result.note.path });
     } catch (cause) { void fail(cause, "另存副本失敗"); }
-  }, [dialogs, draft, fail, selectedNote, toast, workspaceId]);
+  }, [dialogs, fail, loadNote, selectedNote, toast, workspaceId]);
 
-  const reloadRemoteNote = useCallback(() => {
-    const remote = notes.find((note) => note.id === noteId);
-    if (!remote) return;
-    setDraft(remote.body); setSavedBody(remote.body); setVersion(remote.version);
-    setSaveState("saved"); setConflictMessage("");
-  }, [noteId, notes]);
+  const reloadRemoteNote = useCallback(async () => {
+    const id = noteIdRef.current;
+    const workspace = workspaceIdRef.current;
+    if (!id || !workspace) return;
+    const proceed = await guardDraft();
+    if (!proceed?.()) return;
+    try {
+      const result = await api<{ notes: Note[] }>(`/api/workspaces/${encodeURIComponent(workspace)}/notes`);
+      if (!proceed()) return;
+      const remote = result.notes.find((note) => note.id === id);
+      if (remote) updateStoredNote(remote);
+      else setNotes((current) => current.filter((note) => note.id !== id));
+      loadNote(remote);
+    } catch (cause) { void fail(cause, "重新載入筆記失敗"); }
+  }, [fail, guardDraft, loadNote, updateStoredNote]);
 
   const deleteNote = useCallback(async () => {
     if (!selectedNote) return;
@@ -636,22 +776,23 @@ export function useApp(dialogs: DialogActions) {
       description: `路徑 ${selectedNote.path} 將一併從索引移除，此操作無法復原。`,
       confirmLabel: "刪除筆記", tone: "danger"
     });
-    if (!ok) return;
+    if (!ok || selectedNote.id !== noteIdRef.current) return;
+    const proceed = await guardDraft();
+    if (!proceed?.()) return;
     abortActiveChat();
-    if (dirty && !(await saveNote())) return;
     try {
       await api<{ ok: true }>(`/api/notes/${selectedNote.id}`, { method: "DELETE" });
-      const remaining = notes.filter((note) => note.id !== selectedNote.id);
-      setNotes(remaining);
-      if (remaining[0]) {
-        const next = remaining[0]!;
-        setNoteId(next.id); setDraft(next.body); setSavedBody(next.body); setVersion(next.version);
-      } else {
-        setNoteId(""); setDraft(""); setSavedBody(""); setVersion(0);
+      if (proceed()) loadNote(notes.find((note) => note.id !== selectedNote.id));
+      if (workspaceIdRef.current === selectedNote.workspace_id) {
+        if (noteIdRef.current !== selectedNote.id) setNotes((current) => current.filter((note) => note.id !== selectedNote.id));
+        else {
+          setSaveState("conflict");
+          setConflictMessage("遠端筆記已刪除。這份草稿仍保留，可另存副本或重新載入。");
+        }
       }
       toast({ tone: "success", title: "筆記已刪除" });
     } catch (cause) { void fail(cause, "刪除筆記失敗"); }
-  }, [abortActiveChat, dialogs, dirty, fail, notes, saveNote, selectedNote, toast]);
+  }, [abortActiveChat, dialogs, fail, guardDraft, loadNote, notes, selectedNote, toast]);
 
   const newConversation = useCallback(async () => {
     if (!workspaceId) return;
@@ -682,18 +823,10 @@ export function useApp(dialogs: DialogActions) {
 
   const openManualMove = useCallback(async (kind: ManualMoveKind, itemId: string) => {
     if (!selectedWorkspace) return;
-    if (saveState === "conflict") {
-      toast({ tone: "error", title: "筆記版本衝突", detail: "請先解決目前草稿衝突，再移動工作區資料。" });
-      return;
-    }
-    if (dirty || saveState === "saving") {
-      window.clearTimeout(saveTimer.current);
-      if (!(await saveNote())) return;
-    }
     manualMoveRequest.current++;
     setManualMove({ kind, itemId, sourceWorkspaceId: selectedWorkspace.id, targetWorkspaceId: "",
       preview: null, loading: false, busy: false, error: "" });
-  }, [dirty, saveNote, saveState, selectedWorkspace, toast]);
+  }, [selectedWorkspace]);
 
   const previewManualMove = useCallback(async (targetWorkspaceId: string) => {
     const current = manualMove;
@@ -721,13 +854,11 @@ export function useApp(dialogs: DialogActions) {
   const executeManualMove = useCallback(async () => {
     const current = manualMove;
     if (!current?.preview || current.busy || current.loading) return;
-    if (saveState === "conflict") {
-      setManualMove((state) => state ? { ...state, error: "筆記版本衝突，請先解決衝突並重新預覽。" } : state);
-      return;
-    }
-    if (dirty || saveState === "saving") {
-      window.clearTimeout(saveTimer.current);
-      if (!(await saveNote())) return;
+    const base = versionRef.current;
+    const previewRequest = manualMoveRequest.current;
+    const proceed = await guardDraft();
+    if (!proceed?.() || current.sourceWorkspaceId !== workspaceIdRef.current || previewRequest !== manualMoveRequest.current) return;
+    if (base !== versionRef.current) {
       await previewManualMove(current.targetWorkspaceId);
       setManualMove((state) => state ? { ...state, error: "草稿已儲存，請檢閱更新後的影響再確認移動。" } : state);
       return;
@@ -745,17 +876,24 @@ export function useApp(dialogs: DialogActions) {
         setConversations((items) => items.map((item) => item.id === result.conversation!.id ? result.conversation! : item));
       }
       if (result.note) {
-        const remaining = notes.filter((item) => item.id !== result.note!.id);
-        setNotes(remaining);
+        const moved = result.note;
+        if (workspaceIdRef.current === current.sourceWorkspaceId && noteIdRef.current !== moved.id) {
+          setNotes((items) => items.filter((item) => item.id !== moved.id));
+        } else if (noteIdRef.current === moved.id && !proceed()) {
+          setSaveState("conflict");
+          setConflictMessage("遠端筆記已移至其他工作區。這份草稿仍保留，可另存副本或重新載入。");
+        }
         setBootstrap((data) => data ? { ...data, workspaces: data.workspaces.map((workspace) => workspace.id === current.sourceWorkspaceId
           ? { ...workspace, note_count: Math.max(0, (workspace.note_count ?? 1) - 1) }
           : workspace.id === current.targetWorkspaceId ? { ...workspace, note_count: (workspace.note_count ?? 0) + 1 } : workspace) } : data);
       }
-      if (result.conversation) preferredMoveConversationId.current = result.conversation.id;
       try { await loadBootstrap(); }
       catch { toast({ tone: "warning", title: "資料已移動", detail: "工作區清單同步失敗，已保留本機移動結果。" }); }
-      setWorkspaceId(current.targetWorkspaceId);
-      setConversationId(result.conversation?.id ?? "");
+      if (proceed()) {
+        if (result.conversation) preferredMoveConversationId.current = result.conversation.id;
+        setWorkspaceId(current.targetWorkspaceId);
+        setConversationId(result.conversation?.id ?? "");
+      }
       setManualMove(null);
       const itemName = result.note?.path ?? result.conversation?.title ?? current.itemId;
       toast({ tone: "success", title: "已移至其他工作區", detail: `${itemName} → ${current.preview.targetWorkspace.name}` });
@@ -765,7 +903,7 @@ export function useApp(dialogs: DialogActions) {
         error: cause instanceof Error ? cause.message : "移動失敗，請重新預覽。"
       } : state);
     }
-  }, [dirty, loadBootstrap, manualMove, notes, previewManualMove, saveNote, saveState, toast]);
+  }, [guardDraft, loadBootstrap, manualMove, previewManualMove, setWorkspaceId, toast]);
 
   const updateConversation = useCallback(async (patch: Record<string, unknown>) => {
     if (!selectedConversation) return;
@@ -824,10 +962,7 @@ export function useApp(dialogs: DialogActions) {
       ? conversations.find((conversation) => conversation.id === (options.approval?.conversationId ?? options.actionApproval?.conversationId)) ?? null
       : selectedConversation;
     if (!targetConversation && selectedNote) {
-      if (dirty) {
-        window.clearTimeout(saveTimer.current);
-        if (!(await saveNote())) return;
-      }
+      if (!requireSaved()) return;
       try {
         const result = await api<{ conversation: Conversation }>('/api/conversations', {
           method: 'POST', body: JSON.stringify(noteConversationPayload(workspaceId, selectedNote.id, preNotesEnabled, preWebEnabled))
@@ -845,10 +980,7 @@ export function useApp(dialogs: DialogActions) {
       setChatError("Agent 匯入 ZIP 綁定於其他工作區；請切換到該工作區的對話後重新傳送。");
       return;
     }
-    if (targetConversation.note_id && dirty) {
-      window.clearTimeout(saveTimer.current);
-      if (!(await saveNote())) return;
-    }
+    if (targetConversation.note_id && !requireSaved()) return;
     setChatInput(""); setChatLoading(true); setChatError("");
     chatAbort.current = new AbortController();
     const requestId = options?.approval?.requestId ?? options?.actionApproval?.requestId ?? handoffForRequest?.requestId ?? crypto.randomUUID();
@@ -902,7 +1034,7 @@ export function useApp(dialogs: DialogActions) {
         ...(isMobileLayout ? { panel: mobilePanel } : {}),
         ...(settingsOpen ? { settingsTab } : {}),
         ...(selectedWorkspace ? { workspaceName: selectedWorkspace.name } : {}),
-        ...(selectedNote ? { noteTitle: selectedNote.title, hasUnsavedChanges: dirty } : {}),
+        ...(selectedNote ? { noteTitle: selectedNote.title, hasUnsavedChanges: hasDirtyDraft() } : {}),
         ...(targetConversation ? {
           conversationTitle: targetConversation.title,
           anchoredNote: Boolean(targetConversation.note_id),
@@ -1162,16 +1294,11 @@ export function useApp(dialogs: DialogActions) {
         const refreshedConversation = refreshed?.conversations.find((item) => item.id === targetConversation!.id);
         const refreshWorkspaceId = refreshedConversation?.workspace_id ?? workspaceId;
         if (refreshWorkspaceId && refreshWorkspaceId === workspaceIdRef.current) {
+          const refreshNoteId = noteIdRef.current;
+          const refreshVersion = versionRef.current;
           const noteSnapshot = await api<{ notes: Note[] }>(`/api/workspaces/${encodeURIComponent(refreshWorkspaceId)}/notes`).catch(() => null);
           if (noteSnapshot && workspaceIdRef.current === refreshWorkspaceId) {
-            setNotes(noteSnapshot.notes);
-            const refreshNoteId = refreshedConversation?.note_id ?? noteIdRef.current;
-            const currentNote = noteSnapshot.notes.find((note) => note.id === refreshNoteId);
-            const shouldSelectNote = currentNote && (noteIdRef.current === refreshNoteId
-              || (refreshedConversation?.note_id === refreshNoteId && conversationIdRef.current === targetConversation!.id));
-            if (currentNote && shouldSelectNote && !dirty) {
-              setNoteId(currentNote.id); setDraft(currentNote.body); setSavedBody(currentNote.body); setVersion(currentNote.version);
-            }
+            reconcileNotes(noteSnapshot.notes, refreshNoteId, refreshVersion);
           }
         }
         if (stateChangedConversationId === targetConversation.id && conversationIdRef.current === targetConversation.id) {
@@ -1239,8 +1366,8 @@ export function useApp(dialogs: DialogActions) {
         setChatLoading(false);
       }
     }
-  }, [agentImportHandoff, chatInput, chatLoading, conversations, dirty, fail, messages, mobilePanel, preNotesEnabled, preWebEnabled, saveNote,
-    loadBootstrap, selectedConversation, selectedNote, selectedWorkspace, settingsOpen, settingsTab, workspaceId]);
+  }, [agentImportHandoff, chatInput, chatLoading, conversations, fail, hasDirtyDraft, messages, mobilePanel, preNotesEnabled, preWebEnabled,
+    loadBootstrap, reconcileNotes, requireSaved, selectedConversation, selectedNote, selectedWorkspace, settingsOpen, settingsTab, workspaceId]);
 
   const stopChat = useCallback(() => chatAbort.current?.abort(), []);
 
@@ -1345,13 +1472,15 @@ export function useApp(dialogs: DialogActions) {
       const result = await api<{ imported: number; skipped: number }>(`/api/workspaces/${workspaceId}/import`, {
         method: "POST", body: JSON.stringify({ items: importPreview, conflicts: decision })
       });
+      const id = noteIdRef.current;
+      const baseVersion = versionRef.current;
       const updated = await api<{ notes: Note[] }>(`/api/workspaces/${workspaceId}/notes`);
-      setNotes(updated.notes);
+      if (workspaceIdRef.current === workspaceId) reconcileNotes(updated.notes, id, baseVersion);
       setImportPreview(null); setImportFile(null);
       toast({ tone: "success", title: "匯入完成", detail: `新增／更新 ${result.imported} 頁，略過 ${result.skipped} 頁。` });
     } catch (cause) { void fail(cause, "匯入失敗"); }
     finally { setImportBusy(false); }
-  }, [fail, importPreview, toast, workspaceId]);
+  }, [fail, importPreview, reconcileNotes, toast, workspaceId]);
 
   const exportNotes = useCallback(async () => {
     if (!workspaceId) return;
@@ -1375,27 +1504,16 @@ export function useApp(dialogs: DialogActions) {
 
   const refreshWorkspace = useCallback(async () => {
     const requestedWorkspaceId = workspaceId;
-    const requestedNoteId = noteId;
     const requestedConversationId = conversationId;
     try {
       const data = await loadBootstrap();
       if (workspaceIdRef.current !== requestedWorkspaceId) return;
       if (requestedWorkspaceId) {
+        const requestedNoteId = noteIdRef.current;
+        const requestedVersion = versionRef.current;
         const result = await api<{ notes: Note[] }>(`/api/workspaces/${requestedWorkspaceId}/notes`);
         if (workspaceIdRef.current !== requestedWorkspaceId) return;
-        const remote = result.notes.find((note) => note.id === requestedNoteId);
-        setNotes(result.notes);
-        if (noteIdRef.current === requestedNoteId && selectedNote && !remote) {
-          setNoteId(""); setDraft(""); setSavedBody(""); setVersion(0);
-        } else if (noteIdRef.current === requestedNoteId && selectedNote && remote) {
-          if (draftRef.current !== savedBodyRef.current && remote.version !== versionRef.current) {
-            setSaveState("conflict");
-            setConflictMessage("另一個裝置已有更新版本。這份本機草稿仍保留，可重新載入或另存副本。");
-          } else if (draftRef.current === savedBodyRef.current) {
-            versionRef.current = remote.version;
-            setDraft(remote.body); setSavedBody(remote.body); setVersion(remote.version); setSaveState("saved");
-          }
-        }
+        reconcileNotes(result.notes, requestedNoteId, requestedVersion);
       }
       if (requestedConversationId && !(activeChatRequest.current && activeChatConversationId.current === requestedConversationId)) {
         const result = await api<{ messages: Message[]; usage: AiCallUsage[]; page: ConversationPage }>(`/api/conversations/${requestedConversationId}`);
@@ -1410,10 +1528,10 @@ export function useApp(dialogs: DialogActions) {
       if (data.settings.credentials.openrouter.configured && !modelCatalog.length) void refreshModelCatalog();
       toast({ tone: "success", title: "已同步最新資料" });
     } catch (cause) { void fail(cause, "重新整理同步資料失敗"); }
-  }, [conversationId, fail, loadBootstrap, modelCatalog.length, noteId, refreshModelCatalog, selectedNote, toast, workspaceId]);
+  }, [conversationId, fail, loadBootstrap, modelCatalog.length, reconcileNotes, refreshModelCatalog, toast, workspaceId]);
 
   const requestNoteProposal = useCallback(async () => {
-    if (!selectedNote || dirty || saveState !== "saved" || chatLoading) return;
+    if (!selectedNote || chatLoading || !requireSaved()) return;
     const instruction = await dialogs.prompt({
       title: "AI 修改提案",
       description: "筆記正文會作為上下文送給所選模型；提案產生後需你先檢視差異。",
@@ -1421,7 +1539,9 @@ export function useApp(dialogs: DialogActions) {
       placeholder: "例如：把待辦事項整理成表格，並補上缺失的驗收條件。",
       multiline: true, maxLength: 4000
     });
-    if (!instruction) return;
+    if (!instruction || selectedNote.id !== noteIdRef.current || !requireSaved()) return;
+    const base = savedBodyRef.current;
+    const baseVersion = versionRef.current;
     const webEnabled = proposalWebEnabledRef.current;
     let proposalConversationId = selectedConversation?.id;
     if (!proposalConversationId && workspaceId) {
@@ -1432,29 +1552,31 @@ export function useApp(dialogs: DialogActions) {
         proposalConversationId = result.conversation.id;
         setConversations((current) => current.some((item) => item.id === result.conversation.id)
           ? current : [result.conversation, ...current]);
-        setConversationId(result.conversation.id);
+        if (noteIdRef.current === selectedNote.id) setConversationId(result.conversation.id);
       } catch (cause) {
         void fail(cause, "建立筆記對話失敗");
         return;
       }
     }
+    if (selectedNote.id !== noteIdRef.current || baseVersion !== versionRef.current || !requireSaved()) return;
     setProposalBusy(true);
     try {
       const result = await api<{ body: string; version: number; sources?: Source[]; usage?: AiCallUsage; conversation?: Conversation; retrievalUnavailable?: boolean; webSearchPerformed?: boolean }>(`/api/notes/${selectedNote.id}/proposal`, {
-        method: "POST", body: JSON.stringify(noteProposalPayload(instruction, proposalConversationId, version, webEnabled))
+        method: "POST", body: JSON.stringify(noteProposalPayload(instruction, proposalConversationId, baseVersion, webEnabled))
       });
-      setProposal({ base: draft, body: result.body, version: result.version, instruction, noteId: selectedNote.id,
-        sources: result.sources, retrievalUnavailable: result.retrievalUnavailable, webSearchPerformed: result.webSearchPerformed });
+      if (noteIdRef.current === selectedNote.id) setProposal({ base, body: result.body, version: result.version,
+        instruction, noteId: selectedNote.id, sources: result.sources, retrievalUnavailable: result.retrievalUnavailable,
+        webSearchPerformed: result.webSearchPerformed });
       if (result.conversation) {
         setConversations((current) => current.some((item) => item.id === result.conversation!.id)
           ? current.map((item) => item.id === result.conversation!.id ? result.conversation! : item)
           : [result.conversation!, ...current]);
-        setConversationId(result.conversation.id);
+        if (noteIdRef.current === selectedNote.id) setConversationId(result.conversation.id);
       }
       if (result.usage) setConversationUsage((current) => [...current, result.usage!]);
     } catch (cause) { void fail(cause, "AI 提案失敗"); }
     finally { setProposalBusy(false); }
-  }, [chatLoading, dialogs, draft, dirty, fail, saveState, selectedConversation, selectedNote, toast, version, workspaceId]);
+  }, [chatLoading, dialogs, fail, requireSaved, selectedConversation, selectedNote, workspaceId]);
 
   const openMessageProposal = useCallback(async (message: Message) => {
     try {
@@ -1463,28 +1585,27 @@ export function useApp(dialogs: DialogActions) {
       const target = notes.find((note) => note.id === stored.noteId);
       if (stored.noteId && !target) { setChatError("提案所屬筆記已不存在，無法檢視或套用。"); return; }
       if (target && target.id !== noteId) {
-        if (dirty && !(await saveNote())) return;
-        await selectNote(target);
+        if (!(await selectNote(target))) return;
       }
       setProposal(stored);
     } catch { setChatError("這則提案資料格式無效，無法開啟。"); }
-  }, [dirty, noteId, notes, saveNote, selectNote]);
+  }, [noteId, notes, selectNote]);
 
   const applyNoteProposal = useCallback(async () => {
-    if (!selectedNote || !proposal) return;
-    try {
-      const result = await api<{ note: Note }>(`/api/notes/${selectedNote.id}`, {
-        method: "PUT", body: JSON.stringify({ body: proposal.body, version: proposal.version })
-      });
-      setNotes((current) => current.map((note) => (note.id === result.note.id ? result.note : note)));
-      setDraft(result.note.body); setSavedBody(result.note.body); setVersion(result.note.version);
-      setSaveState("saved"); setProposal(null); setConflictMessage("");
-      toast({ tone: "success", title: "提案已套用", detail: `新版本 V${result.note.version}` });
-    } catch (cause) {
-      if (cause instanceof ApiError && cause.status === 409) { setSaveState("conflict"); setProposal(null); setConflictMessage(cause.message); }
-      else void fail(cause, "套用提案失敗");
+    if (!selectedNote || !proposal || (proposal.noteId && proposal.noteId !== selectedNote.id)) return;
+    const proceed = await guardDraft();
+    if (!proceed?.() || noteIdRef.current !== selectedNote.id) return;
+    if (proposal.version !== versionRef.current || proposal.base !== savedBodyRef.current) {
+      toast({ tone: "warning", title: "筆記已更新，請重新產生提案" });
+      return;
     }
-  }, [fail, proposal, selectedNote, toast]);
+    const applied = await submitNote(selectedNote.id, { body: proposal.body, version: proposal.version },
+      (error) => void fail(error, "套用提案失敗"));
+    if (applied) {
+      setProposal((current) => current === proposal ? null : current);
+      toast({ tone: "success", title: "提案已套用" });
+    }
+  }, [fail, guardDraft, proposal, selectedNote, submitNote, toast]);
 
   const openWikiTarget = useCallback(async (encodedTarget: string) => {
     if (!workspaceId || selectedNoteRef.current?.workspace_id !== workspaceId) return;
@@ -1506,18 +1627,17 @@ export function useApp(dialogs: DialogActions) {
       title: `建立「${title}」`, description: `這個 Wiki 連結指向尚未存在的頁面：${result.path}`, confirmLabel: "建立頁面"
     });
     if (!create || workspaceIdRef.current !== workspaceId) return;
-    abortActiveChat();
-    if (dirty && !(await saveNote())) return;
+    const proceed = await guardDraft();
+    if (!proceed?.()) return;
     try {
       const created = await api<{ note: Note }>("/api/notes", {
         method: "POST", body: JSON.stringify({ workspaceId, path: result.path, body: `# ${title}\n\n` })
       });
       if (workspaceIdRef.current !== workspaceId) return;
       setNotes((current) => [...current, created.note].sort((a, b) => a.path.localeCompare(b.path)));
-      setNoteId(created.note.id); setDraft(created.note.body); setSavedBody(created.note.body); setVersion(created.note.version);
-      setSaveState("saved"); setConflictMessage(""); setMobilePanel("edit");
+      if (proceed()) { abortActiveChat(); loadNote(created.note); setMobilePanel("edit"); }
     } catch (cause) { void fail(cause, "建立頁面失敗"); }
-  }, [abortActiveChat, dialogs, dirty, fail, notes, saveNote, selectNote, toast, workspaceId]);
+  }, [abortActiveChat, dialogs, fail, guardDraft, loadNote, notes, selectNote, toast, workspaceId]);
 
   const saveSettings = useCallback(async () => {
     if (!settingsDraft) return;
@@ -1597,9 +1717,9 @@ export function useApp(dialogs: DialogActions) {
         return;
       }
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "s") {
-        if (!selectedNote || settingsOpen) return;
+        if (!selectedNote || settingsOpen || window.matchMedia?.("(max-width: 940px)").matches) return;
         event.preventDefault();
-        void saveNote();
+        if (!event.repeat) void saveNote();
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -1646,9 +1766,9 @@ export function useApp(dialogs: DialogActions) {
     loading, accessBlocked, bootstrap, theme, toggleTheme, online, conflictMessage,
     workspaceId, switchWorkspace, selectedWorkspace,
     notes, visibleNotes, noteId, selectNote, createNote, selectedNote,
-    draft, setDraft, savedBody, version, saveState, dirty, saveNote, reloadRemoteNote, addNoteTag,
+    draft, getDraft, setDraft, savedBody, version, saveState, saveError, dirty, saveNote, reloadRemoteNote, addNoteTag,
+    wikiImpact, checkWikiImpact,
     saveDraftAsCopy, renameOrMoveNote, deleteNote, currentBacklinks,
-    renameIssue: renameIssue?.id === noteId ? renameIssue.error : null, dismissRenameIssue: () => setRenameIssue(null),
     editorMode, setEditorMode, mobilePanel, setMobilePanel, query, setQuery,
     conversations, workspaceConversations, conversationId, setConversationId,
     selectedConversation, newConversation, selectConversation, renameConversation, editConversationSubtitle, deleteConversation, updateConversation,

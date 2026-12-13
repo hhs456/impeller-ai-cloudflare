@@ -1,6 +1,8 @@
 import { FileText, FolderTree, MessageSquare } from "lucide-react";
+import { useLayoutEffect, useRef, useState } from "react";
 import type { CSSProperties } from "react";
 import { ResizeHandle } from "../../ui/ResizeHandle";
+import { AliasManager } from "./AliasManager";
 import { ChatPanel } from "./ChatPanel";
 import { EditorPanel } from "./EditorPanel";
 import { FilesPanel } from "./FilesPanel";
@@ -15,6 +17,18 @@ const TABS: Array<{ value: MobilePanel; label: string; icon: typeof FileText }> 
 ];
 
 export function WorkspaceView({ app }: { app: AppController }) {
+  const [aliasNoteId, setAliasNoteId] = useState<string>();
+  const manageButton = useRef<HTMLButtonElement>(null);
+  const restoreAliasFocus = useRef(false);
+  const note = app.selectedNote;
+  const showAliases = Boolean(note && aliasNoteId === note.id);
+  useLayoutEffect(() => {
+    if (aliasNoteId && !showAliases) setAliasNoteId(undefined);
+    if (!showAliases && restoreAliasFocus.current) {
+      restoreAliasFocus.current = false;
+      manageButton.current?.focus();
+    }
+  }, [aliasNoteId, showAliases]);
   const active = (panel: MobilePanel) => (app.mobilePanel === panel ? "mobile-active" : "");
 
   return (
@@ -33,7 +47,12 @@ export function WorkspaceView({ app }: { app: AppController }) {
         ariaLabel="調整筆記面板寬度（方向鍵調整，Enter 重設）"
       />
       <div className={`workspace-col workspace-col-mid ${active("edit")}`}>
-        <EditorPanel app={app} />
+        {showAliases && note
+          ? <AliasManager key={note.id} app={app} note={note} onBack={() => {
+            restoreAliasFocus.current = true;
+            setAliasNoteId(undefined);
+          }} />
+          : <EditorPanel app={app} aliasManageRef={manageButton} onManageAliases={() => setAliasNoteId(note?.id)} />}
       </div>
       <ResizeHandle
         side="end"

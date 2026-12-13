@@ -212,7 +212,7 @@ export type Bootstrap = {
 
 export type SearchHit = { id: string; path: string; title: string; excerpt: string };
 
-export type SaveState = "saved" | "saving" | "conflict" | "error";
+export type SaveState = "saved" | "saving" | "conflict" | "blocked" | "error";
 
 export type EditorMode = "edit" | "split" | "preview";
 

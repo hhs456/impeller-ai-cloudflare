@@ -1,13 +1,18 @@
 import type { Note } from "./types";
 
-export type AffectedWikiLink = { id: string; path: string; target: string };
+export type AffectedWikiLink = { id: string; path: string; target: string; title?: string;
+  status?: "invalid" | "missing" | "ambiguous" | "redirected" };
+export type AliasNameConflict = { alias: string; path: string; reason: "self_title" | "other_title" | "other_alias" };
+export type NoteWriteErrorCode = "alias_name_conflict" | "wiki_link_impact" | "note_version_conflict" | "wiki_snapshot_changed"
+  | "invalid_alias_metadata" | "note_path_conflict" | "wiki_snapshot_limit" | "wiki_snapshot_unavailable";
 
 export class ApiError extends Error {
   status?: number;
   current?: Note;
 
   constructor(message: string, status?: number, current?: Note,
-    readonly affectedLinks?: AffectedWikiLink[], readonly hasMore?: boolean) {
+    readonly affectedLinks?: AffectedWikiLink[], readonly hasMore?: boolean,
+    readonly code?: NoteWriteErrorCode, readonly nameConflicts?: AliasNameConflict[]) {
     super(message);
     this.name = "ApiError";
     this.status = status;
@@ -51,9 +56,10 @@ export async function api<T>(path: string, init?: RequestInit): Promise<T> {
   if (!response.ok) {
     const payload = await response.json().catch(() => ({})) as {
       error?: string; current?: Note; affectedLinks?: AffectedWikiLink[]; hasMore?: boolean;
+      code?: NoteWriteErrorCode; nameConflicts?: AliasNameConflict[];
     };
     const message = response.status === 401 ? "Access 驗證失敗，請重新登入。" : payload.error ?? `請求失敗 (${response.status})`;
-    throw new ApiError(message, response.status, payload.current, payload.affectedLinks, payload.hasMore);
+    throw new ApiError(message, response.status, payload.current, payload.affectedLinks, payload.hasMore, payload.code, payload.nameConflicts);
   }
 
   if (!response.headers.get("content-type")?.includes("application/json")) {
