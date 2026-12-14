@@ -17,7 +17,7 @@ afterEach(() => {
 function setup() {
   const sql = new DatabaseSync(":memory:");
   databases.push(sql);
-  for (const filename of ["0001_initial.sql", "0003_note_context_and_usage.sql"]) {
+  for (const filename of ["0001_initial.sql", "0003_note_context_and_usage.sql", "0023_wiki_link_lookup_indexes.sql"]) {
     sql.exec(readFileSync(new URL(`../migrations/${filename}`, import.meta.url), "utf8"));
   }
   sql.exec(`INSERT INTO users (owner_id, email) VALUES ('${owner}', 'notes@example.com'), ('foreign-owner', 'foreign@example.com');
@@ -33,6 +33,7 @@ function setup() {
           async first() {
             if (query.includes("UPDATE notes SET")) hooks.beforeWrite?.(query);
             if (query.includes("UPDATE notes SET path = ?")) hooks.beforeRename?.();
+            if (query.includes("DELETE FROM notes")) hooks.beforeDelete?.();
             return sql.prepare(query).get(...values) ?? null;
           },
           async all() {
@@ -108,6 +109,155 @@ describe("Worker Wiki backlinks", () => {
 
     hooks.beforePage = () => sql.exec("UPDATE notes SET version = version + 1 WHERE id = 'plan'");
     await expect(request("/api/notes/plan/backlinks")).resolves.toEqual({ status: 409, payload: { error: expect.any(String) } });
+  });
+
+  it("preserves bounded graph lookup results with the title and path indexes", () => {
+    const { sql } = setup();
+    const outgoing = `SELECT id, path, title FROM (
+      SELECT n.id AS id, n.path AS path, n.title AS title FROM note_links l CROSS JOIN notes n
+        WHERE n.workspace_id = l.workspace_id AND n.owner_id = l.owner_id AND lower(n.title) = lower(l.target_title)
+          AND l.owner_id = ? AND l.workspace_id = ? AND l.source_note_id IN (?, ?)
+      UNION
+      SELECT n.id AS id, n.path AS path, n.title AS title FROM note_links l CROSS JOIN notes n
+        WHERE n.workspace_id = l.workspace_id AND n.owner_id = l.owner_id AND lower(n.path) = lower(l.target_title || '.md')
+          AND l.owner_id = ? AND l.workspace_id = ? AND l.source_note_id IN (?, ?)
+    ) ORDER BY path LIMIT 100`;
+    const incoming = `SELECT DISTINCT n.id, n.path, n.title FROM note_links l
+      JOIN notes n ON n.id = l.source_note_id AND n.owner_id = l.owner_id AND n.workspace_id = l.workspace_id
+      WHERE l.owner_id = ? AND l.workspace_id = ? AND (lower(l.target_title) = lower(?) OR lower(l.target_title) = lower(?)) ORDER BY n.path LIMIT 100`;
+    const anchorOutgoing = `SELECT DISTINCT l.target_title, n.id, n.path, n.title, n.body FROM note_links l JOIN notes n
+      ON n.workspace_id = l.workspace_id AND n.owner_id = l.owner_id
+        AND (lower(n.title) = lower(l.target_title) OR lower(n.path) = lower(l.target_title || '.md'))
+      WHERE l.owner_id = ? AND l.workspace_id = ? AND l.source_note_id = ? ORDER BY l.target_title LIMIT 40`;
+    const anchorIncoming = `SELECT DISTINCT n.id, n.path, n.title, n.body FROM note_links l JOIN notes n
+      ON n.id = l.source_note_id AND n.owner_id = l.owner_id AND n.workspace_id = l.workspace_id
+      WHERE l.owner_id = ? AND l.workspace_id = ? AND (lower(l.target_title) = lower(?) OR lower(l.target_title) = lower(?))
+      ORDER BY n.updated_at DESC, n.path LIMIT 12`;
+    const source = (id, path, title = path.replace(/\.md$/i, ""), workspaceId = workspace, ownerId = owner) =>
+      sql.prepare("INSERT INTO notes (id, workspace_id, owner_id, path, title) VALUES (?, ?, ?, ?, ?)").run(id, workspaceId, ownerId, path, title);
+    source("seed", "Seed.md");
+    source("ascii-title", "Ascii.md", "roadmap");
+    source("path-hit", "Folder/Plan.md");
+    source("title-hit", "Other.md", "Folder/Plan");
+    source("alias-only", "Alias.md");
+    sql.prepare("UPDATE notes SET body = ? WHERE id = 'alias-only'").run("---\naliases: [Alias Only]\n---\n");
+    source("unicode", "Unicode.md", "Café");
+    source("unicode-no-match", "Unicode No Match.md", "ÉCLAIR");
+    source("foreign", "Foreign.md", "roadmap", "foreign", "foreign-owner");
+    source("other-space", "Other Space.md", "roadmap", "second");
+    for (let i = 0; i < 18; i++) source(`layer-${String(i).padStart(2, "0")}`, `Layer${i}.md`, `Layer ${String(i).padStart(2, "0")}`);
+    const link = sql.prepare("INSERT INTO note_links (owner_id, workspace_id, source_note_id, target_title) VALUES (?, ?, ?, ?)");
+    for (const [sourceId, target] of [["seed", "ROADMAP"], ["seed", "roadmap"], ["seed", "Folder/Plan"], ["seed", "Alias Only"],
+      ["seed", "Missing"], ["seed", "Folder/Plan.md"], ["seed", "Café"], ["seed", "CAFÉ"], ["seed", "éclair"],
+      ["ascii-title", "Folder/Plan"]]) {
+      link.run(owner, workspace, sourceId, target);
+    }
+    for (let i = 0; i < 18; i++) link.run(owner, workspace, "seed", `Layer ${String(i).padStart(2, "0")}`);
+    link.run(owner, "second", "other-space", "roadmap");
+    link.run("foreign-owner", "foreign", "foreign", "roadmap");
+
+    const select = (query, values) => sql.prepare(query).all(...values);
+    const outValues = [owner, workspace, "seed", "ascii-title", owner, workspace, "seed", "ascii-title"];
+    const inValues = [owner, workspace, "Roadmap", "Folder/Plan"];
+    const anchorOutValues = [owner, workspace, "seed"];
+    const anchorInValues = [owner, workspace, "Roadmap", "Folder/Plan"];
+
+    sql.exec("DROP INDEX idx_notes_workspace_title_lower; DROP INDEX idx_notes_workspace_path_lower;");
+    const before = { outgoing: select(outgoing, outValues), incoming: select(incoming, inValues),
+      anchorOutgoing: select(anchorOutgoing, anchorOutValues), anchorIncoming: select(anchorIncoming, anchorInValues) };
+    sql.exec(readFileSync(new URL("../migrations/0023_wiki_link_lookup_indexes.sql", import.meta.url), "utf8"));
+    const after = { outgoing: select(outgoing, outValues), incoming: select(incoming, inValues),
+      anchorOutgoing: select(anchorOutgoing, anchorOutValues), anchorIncoming: select(anchorIncoming, anchorInValues) };
+
+    expect(after).toEqual(before);
+    expect(before.outgoing).toHaveLength(22);
+    expect(after.outgoing.slice(0, 16).map(({ id }) => id)).toEqual(before.outgoing.slice(0, 16).map(({ id }) => id));
+    expect(before.incoming.map(({ id }) => id)).toEqual(["ascii-title", "seed"]);
+    expect(before.outgoing.map(({ id }) => id)).toContain("unicode");
+    expect(before.outgoing.map(({ id }) => id)).not.toContain("alias-only");
+    expect(before.outgoing.map(({ id }) => id)).not.toContain("unicode-no-match");
+  });
+
+  it("uses title and path expression indexes for the highest-read forward graph query", () => {
+    const { sql } = setup();
+    const seeds = [];
+    const insertNote = sql.prepare("INSERT INTO notes (id, workspace_id, owner_id, path, title) VALUES (?, ?, ?, ?, ?)");
+    const insertLink = sql.prepare("INSERT INTO note_links (owner_id, workspace_id, source_note_id, target_title) VALUES (?, ?, ?, ?)");
+    for (let i = 0; i < 16; i++) {
+      const sourceId = `seed-${i}`;
+      seeds.push(sourceId);
+      insertNote.run(sourceId, workspace, owner, `${sourceId}.md`, sourceId);
+      insertLink.run(owner, workspace, sourceId, `Target ${i}`);
+    }
+    for (let i = 0; i < 32; i++) {
+      const target = `Target ${i}`;
+      const title = i % 2 ? `Other ${i}` : target;
+      const path = i % 2 ? `${target}.md` : `Title${i}.md`;
+      insertNote.run(`target-${i}`, workspace, owner, path, title);
+      insertNote.run(`irrelevant-${i}`, workspace, owner, `Other${i}.md`, `Unrelated ${i}`);
+    }
+    const placeholders = seeds.map(() => "?").join(",");
+    const legacyQuery = `SELECT DISTINCT n.id, n.path, n.title FROM note_links l
+      JOIN notes n ON n.workspace_id = l.workspace_id AND n.owner_id = l.owner_id
+      AND (lower(n.title) = lower(l.target_title) OR lower(n.path) = lower(l.target_title || '.md'))
+      WHERE l.owner_id = ? AND l.workspace_id = ? AND l.source_note_id IN (${placeholders}) LIMIT ?`;
+    const optimizedQuery = `SELECT id, path, title FROM (
+      SELECT n.id AS id, n.path AS path, n.title AS title FROM note_links l CROSS JOIN notes n
+        WHERE n.workspace_id = l.workspace_id AND n.owner_id = l.owner_id AND lower(n.title) = lower(l.target_title)
+          AND l.owner_id = ? AND l.workspace_id = ? AND l.source_note_id IN (${placeholders})
+      UNION
+      SELECT n.id AS id, n.path AS path, n.title AS title FROM note_links l CROSS JOIN notes n
+        WHERE n.workspace_id = l.workspace_id AND n.owner_id = l.owner_id AND lower(n.path) = lower(l.target_title || '.md')
+          AND l.owner_id = ? AND l.workspace_id = ? AND l.source_note_id IN (${placeholders})
+    ) ORDER BY path LIMIT ?`;
+    const legacyValues = [owner, workspace, ...seeds, 100];
+    const optimizedValues = [owner, workspace, ...seeds, owner, workspace, ...seeds, 100];
+    const explain = (statement, values) => sql.prepare(`EXPLAIN QUERY PLAN ${statement}`).all(...values).map(({ detail }) => detail).join("\n");
+    sql.exec("DROP INDEX idx_notes_workspace_title_lower; DROP INDEX idx_notes_workspace_path_lower; ANALYZE;");
+    const baselinePlan = explain(legacyQuery, legacyValues);
+    const baselineRows = sql.prepare(legacyQuery).all(...legacyValues);
+
+    sql.exec(readFileSync(new URL("../migrations/0023_wiki_link_lookup_indexes.sql", import.meta.url), "utf8"));
+    sql.exec("ANALYZE;");
+    const indexedPlan = explain(optimizedQuery, optimizedValues);
+    const indexedRows = sql.prepare(optimizedQuery).all(...optimizedValues);
+
+    expect(baselinePlan).toContain("sqlite_autoindex_notes_2");
+    expect(indexedPlan).toContain("idx_notes_workspace_title_lower");
+    expect(indexedPlan).toContain("idx_notes_workspace_path_lower");
+    expect(indexedRows).toEqual(baselineRows);
+    expect(new Set(indexedRows.map(({ id }) => id))).toEqual(new Set(Array.from({ length: 16 }, (_, i) => `target-${i}`)));
+  });
+
+  it("blocks deletion redirects, preserves source references when deletion only makes them missing, and rejects stale snapshots", async () => {
+    const { note, sql, hooks, request, stored } = setup();
+    note("target", "Target.md");
+    note("redirect", "Redirect.md", "---\naliases: [Target]\n---\n");
+    note("source", "Source.md", "[[Target]]");
+    note("other-workspace-source", "Other Workspace.md", "[[Target]]", "second");
+    note("foreign-owner-source", "Foreign Owner.md", "[[Target]]", "foreign", "foreign-owner");
+    sql.prepare("INSERT INTO note_links (owner_id, workspace_id, source_note_id, target_title) VALUES (?, ?, 'source', 'Target')")
+      .run(owner, workspace);
+    const blocked = await request("/api/notes/target", {}, "DELETE");
+    expect(blocked).toMatchObject({ status: 409, payload: { code: "wiki_link_impact",
+      affectedLinks: [{ id: "source", path: "Source.md", target: "Target", status: "redirected" }], hasMore: false } });
+    expect(blocked.payload.error).toContain("Source.md");
+    expect(stored("target")).toMatchObject({ path: "Target.md", version: 1 });
+
+    sql.prepare("DELETE FROM notes WHERE id = 'redirect'").run();
+    await expect(request("/api/notes/target", {}, "DELETE")).resolves.toMatchObject({ status: 200, payload: { ok: true } });
+    expect(sql.prepare("SELECT body FROM notes WHERE id = 'source'").get()).toEqual({ body: "[[Target]]" });
+    expect(sql.prepare("SELECT target_title FROM note_links WHERE source_note_id = 'source'").get()).toEqual({ target_title: "Target" });
+
+    note("self-only", "Self Only.md", "[[Self Only]]");
+    note("self-alias", "Self Alias.md", "---\naliases: [Self Only]\n---\n");
+    await expect(request("/api/notes/self-only", {}, "DELETE")).resolves.toMatchObject({ status: 200, payload: { ok: true } });
+
+    note("stale", "Stale.md");
+    note("other", "Other.md");
+    hooks.beforeDelete = () => sql.exec("UPDATE notes SET version = version + 1 WHERE id = 'other'");
+    await expect(request("/api/notes/stale", {}, "DELETE")).resolves.toMatchObject({ status: 409 });
+    expect(stored("stale")).toMatchObject({ path: "Stale.md", version: 1 });
   });
 });
 

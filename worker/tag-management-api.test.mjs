@@ -14,7 +14,7 @@ function setup() {
   const sql = new DatabaseSync(":memory:");
   databases.push(sql);
   sql.exec("PRAGMA foreign_keys = ON");
-  for (const file of ["0001_initial.sql", "0020_workspace_tag_management.sql", "0021_tag_page_tag_index.sql", "0022_note_hashtag_targets.sql"]) {
+  for (const file of ["0001_initial.sql", "0020_workspace_tag_management.sql", "0021_tag_page_tag_index.sql", "0022_note_hashtag_targets.sql", "0023_wiki_link_lookup_indexes.sql"]) {
     sql.exec(readFileSync(new URL(`../migrations/${file}`, import.meta.url), "utf8"));
   }
   sql.exec(`INSERT INTO users (owner_id, email) VALUES ('${owner}', 'tags@example.com');
@@ -220,6 +220,26 @@ describe("workspace tag management Worker API", () => {
     expect(applied).toMatchObject({ status: 200, payload: { complete: true, imported: 1, blocked: 0, tagsImported: 1 } });
     expect(sql.prepare("SELECT tag_id, key FROM note_tag_tokens WHERE note_id = (SELECT id FROM notes WHERE path = 'New.md')")
       .get()).toEqual({ tag_id: tagId, key: "team" });
+  });
+
+  it("blocks a manual ZIP overwrite that would break existing Wiki references", async () => {
+    const { note, request, sql } = setup();
+    note("target", "Target.md", "---\naliases: [Old Name]\n---\noriginal");
+    note("source", "Source.md", "[[Old Name]]");
+    const item = { path: "Target.md", content: "---\naliases: [New Name]\n---\nreplacement", conflict: true,
+      existingNoteId: "target", existingVersion: 1 };
+
+    await expect(request("/api/workspaces/mine/import", { items: [item], conflicts: { "Target.md": "replace" }, tags: [] }, "POST"))
+      .resolves.toMatchObject({ status: 200, payload: { complete: true, imported: 0, skipped: 1,
+        wikiBlocked: [{ path: "Target.md", code: "wiki_link_impact", affectedLinks: [{ id: "source", target: "Old Name", status: "missing" }] }] } });
+    expect(sql.prepare("SELECT body, version FROM notes WHERE id = 'target'").get())
+      .toEqual({ body: "---\naliases: [Old Name]\n---\noriginal", version: 1 });
+
+    item.content = "---\naliases: [Old Name, New Name]\n---\nsafe replacement";
+    await expect(request("/api/workspaces/mine/import", { items: [item], conflicts: { "Target.md": "replace" }, tags: [] }, "POST"))
+      .resolves.toMatchObject({ status: 200, payload: { complete: true, imported: 1, wikiBlocked: [] } });
+    expect(sql.prepare("SELECT body, version FROM notes WHERE id = 'target'").get())
+      .toEqual({ body: item.content, version: 2 });
   });
 
   it("reports partial ZIP progress and re-previews before retrying without overwriting a racing note", async () => {

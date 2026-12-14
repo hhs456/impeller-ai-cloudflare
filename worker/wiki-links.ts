@@ -13,6 +13,7 @@ export const WIKI_SNAPSHOT_ERRORS = {
 };
 export const WIKI_RENAME_LINK_ERROR = "改名會讓既有 Wiki 連結失效、產生歧義或指向其他筆記；請先處理受影響的連結。";
 export const WIKI_ALIAS_LINK_ERROR = "這次筆記變更會讓既有 Wiki 連結失效、產生歧義或指向其他筆記；請保留舊別名，或先處理受影響的連結。";
+export const WIKI_DELETE_LINK_ERROR = "刪除會讓既有 Wiki 連結改為指向其他筆記；請先處理受影響的連結。";
 
 type NoteVersion = { id: string; version: number };
 type WikiNote = NoteVersion & { path: string; title: string; body: string };
@@ -140,6 +141,30 @@ export function checkWikiNoteChange(snapshot: WorkspaceSnapshot, note: WikiNote,
   return affectedLinks.length ? { status: "affected", affectedLinks, hasMore: false } as const : { status: "clear" } as const;
 }
 
+export function checkWikiNoteDeletion(snapshot: WorkspaceSnapshot, note: WikiNote) {
+  const before = buildNoteIndex(snapshot.notes);
+  const after = buildNoteIndex(snapshot.notes.filter(({ id }) => id !== note.id));
+  const affectedLinks: LinkImpact[] = [];
+
+  for (const source of snapshot.notes) {
+    if (source.id === note.id) continue;
+    const seen = new Set<string>();
+    for (const { target } of before.documents.get(source.id)!.links) {
+      const normalized = normalizeWikiTarget(target);
+      const key = normalized && `${normalized.kind}:${normalized.key}`;
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      const previous = before.resolve(target);
+      if (previous.status !== "resolved" || previous.note.id !== note.id) continue;
+      const next = after.resolve(target);
+      if (next.status !== "resolved") continue;
+      if (affectedLinks.length === MAX_AFFECTED_LINKS) return { status: "affected", affectedLinks, hasMore: true } as const;
+      affectedLinks.push({ id: source.id, path: source.path, title: source.title, target: target.slice(0, 400), status: "redirected" });
+    }
+  }
+  return affectedLinks.length ? { status: "affected", affectedLinks, hasMore: false } as const : { status: "clear" } as const;
+}
+
 export function writeWikiNoteChange<T>(db: D1Database, snapshot: WorkspaceSnapshot, note: WikiNote, path: string, title: string, body: string, agent = false) {
   const { owner_id, workspace_id } = snapshot;
   return db.prepare(`WITH membership(data) AS (VALUES (?))
@@ -150,6 +175,15 @@ export function writeWikiNoteChange<T>(db: D1Database, snapshot: WorkspaceSnapsh
     RETURNING *`)
     .bind(snapshot.membership, path, title, body, note.id, owner_id, workspace_id, note.version,
       owner_id, workspace_id, owner_id, workspace_id, ...(agent ? [owner_id, note.id] : [])).first<T>();
+}
+
+export function deleteWikiNote(db: D1Database, snapshot: WorkspaceSnapshot, note: WikiNote) {
+  const { owner_id, workspace_id } = snapshot;
+  return db.prepare(`WITH membership(data) AS (VALUES (?))
+    DELETE FROM notes WHERE id = ? AND owner_id = ? AND workspace_id = ? AND version = ? AND ${exactMembership}
+    RETURNING id`)
+    .bind(snapshot.membership, note.id, owner_id, workspace_id, note.version, owner_id, workspace_id, owner_id, workspace_id)
+    .first<{ id: string }>();
 }
 
 export async function renameAgentWikiNote<T extends WikiNote>(db: D1Database, scope: Scope, reference: string, newPath: string): Promise<{

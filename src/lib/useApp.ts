@@ -2320,7 +2320,7 @@ export function useApp(dialogs: DialogActions) {
     setImportBusy(true);
     try {
       const result = await api<{ complete?: boolean; imported: number; skipped: number; unchanged?: number; blocked?: number; tagsImported?: number; tagsSkipped?: number;
-        tagsBlocked?: string[]; preservedAliases?: string[]; error?: string; remainingPaths?: string[]; failedPath?: string }>(`/api/workspaces/${encodeURIComponent(requestedWorkspaceId)}/import`, {
+        wikiBlocked?: Array<{ path: string }>; tagsBlocked?: string[]; preservedAliases?: string[]; error?: string; remainingPaths?: string[]; failedPath?: string }>(`/api/workspaces/${encodeURIComponent(requestedWorkspaceId)}/import`, {
         method: "POST", body: JSON.stringify({ items: importPreview, conflicts: decision, tags: tagImportPreview, tagDecisions: tagImportChoices })
       });
       if (workspaceIdRef.current !== requestedWorkspaceId) return;
@@ -2339,7 +2339,11 @@ export function useApp(dialogs: DialogActions) {
       }
       setImportPreview(null); setTagImportPreview([]); setImportFile(null);
       setTagRefresh((value) => value + 1);
-      toast({ tone: "success", title: "匯入完成", detail: `筆記新增／更新 ${result.imported} 頁，略過 ${result.skipped} 頁，${result.unchanged ?? 0} 頁無變更；新增／更新 ${result.tagsImported ?? 0} 個標籤頁。${result.blocked ? ` ${result.blocked} 頁因標籤衝突略過。` : ""}${result.tagsBlocked?.length ? ` ${result.tagsBlocked.length} 個標籤頁因目標標籤被略過。` : ""}${result.preservedAliases?.length ? ` 保留 ${result.preservedAliases.length} 個仍有引用的舊別名。` : ""}` });
+      const wikiBlockedPaths = [...new Set((result.wikiBlocked ?? []).map(({ path }) => path))];
+      const wikiBlockedDetail = wikiBlockedPaths.length
+        ? ` ${wikiBlockedPaths.length} 頁因 Wiki 連結安全檢查略過：${wikiBlockedPaths.slice(0, 3).join("、")}${wikiBlockedPaths.length > 3 ? "等" : ""}。`
+        : "";
+      toast({ tone: "success", title: "匯入完成", detail: `筆記新增／更新 ${result.imported} 頁，略過 ${result.skipped} 頁，${result.unchanged ?? 0} 頁無變更；新增／更新 ${result.tagsImported ?? 0} 個標籤頁。${result.blocked ? ` ${result.blocked} 頁因標籤衝突略過。` : ""}${wikiBlockedDetail}${result.tagsBlocked?.length ? ` ${result.tagsBlocked.length} 個標籤頁因目標標籤被略過。` : ""}${result.preservedAliases?.length ? ` 保留 ${result.preservedAliases.length} 個仍有引用的舊別名。` : ""}` });
     } catch (cause) { void fail(cause, "匯入失敗"); }
     finally { setImportBusy(false); }
   }, [fail, handleImport, importFile, importPreview, reconcileNotes, tagImportChoices, tagImportPreview, toast, workspaceId]);
