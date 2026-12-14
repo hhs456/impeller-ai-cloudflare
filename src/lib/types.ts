@@ -272,7 +272,7 @@ export type ModelInfo = {
 };
 
 export type Bootstrap = {
-  identity: { email: string };
+  identity: { email: string; cacheScope: string };
   workspaces: Workspace[];
   conversations: Conversation[];
   settings: SettingsPayload;

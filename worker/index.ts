@@ -246,6 +246,11 @@ function id() {
   return crypto.randomUUID();
 }
 
+async function noteCacheScope(ownerId: string) {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`impeller-note-cache:${ownerId}`));
+  return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
 async function ensureUser(env: Env, identity: Identity) {
   await env.DB.prepare("INSERT INTO users (owner_id, email) VALUES (?, ?) ON CONFLICT(owner_id) DO UPDATE SET email = excluded.email")
     .bind(identity.ownerId, identity.email).run();
@@ -2752,7 +2757,7 @@ async function routeApi(request: Request, env: Env, context: AppContext, identit
       env.DB.prepare("SELECT id, workspace_id, note_id, title, subtitle, model, notes_enabled, web_enabled, source_workspace_ids, updated_at FROM conversations WHERE owner_id = ? ORDER BY updated_at DESC")
         .bind(identity.ownerId).all()
     ]);
-    return json({ identity: { email: identity.email }, workspaces: workspaces.results, conversations: conversations.results,
+    return json({ identity: { email: identity.email, cacheScope: await noteCacheScope(identity.ownerId) }, workspaces: workspaces.results, conversations: conversations.results,
       settings: await settingsPayload(env, identity.ownerId) });
   }
 
@@ -3076,12 +3081,18 @@ async function routeApi(request: Request, env: Env, context: AppContext, identit
   if (noteIndexStatusMatch && method === "GET") {
     const workspaceId = decodeURIComponent(noteIndexStatusMatch[1]!);
     if (!await ownsWorkspace(env, identity.ownerId, workspaceId)) return error("找不到工作區。", 404);
+    const idsValue = new URL(request.url).searchParams.get("ids") ?? "";
+    const noteIds = idsValue ? [...new Set(idsValue.split(","))] : [];
+    if (!noteIds.length || noteIds.length > 50 || noteIds.some((noteId) => !noteId || noteId.length > 128)) {
+      return error("筆記狀態查詢需提供 1 至 50 個有效 ID。");
+    }
+    const placeholders = noteIds.map(() => "?").join(", ");
     await env.DB.prepare(`UPDATE notes SET embedding_status = 'failed' WHERE owner_id = ? AND workspace_id = ?
-      AND embedding_status = 'pending' AND updated_at <= datetime('now', '-5 minutes')`)
-      .bind(identity.ownerId, workspaceId).run();
+      AND id IN (${placeholders}) AND embedding_status = 'pending' AND updated_at <= datetime('now', '-5 minutes')`)
+      .bind(identity.ownerId, workspaceId, ...noteIds).run();
     const statuses = await env.DB.prepare(`SELECT id, version, embedding_status FROM notes
-      WHERE owner_id = ? AND workspace_id = ? AND embedding_status != 'ready'`)
-      .bind(identity.ownerId, workspaceId).all<{ id: string; version: number; embedding_status: string }>();
+      WHERE owner_id = ? AND workspace_id = ? AND id IN (${placeholders})`)
+      .bind(identity.ownerId, workspaceId, ...noteIds).all<{ id: string; version: number; embedding_status: string }>();
     return json({ notes: statuses.results });
   }
 
@@ -3461,7 +3472,7 @@ async function routeApi(request: Request, env: Env, context: AppContext, identit
     if (!await ownsWorkspace(env, identity.ownerId, workspaceId)) return error("找不到工作區。", 404);
     if (!query) return json({ results: [] });
     const results = await env.DB.prepare(`SELECT id, path, title, substr(body, max(1, instr(lower(body), lower(?)) - 100), 240) AS excerpt
-      FROM notes WHERE owner_id = ? AND workspace_id = ? AND (title LIKE ? OR path LIKE ? OR body LIKE ?) ORDER BY updated_at DESC LIMIT 30`)
+      FROM notes WHERE owner_id = ? AND workspace_id = ? AND (title LIKE ? OR path LIKE ? OR body LIKE ?) ORDER BY updated_at DESC, id ASC LIMIT 30`)
       .bind(query, identity.ownerId, workspaceId, `%${query}%`, `%${query}%`, `%${query}%`).all();
     return json({ results: results.results });
   }

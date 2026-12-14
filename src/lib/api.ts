@@ -1,4 +1,5 @@
 import type { Note } from "./types";
+import { clearActiveNoteCaches } from "./note-cache";
 
 export type AffectedWikiLink = { id: string; path: string; target: string; title?: string;
   status?: "invalid" | "missing" | "ambiguous" | "redirected" };
@@ -22,14 +23,16 @@ export class ApiError extends Error {
 
 export function redirectToAccess() {
   const returnTo = `${window.location.pathname}${window.location.search}${window.location.hash}` || "/";
-  window.location.assign(`/api/auth/start?returnTo=${encodeURIComponent(returnTo)}`);
+  return clearActiveNoteCaches().catch(() => {}).finally(() => {
+    window.location.assign(`/api/auth/start?returnTo=${encodeURIComponent(returnTo)}`);
+  });
 }
 
 export function restartAccessSession() {
   const { origin, pathname, search, hash } = window.location;
   const logoutUrl = new URL("/cdn-cgi/access/logout", origin);
   logoutUrl.searchParams.set("returnTo", `${origin}${pathname}${search}${hash}` || `${origin}/`);
-  window.location.assign(logoutUrl.toString());
+  return clearActiveNoteCaches().catch(() => {}).finally(() => window.location.assign(logoutUrl.toString()));
 }
 
 export function isAccessFailure(message: string) {
@@ -49,7 +52,7 @@ export async function api<T>(path: string, init?: RequestInit): Promise<T> {
   }
 
   if (response.type === "opaqueredirect") {
-    redirectToAccess();
+    await redirectToAccess();
     throw new ApiError("Access 工作階段已過期，正在重新驗證。");
   }
 
@@ -59,10 +62,12 @@ export async function api<T>(path: string, init?: RequestInit): Promise<T> {
       code?: NoteWriteErrorCode; nameConflicts?: AliasNameConflict[];
     };
     const message = response.status === 401 ? "Access 驗證失敗，請重新登入。" : payload.error ?? `請求失敗 (${response.status})`;
+    if (response.status === 401) await clearActiveNoteCaches().catch(() => {});
     throw new ApiError(message, response.status, payload.current, payload.affectedLinks, payload.hasMore, payload.code, payload.nameConflicts);
   }
 
   if (!response.headers.get("content-type")?.includes("application/json")) {
+    await clearActiveNoteCaches().catch(() => {});
     throw new ApiError("Access 工作階段可能已過期，請重新驗證。");
   }
 
@@ -71,6 +76,10 @@ export async function api<T>(path: string, init?: RequestInit): Promise<T> {
 
 export async function downloadFile(path: string, fallbackName: string) {
   const response = await fetch(path);
+  if (response.type === "opaqueredirect" || response.status === 401 || response.headers.get("content-type")?.includes("text/html")) {
+    await redirectToAccess();
+    throw new ApiError("Access 工作階段已過期，正在重新驗證。", response.status || undefined);
+  }
   if (!response.ok) throw new ApiError("匯出失敗，請稍後重試。", response.status);
   const blob = await response.blob();
   const link = document.createElement("a");

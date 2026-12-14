@@ -8,13 +8,23 @@ import { createPortal } from "react-dom";
 import { Kbd } from "../ui/primitives";
 import { modKeyLabel } from "../lib/utils";
 import type { AppController } from "../lib/useApp";
+import { NOTE_CACHE_TTL_MS } from "../lib/note-cache";
 
 type Row = { id: string; icon: ReactNode; label: string; detail?: string; run: () => void };
 
 export function SearchPalette({ app }: { app: AppController }) {
   const [cursor, setCursor] = useState(0);
+  const [freshnessClock, setFreshnessClock] = useState(Date.now());
   const input = useRef<HTMLInputElement>(null);
   const list = useRef<HTMLDivElement>(null);
+
+  useEffect(() => { setFreshnessClock(Date.now()); }, [app.noteSyncedAt]);
+
+  useEffect(() => {
+    if (!app.paletteOpen) return;
+    const timer = window.setInterval(() => setFreshnessClock(Date.now()), 60_000);
+    return () => window.clearInterval(timer);
+  }, [app.paletteOpen]);
 
   useEffect(() => {
     if (app.paletteOpen) { setCursor(0); window.setTimeout(() => input.current?.focus(), 20); }
@@ -69,6 +79,8 @@ export function SearchPalette({ app }: { app: AppController }) {
 
   const term = app.paletteQuery.trim();
   const hitCount = app.searchHits.length;
+  const cacheExpired = app.noteSyncedAt > 0 && freshnessClock - app.noteSyncedAt >= NOTE_CACHE_TTL_MS;
+  const lastSync = app.noteSyncedAt ? new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit" }).format(app.noteSyncedAt) : "尚未同步";
 
   return createPortal(
     <div className="palette-scrim" onPointerDown={(event) => { if (event.target === event.currentTarget) close(); }}>
@@ -86,6 +98,10 @@ export function SearchPalette({ app }: { app: AppController }) {
           <Kbd>Esc</Kbd>
         </div>
         <div className="palette-list" ref={list}>
+          <div className={`palette-sync-meta${app.noteSyncError ? " is-error" : ""}`} role="status" aria-live="polite">
+            <span>筆記上次同步：{lastSync}{cacheExpired ? " · 快取已過期" : ""}</span>
+            {app.noteSyncError && <span>同步失敗，顯示內容可能不是最新資料。</span>}
+          </div>
           {term && <div className="palette-group"><b>符合「{term}」的筆記</b>{hitCount === 0 && !app.searchBusy && <span className="palette-empty">此工作區查無內容。</span>}</div>}
           {rows.map((row, index) => (
             <button

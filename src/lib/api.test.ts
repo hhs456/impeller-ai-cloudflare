@@ -27,14 +27,14 @@ describe("api Access redirects", () => {
     });
   });
 
-  it("clears the current Access app session and returns to the same URL", () => {
+  it("clears the current Access app session and returns to the same URL", async () => {
     const assign = vi.fn();
     vi.stubGlobal("window", { location: {
       origin: "https://impeller-ai.tinkerpump.workers.dev",
       pathname: "/", search: "?tab=notes", hash: "#recent", assign
     } });
 
-    restartAccessSession();
+    await restartAccessSession();
 
     const logoutUrl = new URL(assign.mock.calls[0][0] as string);
     expect(logoutUrl.origin).toBe("https://impeller-ai.tinkerpump.workers.dev");

@@ -40,7 +40,7 @@ class BootstrapDb {
 }
 
 describe("bootstrap API", () => {
-  it("returns stored subtitles and regular conversations only for the signed-in owner", async () => {
+  it("returns a stable non-credential cache scope and only signed-in owner conversations", async () => {
     const DB = new BootstrapDb();
     const env = { DB, APP_ENV: "development", DEV_AUTH_EMAIL: "notes@example.com", ACCESS_ALLOWED_EMAIL: "notes@example.com" } as unknown as Env;
     const context = { waitUntil() {}, passThroughOnException() {} } as unknown as ExecutionContext;
@@ -48,12 +48,19 @@ describe("bootstrap API", () => {
     const response = await worker.fetch(new Request("http://localhost/api/bootstrap"), env, context);
 
     expect(response.status).toBe(200);
-    const result = await response.json() as { conversations: Array<Record<string, unknown>> };
+    const result = await response.json() as { identity: Record<string, unknown>; conversations: Array<Record<string, unknown>> };
+    expect(result.identity.email).toBe("notes@example.com");
+    expect(result.identity.cacheScope).toMatch(/^[a-f0-9]{64}$/);
+    expect(result.identity.cacheScope).not.toContain(DB.owner);
+    expect(result.identity).not.toHaveProperty("ownerId");
     expect(result.conversations).toHaveLength(2);
     expect(result.conversations).toEqual(expect.arrayContaining([
       expect.objectContaining({ id: "anchored", note_id: "note-1", title: "筆記對話", subtitle: "已儲存副標題" }),
       expect.objectContaining({ id: "general", note_id: null, title: "一般對話標題" })
     ]));
     expect(result.conversations.some((conversation) => conversation.id === "other-owner")).toBe(false);
+
+    const repeated = await worker.fetch(new Request("http://localhost/api/bootstrap"), env, context);
+    expect((await repeated.json() as { identity: { cacheScope: string } }).identity.cacheScope).toBe(result.identity.cacheScope);
   });
 });

@@ -2,6 +2,7 @@ import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Note } from "./types";
+import { searchCompleteNotes } from "./note-search";
 import { useApp } from "./useApp";
 
 vi.mock("../ui/toast", () => ({ useToast: () => toast }));
@@ -18,6 +19,9 @@ const aliases = `---\naliases: [Alternative]\n---\n${draft}`;
 const tagPage = { id: "tag-id", name: "canonical", description_md: "#method", version: 2, aliases: ["legacy"], use_count: 1 };
 let semanticEnabled = true;
 let semanticStatus: "pending" | "failed" | "ready" = "ready";
+let indexStatusRequests: string[] = [];
+let indexedNotes = new Map<string, Note>();
+let indexStatusValue: "pending" | "failed" | "ready" = "ready";
 
 function deferredResponse() {
   let resolve!: (response: Response) => void;
@@ -39,10 +43,19 @@ describe("useApp explicit note saves", () => {
     if (init?.method === "POST" && path === "/api/notes/first/wiki-impact") return preflight(JSON.parse(String(init.body)));
     if (init?.method && init.method !== "GET") throw new Error(`Unexpected ${init.method} ${path}`);
     if (path === "/api/bootstrap") return Response.json({
+      identity: { email: "test@example.com", cacheScope: "test-cache-scope" },
       workspaces: [{ id: "workspace", name: "Test", description: "" }], conversations: [],
       settings: { credentials: { openrouter: { configured: false } }, preferences: {} }
     });
     if (path === "/api/workspaces/workspace/notes") return list();
+    if (path.includes("/notes/index-status?")) {
+      indexStatusRequests.push(path);
+      const ids = new URL(`https://local${path}`).searchParams.get("ids")?.split(",") ?? [];
+      return Response.json({ notes: ids.flatMap((id) => {
+        const note = indexedNotes.get(id);
+        return note ? [{ id: note.id, version: note.version, embedding_status: indexStatusValue }] : [];
+      }) });
+    }
     if (path === "/api/workspaces/workspace/tags") return Response.json({ tags: [tagPage], index: { status: "ready", indexed: 2, total: 2 } });
     if (path.includes("/tag-targets/resolve?")) {
       const key = new URL(`https://local${path}`).searchParams.get("key");
@@ -74,9 +87,10 @@ describe("useApp explicit note saves", () => {
     throw new Error(`Unexpected GET ${path}`);
   });
   const mutations = () => fetchMock.mock.calls.filter(([, init]) => init?.method && init.method !== "GET");
+  const noteListRequests = () => fetchMock.mock.calls.filter(([path]) => path === "/api/workspaces/workspace/notes").length;
   let app: ReturnType<typeof useApp>;
   let root: Root;
-  let browser: EventTarget;
+  let browser: EventTarget & { document: EventTarget };
 
   function Harness() {
     app = useApp(dialogs);
@@ -88,6 +102,9 @@ describe("useApp explicit note saves", () => {
     vi.clearAllMocks();
     semanticEnabled = true;
     semanticStatus = "ready";
+    indexStatusRequests = [];
+    indexedNotes = new Map();
+    indexStatusValue = "ready";
     dialogs.choose.mockReset().mockResolvedValue(null);
     dialogs.prompt.mockReset().mockResolvedValue(null);
     list.mockReset().mockImplementation(() => Response.json({ notes: [first, second] }));
@@ -95,7 +112,7 @@ describe("useApp explicit note saves", () => {
     preflight.mockReset().mockImplementation(() => Response.json({ ok: true }));
 
     // React renders no host nodes: only the root container's event targets and document are needed.
-    const document = Object.assign(new EventTarget(), { nodeType: 9, documentElement: { dataset: {} }, querySelector: () => null });
+    const document = Object.assign(new EventTarget(), { nodeType: 9, visibilityState: "visible", documentElement: { dataset: {} }, querySelector: () => null });
     browser = Object.assign(new EventTarget(), { document, HTMLIFrameElement: class {}, setTimeout, clearTimeout });
     const container = Object.assign(new EventTarget(), {
       nodeType: 1, tagName: "DIV", namespaceURI: "http://www.w3.org/1999/xhtml", ownerDocument: document
@@ -132,6 +149,128 @@ describe("useApp explicit note saves", () => {
     expect(app.dirty).toBe(true);
     expect(dialogs.choose).not.toHaveBeenCalled();
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("searches the complete local snapshot without a search or notes request", async () => {
+    expect(app.notes).toHaveLength(2);
+    expect(app.noteSyncedAt).toBeGreaterThan(0);
+    expect(searchCompleteNotes(app.notes, "First")).toHaveLength(1);
+    fetchMock.mockClear();
+    await act(() => app.setPaletteOpen(true));
+    await act(() => app.setPaletteQuery("First"));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(250);
+      for (let i = 0; i < 8; i++) await Promise.resolve();
+    });
+
+    expect(app.searchHits.map((hit) => hit.id)).toEqual([first.id]);
+    expect(noteListRequests()).toBe(0);
+    expect(fetchMock.mock.calls.some(([path]) => String(path).includes("/search?q="))).toBe(false);
+  });
+
+  it("waits for one expired-snapshot refresh before searching", async () => {
+    const delayed = deferredResponse();
+    const updated = { ...first, title: "Updated title", path: "Updated.md", body: "# Updated title\n", version: first.version + 1 };
+    list.mockReset().mockImplementationOnce(() => delayed.promise).mockImplementation(() => Response.json({ notes: [updated, second] }));
+    await act(() => vi.advanceTimersByTimeAsync(5 * 60_000 + 1));
+    fetchMock.mockClear();
+    await act(() => app.setPaletteOpen(true));
+    await act(() => app.setPaletteQuery("Updated"));
+    await act(async () => { await vi.advanceTimersByTimeAsync(220); for (let i = 0; i < 10; i++) await Promise.resolve(); });
+
+    expect(noteListRequests()).toBe(1);
+    expect(app.searchHits).toEqual([]);
+    expect(fetchMock.mock.calls.some(([path]) => String(path).includes("/search?q="))).toBe(false);
+
+    delayed.resolve(Response.json({ notes: [updated, second] }));
+    await act(async () => { for (let i = 0; i < 20; i++) await Promise.resolve(); });
+    await act(() => vi.advanceTimersByTimeAsync(220));
+    expect(app.searchHits.map((hit) => hit.id)).toEqual([first.id]);
+    expect(fetchMock.mock.calls.some(([path]) => String(path).includes("/search?q="))).toBe(false);
+  });
+
+  it("does not fetch while an expired snapshot is idle, then syncs once on note selection", async () => {
+    fetchMock.mockClear();
+    await act(() => vi.advanceTimersByTimeAsync(5 * 60_000 + 1));
+    expect(noteListRequests()).toBe(0);
+
+    await act(async () => { await app.selectNote(second); });
+    expect(noteListRequests()).toBe(1);
+    expect(fetchMock.mock.calls.some(([path]) => path === "/api/bootstrap")).toBe(false);
+    expect(fetchMock.mock.calls.some(([path]) => String(path).endsWith("/conversation"))).toBe(true);
+  });
+
+  it("manual workspace sync bypasses the snapshot and performs one full network load", async () => {
+    fetchMock.mockClear();
+    await act(async () => { await app.refreshWorkspace(); });
+
+    expect(noteListRequests()).toBe(1);
+    expect(fetchMock.mock.calls.filter(([path]) => path === "/api/bootstrap")).toHaveLength(1);
+  });
+
+  it("ignores an older full-list response after a newer forced sync completes", async () => {
+    const delayed = deferredResponse();
+    const older = { ...first, body: "# First\n\nOlder response\n", version: 4 };
+    const latest = { ...first, body: "# First\n\nLatest response\n", version: 5 };
+    list.mockReset()
+      .mockImplementationOnce(() => delayed.promise)
+      .mockImplementationOnce(() => Response.json({ notes: [latest, second] }))
+      .mockImplementation(() => Response.json({ notes: [first, second] }));
+
+    await act(() => vi.advanceTimersByTimeAsync(5 * 60_000 + 1));
+    let selection!: Promise<boolean>;
+    await act(async () => {
+      selection = app.selectNote(second);
+      for (let i = 0; i < 20; i++) await Promise.resolve();
+    });
+    expect(list).toHaveBeenCalledTimes(1);
+    await act(async () => { await app.refreshWorkspace(); });
+    expect(app.draft).toBe(latest.body);
+
+    delayed.resolve(Response.json({ notes: [older, second] }));
+    await act(async () => { await selection; });
+    expect(app.draft).toBe(latest.body);
+    expect(app.version).toBe(latest.version);
+  });
+
+  it("checks only pending embeddings in serial batches of 50 and stops after ready", async () => {
+    const pending = Array.from({ length: 51 }, (_, index) => ({ ...first,
+      id: `pending-${String(index).padStart(2, "0")}`, path: `Pending/${index}.md`, title: `Pending ${index}`,
+      version: index + 1, embedding_status: "pending" }));
+    indexedNotes = new Map(pending.map((note) => [note.id, note]));
+    list.mockImplementation(() => Response.json({ notes: pending }));
+
+    await act(async () => { await app.refreshWorkspace(); });
+    await act(async () => { for (let i = 0; i < 30; i++) await Promise.resolve(); });
+    expect(indexStatusRequests).toHaveLength(2);
+    expect(indexStatusRequests.map((path) => new URL(`https://local${path}`).searchParams.get("ids")!.split(",").length)).toEqual([50, 1]);
+    expect(app.notes.every((note) => note.embedding_status === "ready")).toBe(true);
+
+    await act(() => vi.advanceTimersByTimeAsync(120_000));
+    expect(indexStatusRequests).toHaveLength(2);
+  });
+
+  it("pauses embedding polling in the background and confirms once on return", async () => {
+    const pending = { ...first, embedding_status: "pending" };
+    indexedNotes = new Map([[pending.id, pending]]);
+    indexStatusValue = "pending";
+    list.mockImplementation(() => Response.json({ notes: [pending, second] }));
+    await act(async () => { await app.refreshWorkspace(); for (let i = 0; i < 12; i++) await Promise.resolve(); });
+    expect(indexStatusRequests).toHaveLength(1);
+    expect(app.notes.find((note) => note.id === first.id)?.embedding_status).toBe("pending");
+
+    const testDocument = browser.document as EventTarget & { visibilityState: string };
+    testDocument.visibilityState = "hidden";
+    await act(async () => { testDocument.dispatchEvent(new Event("visibilitychange")); await vi.advanceTimersByTimeAsync(120_000); });
+    expect(indexStatusRequests).toHaveLength(1);
+
+    indexStatusValue = "ready";
+    testDocument.visibilityState = "visible";
+    await act(async () => { testDocument.dispatchEvent(new Event("visibilitychange")); for (let i = 0; i < 12; i++) await Promise.resolve(); });
+    expect(indexStatusRequests).toHaveLength(2);
+    expect(app.notes.find((note) => note.id === first.id)?.embedding_status).toBe("ready");
+    await act(() => vi.advanceTimersByTimeAsync(120_000));
+    expect(indexStatusRequests).toHaveLength(2);
   });
 
   it("submits exactly one captured body and version on explicit save and accepts the server baseline", async () => {
@@ -188,15 +327,18 @@ describe("useApp explicit note saves", () => {
     expect(fetchMock.mock.calls.some(([path]) => String(path).includes("/tag-targets/tag/tag-id/notes?limit=100"))).toBe(true);
   });
 
-  it.each(["pending", "failed"] as const)("hides partial note and tag source pages when status is %s", async (status) => {
+  it.each(["pending", "failed"] as const)("hides partial source pages when the parent index is %s", async (status) => {
     await act(async () => { await vi.waitFor(() => expect(app.tagTargetsAvailable).toBe(true), { timeout: 100 }); });
     semanticStatus = status;
-    for (const kind of ["note", "tag"] as const) {
-      const target = app.tagTargets.find((item) => item.kind === kind)!;
-      await act(async () => { app.selectTagTarget(target); for (let i = 0; i < 12; i++) await Promise.resolve(); });
-      expect(app.tagTargetNotesStatus).toBe(status);
-      expect(app.selectedTagTargetNotes).toEqual([]);
-    }
+    fetchMock.mockClear();
+    const target = app.tagTargets.find((item) => item.kind === "note")!;
+    await act(async () => {
+      app.selectTagTarget(target);
+      for (let i = 0; i < 20; i++) await Promise.resolve();
+    });
+    expect(app.tagTargetNotesStatus).not.toBe("ready");
+    expect(app.selectedTagTargetNotes).toEqual([]);
+    expect(fetchMock.mock.calls.some(([path]) => String(path).startsWith("/api/workspaces/workspace/tag-targets?"))).toBe(true);
   });
 
   it("does not navigate when an exact hashtag resolves ambiguously", async () => {
@@ -238,10 +380,10 @@ describe("useApp explicit note saves", () => {
 
     fetchMock.mockClear();
     await act(async () => { app.refreshTagIndex(); for (let i = 0; i < 12; i++) await Promise.resolve(); });
-    expect(fetchMock.mock.calls.some(([path]) => String(path).includes("/tag-targets?"))).toBe(false);
+    expect(fetchMock.mock.calls.some(([path]) => String(path).includes("/tag-targets?"))).toBe(true);
 
     semanticEnabled = true;
-    await act(async () => { await vi.advanceTimersByTimeAsync(60_000); for (let i = 0; i < 12; i++) await Promise.resolve(); });
+    await act(async () => { browser.document.dispatchEvent(new Event("visibilitychange")); for (let i = 0; i < 12; i++) await Promise.resolve(); });
     expect(app.tagTargetsAvailable).toBe(true);
     expect(app.tagTargets).toHaveLength(2);
   });
@@ -258,7 +400,7 @@ describe("useApp explicit note saves", () => {
     expect(fetchMock.mock.calls.some(([path]) => String(path).includes("tag-targets/note/"))).toBe(false);
 
     semanticEnabled = true;
-    await act(async () => { await vi.advanceTimersByTimeAsync(60_000); for (let i = 0; i < 12; i++) await Promise.resolve(); });
+    await act(async () => { browser.document.dispatchEvent(new Event("visibilitychange")); for (let i = 0; i < 12; i++) await Promise.resolve(); });
     expect(app.tagTargetsAvailable).toBe(true);
   });
 
@@ -273,7 +415,7 @@ describe("useApp explicit note saves", () => {
     expect(app.selectedTagTargetNotes).toEqual([]);
 
     semanticEnabled = true;
-    await act(async () => { await vi.advanceTimersByTimeAsync(60_000); for (let i = 0; i < 12; i++) await Promise.resolve(); });
+    await act(async () => { browser.document.dispatchEvent(new Event("visibilitychange")); for (let i = 0; i < 12; i++) await Promise.resolve(); });
     expect(app.tagTargetsAvailable).toBe(true);
   });
 

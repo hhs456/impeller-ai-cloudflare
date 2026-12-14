@@ -1088,6 +1088,8 @@
 .palette-busy { width: 13px; height: 13px; border: 2px solid var(--line-strong); border-top-color: var(--accent); border-radius: 50%; animation: spin 0.7s linear infinite; }
 .palette-list { overflow: auto; padding: 6px; display: grid; gap: 2px; align-content: start; }
 .palette-group { display: flex; align-items: baseline; gap: 8px; padding: 8px 9px 3px; }
+.palette-sync-meta { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 3px 10px; padding: 5px 9px; color: var(--text-4); font-size: var(--fs-2xs); }
+.palette-sync-meta.is-error { color: var(--danger); }
 .palette-group b { color: var(--text-4); font-size: var(--fs-2xs); font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase; }
 .palette-row {
   display: flex;

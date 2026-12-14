@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ApiError, api, downloadFile, isAccessFailure, redirectToAccess } from "./api";
 import { createFrameBatcher, loadAndSelectVariant, mergeEmbeddingStatuses, mergeInterruptedAssistant, mergeOlderMessages, mergeToolEvent, noteConversationPayload, noteProposalPayload } from "./chat-state";
 import { applyTheme, readStoredNumber, readTheme, writeStoredNumber } from "./theme";
+import { searchCompleteNotes } from "./note-search";
 import type { Theme } from "./theme";
 import { decodeWikiTarget, filterNotes, parseSourceIds, titleFromPath } from "./utils";
 import { buildNoteIndex, noteTagKey, parseNoteMarkdown, readNoteAliasKeys } from "../../shared/note-markdown";
@@ -12,6 +13,8 @@ import type {
 } from "./types";
 import { useToast } from "../ui/toast";
 import type { useDialogs } from "./useDialogs";
+import { activateNoteCacheScope, getNoteCacheGeneration, invalidateNoteSnapshots, NOTE_CACHE_TTL_MS, readFreshNoteSnapshot, subscribeNoteCache, writeNoteSnapshot } from "./note-cache";
+import type { NoteCacheGeneration } from "./note-cache";
 
 export type SettingsTab = "providers" | "models" | "generation";
 
@@ -22,7 +25,24 @@ type NoteCandidate = { body: string; version: number; path?: string };
 
 const SIDEBAR_KEY = "impeller.sidebarWidth";
 const CHAT_KEY = "impeller.chatWidth";
-const TAG_TARGETS_RECHECK_MS = 60_000;
+const INDEX_RETRY_MS = [2_000, 4_000, 8_000, 16_000, 30_000, 60_000];
+
+function completeNoteList(value: unknown, workspaceId: string): Note[] | null {
+  if (!Array.isArray(value)) return null;
+  const ids = new Set<string>();
+  for (const note of value as Note[]) {
+    if (!note || typeof note.id !== "string" || !note.id || ids.has(note.id)
+      || note.workspace_id !== workspaceId || typeof note.path !== "string" || typeof note.title !== "string"
+      || typeof note.body !== "string" || !Number.isSafeInteger(note.version) || note.version < 0
+      || typeof note.embedding_status !== "string") return null;
+    ids.add(note.id);
+  }
+  return value as Note[];
+}
+
+function sameNoteCacheGeneration(left: NoteCacheGeneration | null, right: NoteCacheGeneration | null) {
+  return Boolean(left && right && left.scope === right.scope && left.workspace === right.workspace);
+}
 
 function isVariantCarrier(message: Message, anchor: string) {
   return message.role === "assistant" && !message.is_control && !message.id.startsWith("pending-")
@@ -68,10 +88,12 @@ export function useApp(dialogs: DialogActions) {
 
   const [workspaceId, setWorkspaceIdState] = useState("");
   const [notes, setNotes] = useState<Note[]>([]);
+  const [canonicalNotes, setCanonicalNotes] = useState<Note[] | null>(null);
+  const [noteSyncedAt, setNoteSyncedAt] = useState(0);
+  const [noteSyncError, setNoteSyncError] = useState("");
   const [workspaceTags, setWorkspaceTags] = useState<WorkspaceTag[]>([]);
   const [tagIndexStatus, setTagIndexStatus] = useState<TagIndexStatus>({ status: "pending", indexed: 0, total: 0 });
   const [tagTargetsEnabled, setTagTargetsEnabled] = useState(false);
-  const [tagTargetsProbeTick, setTagTargetsProbeTick] = useState(0);
   const [tagTargets, setTagTargets] = useState<TagTarget[]>([]);
   const [tagTargetsStatus, setTagTargetsStatus] = useState<TagIndexStatus>({ status: "pending", indexed: 0, total: 0 });
   const [tagTargetsLoading, setTagTargetsLoading] = useState(false);
@@ -84,6 +106,7 @@ export function useApp(dialogs: DialogActions) {
   const [tagLoading, setTagLoading] = useState(false);
   const [tagSearch, setTagSearch] = useState("");
   const [tagRefresh, setTagRefresh] = useState(0);
+  const [tagDetailRefresh, setTagDetailRefresh] = useState(0);
   const [tagTab, setTagTab] = useState<"notes" | "tags">("notes");
   const [selectedTagId, setSelectedTagId] = useState("");
   const [tagNotes, setTagNotes] = useState<WorkspaceTagNote[]>([]);
@@ -168,8 +191,20 @@ export function useApp(dialogs: DialogActions) {
   const noteIdRef = useRef(noteId);
   const conversationIdRef = useRef(conversationId);
   const workspaceIdRef = useRef(workspaceId);
+  const notesRef = useRef(notes);
+  notesRef.current = notes;
+  const canonicalNotesRef = useRef<Note[] | null>(null);
+  const noteSyncedAtRef = useRef(0);
+  const noteCacheInvalidatedRef = useRef(true);
+  const invalidatedNoteWorkspacesRef = useRef(new Set<string>());
+  const workspaceEntryRef = useRef(0);
+  const noteRequestSequenceRef = useRef(new Map<string, number>());
+  const noteReadsInFlightRef = useRef(new Map<string, { generation: NoteCacheGeneration | null; cacheScope: string; login: number; entry: number; sequence: number; force: boolean; promise: Promise<Note[] | null> }>());
+  const loadCompleteNotesRef = useRef<(targetWorkspace: string, force?: boolean) => Promise<Note[] | null>>(async () => null);
+  const loginGenerationRef = useRef(0);
+  const activeCacheScopeRef = useRef("");
   const tagTargetsDisabledWorkspaceRef = useRef("");
-  const tagTargetsProbeTimerRef = useRef<{ workspaceId: string; timer: number } | null>(null);
+  const tagChildRecheckRef = useRef("");
   const tagDraftRef = useRef("");
   const tagSavedDescriptionRef = useRef("");
   const tagDraftTagIdRef = useRef("");
@@ -183,26 +218,6 @@ export function useApp(dialogs: DialogActions) {
   const messagesViewport = useRef<HTMLDivElement>(null);
   const suppressAutoScroll = useRef(false);
   const pendingPreviousAnswers = useRef(new Map<string, Message>());
-
-  const cancelTagTargetsProbe = useCallback((targetWorkspaceId?: string) => {
-    const scheduled = tagTargetsProbeTimerRef.current;
-    if (!scheduled || targetWorkspaceId && scheduled.workspaceId !== targetWorkspaceId) return;
-    window.clearTimeout(scheduled.timer);
-    tagTargetsProbeTimerRef.current = null;
-  }, []);
-
-  const scheduleTagTargetsProbe = useCallback((targetWorkspaceId: string) => {
-    if (tagTargetsProbeTimerRef.current?.workspaceId === targetWorkspaceId) return;
-    cancelTagTargetsProbe();
-    const timer = window.setTimeout(() => {
-      if (tagTargetsProbeTimerRef.current?.timer !== timer) return;
-      tagTargetsProbeTimerRef.current = null;
-      if (workspaceIdRef.current !== targetWorkspaceId) return;
-      if (tagTargetsDisabledWorkspaceRef.current === targetWorkspaceId) tagTargetsDisabledWorkspaceRef.current = "";
-      setTagTargetsProbeTick((tick) => tick + 1);
-    }, TAG_TARGETS_RECHECK_MS);
-    tagTargetsProbeTimerRef.current = { workspaceId: targetWorkspaceId, timer };
-  }, [cancelTagTargetsProbe]);
 
   const selectedWorkspace = bootstrap?.workspaces.find((workspace) => workspace.id === workspaceId);
   const selectedNote = notes.find((note) => note.id === noteId);
@@ -221,7 +236,6 @@ export function useApp(dialogs: DialogActions) {
 
   useEffect(() => { if (noteIdRef.current === selectedNote?.id) selectedNoteRef.current = selectedNote; }, [selectedNote]);
   useEffect(() => { conversationIdRef.current = conversationId; }, [conversationId]);
-  useEffect(() => () => cancelTagTargetsProbe(), [cancelTagTargetsProbe]);
 
   const setDraft = useCallback((next: string) => {
     if (next === draftRef.current) return;
@@ -275,11 +289,17 @@ export function useApp(dialogs: DialogActions) {
 
   const setWorkspaceId = useCallback((next: string) => {
     if (workspaceIdRef.current === next) return;
-    cancelTagTargetsProbe();
+    workspaceEntryRef.current++;
     workspaceIdRef.current = next;
     tagTargetsDisabledWorkspaceRef.current = "";
     loadNote();
     setNotes([]);
+    canonicalNotesRef.current = null;
+    setCanonicalNotes(null);
+    noteSyncedAtRef.current = 0;
+    setNoteSyncedAt(0);
+    setNoteSyncError("");
+    noteCacheInvalidatedRef.current = invalidatedNoteWorkspacesRef.current.has(next);
     setWorkspaceTags([]);
     setTagIndexStatus({ status: "pending", indexed: 0, total: 0 });
     setTagTargetsEnabled(false);
@@ -297,7 +317,7 @@ export function useApp(dialogs: DialogActions) {
     setTagTab("notes");
     syncTagDraft();
     setWorkspaceIdState(next);
-  }, [cancelTagTargetsProbe, loadNote, syncTagDraft]);
+  }, [loadNote, syncTagDraft]);
 
   const hasDirtyDraft = useCallback(() => draftRef.current !== savedBodyRef.current, []);
 
@@ -317,6 +337,28 @@ export function useApp(dialogs: DialogActions) {
 
   const loadBootstrap = useCallback(async () => {
     const data = await api<Bootstrap>("/api/bootstrap");
+    const nextCacheScope = data.identity?.cacheScope ?? "";
+    if (activeCacheScopeRef.current && activeCacheScopeRef.current !== nextCacheScope) {
+      loginGenerationRef.current++;
+      workspaceEntryRef.current++;
+      const previousScope = activeCacheScopeRef.current;
+      activeCacheScopeRef.current = "";
+      await invalidateNoteSnapshots(previousScope, undefined, true, true).catch(() => {});
+      workspaceIdRef.current = "";
+      setWorkspaceIdState("");
+      loadNote();
+      setNotes([]);
+      canonicalNotesRef.current = null;
+      setCanonicalNotes(null);
+      noteSyncedAtRef.current = 0;
+      setNoteSyncedAt(0);
+      noteCacheInvalidatedRef.current = false;
+      invalidatedNoteWorkspacesRef.current.clear();
+    }
+    if (nextCacheScope) {
+      activeCacheScopeRef.current = nextCacheScope;
+      await activateNoteCacheScope(nextCacheScope).catch(() => {});
+    }
     setBootstrap(data);
     setSettingsDraft((current) => (settingsOpen ? current ?? data.settings.preferences : data.settings.preferences));
     setConversations(data.conversations);
@@ -365,28 +407,16 @@ export function useApp(dialogs: DialogActions) {
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
-    if (!workspaceId) return;
-    const requestedWorkspaceId = workspaceId;
-    let active = true;
-    void api<{ notes: Note[] }>(`/api/workspaces/${encodeURIComponent(workspaceId)}/notes`)
-      .then(({ notes: next }) => {
-        if (!active || workspaceIdRef.current !== requestedWorkspaceId) return;
-        setNotes(next);
-        if (!noteIdRef.current) loadNote(next[0]);
-      })
-      .catch((cause: unknown) => { if (active && workspaceIdRef.current === requestedWorkspaceId) void fail(cause, "載入筆記失敗"); });
-    return () => { active = false; };
-  }, [fail, loadNote, workspaceId]);
-
-  useEffect(() => {
     if (!workspaceId) {
       setWorkspaceTags([]);
       setTagIndexStatus({ status: "ready", indexed: 0, total: 0 });
       return;
     }
+    if (document.visibilityState !== "visible") return;
     const requestedWorkspaceId = workspaceId;
     let active = true;
     let timer = 0;
+    let attempt = 0;
     let firstLoad = true;
     const load = async () => {
       try {
@@ -396,11 +426,16 @@ export function useApp(dialogs: DialogActions) {
         setWorkspaceTags(result.tags);
         setTagIndexStatus(result.index);
         if (firstLoad) { firstLoad = false; setTagLoading(false); }
-        if (result.index.status !== "ready") timer = window.setTimeout(() => void load(), result.index.status === "failed" ? 4000 : 900);
+        if (result.index.status !== "ready" && document.visibilityState === "visible") {
+          timer = window.setTimeout(() => { if (document.visibilityState === "visible") void load(); }, INDEX_RETRY_MS[Math.min(attempt++, INDEX_RETRY_MS.length - 1)]!);
+        }
       } catch {
         if (active && workspaceIdRef.current === requestedWorkspaceId) {
           setTagIndexStatus((current) => ({ ...current, status: "failed" }));
           setTagLoading(false);
+          if (document.visibilityState === "visible") {
+            timer = window.setTimeout(() => { if (document.visibilityState === "visible") void load(); }, INDEX_RETRY_MS[Math.min(attempt++, INDEX_RETRY_MS.length - 1)]!);
+          }
         }
       }
     };
@@ -416,6 +451,7 @@ export function useApp(dialogs: DialogActions) {
       setTagTargetsLoading(false);
       return;
     }
+    if (document.visibilityState !== "visible") return;
     if (tagTargetsDisabledWorkspaceRef.current === workspaceId) {
       setTagTargetsLoading(false);
       return;
@@ -423,10 +459,9 @@ export function useApp(dialogs: DialogActions) {
     const requestedWorkspaceId = workspaceId;
     let active = true;
     let timer = 0;
+    let attempt = 0;
     const load = async () => {
       setTagTargetsLoading(true);
-      setTagTargetsStatus((current) => ({ ...current, status: "pending" }));
-      setTagTargets([]);
       const collected: TagTarget[] = [];
       let progress = { indexed: 0, total: 0 };
       let cursor = "";
@@ -443,7 +478,6 @@ export function useApp(dialogs: DialogActions) {
           if (!result.enabled) {
             setTagTargetsStatus({ status: result.status, ...progress });
             tagTargetsDisabledWorkspaceRef.current = requestedWorkspaceId;
-            scheduleTagTargetsProbe(requestedWorkspaceId);
             setTagTargets([]);
             setTagTargetNotes([]);
             setTagTargetNotesStatus("pending");
@@ -452,15 +486,13 @@ export function useApp(dialogs: DialogActions) {
             setTagTargetsLoading(false);
             return;
           }
-          cancelTagTargetsProbe(requestedWorkspaceId);
           if (result.status !== "ready") {
             setTagTargetsStatus({ status: result.status, ...progress });
             setTagTargets([]);
             setTagTargetsLoading(false);
-            timer = window.setTimeout(() => void load(), result.status === "failed" ? 4000 : 900);
+            if (document.visibilityState === "visible") timer = window.setTimeout(() => { if (document.visibilityState === "visible") void load(); }, INDEX_RETRY_MS[Math.min(attempt++, INDEX_RETRY_MS.length - 1)]!);
             return;
           }
-          setTagTargetsStatus({ status: "pending", ...progress });
           collected.push(...result.targets);
           cursor = result.next_cursor ?? "";
         } while (cursor);
@@ -480,10 +512,9 @@ export function useApp(dialogs: DialogActions) {
         setTagTargets([...mergedNotes, ...remainingTags]);
       } catch {
         if (active && workspaceIdRef.current === requestedWorkspaceId) {
-          tagTargetsDisabledWorkspaceRef.current = requestedWorkspaceId;
-          scheduleTagTargetsProbe(requestedWorkspaceId);
           setTagTargets([]);
           setTagTargetsStatus((current) => ({ ...current, status: "failed" }));
+          if (document.visibilityState === "visible") timer = window.setTimeout(() => { if (document.visibilityState === "visible") void load(); }, INDEX_RETRY_MS[Math.min(attempt++, INDEX_RETRY_MS.length - 1)]!);
         }
       } finally {
         if (active && workspaceIdRef.current === requestedWorkspaceId) setTagTargetsLoading(false);
@@ -491,7 +522,7 @@ export function useApp(dialogs: DialogActions) {
     };
     void load();
     return () => { active = false; window.clearTimeout(timer); };
-  }, [cancelTagTargetsProbe, scheduleTagTargetsProbe, tagNoteFingerprint, tagRefresh, tagTargetsProbeTick, workspaceId]);
+  }, [tagNoteFingerprint, tagRefresh, workspaceId]);
 
   useEffect(() => {
     if ((tagTargetsEnabled && tagTargetsStatus.status === "ready") || !selectedTagTarget) return;
@@ -553,10 +584,9 @@ export function useApp(dialogs: DialogActions) {
   useEffect(() => {
     const raw = /^#([^\s#]+)$/.exec(query.trim())?.[1];
     const key = raw ? noteTagKey(raw) : null;
-    if (!key || !workspaceId) { setTagFilterResult(null); return; }
+    if (!key || !workspaceId || document.visibilityState !== "visible") { setTagFilterResult(null); return; }
     const requestedWorkspaceId = workspaceId;
     let active = true;
-    let timer = 0;
     if (!tagTargetsEnabled || tagTargetsStatus.status !== "ready"
       || tagTargetsDisabledWorkspaceRef.current === requestedWorkspaceId) {
       const match = tagIndexStatus.status === "ready" ? workspaceTags.find((tag) =>
@@ -595,7 +625,6 @@ export function useApp(dialogs: DialogActions) {
         if (!active || workspaceIdRef.current !== requestedWorkspaceId) return;
         if (!result.enabled) {
           tagTargetsDisabledWorkspaceRef.current = requestedWorkspaceId;
-          scheduleTagTargetsProbe(requestedWorkspaceId);
           setTagTargetsEnabled(false);
           setTagTargets([]);
           setTagTargetNotes([]);
@@ -607,7 +636,8 @@ export function useApp(dialogs: DialogActions) {
         }
         if (result.status !== "ready") {
           setTagFilterResult({ key, status: result.status, resolution: result, ids: null });
-          timer = window.setTimeout(() => void resolve(), result.status === "failed" ? 4000 : 900);
+          const recheckKey = `${requestedWorkspaceId}:${key}:${result.status}`;
+          if (tagChildRecheckRef.current !== recheckKey) { tagChildRecheckRef.current = recheckKey; setTagRefresh((value) => value + 1); }
           return;
         }
         const sourceTarget = result.resolution === "note" && result.note
@@ -625,7 +655,6 @@ export function useApp(dialogs: DialogActions) {
             if (!active || workspaceIdRef.current !== requestedWorkspaceId) return;
             if (!references.enabled) {
               tagTargetsDisabledWorkspaceRef.current = requestedWorkspaceId;
-              scheduleTagTargetsProbe(requestedWorkspaceId);
               setTagTargetsEnabled(false);
               setTagTargets([]);
               setTagTargetNotes([]);
@@ -637,7 +666,8 @@ export function useApp(dialogs: DialogActions) {
             }
             if (references.status !== "ready") {
               setTagFilterResult({ key, status: references.status, resolution: result, ids: null });
-              timer = window.setTimeout(() => void resolve(), references.status === "failed" ? 4000 : 900);
+              const recheckKey = `${requestedWorkspaceId}:${key}:${references.status}`;
+              if (tagChildRecheckRef.current !== recheckKey) { tagChildRecheckRef.current = recheckKey; setTagRefresh((value) => value + 1); }
               return;
             }
             for (const note of references.notes) ids.add(note.id);
@@ -650,16 +680,20 @@ export function useApp(dialogs: DialogActions) {
           setTagFilterResult({ key, status: "ready", resolution: result, ids: new Set<string>() });
         }
       } catch {
-        if (active && workspaceIdRef.current === requestedWorkspaceId) setTagFilterResult({ key, status: "failed", ids: null });
+        if (active && workspaceIdRef.current === requestedWorkspaceId) {
+          setTagFilterResult({ key, status: "failed", ids: null });
+          const recheckKey = `${requestedWorkspaceId}:${key}:failed`;
+          if (tagChildRecheckRef.current !== recheckKey) { tagChildRecheckRef.current = recheckKey; setTagRefresh((value) => value + 1); }
+        }
       }
     };
     void resolve();
-    return () => { active = false; window.clearTimeout(timer); };
-  }, [query, scheduleTagTargetsProbe, tagIndexStatus.status, tagTargetsEnabled, tagTargetsStatus.status, workspaceId, workspaceTags]);
+    return () => { active = false; };
+  }, [query, tagIndexStatus.status, tagRefresh, tagTargetsEnabled, tagTargetsStatus.status, workspaceId, workspaceTags]);
 
   useEffect(() => {
     const target = selectedTagTarget;
-    if (!workspaceId || !tagTargetsEnabled || tagTargetsStatus.status !== "ready"
+    if (!workspaceId || document.visibilityState !== "visible" || !tagTargetsEnabled || tagTargetsStatus.status !== "ready"
       || tagTargetsDisabledWorkspaceRef.current === workspaceId || !target) {
       setTagTargetNotes([]);
       setTagTargetNotesHasMore(false);
@@ -672,7 +706,6 @@ export function useApp(dialogs: DialogActions) {
     const requestedTargetKind = target.kind;
     const requestedTargetId = target.id;
     let active = true;
-    let timer = 0;
     const load = async () => {
       setTagTargetNotesLoading(true);
       setTagTargetNotes([]);
@@ -687,7 +720,6 @@ export function useApp(dialogs: DialogActions) {
           || selectedTagTarget?.kind !== requestedTargetKind || selectedTagTarget.id !== requestedTargetId) return;
         if (!result.enabled) {
           tagTargetsDisabledWorkspaceRef.current = requestedWorkspaceId;
-          scheduleTagTargetsProbe(requestedWorkspaceId);
           setTagTargetsEnabled(false);
           setTagTargets([]);
           setTagTargetNotes([]);
@@ -701,7 +733,8 @@ export function useApp(dialogs: DialogActions) {
           setTagTargetNotes([]);
           setTagTargetNotesHasMore(false);
           setTagTargetNotesCursor(null);
-          timer = window.setTimeout(() => void load(), result.status === "failed" ? 4000 : 900);
+          const recheckKey = `usage:${requestedWorkspaceId}:${requestedTargetKind}:${requestedTargetId}:${result.status}`;
+          if (tagChildRecheckRef.current !== recheckKey) { tagChildRecheckRef.current = recheckKey; setTagRefresh((value) => value + 1); }
           return;
         }
         setTagTargetNotes(result.notes);
@@ -713,32 +746,72 @@ export function useApp(dialogs: DialogActions) {
           setTagTargetNotesStatus("failed");
           setTagTargetNotesHasMore(false);
           setTagTargetNotesCursor(null);
+          const recheckKey = `usage:${requestedWorkspaceId}:${requestedTargetKind}:${requestedTargetId}:failed`;
+          if (tagChildRecheckRef.current !== recheckKey) { tagChildRecheckRef.current = recheckKey; setTagRefresh((value) => value + 1); }
         }
       } finally {
         if (active && workspaceIdRef.current === requestedWorkspaceId) setTagTargetNotesLoading(false);
       }
     };
     void load();
-    return () => { active = false; window.clearTimeout(timer); };
-  }, [scheduleTagTargetsProbe, selectedTagTarget, tagRefresh, tagTargetsEnabled, tagTargetsStatus.status, workspaceId]);
+    return () => { active = false; };
+  }, [selectedTagTarget, tagDetailRefresh, tagTargetsEnabled, tagTargetsStatus.status, workspaceId]);
 
   useEffect(() => {
-    if (!workspaceId || !hasPendingEmbeddings) return;
+    if (!workspaceId || !hasPendingEmbeddings || document.visibilityState !== "visible") return;
     const targetWorkspaceId = workspaceId;
     let active = true;
     let timer = 0;
+    let attempt = 0;
     const poll = async () => {
+      let retry = false;
       try {
-        const result = await api<{ notes: Array<{ id: string; version: number; embedding_status: string }> }>(
-          `/api/workspaces/${encodeURIComponent(targetWorkspaceId)}/notes/index-status`);
-        if (!active || workspaceIdRef.current !== targetWorkspaceId) return;
-        setNotes((current) => mergeEmbeddingStatuses(current, result.notes));
-      } catch { /* Keep polling while the workspace still reports pending notes. */ }
-      if (active) timer = window.setTimeout(() => void poll(), 2500);
+        const pendingNotes = (canonicalNotesRef.current ?? notesRef.current)
+          .filter((note) => note.workspace_id === targetWorkspaceId && note.embedding_status === "pending");
+        let needsFullSync = false;
+        for (let offset = 0; offset < pendingNotes.length; offset += 50) {
+          if (!active || workspaceIdRef.current !== targetWorkspaceId || document.visibilityState !== "visible") return;
+          const batch = pendingNotes.slice(offset, offset + 50);
+          const ids = batch.map((note) => note.id);
+          const query = new URLSearchParams({ ids: ids.join(",") });
+          const result = await api<{ notes: Array<{ id: string; version: number; embedding_status: string }> }>(
+            `/api/workspaces/${encodeURIComponent(targetWorkspaceId)}/notes/index-status?${query}`);
+          if (!active || workspaceIdRef.current !== targetWorkspaceId || document.visibilityState !== "visible") return;
+          const byId = new Map(result.notes.map((note) => [note.id, note]));
+          const matched: Array<{ id: string; version: number; embedding_status: string }> = [];
+          for (const note of batch) {
+            const status = byId.get(note.id);
+            if (!status || status.version !== note.version) { needsFullSync = true; continue; }
+            matched.push(status);
+          }
+          if (matched.length) {
+            setNotes((current) => mergeEmbeddingStatuses(current, matched));
+            if (canonicalNotesRef.current) {
+              const next = mergeEmbeddingStatuses(canonicalNotesRef.current, matched);
+              canonicalNotesRef.current = next;
+              setCanonicalNotes(next);
+              const scope = activeCacheScopeRef.current;
+              if (scope && noteSyncedAtRef.current) {
+                const generation = await getNoteCacheGeneration(scope, targetWorkspaceId).catch(() => null);
+                if (generation !== null) await writeNoteSnapshot(scope, targetWorkspaceId, next, noteSyncedAtRef.current, generation).catch(() => false);
+              }
+            }
+          }
+        }
+        if (needsFullSync) await loadCompleteNotesRef.current(targetWorkspaceId, true);
+        retry = (canonicalNotesRef.current ?? notesRef.current).some((note) => note.workspace_id === targetWorkspaceId && note.embedding_status === "pending");
+        attempt = retry ? attempt + 1 : 0;
+      } catch {
+        retry = true;
+        attempt++;
+      }
+      if (active && retry && document.visibilityState === "visible") {
+        timer = window.setTimeout(() => { if (document.visibilityState === "visible") void poll(); }, INDEX_RETRY_MS[Math.min(attempt - 1, INDEX_RETRY_MS.length - 1)]!);
+      }
     };
-    timer = window.setTimeout(() => void poll(), 1200);
+    void poll();
     return () => { active = false; window.clearTimeout(timer); };
-  }, [workspaceId, hasPendingEmbeddings]);
+  }, [tagRefresh, workspaceId, hasPendingEmbeddings]);
 
   useEffect(() => {
     if (!selectedNote) return;
@@ -850,6 +923,20 @@ export function useApp(dialogs: DialogActions) {
   const updateStoredNote = useCallback((note: Note) => {
     setNotes((current) => current.map((item) => item.id === note.id && item.version <= note.version ? note : item)
       .sort((a, b) => a.path.localeCompare(b.path)));
+    if (canonicalNotesRef.current) {
+      const exists = canonicalNotesRef.current.some((item) => item.id === note.id);
+      const next = canonicalNotesRef.current.map((item) => item.id === note.id && item.version <= note.version ? note : item);
+      canonicalNotesRef.current = (exists ? next : [...next, note]).sort((a, b) => a.path.localeCompare(b.path));
+      setCanonicalNotes(canonicalNotesRef.current);
+    }
+  }, []);
+
+  const removeStoredNote = useCallback((id: string) => {
+    setNotes((current) => current.filter((item) => item.id !== id));
+    if (canonicalNotesRef.current) {
+      canonicalNotesRef.current = canonicalNotesRef.current.filter((item) => item.id !== id);
+      setCanonicalNotes(canonicalNotesRef.current);
+    }
   }, []);
 
   const reconcileNotes = useCallback((next: Note[], id: string, requestedVersion: number) => {
@@ -876,6 +963,156 @@ export function useApp(dialogs: DialogActions) {
       }
     } else if (!remote || remote.version !== requestedVersion) loadNote(remote);
   }, [hasDirtyDraft, loadNote]);
+
+  const setCanonicalSnapshot = useCallback((workspace: string, next: Note[], syncedAt: number) => {
+    if (workspaceIdRef.current !== workspace) return;
+    canonicalNotesRef.current = next;
+    setCanonicalNotes(next);
+    noteSyncedAtRef.current = syncedAt;
+    setNoteSyncedAt(syncedAt);
+    noteCacheInvalidatedRef.current = false;
+    setNoteSyncError("");
+    if (noteIdRef.current) reconcileNotes(next, noteIdRef.current, versionRef.current);
+    else {
+      setNotes(next);
+      if (next.length) loadNote(next[0]);
+    }
+  }, [loadNote, reconcileNotes]);
+
+  const loadCompleteNotes = useCallback((targetWorkspace: string, force = false): Promise<Note[] | null> => {
+    if (!targetWorkspace) return Promise.resolve(null);
+    const cacheScope = activeCacheScopeRef.current;
+    const entry = workspaceEntryRef.current;
+    const login = loginGenerationRef.current;
+    if (workspaceIdRef.current !== targetWorkspace) return Promise.resolve(null);
+    const existing = noteReadsInFlightRef.current.get(targetWorkspace);
+    const currentSequence = noteRequestSequenceRef.current.get(targetWorkspace) ?? 0;
+    if (existing && existing.cacheScope === cacheScope && existing.login === login && existing.entry === entry
+      && existing.sequence === currentSequence && (!force || existing.force)) return existing.promise;
+    let generation: NoteCacheGeneration | null = null;
+    let sequence = currentSequence + 1;
+    noteRequestSequenceRef.current.set(targetWorkspace, sequence);
+    let promise!: Promise<Note[] | null>;
+    promise = (async () => {
+      try {
+        if (cacheScope) {
+          try { generation = await getNoteCacheGeneration(cacheScope, targetWorkspace); } catch { generation = null; }
+          if (loginGenerationRef.current !== login || activeCacheScopeRef.current !== cacheScope
+            || workspaceEntryRef.current !== entry || workspaceIdRef.current !== targetWorkspace) return null;
+          if (!force && generation !== null && !invalidatedNoteWorkspacesRef.current.has(targetWorkspace)) {
+            try {
+              const snapshot = await readFreshNoteSnapshot(cacheScope, targetWorkspace);
+              const cached = snapshot && completeNoteList(snapshot.notes, targetWorkspace);
+              if (snapshot && cached && sameNoteCacheGeneration(snapshot.generation, generation)
+                && noteRequestSequenceRef.current.get(targetWorkspace) === sequence
+                && !invalidatedNoteWorkspacesRef.current.has(targetWorkspace)) {
+                setCanonicalSnapshot(targetWorkspace, cached, snapshot.syncedAt);
+                setNoteSyncError("");
+                return cached;
+              }
+              if (snapshot && !cached) {
+                await invalidateNoteSnapshots(cacheScope, [targetWorkspace]).catch(() => {});
+                generation = await getNoteCacheGeneration(cacheScope, targetWorkspace).catch(() => null);
+              }
+            } catch { /* IndexedDB failure falls back to the network. */ }
+          }
+        }
+        if (loginGenerationRef.current !== login || activeCacheScopeRef.current !== cacheScope
+          || workspaceEntryRef.current !== entry || workspaceIdRef.current !== targetWorkspace) return null;
+        if (noteRequestSequenceRef.current.get(targetWorkspace) !== sequence) {
+          sequence = (noteRequestSequenceRef.current.get(targetWorkspace) ?? 0) + 1;
+          noteRequestSequenceRef.current.set(targetWorkspace, sequence);
+          const inFlight = noteReadsInFlightRef.current.get(targetWorkspace);
+          if (inFlight?.promise === promise) noteReadsInFlightRef.current.set(targetWorkspace, { ...inFlight, sequence });
+          if (cacheScope) generation = await getNoteCacheGeneration(cacheScope, targetWorkspace).catch(() => null);
+        }
+        const response = await api<{ notes: Note[] }>(`/api/workspaces/${encodeURIComponent(targetWorkspace)}/notes`);
+        const complete = completeNoteList(response.notes, targetWorkspace);
+        if (!complete) throw new ApiError("伺服器回傳的完整筆記清單格式無效。");
+        if (loginGenerationRef.current !== login || activeCacheScopeRef.current !== cacheScope) return null;
+        const latestGeneration = cacheScope ? await getNoteCacheGeneration(cacheScope, targetWorkspace).catch(() => null) : null;
+        const current = workspaceIdRef.current === targetWorkspace && workspaceEntryRef.current === entry
+          && loginGenerationRef.current === login && noteRequestSequenceRef.current.get(targetWorkspace) === sequence;
+        if (generation !== null && !sameNoteCacheGeneration(generation, latestGeneration)) return null;
+        if (!current) return null;
+        const syncedAt = Date.now();
+        if (cacheScope && generation !== null) await writeNoteSnapshot(cacheScope, targetWorkspace, complete, syncedAt, generation).catch(() => false);
+        if (current) {
+          invalidatedNoteWorkspacesRef.current.delete(targetWorkspace);
+          setCanonicalSnapshot(targetWorkspace, complete, syncedAt);
+        }
+        return complete;
+      } catch (cause) {
+        if (workspaceIdRef.current === targetWorkspace && workspaceEntryRef.current === entry
+          && loginGenerationRef.current === login && noteRequestSequenceRef.current.get(targetWorkspace) === sequence) {
+          setNoteSyncError(cause instanceof Error ? cause.message : "同步筆記失敗");
+        }
+        throw cause;
+      } finally {
+        if (noteReadsInFlightRef.current.get(targetWorkspace)?.promise === promise) noteReadsInFlightRef.current.delete(targetWorkspace);
+      }
+    })();
+    noteReadsInFlightRef.current.set(targetWorkspace, { generation, cacheScope, login, entry, sequence, force, promise });
+    return promise;
+  }, [setCanonicalSnapshot]);
+  loadCompleteNotesRef.current = loadCompleteNotes;
+
+  const invalidateNotes = useCallback(async (workspaceIds?: string[], all = false) => {
+    const cacheScope = activeCacheScopeRef.current;
+    const affected = all ? [...new Set([...(bootstrap?.workspaces.map((item) => item.id) ?? []), workspaceIdRef.current].filter(Boolean))]
+      : [...new Set(workspaceIds ?? [])];
+    for (const id of affected) noteRequestSequenceRef.current.set(id, (noteRequestSequenceRef.current.get(id) ?? 0) + 1);
+    for (const id of affected) invalidatedNoteWorkspacesRef.current.add(id);
+    if (all || affected.includes(workspaceIdRef.current)) noteCacheInvalidatedRef.current = true;
+    if (cacheScope) await invalidateNoteSnapshots(cacheScope, affected, all).catch(() => {});
+  }, [bootstrap?.workspaces]);
+
+  const mutateNotes = useCallback(async <T,>(workspaceIds: string[], action: () => Promise<T>, refreshAfter = true): Promise<T> => {
+    await invalidateNotes(workspaceIds);
+    try { return await action(); }
+    finally {
+      await invalidateNotes(workspaceIds);
+      const activeWorkspace = workspaceIdRef.current;
+      if (refreshAfter && activeWorkspace && workspaceIds.includes(activeWorkspace)) await loadCompleteNotes(activeWorkspace, true).catch(() => null);
+    }
+  }, [invalidateNotes, loadCompleteNotes]);
+
+  const ensureNotesFresh = useCallback(async (targetWorkspace: string, force = false) => {
+    const age = Date.now() - noteSyncedAtRef.current;
+    if (!force && targetWorkspace === workspaceIdRef.current && canonicalNotesRef.current
+      && !invalidatedNoteWorkspacesRef.current.has(targetWorkspace) && !noteCacheInvalidatedRef.current
+      && age >= 0 && age < NOTE_CACHE_TTL_MS) return canonicalNotesRef.current;
+    return loadCompleteNotes(targetWorkspace, force);
+  }, [loadCompleteNotes]);
+
+  useEffect(() => {
+    if (!workspaceId) return;
+    let active = true;
+    void loadCompleteNotes(workspaceId).catch((cause: unknown) => {
+      if (active && workspaceIdRef.current === workspaceId) void fail(cause, "載入筆記失敗");
+    });
+    return () => { active = false; };
+  }, [fail, loadCompleteNotes, workspaceId]);
+
+  useEffect(() => subscribeNoteCache(({ cacheScope, workspaceIds, loggedOut }) => {
+    if (cacheScope !== activeCacheScopeRef.current) return;
+    if (loggedOut) {
+      loginGenerationRef.current++;
+      for (const id of [...(bootstrap?.workspaces.map((item) => item.id) ?? []), workspaceIdRef.current]) {
+        if (id) invalidatedNoteWorkspacesRef.current.add(id);
+      }
+      canonicalNotesRef.current = null;
+      setCanonicalNotes(null);
+      setNotes([]);
+      setAccessBlocked(true);
+      noteCacheInvalidatedRef.current = true;
+      return;
+    }
+    const affected = workspaceIds ?? [...new Set([...(bootstrap?.workspaces.map((item) => item.id) ?? []), workspaceIdRef.current].filter(Boolean))];
+    for (const id of affected) invalidatedNoteWorkspacesRef.current.add(id);
+    for (const id of affected) noteRequestSequenceRef.current.set(id, (noteRequestSequenceRef.current.get(id) ?? 0) + 1);
+    if (affected.includes(workspaceIdRef.current)) noteCacheInvalidatedRef.current = true;
+  }), [bootstrap?.workspaces]);
 
   const writeError = useCallback((cause: unknown) => {
     const error = cause instanceof ApiError ? cause : new ApiError(cause instanceof Error ? cause.message : "儲存失敗");
@@ -931,6 +1168,7 @@ export function useApp(dialogs: DialogActions) {
           return false;
         }
       }
+      await invalidateNotes([workspace]);
       writing = true;
       const { note } = await api<{ note: Note }>(`/api/notes/${id}`, { method: "PUT", body: payload });
       if (workspaceIdRef.current === workspace) updateStoredNote(note);
@@ -968,8 +1206,12 @@ export function useApp(dialogs: DialogActions) {
       return false;
     } finally {
       saveInFlight.current.delete(id);
+      if (writing) {
+        await invalidateNotes([workspace]);
+        if (workspaceIdRef.current === workspace) await loadCompleteNotes(workspace, true).catch(() => null);
+      }
     }
-  }, [setBaseline, updateStoredNote, writeError]);
+  }, [invalidateNotes, loadCompleteNotes, setBaseline, updateStoredNote, writeError]);
 
   const saveNote = useCallback(async () => {
     const id = noteIdRef.current;
@@ -1030,6 +1272,8 @@ export function useApp(dialogs: DialogActions) {
 
   const selectNote = useCallback(async (note: Note, draftAlreadyGuarded = false) => {
     if (note.id === noteIdRef.current) {
+      await ensureNotesFresh(note.workspace_id).catch(() => null);
+      if (workspaceIdRef.current !== note.workspace_id || noteIdRef.current !== note.id) return false;
       const noteConversation = conversations.find((conversation) => conversation.note_id === note.id);
       if (selectedConversation?.note_id !== note.id) setConversationId(noteConversation?.id ?? "");
       setSelectedTagTarget(null);
@@ -1040,6 +1284,9 @@ export function useApp(dialogs: DialogActions) {
     if (note.workspace_id !== workspaceIdRef.current) return false;
     const proceed = draftAlreadyGuarded ? () => true : await guardDraft();
     if (!proceed?.()) return false;
+    await ensureNotesFresh(note.workspace_id).catch(() => null);
+    if (!proceed() || workspaceIdRef.current !== note.workspace_id) return false;
+    note = canonicalNotesRef.current?.find((item) => item.id === note.id) ?? note;
     abortActiveChat();
     loadNote(note);
     setSelectedTagTarget(null);
@@ -1048,7 +1295,7 @@ export function useApp(dialogs: DialogActions) {
     setConversationId(noteConversation?.id ?? "");
     setMobilePanel("edit");
     return true;
-  }, [abortActiveChat, conversations, guardDraft, loadNote, selectedConversation]);
+  }, [abortActiveChat, conversations, ensureNotesFresh, guardDraft, loadNote, selectedConversation]);
 
   const switchWorkspace = useCallback(async (next: string) => {
     if (next === workspaceIdRef.current) return;
@@ -1116,24 +1363,45 @@ export function useApp(dialogs: DialogActions) {
   }, [dialogs, selectedWorkspace, updateWorkspace]);
 
   const deleteWorkspace = useCallback(async () => {
-    if (!selectedWorkspace) return;
-    const ok = await dialogs.confirm({
-      title: `刪除工作區「${selectedWorkspace.name}」`,
-      description: `這會一併移除 ${selectedWorkspace.note_count ?? notes.length} 個筆記與相關對話，且無法復原。建議先匯出備份。`,
-      confirmLabel: "刪除工作區", tone: "danger"
-    });
-    if (!ok || selectedWorkspace.id !== workspaceIdRef.current) return;
-    const proceed = await guardDraft();
-    if (!proceed?.()) return;
-    if (!await guardTagDraft()) return;
+    const workspace = selectedWorkspace;
+    if (!workspace) return;
+    let proceed = await guardDraft();
+    if (!proceed?.() || !await guardTagDraft()) return;
+    try { await loadCompleteNotes(workspace.id, true); }
+    catch (cause) { void fail(cause, "確認刪除工作區前同步筆記失敗"); return; }
+    if (workspaceIdRef.current !== workspace.id) return;
+    let currentNoteCount = canonicalNotesRef.current?.length ?? notes.length;
+    while (true) {
+      const ok = await dialogs.confirm({
+        title: `刪除工作區「${workspace.name}」`,
+        description: `這會一併移除 ${currentNoteCount} 個筆記與相關對話，且無法復原。建議先匯出備份。`,
+        confirmLabel: "刪除工作區", tone: "danger"
+      });
+      if (!ok || workspace.id !== workspaceIdRef.current) return;
+      proceed = await guardDraft();
+      if (!proceed?.() || !await guardTagDraft()) return;
+      if (invalidatedNoteWorkspacesRef.current.has(workspace.id)) {
+        try { await loadCompleteNotes(workspace.id, true); }
+        catch (cause) { void fail(cause, "確認刪除工作區前同步筆記失敗"); return; }
+        proceed = await guardDraft();
+        if (!proceed?.() || !await guardTagDraft()) return;
+        const updatedCount = canonicalNotesRef.current?.length ?? 0;
+        if (updatedCount !== currentNoteCount) { currentNoteCount = updatedCount; continue; }
+      }
+      break;
+    }
     abortActiveChat();
     try {
-      await api<{ ok: true }>(`/api/workspaces/${encodeURIComponent(selectedWorkspace.id)}`, { method: "DELETE" });
-      if (proceed()) setWorkspaceId("");
+      await mutateNotes([workspace.id], async () => {
+        if (!proceed()) throw new ApiError("刪除已取消，因為目前草稿或選取狀態已變更。");
+        const result = await api<{ ok: true }>(`/api/workspaces/${encodeURIComponent(workspace.id)}`, { method: "DELETE" });
+        if (proceed()) setWorkspaceId("");
+        return result;
+      });
       await loadBootstrap();
       toast({ tone: "success", title: "工作區已刪除" });
     } catch (cause) { void fail(cause, "刪除工作區失敗"); }
-  }, [abortActiveChat, dialogs, fail, guardDraft, guardTagDraft, loadBootstrap, notes.length, selectedWorkspace, setWorkspaceId, toast]);
+  }, [abortActiveChat, dialogs, fail, guardDraft, guardTagDraft, loadBootstrap, loadCompleteNotes, mutateNotes, notes.length, selectedWorkspace, setWorkspaceId, toast]);
 
   const createNote = useCallback(async () => {
     if (!workspaceId) return;
@@ -1147,14 +1415,17 @@ export function useApp(dialogs: DialogActions) {
     if (!await guardTagDraft()) return;
     const title = titleFromPath(path);
     try {
-      const result = await api<{ note: Note }>("/api/notes", {
+      const result = await mutateNotes([workspaceId], () => api<{ note: Note }>("/api/notes", {
         method: "POST", body: JSON.stringify({ workspaceId, path, body: `# ${title}\n\n` })
-      });
-      if (workspaceIdRef.current === workspaceId) setNotes((current) => [...current, result.note].sort((a, b) => a.path.localeCompare(b.path)));
+      }));
+      if (workspaceIdRef.current === workspaceId) {
+        setNotes((current) => [...current.filter((item) => item.id !== result.note.id), result.note].sort((a, b) => a.path.localeCompare(b.path)));
+        updateStoredNote(result.note);
+      }
       if (proceed()) { abortActiveChat(); loadNote(result.note); setTagTab("notes"); setMobilePanel("edit"); }
       toast({ tone: "success", title: "筆記已建立", detail: result.note.path });
     } catch (cause) { void fail(cause, "建立筆記失敗"); }
-  }, [abortActiveChat, dialogs, fail, guardDraft, guardTagDraft, loadNote, toast, workspaceId]);
+  }, [abortActiveChat, dialogs, fail, guardDraft, guardTagDraft, loadNote, mutateNotes, toast, updateStoredNote, workspaceId]);
 
   const addNoteTag = useCallback(async () => {
     if (!noteId) return;
@@ -1207,7 +1478,7 @@ export function useApp(dialogs: DialogActions) {
       await api(`/api/workspaces/${encodeURIComponent(requestedWorkspaceId)}/tags/${encodeURIComponent(tagId)}`, {
         method: "PATCH", body: JSON.stringify({ version, description })
       });
-      if (workspaceIdRef.current !== requestedWorkspaceId) return;
+      if (workspaceIdRef.current !== requestedWorkspaceId || document.visibilityState !== "visible") return;
       syncTagDraft({ ...tag, description_md: description, version: version + 1 });
       setTagRefresh((value) => value + 1);
       toast({ tone: "success", title: "標籤說明已儲存" });
@@ -1320,19 +1591,16 @@ export function useApp(dialogs: DialogActions) {
         description: `會改寫 ${preview.totalOccurrences} 個安全命中，並遞增受影響筆記版本與重新排程向量索引。別名會保留。\n\n${diff}${preview.changes.length > 20 ? "\n\n另有未顯示的差異。" : ""}`,
         confirmLabel: "批次改寫" });
       if (!confirmed || workspaceIdRef.current !== requestedWorkspaceId || !requireSaved()) return;
-      await api(`/api/workspaces/${encodeURIComponent(requestedWorkspaceId)}/tags/${encodeURIComponent(tagId)}/rewrite`, {
+      await mutateNotes([requestedWorkspaceId], () => api(`/api/workspaces/${encodeURIComponent(requestedWorkspaceId)}/tags/${encodeURIComponent(tagId)}/rewrite`, {
         method: "POST", body: JSON.stringify({ version: tag.version, alias: aliasName, fingerprint: preview.fingerprint })
-      });
+      }));
       if (workspaceIdRef.current !== requestedWorkspaceId) return;
-      const currentId = noteIdRef.current, currentVersion = versionRef.current;
-      const refreshed = await api<{ notes: Note[] }>(`/api/workspaces/${encodeURIComponent(requestedWorkspaceId)}/notes`);
       if (workspaceIdRef.current === requestedWorkspaceId) {
-        reconcileNotes(refreshed.notes, currentId, currentVersion);
         setTagRefresh((value) => value + 1);
         toast({ tone: "success", title: "標籤引用已改寫", detail: `更新 ${preview.useCount} 篇筆記；#${aliasName} 仍保留為別名。` });
       }
     } catch (cause) { void fail(cause, "批次改寫標籤引用失敗"); throw cause; }
-  }, [dialogs, fail, reconcileNotes, requireSaved, toast, workspaceTags]);
+  }, [dialogs, fail, mutateNotes, requireSaved, toast, workspaceTags]);
 
   const mergeWorkspaceTag = useCallback(async (sourceId: string, targetId: string) => {
     const requestedWorkspaceId = workspaceIdRef.current;
@@ -1451,10 +1719,9 @@ export function useApp(dialogs: DialogActions) {
     try {
       const result = await api<TagTargetResolution>(
         `/api/workspaces/${encodeURIComponent(requestedWorkspaceId)}/tag-targets/resolve?${new URLSearchParams({ key })}`);
-      if (workspaceIdRef.current !== requestedWorkspaceId) return;
+      if (workspaceIdRef.current !== requestedWorkspaceId || document.visibilityState !== "visible") return;
       if (!result.enabled) {
         tagTargetsDisabledWorkspaceRef.current = requestedWorkspaceId;
-        scheduleTagTargetsProbe(requestedWorkspaceId);
         setTagTargetsEnabled(false);
         setTagTargets([]);
         setTagTargetNotes([]);
@@ -1466,6 +1733,7 @@ export function useApp(dialogs: DialogActions) {
       }
       if (result.status !== "ready") {
         toast({ tone: "info", title: `正在解析 #${rawName}` });
+        setTagRefresh((value) => value + 1);
         return;
       }
       if (result.resolution === "note" && result.note) {
@@ -1494,8 +1762,10 @@ export function useApp(dialogs: DialogActions) {
       }
       setTagTab("tags"); setTagSearch(rawName); setMobilePanel("files");
       toast({ tone: "info", title: `找不到 #${rawName} 的有效目標` });
-    } catch (cause) { void fail(cause, `解析 #${rawName} 失敗`); }
-  }, [fail, notes, openLegacyTagByName, scheduleTagTargetsProbe, selectNote, selectTagTarget, selectWorkspaceTag, tagTargets, tagTargetsEnabled,
+    } catch (cause) {
+      if (document.visibilityState === "visible") { setTagRefresh((value) => value + 1); void fail(cause, `解析 #${rawName} 失敗`); }
+    }
+  }, [fail, notes, openLegacyTagByName, selectNote, selectTagTarget, selectWorkspaceTag, tagTargets, tagTargetsEnabled,
     tagTargetsStatus.status, toast, workspaceTags]);
 
   const loadMoreTagNotes = useCallback(async () => {
@@ -1506,11 +1776,11 @@ export function useApp(dialogs: DialogActions) {
       const params = new URLSearchParams({ cursor });
       const result = await api<{ notes: WorkspaceTagNote[]; hasMore: boolean; nextCursor: string | null }>(
         `/api/workspaces/${encodeURIComponent(requestedWorkspaceId)}/tags/${encodeURIComponent(requestedTagId)}/notes?${params}`);
-      if (workspaceIdRef.current !== requestedWorkspaceId || selectedTagId !== requestedTagId) return;
+      if (workspaceIdRef.current !== requestedWorkspaceId || document.visibilityState !== "visible" || selectedTagId !== requestedTagId) return;
       setTagNotes((current) => [...current, ...result.notes.filter((row) => !current.some((item) => item.id === row.id))]);
       setTagNotesHasMore(result.hasMore); setTagNotesCursor(result.nextCursor);
-    } catch (cause) { if (workspaceIdRef.current === requestedWorkspaceId) void fail(cause, "載入更多標籤筆記失敗"); }
-    finally { if (workspaceIdRef.current === requestedWorkspaceId && selectedTagId === requestedTagId) setTagNotesLoading(false); }
+     } catch (cause) { if (workspaceIdRef.current === requestedWorkspaceId && document.visibilityState === "visible") void fail(cause, "載入更多標籤筆記失敗"); }
+     finally { if (workspaceIdRef.current === requestedWorkspaceId && document.visibilityState === "visible" && selectedTagId === requestedTagId) setTagNotesLoading(false); }
   }, [fail, selectedTagId, tagNotesCursor, tagNotesHasMore, tagNotesLoading, workspaceId]);
 
   const openTagNote = useCallback(async (id: string) => {
@@ -1529,11 +1799,10 @@ export function useApp(dialogs: DialogActions) {
       const params = new URLSearchParams({ cursor, limit: "100" });
       const result = await api<TagTargetNotesPage>(
         `/api/workspaces/${encodeURIComponent(requestedWorkspaceId)}/tag-targets/${requestedTargetKind}/${encodeURIComponent(requestedTargetId)}/notes?${params}`);
-      if (workspaceIdRef.current !== requestedWorkspaceId || selectedTagTarget?.kind !== requestedTargetKind
+      if (workspaceIdRef.current !== requestedWorkspaceId || document.visibilityState !== "visible" || selectedTagTarget?.kind !== requestedTargetKind
         || selectedTagTarget.id !== requestedTargetId) return;
       if (!result.enabled) {
         tagTargetsDisabledWorkspaceRef.current = requestedWorkspaceId;
-        scheduleTagTargetsProbe(requestedWorkspaceId);
         setTagTargetsEnabled(false);
         setTagTargets([]);
         setTagTargetNotes([]);
@@ -1547,14 +1816,15 @@ export function useApp(dialogs: DialogActions) {
         setTagTargetNotes([]);
         setTagTargetNotesHasMore(false);
         setTagTargetNotesCursor(null);
+        setTagRefresh((value) => value + 1);
         return;
       }
       setTagTargetNotes((current) => [...current, ...result.notes.filter((row) => !current.some((item) => item.id === row.id))]);
       setTagTargetNotesHasMore(Boolean(result.next_cursor)); setTagTargetNotesCursor(result.next_cursor);
-    } catch (cause) { if (workspaceIdRef.current === requestedWorkspaceId) void fail(cause, "載入更多使用筆記失敗"); }
-    finally { if (workspaceIdRef.current === requestedWorkspaceId && selectedTagTarget?.kind === requestedTargetKind
+     } catch (cause) { if (workspaceIdRef.current === requestedWorkspaceId && document.visibilityState === "visible") { setTagRefresh((value) => value + 1); void fail(cause, "載入更多使用筆記失敗"); } }
+     finally { if (workspaceIdRef.current === requestedWorkspaceId && document.visibilityState === "visible" && selectedTagTarget?.kind === requestedTargetKind
       && selectedTagTarget.id === requestedTargetId) setTagTargetNotesLoading(false); }
-  }, [fail, scheduleTagTargetsProbe, selectedTagTarget, tagTargetNotesCursor, tagTargetNotesHasMore, tagTargetNotesLoading, tagTargetsEnabled,
+  }, [fail, selectedTagTarget, tagTargetNotesCursor, tagTargetNotesHasMore, tagTargetNotesLoading, tagTargetsEnabled,
     tagTargetsStatus.status, workspaceId]);
 
   const renameOrMoveNote = useCallback(async () => {
@@ -1581,15 +1851,18 @@ export function useApp(dialogs: DialogActions) {
     const revision = draftRevision.current;
     const baseVersion = versionRef.current;
     try {
-      const result = await api<{ note: Note }>("/api/notes", { method: "POST", body: JSON.stringify({ workspaceId, path, body }) });
+      const result = await mutateNotes([workspaceId], () => api<{ note: Note }>("/api/notes", {
+        method: "POST", body: JSON.stringify({ workspaceId, path, body })
+      }));
       if (workspaceIdRef.current === workspaceId) {
-        setNotes((current) => [...current, result.note].sort((a, b) => a.path.localeCompare(b.path)));
+        setNotes((current) => [...current.filter((item) => item.id !== result.note.id), result.note].sort((a, b) => a.path.localeCompare(b.path)));
+        updateStoredNote(result.note);
         if (noteIdRef.current === selectedNote.id && draftRevision.current === revision && versionRef.current === baseVersion
           && !saveInFlight.current.has(selectedNote.id)) loadNote(result.note);
       }
       toast({ tone: "success", title: "草稿已另存副本", detail: result.note.path });
     } catch (cause) { void fail(cause, "另存副本失敗"); }
-  }, [dialogs, fail, loadNote, selectedNote, toast, workspaceId]);
+  }, [dialogs, fail, loadNote, mutateNotes, selectedNote, toast, updateStoredNote, workspaceId]);
 
   const reloadRemoteNote = useCallback(async () => {
     const id = noteIdRef.current;
@@ -1598,39 +1871,71 @@ export function useApp(dialogs: DialogActions) {
     const proceed = await guardDraft();
     if (!proceed?.()) return;
     try {
-      const result = await api<{ notes: Note[] }>(`/api/workspaces/${encodeURIComponent(workspace)}/notes`);
-      if (!proceed()) return;
-      const remote = result.notes.find((note) => note.id === id);
-      if (remote) updateStoredNote(remote);
-      else setNotes((current) => current.filter((note) => note.id !== id));
-      loadNote(remote);
+      await loadCompleteNotes(workspace, true);
     } catch (cause) { void fail(cause, "重新載入筆記失敗"); }
-  }, [fail, guardDraft, loadNote, updateStoredNote]);
+  }, [fail, guardDraft, loadCompleteNotes]);
 
   const deleteNote = useCallback(async () => {
-    if (!selectedNote) return;
-    const ok = await dialogs.confirm({
-      title: `刪除「${selectedNote.title}」`,
-      description: `路徑 ${selectedNote.path} 將一併從索引移除，此操作無法復原。`,
-      confirmLabel: "刪除筆記", tone: "danger"
-    });
-    if (!ok || selectedNote.id !== noteIdRef.current) return;
-    const proceed = await guardDraft();
-    if (!proceed?.()) return;
+    const selected = selectedNote;
+    if (!selected) return;
+    const initialGuard = await guardDraft();
+    if (!initialGuard?.() || noteIdRef.current !== selected.id) return;
+    try { await loadCompleteNotes(selected.workspace_id, true); }
+    catch (cause) { void fail(cause, "確認刪除筆記前同步失敗"); return; }
+    if (workspaceIdRef.current !== selected.workspace_id || noteIdRef.current !== selected.id) return;
+    let current = canonicalNotesRef.current?.find((note) => note.id === selected.id);
+    if (!current) {
+      setSaveState("conflict");
+      setConflictMessage("遠端筆記已刪除。這份草稿仍保留，可另存副本或重新載入。");
+      return;
+    }
+    let deleteProceed: (() => boolean) | null = null;
+    while (true) {
+      const confirmed = await dialogs.confirm({
+        title: `刪除「${current.title}」`,
+        description: `路徑 ${current.path} 將一併從索引移除，此操作無法復原。`,
+        confirmLabel: "刪除筆記", tone: "danger"
+      });
+      if (!confirmed || current.id !== noteIdRef.current) return;
+      const proceed = await guardDraft();
+      if (!proceed?.() || noteIdRef.current !== current.id) return;
+      deleteProceed = proceed;
+      if (invalidatedNoteWorkspacesRef.current.has(current.workspace_id)) {
+        try { await loadCompleteNotes(current.workspace_id, true); }
+        catch (cause) { void fail(cause, "確認刪除筆記前同步失敗"); return; }
+      }
+      const updated = canonicalNotesRef.current?.find((note) => note.id === current!.id);
+      if (!updated) {
+        setSaveState("conflict");
+        setConflictMessage("遠端筆記已刪除。這份草稿仍保留，可另存副本或重新載入。");
+        return;
+      }
+      if (updated.version !== current.version || updated.path !== current.path || updated.title !== current.title) {
+        current = updated;
+        continue;
+      }
+      if (!proceed()) return;
+      current = updated;
+      break;
+    }
     abortActiveChat();
     try {
-      await api<{ ok: true }>(`/api/notes/${selectedNote.id}`, { method: "DELETE" });
-      if (proceed()) loadNote(notes.find((note) => note.id !== selectedNote.id));
-      if (workspaceIdRef.current === selectedNote.workspace_id) {
-        if (noteIdRef.current !== selectedNote.id) setNotes((current) => current.filter((note) => note.id !== selectedNote.id));
-        else {
+      await mutateNotes([current.workspace_id], () => {
+        if (!deleteProceed?.()) throw new ApiError("刪除已取消，因為目前草稿或選取狀態已變更。");
+        return api<{ ok: true }>(`/api/notes/${current.id}`, { method: "DELETE" });
+      });
+      removeStoredNote(current.id);
+      if (workspaceIdRef.current === current.workspace_id) {
+        if (noteIdRef.current === current.id && hasDirtyDraft()) {
           setSaveState("conflict");
           setConflictMessage("遠端筆記已刪除。這份草稿仍保留，可另存副本或重新載入。");
+        } else if (noteIdRef.current === current.id || !noteIdRef.current) {
+          loadNote(canonicalNotesRef.current?.[0] ?? notes.find((note) => note.id !== current.id));
         }
       }
       toast({ tone: "success", title: "筆記已刪除" });
     } catch (cause) { void fail(cause, "刪除筆記失敗"); }
-  }, [abortActiveChat, dialogs, fail, guardDraft, loadNote, notes, selectedNote, toast]);
+  }, [abortActiveChat, dialogs, fail, guardDraft, loadCompleteNotes, loadNote, mutateNotes, notes, removeStoredNote, selectedNote, toast]);
 
   const newConversation = useCallback(async () => {
     if (!workspaceId) return;
@@ -1692,6 +1997,7 @@ export function useApp(dialogs: DialogActions) {
   const executeManualMove = useCallback(async () => {
     const current = manualMove;
     if (!current?.preview || current.busy || current.loading) return;
+    const preview = current.preview;
     const base = versionRef.current;
     const previewRequest = manualMoveRequest.current;
     const proceed = await guardDraft();
@@ -1705,11 +2011,14 @@ export function useApp(dialogs: DialogActions) {
     const requestId = ++manualMoveRequest.current;
     setManualMove((state) => state ? { ...state, busy: true, error: "" } : state);
     try {
-      const result = await api<{ note: Note | null; conversation: Conversation | null }>("/api/workspace-moves", {
+      const affectedWorkspaces = current.kind === "note"
+        ? [current.sourceWorkspaceId, current.targetWorkspaceId] : [];
+      const sendMove = () => api<{ note: Note | null; conversation: Conversation | null }>("/api/workspace-moves", {
         method: "POST", body: JSON.stringify({ kind: current.kind, itemId: current.itemId,
           sourceWorkspaceId: current.sourceWorkspaceId, targetWorkspaceId: current.targetWorkspaceId,
-          expectedVersion: current.preview.snapshot.version, snapshot: current.preview.snapshot })
+          expectedVersion: preview.snapshot.version, snapshot: preview.snapshot })
       });
+      const result = affectedWorkspaces.length ? await mutateNotes(affectedWorkspaces, sendMove, false) : await sendMove();
       if (result.conversation) {
         setConversations((items) => items.map((item) => item.id === result.conversation!.id ? result.conversation! : item));
       }
@@ -1731,17 +2040,22 @@ export function useApp(dialogs: DialogActions) {
         if (result.conversation) preferredMoveConversationId.current = result.conversation.id;
         setWorkspaceId(current.targetWorkspaceId);
         setConversationId(result.conversation?.id ?? "");
+      } else if (result.note && workspaceIdRef.current === current.sourceWorkspaceId) {
+        await loadCompleteNotes(current.sourceWorkspaceId, true).catch(() => null);
       }
       setManualMove(null);
       const itemName = result.note?.path ?? result.conversation?.title ?? current.itemId;
-      toast({ tone: "success", title: "已移至其他工作區", detail: `${itemName} → ${current.preview.targetWorkspace.name}` });
+      toast({ tone: "success", title: "已移至其他工作區", detail: `${itemName} → ${preview.targetWorkspace.name}` });
     } catch (cause) {
+      if (current.kind === "note" && workspaceIdRef.current === current.sourceWorkspaceId) {
+        await loadCompleteNotes(current.sourceWorkspaceId, true).catch(() => null);
+      }
       if (manualMoveRequest.current === requestId) setManualMove((state) => state ? {
         ...state, busy: false, preview: cause instanceof ApiError && cause.status === 409 ? null : state.preview,
         error: cause instanceof Error ? cause.message : "移動失敗，請重新預覽。"
       } : state);
     }
-  }, [guardDraft, loadBootstrap, manualMove, previewManualMove, setWorkspaceId, toast]);
+  }, [guardDraft, loadBootstrap, loadCompleteNotes, manualMove, mutateNotes, previewManualMove, setWorkspaceId, toast]);
 
   const updateConversation = useCallback(async (patch: Record<string, unknown>) => {
     if (!selectedConversation) return;
@@ -1814,6 +2128,7 @@ export function useApp(dialogs: DialogActions) {
       }
     }
     if (!targetConversation) return;
+    const mayWriteNotes = modelCatalog.find((model) => model.id === targetConversation!.model)?.supportsTools !== false;
     if (handoffForRequest && targetConversation.workspace_id !== handoffForRequest.workspaceId) {
       setChatError("Agent 匯入 ZIP 綁定於其他工作區；請切換到該工作區的對話後重新傳送。");
       return;
@@ -1864,6 +2179,7 @@ export function useApp(dialogs: DialogActions) {
     }
 
     try {
+      if (mayWriteNotes) await invalidateNotes(undefined, true);
       const isMobileLayout = window.matchMedia("(max-width: 940px)").matches;
       const uiContext = {
         platform: /Android/i.test(navigator.userAgent) ? "android" : "other",
@@ -1894,10 +2210,12 @@ export function useApp(dialogs: DialogActions) {
         signal: chatAbort.current.signal
       });
       if (!response.ok || !response.body) {
+        if (response.status === 401 || response.type === "opaqueredirect") redirectToAccess();
         const payload = await response.json().catch(() => ({})) as { error?: string };
         throw new ApiError(payload.error ?? "AI 回覆失敗", response.status);
       }
       if (!response.headers.get("content-type")?.includes("text/event-stream")) {
+        redirectToAccess();
         throw new ApiError("Access 工作階段可能已過期，請重新驗證。");
       }
 
@@ -2128,17 +2446,7 @@ export function useApp(dialogs: DialogActions) {
       )));
       if (handoffForRequest?.requestId === requestId) setAgentImportHandoff(null);
       if (stateChanged) {
-        const refreshed = await loadBootstrap().catch(() => null);
-        const refreshedConversation = refreshed?.conversations.find((item) => item.id === targetConversation!.id);
-        const refreshWorkspaceId = refreshedConversation?.workspace_id ?? workspaceId;
-        if (refreshWorkspaceId && refreshWorkspaceId === workspaceIdRef.current) {
-          const refreshNoteId = noteIdRef.current;
-          const refreshVersion = versionRef.current;
-          const noteSnapshot = await api<{ notes: Note[] }>(`/api/workspaces/${encodeURIComponent(refreshWorkspaceId)}/notes`).catch(() => null);
-          if (noteSnapshot && workspaceIdRef.current === refreshWorkspaceId) {
-            reconcileNotes(noteSnapshot.notes, refreshNoteId, refreshVersion);
-          }
-        }
+        await loadBootstrap().catch(() => null);
         if (stateChangedConversationId === targetConversation.id && conversationIdRef.current === targetConversation.id) {
           const refreshedConversationMessages = await api<{ messages: Message[]; usage: AiCallUsage[]; page: ConversationPage }>(
             `/api/conversations/${encodeURIComponent(targetConversation.id)}`).catch(() => null);
@@ -2203,9 +2511,14 @@ export function useApp(dialogs: DialogActions) {
         chatAbort.current = null;
         setChatLoading(false);
       }
+      if (mayWriteNotes) {
+        await invalidateNotes(undefined, true);
+        const activeWorkspace = workspaceIdRef.current;
+        if (activeWorkspace) await loadCompleteNotes(activeWorkspace, true).catch(() => null);
+      }
     }
   }, [agentImportHandoff, chatInput, chatLoading, conversations, fail, hasDirtyDraft, messages, mobilePanel, preNotesEnabled, preWebEnabled,
-    loadBootstrap, reconcileNotes, requireSaved, selectedConversation, selectedNote, selectedWorkspace, settingsOpen, settingsTab, workspaceId]);
+    invalidateNotes, loadBootstrap, loadCompleteNotes, modelCatalog, requireSaved, selectedConversation, selectedNote, selectedWorkspace, settingsOpen, settingsTab, workspaceId]);
 
   const stopChat = useCallback(() => chatAbort.current?.abort(), []);
 
@@ -2271,6 +2584,10 @@ export function useApp(dialogs: DialogActions) {
       const response = await fetch(`/api/workspaces/${encodeURIComponent(requestedWorkspaceId)}/import/preview`, {
         method: "POST", headers: { "content-type": "application/zip" }, body: file
       });
+      if (response.status === 401 || response.type === "opaqueredirect" || response.headers.get("content-type")?.includes("text/html")) {
+        redirectToAccess();
+        throw new ApiError("Access 工作階段已過期，正在重新驗證。", response.status || undefined);
+      }
       const result = await response.json() as { items?: ImportItem[]; tags?: ImportTagItem[]; summary?: { files: number; conflicts: number; skippedUnsupported?: number }; error?: string };
       if (!response.ok || !result.items) throw new ApiError(result.error ?? "匯入預覽失敗", response.status);
       if (workspaceIdRef.current !== requestedWorkspaceId) return;
@@ -2319,15 +2636,11 @@ export function useApp(dialogs: DialogActions) {
     const decision = Object.fromEntries(importPreview.filter((item) => item.conflict).map((item) => [item.path, mode])) as Record<string, "replace" | "skip">;
     setImportBusy(true);
     try {
-      const result = await api<{ complete?: boolean; imported: number; skipped: number; unchanged?: number; blocked?: number; tagsImported?: number; tagsSkipped?: number;
+      const result = await mutateNotes([requestedWorkspaceId], () => api<{ complete?: boolean; imported: number; skipped: number; unchanged?: number; blocked?: number; tagsImported?: number; tagsSkipped?: number;
         wikiBlocked?: Array<{ path: string }>; tagsBlocked?: string[]; preservedAliases?: string[]; error?: string; remainingPaths?: string[]; failedPath?: string }>(`/api/workspaces/${encodeURIComponent(requestedWorkspaceId)}/import`, {
         method: "POST", body: JSON.stringify({ items: importPreview, conflicts: decision, tags: tagImportPreview, tagDecisions: tagImportChoices })
-      });
+      }));
       if (workspaceIdRef.current !== requestedWorkspaceId) return;
-      const id = noteIdRef.current;
-      const baseVersion = versionRef.current;
-      const updated = await api<{ notes: Note[] }>(`/api/workspaces/${encodeURIComponent(requestedWorkspaceId)}/notes`);
-      if (workspaceIdRef.current === requestedWorkspaceId) reconcileNotes(updated.notes, id, baseVersion);
       if (result.complete === false) {
         setTagRefresh((value) => value + 1);
         const remainingCount = result.remainingPaths?.length ?? 0;
@@ -2346,7 +2659,7 @@ export function useApp(dialogs: DialogActions) {
       toast({ tone: "success", title: "匯入完成", detail: `筆記新增／更新 ${result.imported} 頁，略過 ${result.skipped} 頁，${result.unchanged ?? 0} 頁無變更；新增／更新 ${result.tagsImported ?? 0} 個標籤頁。${result.blocked ? ` ${result.blocked} 頁因標籤衝突略過。` : ""}${wikiBlockedDetail}${result.tagsBlocked?.length ? ` ${result.tagsBlocked.length} 個標籤頁因目標標籤被略過。` : ""}${result.preservedAliases?.length ? ` 保留 ${result.preservedAliases.length} 個仍有引用的舊別名。` : ""}` });
     } catch (cause) { void fail(cause, "匯入失敗"); }
     finally { setImportBusy(false); }
-  }, [fail, handleImport, importFile, importPreview, reconcileNotes, tagImportChoices, tagImportPreview, toast, workspaceId]);
+  }, [fail, handleImport, importFile, importPreview, mutateNotes, tagImportChoices, tagImportPreview, toast, workspaceId]);
 
   const exportNotes = useCallback(async () => {
     if (!workspaceId) return;
@@ -2377,9 +2690,11 @@ export function useApp(dialogs: DialogActions) {
       if (requestedWorkspaceId) {
         const requestedNoteId = noteIdRef.current;
         const requestedVersion = versionRef.current;
-        const result = await api<{ notes: Note[] }>(`/api/workspaces/${requestedWorkspaceId}/notes`);
+        await loadCompleteNotes(requestedWorkspaceId, true);
         if (workspaceIdRef.current !== requestedWorkspaceId) return;
-        reconcileNotes(result.notes, requestedNoteId, requestedVersion);
+        if (noteIdRef.current === requestedNoteId && versionRef.current === requestedVersion) {
+          reconcileNotes(canonicalNotesRef.current ?? [], requestedNoteId, requestedVersion);
+        }
       }
       if (requestedConversationId && !(activeChatRequest.current && activeChatConversationId.current === requestedConversationId)) {
         const result = await api<{ messages: Message[]; usage: AiCallUsage[]; page: ConversationPage }>(`/api/conversations/${requestedConversationId}`);
@@ -2394,7 +2709,7 @@ export function useApp(dialogs: DialogActions) {
       if (data.settings.credentials.openrouter.configured && !modelCatalog.length) void refreshModelCatalog();
       toast({ tone: "success", title: "已同步最新資料" });
     } catch (cause) { void fail(cause, "重新整理同步資料失敗"); }
-  }, [conversationId, fail, loadBootstrap, modelCatalog.length, reconcileNotes, refreshModelCatalog, toast, workspaceId]);
+  }, [conversationId, fail, loadBootstrap, loadCompleteNotes, modelCatalog.length, reconcileNotes, refreshModelCatalog, toast, workspaceId]);
 
   const requestNoteProposal = useCallback(async () => {
     if (!selectedNote || chatLoading || !requireSaved()) return;
@@ -2496,14 +2811,14 @@ export function useApp(dialogs: DialogActions) {
     const proceed = await guardDraft();
     if (!proceed?.()) return;
     try {
-      const created = await api<{ note: Note }>("/api/notes", {
+      const created = await mutateNotes([workspaceId], () => api<{ note: Note }>("/api/notes", {
         method: "POST", body: JSON.stringify({ workspaceId, path: result.path, body: `# ${title}\n\n` })
-      });
+      }));
       if (workspaceIdRef.current !== workspaceId) return;
       setNotes((current) => [...current, created.note].sort((a, b) => a.path.localeCompare(b.path)));
       if (proceed()) { abortActiveChat(); loadNote(created.note); setTagTab("notes"); setMobilePanel("edit"); }
     } catch (cause) { void fail(cause, "建立頁面失敗"); }
-  }, [abortActiveChat, dialogs, fail, guardDraft, loadNote, notes, selectNote, toast, workspaceId]);
+  }, [abortActiveChat, dialogs, fail, guardDraft, loadNote, mutateNotes, notes, selectNote, toast, workspaceId]);
 
   const saveSettings = useCallback(async () => {
     if (!settingsDraft) return;
@@ -2566,14 +2881,54 @@ export function useApp(dialogs: DialogActions) {
     const term = paletteQuery.trim();
     if (!term) { setSearchHits([]); return; }
     setSearchBusy(true);
+    let active = true;
     const timer = window.setTimeout(() => {
-      void api<{ results: SearchHit[] }>(`/api/workspaces/${workspaceId}/search?q=${encodeURIComponent(term.slice(0, 100))}`)
-        .then((result) => setSearchHits(result.results))
-        .catch(() => setSearchHits([]))
-        .finally(() => setSearchBusy(false));
+      const search = async () => {
+        try {
+          let complete = canonicalNotes;
+          const age = Date.now() - noteSyncedAtRef.current;
+          const fresh = Boolean(complete && workspaceIdRef.current === workspaceId
+            && !invalidatedNoteWorkspacesRef.current.has(workspaceId) && !noteCacheInvalidatedRef.current
+            && age >= 0 && age < NOTE_CACHE_TTL_MS);
+          if (complete && !fresh) {
+            try { complete = await ensureNotesFresh(workspaceId) ?? complete; }
+            catch { /* Use the existing full snapshot and keep its stale/error indicator. */ }
+          } else if (!complete) {
+            try { complete = await loadCompleteNotes(workspaceId); } catch { /* Fall back to the existing server search. */ }
+          }
+          const local = complete ? searchCompleteNotes(complete, term) : null;
+          if (local !== null) { if (active) setSearchHits(local); return; }
+          if (!active || workspaceIdRef.current !== workspaceId) return;
+          const result = await api<{ results: SearchHit[] }>(`/api/workspaces/${encodeURIComponent(workspaceId)}/search?q=${encodeURIComponent(term.slice(0, 100))}`);
+          if (active) setSearchHits(result.results);
+        } catch {
+          if (active) setSearchHits([]);
+        } finally { if (active) setSearchBusy(false); }
+      };
+      void search();
     }, 220);
-    return () => { window.clearTimeout(timer); setSearchBusy(false); };
-  }, [paletteQuery, paletteOpen, workspaceId]);
+    return () => { active = false; window.clearTimeout(timer); setSearchBusy(false); };
+  }, [canonicalNotes, ensureNotesFresh, loadCompleteNotes, paletteQuery, paletteOpen, workspaceId]);
+
+  useEffect(() => {
+    const onVisibilityChange = () => {
+      if (document.visibilityState !== "visible") {
+        setTagRefresh((current) => current + 1);
+        setTagDetailRefresh((current) => current + 1);
+        setTagNotesLoading(false);
+        setTagTargetNotesLoading(false);
+        return;
+      }
+      if (workspaceIdRef.current) {
+        if (tagTargetsDisabledWorkspaceRef.current === workspaceIdRef.current) tagTargetsDisabledWorkspaceRef.current = "";
+        void ensureNotesFresh(workspaceIdRef.current).catch(() => {});
+        setTagRefresh((current) => current + 1);
+        setTagDetailRefresh((current) => current + 1);
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => document.removeEventListener("visibilitychange", onVisibilityChange);
+  }, [ensureNotesFresh]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -2664,7 +3019,11 @@ export function useApp(dialogs: DialogActions) {
     renameWorkspaceTag, addWorkspaceTagAlias, removeWorkspaceTagAlias, mergeWorkspaceTag, deleteWorkspaceTag,
     rewriteWorkspaceTagAlias,
     selectTagTarget, selectWorkspaceTag, openTagByName, openWorkspaceTagByName: openLegacyTagByName, openTagNote,
-    loadMoreTagNotes, refreshTagIndex: () => setTagRefresh((value) => value + 1),
+    loadMoreTagNotes, refreshTagIndex: () => {
+      if (tagTargetsDisabledWorkspaceRef.current === workspaceIdRef.current) tagTargetsDisabledWorkspaceRef.current = "";
+      setTagRefresh((value) => value + 1);
+      setTagDetailRefresh((value) => value + 1);
+    },
     draft, getDraft, setDraft, savedBody, version, saveState, saveError, dirty, saveNote, reloadRemoteNote, addNoteTag,
     wikiImpact, checkWikiImpact,
     saveDraftAsCopy, renameOrMoveNote, deleteNote, currentBacklinks,
@@ -2686,7 +3045,7 @@ export function useApp(dialogs: DialogActions) {
     settingsBusy, saveSettings, modelCatalog, visibleModels,
     modelQuery, setModelQuery, modelLoading, modelError, refreshModelCatalog,
     credentialKeys, setCredentialKeys, credentialBusy, saveCredential, deleteCredential,
-    paletteOpen, setPaletteOpen, paletteQuery, setPaletteQuery, searchHits, searchBusy,
+    paletteOpen, setPaletteOpen, paletteQuery, setPaletteQuery, searchHits, searchBusy, noteSyncedAt, noteSyncError,
     exportNotes, exportChats, downloadAgentExport, refreshWorkspace, createWorkspace, createWorkspaceWithName, renameWorkspace,
     editWorkspaceDescription, deleteWorkspace, fail,
     sidebarWidth, chatWidth, resizeSidebar, resizeChat,
