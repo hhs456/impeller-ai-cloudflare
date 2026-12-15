@@ -22,6 +22,7 @@ let semanticStatus: "pending" | "failed" | "ready" = "ready";
 let indexStatusRequests: string[] = [];
 let indexedNotes = new Map<string, Note>();
 let indexStatusValue: "pending" | "failed" | "ready" = "ready";
+let indexStatusSequence: Array<"pending" | "failed" | "ready"> = [];
 
 function deferredResponse() {
   let resolve!: (response: Response) => void;
@@ -52,9 +53,10 @@ describe("useApp explicit note saves", () => {
     if (path.includes("/notes/index-status?")) {
       indexStatusRequests.push(path);
       const ids = new URL(`https://local${path}`).searchParams.get("ids")?.split(",") ?? [];
+      const statusValue = indexStatusSequence.shift() ?? indexStatusValue;
       return Response.json({ notes: ids.flatMap((id) => {
         const note = indexedNotes.get(id);
-        return note ? [{ id: note.id, version: note.version, embedding_status: indexStatusValue }] : [];
+        return note ? [{ id: note.id, version: note.version, embedding_status: statusValue }] : [];
       }) });
     }
     if (path === "/api/workspaces/workspace/tags") return Response.json({ tags: [tagPage], index: { status: "ready", indexed: 2, total: 2 } });
@@ -108,6 +110,7 @@ describe("useApp explicit note saves", () => {
     indexStatusRequests = [];
     indexedNotes = new Map();
     indexStatusValue = "ready";
+    indexStatusSequence = [];
     dialogs.choose.mockReset().mockResolvedValue(null);
     dialogs.prompt.mockReset().mockResolvedValue(null);
     list.mockReset().mockImplementation(() => Response.json({ notes: [first, second] }));
@@ -324,6 +327,38 @@ describe("useApp explicit note saves", () => {
     expect(indexStatusRequests).toHaveLength(2);
   });
 
+  it("confirms a timed-out failed index once in case background indexing finishes late", async () => {
+    const pending = { ...first, embedding_status: "pending" };
+    indexedNotes = new Map([[pending.id, pending]]);
+    indexStatusSequence = ["failed", "ready"];
+    list.mockImplementation(() => Response.json({ notes: [pending, second] }));
+
+    await act(async () => { await app.refreshWorkspace(); for (let i = 0; i < 12; i++) await Promise.resolve(); });
+    expect(indexStatusRequests).toHaveLength(1);
+    expect(app.notes.find((note) => note.id === first.id)?.embedding_status).toBe("pending");
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(60_000); for (let i = 0; i < 12; i++) await Promise.resolve(); });
+    expect(indexStatusRequests).toHaveLength(2);
+    expect(app.notes.find((note) => note.id === first.id)?.embedding_status).toBe("ready");
+    await act(() => vi.advanceTimersByTimeAsync(120_000));
+    expect(indexStatusRequests).toHaveLength(2);
+  });
+
+  it("manually refreshes the selected note index status without reindexing", async () => {
+    const failed = { ...first, embedding_status: "failed" };
+    indexedNotes = new Map([[failed.id, failed]]);
+    list.mockImplementation(() => Response.json({ notes: [failed, second] }));
+
+    await act(async () => { await app.refreshWorkspace(); });
+    expect(app.notes.find((note) => note.id === first.id)?.embedding_status).toBe("failed");
+
+    await act(async () => { await app.refreshNoteIndexStatus(); });
+    expect(indexStatusRequests).toHaveLength(1);
+    expect(app.notes.find((note) => note.id === first.id)?.embedding_status).toBe("ready");
+    expect(app.indexStatusRefreshing).toBe(false);
+    expect(put).not.toHaveBeenCalled();
+  });
+
   it("submits exactly one captured body and version on explicit save and accepts the server baseline", async () => {
     const serverBody = `${draft}\n`;
     put.mockReturnValueOnce(Response.json({ note: { ...first, body: serverBody, version: 5 } }));
@@ -338,6 +373,31 @@ describe("useApp explicit note saves", () => {
     expect(mutations()).toHaveLength(1);
     expect(put).toHaveBeenCalledExactlyOnceWith({ body: draft, version: first.version });
     expect(app).toMatchObject({ draft: serverBody, savedBody: serverBody, version: 5, dirty: false, saveState: "saved" });
+  });
+
+  it("recognizes a save already committed before an unstructured 503 response", async () => {
+    const committed = { ...first, body: draft, version: first.version + 1 };
+    put.mockResolvedValueOnce(new Response(null, { status: 503 }))
+      .mockResolvedValueOnce(Response.json({ error: "筆記已在其他裝置更新，請先重新載入。", code: "note_version_conflict", current: committed }, { status: 409 }));
+    await act(() => app.setDraft(draft));
+    let saving!: Promise<boolean>;
+    await act(() => { saving = app.saveNote(); });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(300);
+      expect(await saving).toBe(true);
+    });
+
+    expect(put).toHaveBeenCalledTimes(2);
+    expect(app).toMatchObject({ draft, savedBody: draft, version: committed.version, dirty: false, saveState: "saved" });
+  });
+
+  it("does not retry a save when the 503 contains a specific server error", async () => {
+    put.mockResolvedValueOnce(Response.json({ error: "Wiki 索引尚未就緒。", code: "wiki_snapshot_unavailable" }, { status: 503 }));
+    await act(() => app.setDraft(aliases));
+    await act(async () => { expect(await app.saveNote()).toBe(false); });
+
+    expect(put).toHaveBeenCalledTimes(1);
+    expect(app).toMatchObject({ draft: aliases, dirty: true, saveState: "blocked", saveError: "Wiki 索引尚未就緒。" });
   });
 
   it("returns to preview without a write when clean and after a successful explicit save", async () => {

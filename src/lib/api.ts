@@ -93,6 +93,28 @@ export async function deleteNoteRequest(noteId: string) {
   }
 }
 
+export async function saveNoteRequest(noteId: string, candidate: { body: string; version: number; path?: string }, currentPath: string) {
+  const path = `/api/notes/${encodeURIComponent(noteId)}`;
+  const save = () => api<{ note: Note }>(path, { method: "PUT", body: JSON.stringify(candidate) });
+  try {
+    return await save();
+  } catch (cause) {
+    if (!(cause instanceof ApiError) || cause.status !== 503 || cause.message !== "請求失敗 (503)") throw cause;
+  }
+
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  try {
+    return await save();
+  } catch (cause) {
+    const expectedPath = candidate.path ?? currentPath;
+    if (cause instanceof ApiError && cause.code === "note_version_conflict" && cause.current
+      && cause.current.body === candidate.body && cause.current.path === expectedPath) {
+      return { note: cause.current };
+    }
+    throw cause;
+  }
+}
+
 export async function downloadFile(path: string, fallbackName: string) {
   const response = await fetch(path);
   if (response.type === "opaqueredirect" || response.status === 401 || response.headers.get("content-type")?.includes("text/html")) {

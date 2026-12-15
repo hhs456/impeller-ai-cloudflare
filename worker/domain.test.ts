@@ -54,4 +54,12 @@ describe("markdown indexing helpers", () => {
     expect(chunks).toHaveLength(3);
     expect(chunks.every((chunk) => chunk.length <= 1000)).toBe(true);
   });
+
+  it("keeps surrogate pairs intact when splitting long Unicode text", () => {
+    const text = `${"a".repeat(1199)}😀b`;
+    const chunks = splitIntoChunks(text);
+    expect(chunks.join("")).toBe(text);
+    expect(chunks).toEqual(["a".repeat(1199), "😀b"]);
+    expect(chunks.every((chunk) => !/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u.test(chunk))).toBe(true);
+  });
 });

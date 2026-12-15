@@ -396,8 +396,13 @@ async function refreshEmbedding(env: Env, note: MoveNote) {
     }
     await env.DB.prepare("UPDATE notes SET embedding_status = 'ready' WHERE id = ? AND owner_id = ? AND workspace_id = ? AND version = ?")
       .bind(note.id, note.owner_id, note.workspace_id, note.version).run();
-  } catch {
-    await env.DB.prepare("UPDATE notes SET embedding_status = 'failed' WHERE id = ? AND owner_id = ? AND workspace_id = ? AND version = ?")
-      .bind(note.id, note.owner_id, note.workspace_id, note.version).run();
+  } catch (cause) {
+    console.error("Failed to refresh moved note embedding", note.id, note.version, cause);
+    try {
+      await env.DB.prepare("UPDATE notes SET embedding_status = 'failed' WHERE id = ? AND owner_id = ? AND workspace_id = ? AND version = ?")
+        .bind(note.id, note.owner_id, note.workspace_id, note.version).run();
+    } catch (statusError) {
+      console.error("Failed to record moved note embedding failure", note.id, note.version, statusError);
+    }
   }
 }

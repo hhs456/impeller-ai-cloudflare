@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ApiError, api, deleteNoteRequest, downloadFile, isAccessFailure, redirectToAccess } from "./api";
+import { ApiError, api, deleteNoteRequest, downloadFile, isAccessFailure, redirectToAccess, saveNoteRequest } from "./api";
 import { createFrameBatcher, loadAndSelectVariant, mergeEmbeddingStatuses, mergeInterruptedAssistant, mergeOlderMessages, mergeToolEvent, noteConversationPayload, noteProposalPayload } from "./chat-state";
 import { applyTheme, readStoredNumber, readTheme, writeStoredNumber } from "./theme";
 import { searchCompleteNotes } from "./note-search";
@@ -129,6 +129,7 @@ export function useApp(dialogs: DialogActions) {
   const [version, setVersion] = useState(0);
   const [saveState, setSaveStateState] = useState<SaveState>("saved");
   const [saveError, setSaveError] = useState("");
+  const [indexStatusRefreshing, setIndexStatusRefreshing] = useState(false);
   const [wikiImpact, setWikiImpact] = useState<WikiImpact | null>(null);
   const [editorMode, setEditorMode] = useState<EditorMode>("preview");
   const [mobilePanel, setMobilePanel] = useState<MobilePanel>("edit");
@@ -199,6 +200,7 @@ export function useApp(dialogs: DialogActions) {
   notesRef.current = notes;
   const canonicalNotesRef = useRef<Note[] | null>(null);
   const noteSyncedAtRef = useRef(0);
+  const lateEmbeddingChecks = useRef(new Set<string>());
   const noteCacheInvalidatedRef = useRef(true);
   const invalidatedNoteWorkspacesRef = useRef(new Set<string>());
   const workspaceEntryRef = useRef(0);
@@ -796,6 +798,48 @@ export function useApp(dialogs: DialogActions) {
     return () => { active = false; };
   }, [selectedTagTarget, tagDetailRefresh, tagTargetsEnabled, tagTargetsStatus.status, workspaceId]);
 
+  const applyIndexStatuses = useCallback(async (targetWorkspaceId: string, statuses: Array<{ id: string; version: number; embedding_status: string }>) => {
+    if (!statuses.length || workspaceIdRef.current !== targetWorkspaceId) return;
+    setNotes((current) => mergeEmbeddingStatuses(current, statuses));
+    notesRef.current = mergeEmbeddingStatuses(notesRef.current, statuses);
+    if (canonicalNotesRef.current) {
+      const next = mergeEmbeddingStatuses(canonicalNotesRef.current, statuses);
+      canonicalNotesRef.current = next;
+      setCanonicalNotes(next);
+      const scope = activeCacheScopeRef.current;
+      if (scope && noteSyncedAtRef.current) {
+        const generation = await getNoteCacheGeneration(scope, targetWorkspaceId).catch(() => null);
+        if (generation !== null) await writeNoteSnapshot(scope, targetWorkspaceId, next, noteSyncedAtRef.current, generation).catch(() => false);
+      }
+    }
+  }, []);
+
+  const refreshNoteIndexStatus = useCallback(async () => {
+    const targetWorkspaceId = workspaceIdRef.current;
+    const targetNoteId = noteIdRef.current;
+    const currentNote = (canonicalNotesRef.current ?? notesRef.current)
+      .find((note) => note.id === targetNoteId && note.workspace_id === targetWorkspaceId);
+    if (!targetWorkspaceId || !currentNote) return;
+
+    setIndexStatusRefreshing(true);
+    try {
+      const query = new URLSearchParams({ ids: currentNote.id });
+      const result = await api<{ notes: Array<{ id: string; version: number; embedding_status: string }> }>(
+        `/api/workspaces/${encodeURIComponent(targetWorkspaceId)}/notes/index-status?${query}`);
+      if (workspaceIdRef.current !== targetWorkspaceId) return;
+      const status = result.notes.find((note) => note.id === currentNote.id);
+      if (!status || status.version !== currentNote.version) {
+        await loadCompleteNotesRef.current(targetWorkspaceId, true);
+        return;
+      }
+      await applyIndexStatuses(targetWorkspaceId, [status]);
+    } catch (cause) {
+      fail(cause, "更新索引狀態失敗");
+    } finally {
+      setIndexStatusRefreshing(false);
+    }
+  }, [applyIndexStatuses, fail]);
+
   useEffect(() => {
     if (!workspaceId || !hasPendingEmbeddings || document.visibilityState !== "visible") return;
     const targetWorkspaceId = workspaceId;
@@ -804,6 +848,7 @@ export function useApp(dialogs: DialogActions) {
     let attempt = 0;
     const poll = async () => {
       let retry = false;
+      let recheckLateFailure = false;
       try {
         const pendingNotes = (canonicalNotesRef.current ?? notesRef.current)
           .filter((note) => note.workspace_id === targetWorkspaceId && note.embedding_status === "pending");
@@ -821,21 +866,16 @@ export function useApp(dialogs: DialogActions) {
           for (const note of batch) {
             const status = byId.get(note.id);
             if (!status || status.version !== note.version) { needsFullSync = true; continue; }
+            const statusKey = `${targetWorkspaceId}:${note.id}:${note.version}`;
+            if (status.embedding_status === "failed" && !lateEmbeddingChecks.current.has(statusKey)) {
+              lateEmbeddingChecks.current.add(statusKey);
+              recheckLateFailure = true;
+              continue;
+            }
+            lateEmbeddingChecks.current.delete(statusKey);
             matched.push(status);
           }
-          if (matched.length) {
-            setNotes((current) => mergeEmbeddingStatuses(current, matched));
-            if (canonicalNotesRef.current) {
-              const next = mergeEmbeddingStatuses(canonicalNotesRef.current, matched);
-              canonicalNotesRef.current = next;
-              setCanonicalNotes(next);
-              const scope = activeCacheScopeRef.current;
-              if (scope && noteSyncedAtRef.current) {
-                const generation = await getNoteCacheGeneration(scope, targetWorkspaceId).catch(() => null);
-                if (generation !== null) await writeNoteSnapshot(scope, targetWorkspaceId, next, noteSyncedAtRef.current, generation).catch(() => false);
-              }
-            }
-          }
+          if (matched.length) await applyIndexStatuses(targetWorkspaceId, matched);
         }
         if (needsFullSync) await loadCompleteNotesRef.current(targetWorkspaceId, true);
         retry = (canonicalNotesRef.current ?? notesRef.current).some((note) => note.workspace_id === targetWorkspaceId && note.embedding_status === "pending");
@@ -845,12 +885,14 @@ export function useApp(dialogs: DialogActions) {
         attempt++;
       }
       if (active && retry && document.visibilityState === "visible") {
-        timer = window.setTimeout(() => { if (document.visibilityState === "visible") void poll(); }, INDEX_RETRY_MS[Math.min(attempt - 1, INDEX_RETRY_MS.length - 1)]!);
+        const delay = recheckLateFailure ? INDEX_RETRY_MS[INDEX_RETRY_MS.length - 1]!
+          : INDEX_RETRY_MS[Math.min(attempt - 1, INDEX_RETRY_MS.length - 1)]!;
+        timer = window.setTimeout(() => { if (document.visibilityState === "visible") void poll(); }, delay);
       }
     };
     void poll();
     return () => { active = false; window.clearTimeout(timer); };
-  }, [tagRefresh, workspaceId, hasPendingEmbeddings]);
+  }, [applyIndexStatuses, tagRefresh, workspaceId, hasPendingEmbeddings]);
 
   useEffect(() => {
     if (!selectedNote) return;
@@ -1211,7 +1253,7 @@ export function useApp(dialogs: DialogActions) {
       }
       await invalidateNotes([workspace]);
       writing = true;
-      const { note } = await api<{ note: Note }>(`/api/notes/${id}`, { method: "PUT", body: payload });
+      const { note } = await saveNoteRequest(id, candidate, selectedNoteRef.current?.id === id ? selectedNoteRef.current.path : "");
       if (workspaceIdRef.current === workspace) updateStoredNote(note);
       if (stillOpen()) {
         if (revision !== draftRevision.current && note.body !== submittedDraft) {
@@ -3147,6 +3189,7 @@ export function useApp(dialogs: DialogActions) {
     draft, getDraft, setDraft, draftRevision: draftRevision.current, setDraftSelection, beginDraftComposition, endDraftComposition,
     undoDraft, redoDraft, canUndoDraft: draftHistory.current.canUndo, canRedoDraft: draftHistory.current.canRedo,
     savedBody, version, saveState, saveError, dirty, saveNote, saveAndView, reloadRemoteNote, addNoteTag,
+    indexStatusRefreshing, refreshNoteIndexStatus,
     wikiImpact, checkWikiImpact,
     saveDraftAsCopy, renameOrMoveNote, deleteNote, currentBacklinks,
     editorMode, setEditorMode, mobilePanel, setMobilePanel, query, setQuery,

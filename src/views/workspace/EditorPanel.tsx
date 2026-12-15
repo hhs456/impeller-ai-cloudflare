@@ -1,7 +1,7 @@
 import {
   AlertTriangle, Bold, Check, Code2, Columns2, Eye, FileCode2, Globe, Heading, Hash, IndentDecrease, IndentIncrease,
   Italic, Link2, List, ListOrdered, ListTodo, Loader2, FolderInput, MoreHorizontal, PencilLine, Plus, Quote, Redo2,
-  Save, Sparkles, Strikethrough, Trash2, Undo2, Wand2
+  RefreshCw, Save, Sparkles, Strikethrough, Trash2, Undo2, Wand2
 } from "lucide-react";
 import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { KeyboardEvent as ReactKeyboardEvent, MouseEvent, RefObject } from "react";
@@ -494,6 +494,13 @@ export function EditorPanel({ app, aliasManageRef, onManageAliases }: {
               <Badge tone={note.embedding_status === "ready" ? "success" : note.embedding_status === "pending" ? "warning" : "danger"} dot>
                 {note.embedding_status === "ready" ? "已索引" : note.embedding_status === "pending" ? "索引重建中" : "索引失敗"}
               </Badge>
+              <Button size="sm" variant="ghost" className="index-status-refresh" type="button"
+                icon={<RefreshCw className={app.indexStatusRefreshing ? "spin" : undefined} />}
+                loading={app.indexStatusRefreshing} disabled={app.indexStatusRefreshing}
+                title="重新查詢伺服器上的索引狀態，不會重新執行索引"
+                onClick={() => void app.refreshNoteIndexStatus()}>
+                更新狀態
+              </Button>
             </span>
             <label className="proposal-web-toggle" title={!app.bootstrap?.settings.credentials.tavily.configured ? "需先設定 Tavily Key" : "只影響下一次手動提案，不會改動對話設定"}>
               <input type="checkbox" checked={app.proposalWebEnabled} disabled={!app.bootstrap?.settings.credentials.tavily.configured}

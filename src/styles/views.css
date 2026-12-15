@@ -595,6 +595,7 @@
   background: var(--surface-2);
 }
 .editor-foot .btn { margin-left: auto; }
+.editor-foot .index-status-refresh { margin-left: 0; }
 .foot-meta { display: inline-flex; align-items: center; gap: 6px; color: var(--text-4); font-size: var(--fs-2xs); }
 .foot-meta b { color: var(--text-2); font-weight: 600; font-family: var(--font-mono); }
 
@@ -1222,6 +1223,7 @@
   .files-foot { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .editor-foot { min-height: 0; flex-wrap: wrap; gap: 6px; padding: 7px var(--sp-3); }
   .editor-foot .btn { margin-left: 0; width: 100%; order: -1; }
+  .editor-foot .index-status-refresh { width: auto; order: 0; }
   .editor-foot .foot-meta { font-size: var(--fs-2xs); line-height: 1.5; }
   .editor-foot .foot-meta:last-of-type { margin-left: auto; }
   .tag-editor-merge { width: 100%; margin-left: 0; order: -1; }

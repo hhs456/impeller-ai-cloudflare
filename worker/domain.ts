@@ -61,9 +61,16 @@ export function splitIntoChunks(markdown: string, maxChars = 1200): string[] {
   const chunks: string[] = [];
   let current = "";
   for (const paragraph of paragraphs) {
-    const pieces = paragraph.length > maxChars
-      ? paragraph.match(new RegExp(`[\\s\\S]{1,${maxChars}}`, "g")) ?? [paragraph]
-      : [paragraph];
+    const pieces: string[] = [];
+    let piece = "";
+    for (const character of paragraph) {
+      if (piece && piece.length + character.length > maxChars) {
+        pieces.push(piece);
+        piece = "";
+      }
+      piece += character;
+    }
+    if (piece || !paragraph) pieces.push(piece);
     for (const piece of pieces) {
       if (current && current.length + piece.length + 2 > maxChars) {
         chunks.push(current);
