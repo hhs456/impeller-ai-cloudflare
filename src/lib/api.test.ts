@@ -1,8 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { api, restartAccessSession } from "./api";
+import { api, deleteNoteRequest, restartAccessSession } from "./api";
 
 describe("api Access redirects", () => {
-  afterEach(() => vi.unstubAllGlobals());
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
 
   it("navigates to Access when fetch receives an opaque redirect", async () => {
     const assign = vi.fn();
@@ -25,6 +28,44 @@ describe("api Access redirects", () => {
     await expect(api("/api/bootstrap")).rejects.toMatchObject({
       message: "無法連線到伺服器。請檢查網路連線，以及瀏覽器是否封鎖此網站的請求。"
     });
+  });
+
+  it("retries a note delete once after an unstructured 503", async () => {
+    vi.useFakeTimers();
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(new Response(null, { status: 503 }))
+      .mockResolvedValueOnce(Response.json({ ok: true }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const result = deleteNoteRequest("note/1");
+    await vi.advanceTimersByTimeAsync(300);
+
+    await expect(result).resolves.toEqual({ ok: true });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock).toHaveBeenLastCalledWith("/api/notes/note%2F1", expect.objectContaining({ method: "DELETE" }));
+  });
+
+  it("treats a retry 404 as success when the first delete returned 503", async () => {
+    vi.useFakeTimers();
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(new Response(null, { status: 503 }))
+      .mockResolvedValueOnce(Response.json({ error: "找不到筆記。" }, { status: 404 }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const result = deleteNoteRequest("note-1");
+    await vi.advanceTimersByTimeAsync(300);
+
+    await expect(result).resolves.toEqual({ ok: true });
+  });
+
+  it("does not retry a structured 503 with a specific server error", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(Response.json({ error: "Wiki 索引尚未就緒。" }, { status: 503 }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    await expect(deleteNoteRequest("note-1")).rejects.toMatchObject({
+      message: "Wiki 索引尚未就緒。", status: 503
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
   it("clears the current Access app session and returns to the same URL", async () => {

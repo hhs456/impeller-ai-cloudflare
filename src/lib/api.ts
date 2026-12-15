@@ -74,6 +74,25 @@ export async function api<T>(path: string, init?: RequestInit): Promise<T> {
   return response.json() as Promise<T>;
 }
 
+export async function deleteNoteRequest(noteId: string) {
+  const path = `/api/notes/${encodeURIComponent(noteId)}`;
+  const remove = () => api<{ ok: true }>(path, { method: "DELETE" });
+  try {
+    return await remove();
+  } catch (cause) {
+    if (!(cause instanceof ApiError) || cause.status !== 503 || cause.message !== "請求失敗 (503)") throw cause;
+  }
+
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  try {
+    return await remove();
+  } catch (cause) {
+    // A gateway may return 503 after the first delete already committed.
+    if (cause instanceof ApiError && cause.status === 404) return { ok: true as const };
+    throw cause;
+  }
+}
+
 export async function downloadFile(path: string, fallbackName: string) {
   const response = await fetch(path);
   if (response.type === "opaqueredirect" || response.status === 401 || response.headers.get("content-type")?.includes("text/html")) {

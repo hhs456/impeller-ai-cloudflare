@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ApiError, api, downloadFile, isAccessFailure, redirectToAccess } from "./api";
+import { ApiError, api, deleteNoteRequest, downloadFile, isAccessFailure, redirectToAccess } from "./api";
 import { createFrameBatcher, loadAndSelectVariant, mergeEmbeddingStatuses, mergeInterruptedAssistant, mergeOlderMessages, mergeToolEvent, noteConversationPayload, noteProposalPayload } from "./chat-state";
 import { applyTheme, readStoredNumber, readTheme, writeStoredNumber } from "./theme";
 import { searchCompleteNotes } from "./note-search";
@@ -2023,7 +2023,7 @@ export function useApp(dialogs: DialogActions) {
     try {
       await mutateNotes([current.workspace_id], () => {
         if (!deleteProceed?.()) throw new ApiError("刪除已取消，因為目前草稿或選取狀態已變更。");
-        return api<{ ok: true }>(`/api/notes/${current.id}`, { method: "DELETE" });
+        return deleteNoteRequest(current.id);
       });
       removeStoredNote(current.id);
       if (workspaceIdRef.current === current.workspace_id) {
