@@ -4,6 +4,8 @@ import type { AnchorHTMLAttributes, ReactNode } from "react";
 import ReactMarkdown, { defaultUrlTransform } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { safeMarkdownUrl } from "./markdown-url";
+import { markdownSourceMarkerPlugin } from "../lib/markdown-source";
+import type { MarkdownSourceOffsets } from "../lib/markdown-source";
 
 const markdownPlugins = [remarkGfm];
 
@@ -14,7 +16,14 @@ function rawText(node: ReactNode): string {
   return "";
 }
 
-function CodeBlock({ code, language }: { code: string; language?: string }) {
+type SourceAttributes = {
+  "data-source-start"?: string;
+  "data-source-offsets"?: string;
+  "data-source-block-start"?: string;
+  "data-source-block-end"?: string;
+};
+
+function CodeBlock({ code, language, sourceAttributes }: { code: string; language?: string; sourceAttributes?: SourceAttributes }) {
   const [copied, setCopied] = useState(false);
 
   const copy = async () => {
@@ -36,7 +45,7 @@ function CodeBlock({ code, language }: { code: string; language?: string }) {
           <span>{copied ? "已複製" : "複製"}</span>
         </button>
       </div>
-      <pre><code>{code}</code></pre>
+      <pre><code className={sourceAttributes ? "md-source-leaf" : undefined} {...sourceAttributes}>{code}</code></pre>
     </div>
   );
 }
@@ -44,12 +53,15 @@ function CodeBlock({ code, language }: { code: string; language?: string }) {
 export const MarkdownBody = memo(function MarkdownBody({
   source,
   onWikiLink,
+  sourceOffsets,
   className = ""
 }: {
   source: string;
   onWikiLink?: (target: string) => void;
+  sourceOffsets?: MarkdownSourceOffsets;
   className?: string;
 }) {
+  const plugins = useMemo(() => sourceOffsets ? [remarkGfm, markdownSourceMarkerPlugin(sourceOffsets)] : markdownPlugins, [sourceOffsets]);
   const components = useMemo(() => ({
     a: (props: AnchorHTMLAttributes<HTMLAnchorElement> & { href?: string }) => {
       const { href, children, ...rest } = props;
@@ -59,6 +71,7 @@ export const MarkdownBody = memo(function MarkdownBody({
             {...rest}
             href="#"
             className="wiki-link"
+            data-wiki-target={sourceOffsets ? href.slice(5) : undefined}
             onClick={(event) => { event.preventDefault(); onWikiLink?.(href.slice(5)); }}
           >
             {children}
@@ -70,18 +83,25 @@ export const MarkdownBody = memo(function MarkdownBody({
     pre: ({ children }: { children?: ReactNode }) => {
       const child = Array.isArray(children) ? children[0] : children;
       if (child && typeof child === "object" && "props" in child) {
-        const inner = child as { props: { className?: string; children?: ReactNode } };
+        const inner = child as { props: { className?: string; children?: ReactNode } & SourceAttributes };
         const language = /language-(\w+)/.exec(inner.props.className ?? "")?.[1];
-        return <CodeBlock language={language} code={rawText(inner.props.children).replace(/\n$/, "")} />;
+        const sourceAttributes = inner.props["data-source-start"] || inner.props["data-source-offsets"]
+          || inner.props["data-source-block-start"] ? {
+            "data-source-start": inner.props["data-source-start"],
+            "data-source-offsets": inner.props["data-source-offsets"],
+            "data-source-block-start": inner.props["data-source-block-start"],
+            "data-source-block-end": inner.props["data-source-block-end"]
+          } : undefined;
+        return <CodeBlock language={language} code={rawText(inner.props.children).replace(/\n$/, "")} sourceAttributes={sourceAttributes} />;
       }
       return <pre>{children}</pre>;
     }
-  }), [onWikiLink]);
+  }), [onWikiLink, sourceOffsets]);
 
   return (
     <div className={`prose ${className}`}>
       <ReactMarkdown
-        remarkPlugins={markdownPlugins}
+        remarkPlugins={plugins}
         urlTransform={onWikiLink ? safeMarkdownUrl : defaultUrlTransform}
         components={components}
       >

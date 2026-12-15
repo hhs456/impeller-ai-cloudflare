@@ -1,4 +1,5 @@
-.shell { display: flex; height: 100dvh; flex-direction: column; background: var(--bg); }
+.shell { display: flex; height: 100vh; flex-direction: column; background: var(--bg); }
+@supports (height: 100dvh) { .shell { height: 100dvh; } }
 
 .topbar {
   position: relative;
@@ -497,6 +498,19 @@
 
 .editor-body { display: flex; flex: 1; min-height: 0; background: var(--surface); }
 .editor-body.mode-edit .md-source, .editor-body.mode-preview .md-render { flex: 1; min-width: 0; }
+.format-toolbar {
+  display: flex;
+  flex: 0 0 auto;
+  gap: 4px;
+  overflow-x: auto;
+  padding: 4px var(--sp-3);
+  border-bottom: 1px solid var(--line-soft);
+  background: var(--surface-2);
+  overscroll-behavior-x: contain;
+  scrollbar-width: thin;
+}
+.format-tool-group { display: flex; flex: 0 0 auto; gap: 2px; padding-right: 4px; border-right: 1px solid var(--line); }
+.format-tool-group:last-child { padding-right: 0; border-right: 0; }
 .md-source {
   min-height: 0;
   resize: none;
@@ -1160,6 +1174,11 @@
   .workspace { display: block; position: relative; }
   .workspace > .workspace-col { position: absolute; inset: 0 0 var(--nav-h); display: none; }
   .workspace > .workspace-col.mobile-active { display: flex; animation: fade var(--t) var(--ease); }
+  .workspace.keyboard-open { height: var(--keyboard-workspace-height); min-height: 0; flex: 0 0 var(--keyboard-workspace-height); }
+  .workspace.keyboard-open > .workspace-col { inset: 0; }
+  .workspace.keyboard-open .mobile-nav { display: none; }
+  .editor-panel.keyboard-open .save-pill { display: inline-flex; }
+  .editor-panel.keyboard-open .editor-links, .editor-panel.keyboard-open .editor-foot { display: none; }
   .resize-handle { display: none; }
   .editor-body.mode-split { grid-template-columns: minmax(0, 1fr); }
   .mode-split .md-render { display: none; }

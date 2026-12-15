@@ -1,13 +1,20 @@
 import {
-  AlertTriangle, Check, Eye, Columns2, FileCode2, Globe, Hash, Link2, Loader2,
-  FolderInput, MoreHorizontal, PencilLine, Plus, Save, Sparkles, Trash2, Wand2
+  AlertTriangle, Bold, Check, Code2, Columns2, Eye, FileCode2, Globe, Heading, Hash, IndentDecrease, IndentIncrease,
+  Italic, Link2, List, ListOrdered, ListTodo, Loader2, FolderInput, MoreHorizontal, PencilLine, Plus, Quote, Redo2,
+  Save, Sparkles, Strikethrough, Trash2, Undo2, Wand2
 } from "lucide-react";
 import { useLayoutEffect, useMemo, useRef, useState } from "react";
-import type { RefObject } from "react";
+import type { KeyboardEvent as ReactKeyboardEvent, MouseEvent, RefObject } from "react";
 import { Badge, Button, EmptyState, IconButton, Segmented } from "../../ui/primitives";
 import { Menu, MenuItem, MenuSeparator } from "../../ui/overlay";
 import { MarkdownBody } from "../../ui/markdown";
 import { countWords, fileNameOf, relativeTime, wikiMarkdown } from "../../lib/utils";
+import { clearQueuedNavigation, queueNavigation } from "../../lib/deferred-navigation";
+import type { DeferredNavigation } from "../../lib/deferred-navigation";
+import { applyEditorCommand, canIndentMarkdown } from "../../lib/editor-commands";
+import type { EditorCommand, EditorSelection } from "../../lib/editor-commands";
+import { keyboardWorkspaceHeight } from "../../lib/keyboard-viewport";
+import { toSourceOffset, toTextareaOffset, wikiMarkdownWithSourceOffsets } from "../../lib/markdown-source";
 import { parseNoteMarkdown } from "../../../shared/note-markdown";
 import type { AppController } from "../../lib/useApp";
 import { AliasHeader } from "./AliasControls";
@@ -33,14 +40,247 @@ export function EditorPanel({ app, aliasManageRef, onManageAliases }: {
   const backlinkSummary = app.currentBacklinks?.error ? "反向連結不可用"
     : app.currentBacklinks ? `${backlinks.length} 個反向連結` : "載入反向連結中";
   const source = useRef<HTMLTextAreaElement>(null);
-  const [selection, setSelection] = useState<{ start: number; end: number } | null>(null);
+  const [selection, setSelection] = useState<{ noteId: string; revision: number; start: number; end: number; direction?: EditorSelection["direction"] } | null>(null);
+  const [editorSelection, setEditorSelection] = useState<EditorSelection>({ start: 0, end: 0, direction: "none" });
+  const editorSelectionRef = useRef(editorSelection);
+  const pendingLink = useRef<DeferredNavigation | null>(null);
+  const [narrowViewport, setNarrowViewport] = useState(false);
+  const [editorFocused, setEditorFocused] = useState(false);
+  const [keyboardVisible, setKeyboardVisible] = useState(false);
+  const keyboardBaseline = useRef(0);
+  const keyboardBaselineWidth = useRef(0);
   useLayoutEffect(() => {
-    if (!source.current || !selection) return;
-    source.current.focus();
-    source.current.setSelectionRange(selection.start, selection.end);
+    const media = window.matchMedia("(max-width: 940px)");
+    const update = () => setNarrowViewport(media.matches);
+    keyboardBaseline.current = window.innerHeight;
+    keyboardBaselineWidth.current = window.innerWidth;
+    update();
+    media.addEventListener("change", update);
+    return () => media.removeEventListener("change", update);
+  }, []);
+  useLayoutEffect(() => {
+    const viewport = window.visualViewport;
+    const workspace = source.current?.closest<HTMLElement>(".workspace");
+    if (!narrowViewport || !viewport || !workspace || !editorFocused || document.activeElement !== source.current) {
+      workspace?.classList.remove("keyboard-open");
+      workspace?.style.removeProperty("--keyboard-workspace-height");
+      setKeyboardVisible(false);
+      return;
+    }
+    let frame = 0;
+    const update = () => {
+      if (frame) cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(() => {
+        if (Math.abs(window.innerWidth - keyboardBaselineWidth.current) > 120) {
+          keyboardBaseline.current = window.innerHeight;
+          keyboardBaselineWidth.current = window.innerWidth;
+        }
+        const available = keyboardWorkspaceHeight({
+          focused: document.activeElement === source.current,
+          baselineHeight: keyboardBaseline.current,
+          viewportHeight: viewport.height,
+          offsetTop: viewport.offsetTop,
+          scale: viewport.scale,
+          workspaceTop: workspace.getBoundingClientRect().top
+        });
+        if (available === null) {
+          workspace.classList.remove("keyboard-open");
+          workspace.style.removeProperty("--keyboard-workspace-height");
+          setKeyboardVisible(false);
+          return;
+        }
+        workspace.style.setProperty("--keyboard-workspace-height", `${available}px`);
+        workspace.classList.add("keyboard-open");
+        setKeyboardVisible(true);
+      });
+    };
+    viewport.addEventListener("resize", update);
+    viewport.addEventListener("scroll", update);
+    window.addEventListener("resize", update);
+    update();
+    return () => {
+      viewport.removeEventListener("resize", update);
+      viewport.removeEventListener("scroll", update);
+      window.removeEventListener("resize", update);
+      if (frame) cancelAnimationFrame(frame);
+      workspace.classList.remove("keyboard-open");
+      workspace.style.removeProperty("--keyboard-workspace-height");
+    };
+  }, [app.editorMode, editorFocused, narrowViewport, note?.id]);
+  useLayoutEffect(() => {
+    if (narrowViewport && app.editorMode === "split") app.setEditorMode("edit");
+  }, [app.editorMode, app.setEditorMode, narrowViewport]);
+  useLayoutEffect(() => {
+    const initial = { start: 0, end: 0, direction: "none" as const };
+    editorSelectionRef.current = initial;
+    setEditorSelection(initial);
+  }, [note?.id]);
+  useLayoutEffect(() => {
+    if (!selection) return;
+    if (selection.noteId !== note?.id || selection.revision !== app.draftRevision) {
+      setSelection(null);
+      return;
+    }
+    if (!source.current) return;
+    source.current.focus({ preventScroll: true });
+    source.current.setSelectionRange(selection.start, selection.end, selection.direction ?? "none");
+    const restored = { start: selection.start, end: selection.end, direction: selection.direction };
+    editorSelectionRef.current = restored;
+    setEditorSelection(restored);
+    app.setDraftSelection(restored);
     setSelection(null);
-  }, [selection, app.editorMode]);
+  }, [app.draftRevision, app.editorMode, app.setDraftSelection, note?.id, selection]);
+  useLayoutEffect(() => () => {
+    clearQueuedNavigation(pendingLink);
+  }, [app.draftRevision, app.editorMode, narrowViewport, note?.id]);
+  const previewSource = useMemo(() => note && !narrowViewport && app.editorMode === "preview"
+    ? wikiMarkdownWithSourceOffsets(app.draft, parsed) : undefined,
+  [app.draft, app.editorMode, narrowViewport, note?.id, parsed]);
+  const renderedMarkdown = previewSource?.markdown ?? wikiMarkdown(app.draft, parsed);
   const words = countWords(app.draft);
+  const modeOptions = narrowViewport ? MODES.filter(({ value }) => value !== "split") : MODES;
+
+  const rememberSelection = (next: EditorSelection) => {
+    editorSelectionRef.current = next;
+    setEditorSelection(next);
+  };
+  const selectionFromTextarea = (textarea: HTMLTextAreaElement): EditorSelection => ({
+    start: textarea.selectionStart,
+    end: textarea.selectionEnd,
+    direction: textarea.selectionDirection
+  });
+  const runCommand = (command: EditorCommand) => {
+    if (!note) return;
+    const current = editorSelectionRef.current;
+    const sourceStart = toSourceOffset(app.draft, current.start);
+    const sourceEnd = toSourceOffset(app.draft, current.end);
+    const result = applyEditorCommand(app.draft, { start: sourceStart, end: sourceEnd, direction: current.direction }, command);
+    if (result.value === app.draft) return;
+    const nextSelection: EditorSelection = {
+      start: toTextareaOffset(result.value, result.selection.start),
+      end: toTextareaOffset(result.value, result.selection.end),
+      direction: result.selection.direction
+    };
+    rememberSelection(nextSelection);
+    app.setDraft(result.value, { kind: "command", selection: nextSelection });
+    setSelection({ noteId: note.id, revision: app.draftRevision + 1, ...nextSelection });
+  };
+  const restoreHistory = (entry: ReturnType<typeof app.undoDraft>) => {
+    if (!entry || !note) return;
+    const nextSelection = entry.selection ?? { start: 0, end: 0, direction: "none" as const };
+    rememberSelection(nextSelection);
+    setSelection({ noteId: note.id, revision: app.draftRevision + 1, ...nextSelection });
+  };
+  const keepTextareaFocus = (event: MouseEvent<HTMLButtonElement>) => event.preventDefault();
+  const rawSelection = {
+    start: toSourceOffset(app.draft, editorSelection.start),
+    end: toSourceOffset(app.draft, editorSelection.end)
+  };
+  const indentEnabled = canIndentMarkdown(app.draft, rawSelection.start, rawSelection.end);
+
+  const handleEditorKeyDown = (event: ReactKeyboardEvent<HTMLTextAreaElement>) => {
+    if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+    const modifier = event.metaKey || event.ctrlKey;
+    const key = event.key.toLowerCase();
+    if (modifier && key === "z") {
+      event.preventDefault();
+      restoreHistory(event.shiftKey ? app.redoDraft() : app.undoDraft());
+      return;
+    }
+    if (modifier && key === "y") {
+      event.preventDefault();
+      restoreHistory(app.redoDraft());
+      return;
+    }
+    const command = modifier && key === "b" ? "bold" : modifier && key === "i" ? "italic" : null;
+    if (command) {
+      event.preventDefault();
+      runCommand(command);
+      return;
+    }
+    if (event.key === "Tab" && indentEnabled) {
+      event.preventDefault();
+      runCommand(event.shiftKey ? "outdent" : "indent");
+      return;
+    }
+    if (event.key === "Escape") {
+      event.preventDefault();
+      app.setEditorMode("preview");
+    }
+  };
+
+  const deferLinkClick = (event: MouseEvent<HTMLDivElement>) => {
+    if (!previewSource || app.editorMode !== "preview" || narrowViewport || event.defaultPrevented
+      || event.button !== 0 || event.detail === 0 || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    if ((event.nativeEvent as PointerEvent).pointerType === "touch") return;
+    const target = event.target instanceof Element ? event.target : null;
+    const anchor = target?.closest<HTMLAnchorElement>("a");
+    if (!anchor || !event.currentTarget.contains(anchor) || !anchor.querySelector(".md-source-leaf")) return;
+    const wikiTarget = anchor.dataset.wikiTarget;
+    const href = anchor.href;
+    if (wikiTarget === undefined && (!anchor.getAttribute("href")?.trim() || !href)) return;
+    const targetKey = wikiTarget === undefined ? href : `wiki:${wikiTarget}`;
+    const noteId = note?.id;
+    if (!noteId) return;
+    const revision = app.draftRevision;
+    const navigate = () => {
+      if (app.selectedNote?.id !== noteId || app.draftRevision !== revision || app.editorMode !== "preview") return;
+      if (wikiTarget !== undefined) void app.openWikiTarget(wikiTarget);
+      else window.open(href, "_blank", "noopener,noreferrer");
+    };
+    queueNavigation(pendingLink, targetKey, event.detail, navigate);
+    event.preventDefault();
+    event.stopPropagation();
+  };
+
+  const locateSource = (event: MouseEvent<HTMLDivElement>) => {
+    if (!previewSource || !note || app.editorMode !== "preview" || narrowViewport) return;
+    if ((event.nativeEvent as PointerEvent).pointerType === "touch") return;
+    const target = event.target instanceof Element ? event.target : null;
+    if (!target || target.closest("button, input, img, .code-bar")) return;
+    const leaf = target.closest<HTMLElement>(".md-source-leaf");
+    if (!leaf || !event.currentTarget.contains(leaf)) return;
+    const owner = event.currentTarget.ownerDocument as Document & {
+      caretPositionFromPoint?: (x: number, y: number) => { offsetNode: Node; offset: number } | null;
+      caretRangeFromPoint?: (x: number, y: number) => Range | null;
+    };
+    const point = owner.caretPositionFromPoint?.(event.clientX, event.clientY);
+    const range = point ? null : owner.caretRangeFromPoint?.(event.clientX, event.clientY);
+    const textNode = point?.offsetNode ?? range?.startContainer;
+    const textOffset = point?.offset ?? range?.startOffset;
+    if (!textNode || textNode.nodeType !== Node.TEXT_NODE || textOffset === undefined || !leaf.contains(textNode)) return;
+    const text = textNode.textContent ?? "";
+    const touched = text[textOffset] ?? text[textOffset - 1];
+    if (!touched || /\s/u.test(touched)) return;
+
+    let originalOffset: number | null = null;
+    const serialized = leaf.dataset.sourceOffsets;
+    if (serialized) {
+      try {
+        const offsets = JSON.parse(serialized) as number[];
+        const offset = offsets[textOffset];
+        if (Number.isInteger(offset) && offset >= 0) originalOffset = offset;
+      } catch { /* Use the block range when marker data is malformed. */ }
+    } else if (leaf.dataset.sourceStart !== undefined) {
+      const start = Number(leaf.dataset.sourceStart);
+      if (Number.isInteger(start)) originalOffset = start + textOffset;
+    }
+    let start: number;
+    let end: number;
+    if (originalOffset !== null) {
+      start = end = toTextareaOffset(app.draft, originalOffset);
+    } else {
+      const blockStart = Number(leaf.dataset.sourceBlockStart);
+      const blockEnd = Number(leaf.dataset.sourceBlockEnd);
+      if (!Number.isInteger(blockStart) || !Number.isInteger(blockEnd) || blockEnd <= blockStart) return;
+      start = toTextareaOffset(app.draft, blockStart);
+      end = toTextareaOffset(app.draft, blockEnd);
+    }
+    if (start < 0 || end < start || end > app.draft.length) return;
+    event.preventDefault();
+    setSelection({ noteId: note.id, revision: app.draftRevision, start, end });
+    app.setEditorMode("edit");
+  };
 
   const status = app.saveState === "conflict"
     ? { tone: "danger" as const, icon: <AlertTriangle size={13} strokeWidth={2.1} aria-hidden="true" />, text: "版本衝突" }
@@ -53,7 +293,7 @@ export function EditorPanel({ app, aliasManageRef, onManageAliases }: {
           : { tone: "success" as const, icon: <Check size={13} strokeWidth={2.4} aria-hidden="true" />, text: "已同步" };
 
   return (
-    <div className="panel editor-panel">
+    <div className={`panel editor-panel ${note ? "note-editor-panel" : ""} ${keyboardVisible ? "keyboard-open" : ""}`}>
       <div className="editor-head">
         <div className="editor-identity">
           <div className="breadcrumbs">
@@ -66,10 +306,13 @@ export function EditorPanel({ app, aliasManageRef, onManageAliases }: {
         </div>
         <div className="editor-tools">
           <Badge tone={status.tone} className="save-pill">{status.icon}{status.text}</Badge>
-          <Segmented ariaLabel="編輯器檢視模式" value={app.editorMode} options={MODES} onChange={app.setEditorMode} size="sm" />
+          <Segmented ariaLabel="編輯器檢視模式" value={app.editorMode} options={modeOptions} onChange={app.setEditorMode} size="sm" />
           {app.dirty && (
-            <Button size="sm" variant="primary" icon={<Save />} disabled={app.saveState === "saving"} onClick={() => void app.saveNote()}>儲存</Button>
+            <Button size="sm" variant="primary" icon={<Save />} disabled={app.saveState === "saving" || app.saveState === "conflict"} onClick={() => void app.saveNote()}>儲存</Button>
           )}
+          {note && app.editorMode !== "preview" && <Button size="sm" variant="secondary" icon={<Eye />}
+            disabled={app.saveState === "saving" || app.saveState === "conflict"}
+            onClick={() => void app.saveAndView()}>儲存並檢視</Button>}
           {note && (
             <Menu ariaLabel="筆記操作" icon={<MoreHorizontal size={16} strokeWidth={2} aria-hidden="true" />} width={210}>
               {(close) => <>
@@ -86,6 +329,34 @@ export function EditorPanel({ app, aliasManageRef, onManageAliases }: {
       </div>
 
       <NoteSaveFeedback app={app} />
+
+      {note && app.editorMode !== "preview" && <div className="format-toolbar" role="toolbar" aria-label="Markdown 格式工具">
+        <span className="format-tool-group" role="group" aria-label="文字格式">
+          <IconButton type="button" size="sm" label="粗體（Ctrl/Cmd+B）" icon={<Bold />} onMouseDown={keepTextareaFocus} onClick={() => runCommand("bold")} />
+          <IconButton type="button" size="sm" label="斜體（Ctrl/Cmd+I）" icon={<Italic />} onMouseDown={keepTextareaFocus} onClick={() => runCommand("italic")} />
+          <IconButton type="button" size="sm" label="刪除線" icon={<Strikethrough />} onMouseDown={keepTextareaFocus} onClick={() => runCommand("strike")} />
+          <IconButton type="button" size="sm" label="插入連結" icon={<Link2 />} onMouseDown={keepTextareaFocus} onClick={() => runCommand("link")} />
+          <IconButton type="button" size="sm" label="行內程式碼" icon={<Code2 />} onMouseDown={keepTextareaFocus} onClick={() => runCommand("inlineCode")} />
+        </span>
+        <span className="format-tool-group" role="group" aria-label="區塊格式">
+          <IconButton type="button" size="sm" label="標題 2" icon={<Heading />} onMouseDown={keepTextareaFocus} onClick={() => runCommand("heading")} />
+          <IconButton type="button" size="sm" label="項目清單" icon={<List />} onMouseDown={keepTextareaFocus} onClick={() => runCommand("bulletList")} />
+          <IconButton type="button" size="sm" label="編號清單" icon={<ListOrdered />} onMouseDown={keepTextareaFocus} onClick={() => runCommand("numberedList")} />
+          <IconButton type="button" size="sm" label="任務清單" icon={<ListTodo />} onMouseDown={keepTextareaFocus} onClick={() => runCommand("taskList")} />
+          <IconButton type="button" size="sm" label="引用區塊" icon={<Quote />} onMouseDown={keepTextareaFocus} onClick={() => runCommand("quote")} />
+          <IconButton type="button" size="sm" label="程式碼區塊" icon={<Code2 />} onMouseDown={keepTextareaFocus} onClick={() => runCommand("codeBlock")} />
+        </span>
+        <span className="format-tool-group" role="group" aria-label="編輯歷史與縮排">
+          <IconButton type="button" size="sm" label="復原（Ctrl/Cmd+Z）" icon={<Undo2 />} disabled={!app.canUndoDraft}
+            onMouseDown={keepTextareaFocus} onClick={() => restoreHistory(app.undoDraft())} />
+          <IconButton type="button" size="sm" label="重做（Ctrl/Cmd+Shift+Z）" icon={<Redo2 />} disabled={!app.canRedoDraft}
+            onMouseDown={keepTextareaFocus} onClick={() => restoreHistory(app.redoDraft())} />
+          <IconButton type="button" size="sm" label="減少縮排（Shift+Tab）" icon={<IndentDecrease />} disabled={!indentEnabled}
+            onMouseDown={keepTextareaFocus} onClick={() => runCommand("outdent")} />
+          <IconButton type="button" size="sm" label="增加縮排（Tab）" icon={<IndentIncrease />} disabled={!indentEnabled}
+            onMouseDown={keepTextareaFocus} onClick={() => runCommand("indent")} />
+        </span>
+      </div>}
 
       {!note ? (
         <EmptyState
@@ -107,12 +378,35 @@ export function EditorPanel({ app, aliasManageRef, onManageAliases }: {
                 aria-label="Markdown 原始碼"
                 value={app.draft}
                 spellCheck={false}
-                onChange={(event) => app.setDraft(event.target.value)}
+                onFocus={() => {
+                  keyboardBaseline.current = window.innerHeight;
+                  keyboardBaselineWidth.current = window.innerWidth;
+                  setEditorFocused(true);
+                }}
+                onBlur={() => { setEditorFocused(false); setKeyboardVisible(false); }}
+                onChange={(event) => {
+                  const nextSelection = selectionFromTextarea(event.currentTarget);
+                  rememberSelection(nextSelection);
+                  app.setDraft(event.currentTarget.value, { kind: "input", selection: nextSelection });
+                }}
+                onSelect={(event) => {
+                  const nextSelection = selectionFromTextarea(event.currentTarget);
+                  rememberSelection(nextSelection);
+                  app.setDraftSelection(nextSelection);
+                }}
+                onCompositionStart={() => app.beginDraftComposition(editorSelectionRef.current)}
+                onCompositionEnd={(event) => {
+                  const nextSelection = selectionFromTextarea(event.currentTarget);
+                  rememberSelection(nextSelection);
+                  app.endDraftComposition(event.currentTarget.value, nextSelection);
+                }}
+                onKeyDown={handleEditorKeyDown}
               />
             )}
             {app.editorMode !== "edit" && (
-              <div className="md-render">
-                <MarkdownBody source={wikiMarkdown(app.draft, parsed)} onWikiLink={(target) => void app.openWikiTarget(target)} />
+              <div className="md-render" onClickCapture={deferLinkClick} onDoubleClick={locateSource}>
+                <MarkdownBody source={renderedMarkdown} sourceOffsets={previewSource}
+                  onWikiLink={(target) => void app.openWikiTarget(target)} />
               </div>
             )}
           </div>
@@ -157,9 +451,9 @@ export function EditorPanel({ app, aliasManageRef, onManageAliases }: {
                           app.setTagTab("notes"); app.setQuery(`#${tag.label}`); app.setMobilePanel("files");
                         }}>#{tag.label}</button>
                         <IconButton size="sm" variant="ghost" label={`修改或移除 #${tag.label}（定位原文）`} icon={<PencilLine />} onClick={() => {
-                          const offset = (index: number) => app.draft.slice(0, index).replace(/\r\n?/g, "\n").length;
                           if (app.editorMode === "preview") app.setEditorMode("edit");
-                          setSelection({ start: offset(tag.start), end: offset(tag.end) });
+                          setSelection({ noteId: note.id, revision: app.draftRevision,
+                            start: toTextareaOffset(app.draft, tag.start), end: toTextareaOffset(app.draft, tag.end) });
                         }} />
                       </span>
                     ))}

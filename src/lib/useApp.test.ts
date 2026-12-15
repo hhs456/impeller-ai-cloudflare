@@ -48,6 +48,7 @@ describe("useApp explicit note saves", () => {
       settings: { credentials: { openrouter: { configured: false } }, preferences: {} }
     });
     if (path === "/api/workspaces/workspace/notes") return list();
+    if (path === "/api/workspaces/other/notes") return Response.json({ notes: [] });
     if (path.includes("/notes/index-status?")) {
       indexStatusRequests.push(path);
       const ids = new URL(`https://local${path}`).searchParams.get("ids")?.split(",") ?? [];
@@ -57,6 +58,8 @@ describe("useApp explicit note saves", () => {
       }) });
     }
     if (path === "/api/workspaces/workspace/tags") return Response.json({ tags: [tagPage], index: { status: "ready", indexed: 2, total: 2 } });
+    if (path === "/api/workspaces/other/tags") return Response.json({ tags: [], index: { status: "ready", indexed: 0, total: 0 } });
+    if (path.startsWith("/api/workspaces/other/tag-targets?")) return Response.json({ enabled: false, status: "ready", indexed: 0, total: 0, targets: [], next_cursor: null });
     if (path.includes("/tag-targets/resolve?")) {
       const key = new URL(`https://local${path}`).searchParams.get("key");
       if (key === "same") return Response.json({ enabled: semanticEnabled, status: semanticStatus, resolution: "ambiguous", key,
@@ -90,7 +93,7 @@ describe("useApp explicit note saves", () => {
   const noteListRequests = () => fetchMock.mock.calls.filter(([path]) => path === "/api/workspaces/workspace/notes").length;
   let app: ReturnType<typeof useApp>;
   let root: Root;
-  let browser: EventTarget & { document: EventTarget };
+  let browser: EventTarget & { document: EventTarget; matchMedia: (query: string) => { matches: boolean } };
 
   function Harness() {
     app = useApp(dialogs);
@@ -112,8 +115,9 @@ describe("useApp explicit note saves", () => {
     preflight.mockReset().mockImplementation(() => Response.json({ ok: true }));
 
     // React renders no host nodes: only the root container's event targets and document are needed.
-    const document = Object.assign(new EventTarget(), { nodeType: 9, visibilityState: "visible", documentElement: { dataset: {} }, querySelector: () => null });
-    browser = Object.assign(new EventTarget(), { document, HTMLIFrameElement: class {}, setTimeout, clearTimeout });
+    const document = Object.assign(new EventTarget(), { nodeType: 9, visibilityState: "visible", documentElement: { dataset: {} },
+      activeElement: null as HTMLElement | null, querySelector: () => null });
+    browser = Object.assign(new EventTarget(), { document, HTMLIFrameElement: class {}, setTimeout, clearTimeout, matchMedia: () => ({ matches: false }) });
     const container = Object.assign(new EventTarget(), {
       nodeType: 1, tagName: "DIV", namespaceURI: "http://www.w3.org/1999/xhtml", ownerDocument: document
     });
@@ -125,6 +129,7 @@ describe("useApp explicit note saves", () => {
     root = createRoot(container as unknown as HTMLElement);
     await act(() => root.render(createElement(Harness)));
     expect(app.selectedNote?.id).toBe(first.id);
+    expect(app.editorMode).toBe("preview");
   });
 
   afterEach(async () => {
@@ -132,6 +137,17 @@ describe("useApp explicit note saves", () => {
     vi.useRealTimers();
     vi.unstubAllGlobals();
   });
+
+  function focusPanel(panel: "note" | "tag" | "chat" | "dialog", mobileActive = true) {
+    const center = { classList: { contains: (name: string) => name === "mobile-active" && mobileActive } };
+    const editor = { closest: (selector: string) => selector === ".workspace-col-mid" ? center : null };
+    const focused = { closest: (selector: string) => panel === "note" && selector === ".note-editor-panel" ? editor : null };
+    const testDocument = browser.document as EventTarget & {
+      activeElement: HTMLElement | null; querySelector: (selector: string) => Element | null
+    };
+    testDocument.activeElement = focused as unknown as HTMLElement;
+    testDocument.querySelector = (selector) => panel === "dialog" && selector === ".dialog-scrim" ? {} as Element : null;
+  }
 
   it("does not submit after the old debounce interval or on same-note panel switches", async () => {
     fetchMock.mockClear();
@@ -149,6 +165,41 @@ describe("useApp explicit note saves", () => {
     expect(app.dirty).toBe(true);
     expect(dialogs.choose).not.toHaveBeenCalled();
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("opens different notes in preview and keeps the current mode during same-note sync", async () => {
+    await act(() => app.setEditorMode("edit"));
+    await act(async () => { expect(await app.selectNote(second)).toBe(true); });
+    expect(app.editorMode).toBe("preview");
+
+    const remote = { ...first, body: "# First\n\nSynced body\n", version: first.version + 1 };
+    await act(async () => { await app.selectNote(first); });
+    await act(() => app.setEditorMode("edit"));
+    list.mockImplementationOnce(() => Response.json({ notes: [remote, second] }));
+    await act(async () => { await app.refreshWorkspace(); });
+
+    expect(app.draft).toBe(remote.body);
+    expect(app.editorMode).toBe("edit");
+  });
+
+  it("shares draft history across edits and resets on replacement or a new note", async () => {
+    await act(() => app.setDraft(draft, { kind: "command" }));
+    expect(app.canUndoDraft).toBe(true);
+    let undone!: ReturnType<typeof app.undoDraft>;
+    await act(() => { undone = app.undoDraft(); });
+    expect(undone?.value).toBe(first.body);
+    expect(app.canUndoDraft).toBe(false);
+    expect(app.canRedoDraft).toBe(true);
+    let redone!: ReturnType<typeof app.redoDraft>;
+    await act(() => { redone = app.redoDraft(); });
+    expect(redone?.value).toBe(draft);
+
+    await act(() => app.setDraft("replacement", { kind: "replace" }));
+    expect(app.canUndoDraft).toBe(false);
+    dialogs.choose.mockResolvedValueOnce("discard");
+    await act(async () => { expect(await app.selectNote(second)).toBe(true); });
+    expect(app.canUndoDraft).toBe(false);
+    expect(app.canRedoDraft).toBe(false);
   });
 
   it("searches the complete local snapshot without a search or notes request", async () => {
@@ -287,6 +338,34 @@ describe("useApp explicit note saves", () => {
     expect(mutations()).toHaveLength(1);
     expect(put).toHaveBeenCalledExactlyOnceWith({ body: draft, version: first.version });
     expect(app).toMatchObject({ draft: serverBody, savedBody: serverBody, version: 5, dirty: false, saveState: "saved" });
+  });
+
+  it("returns to preview without a write when clean and after a successful explicit save", async () => {
+    fetchMock.mockClear();
+    await act(() => app.setEditorMode("edit"));
+    await act(async () => { expect(await app.saveAndView()).toBe(true); });
+    expect(app.editorMode).toBe("preview");
+    expect(put).not.toHaveBeenCalled();
+
+    await act(() => { app.setEditorMode("edit"); app.setDraft(draft); });
+    await act(async () => { expect(await app.saveAndView()).toBe(true); });
+    expect(put).toHaveBeenCalledExactlyOnceWith({ body: draft, version: first.version });
+    expect(app).toMatchObject({ editorMode: "preview", dirty: false, saveState: "saved" });
+  });
+
+  it("stays in edit mode when a newer draft appears while save-and-view is in flight", async () => {
+    const pending = deferredResponse();
+    put.mockReturnValueOnce(pending.promise);
+    await act(() => { app.setEditorMode("edit"); app.setDraft(draft); });
+    let saving!: Promise<boolean>;
+    await act(() => { saving = app.saveAndView(); });
+    await act(() => app.setDraft(newer));
+    await act(async () => {
+      pending.resolve(Response.json({ note: { ...first, body: draft, version: first.version + 1 } }));
+      expect(await saving).toBe(false);
+    });
+
+    expect(app).toMatchObject({ editorMode: "edit", draft: newer, savedBody: draft, version: first.version + 1, dirty: true, saveState: "saved" });
   });
 
   it("filters saved tag references through exact resolution and indexed tag sources", async () => {
@@ -456,6 +535,7 @@ describe("useApp explicit note saves", () => {
 
   it("saves with the desktop shortcut, but does not submit when the key auto-repeats", async () => {
     await act(() => app.setDraft(draft));
+    focusPanel("note");
     const press = (repeat: boolean) => browser.dispatchEvent(Object.assign(new Event("keydown", { cancelable: true }), {
       key: "s", ctrlKey: true, repeat
     }));
@@ -464,6 +544,64 @@ describe("useApp explicit note saves", () => {
     await act(() => { expect(press(true)).toBe(false); });
     expect(put).toHaveBeenCalledExactlyOnceWith({ body: draft, version: 3 });
     expect(app).toMatchObject({ draft: newer, dirty: true });
+  });
+
+  it("limits editor shortcuts to the active note panel and supports Ctrl+Enter", async () => {
+    await act(() => app.setDraft(draft));
+    const press = (panel: "note" | "tag" | "chat" | "dialog", key: string, mobileActive = true, isComposing = false) => {
+      focusPanel(panel, mobileActive);
+      browser.matchMedia = () => ({ matches: panel === "note" && !mobileActive });
+      return browser.dispatchEvent(Object.assign(new Event("keydown", { cancelable: true }), {
+        key, ctrlKey: true, repeat: false, isComposing
+      }));
+    };
+
+    expect(press("chat", "s")).toBe(true);
+    expect(press("tag", "s")).toBe(true);
+    expect(press("dialog", "Enter")).toBe(true);
+    expect(press("note", "s", false)).toBe(true);
+    expect(press("note", "s", true, true)).toBe(true);
+    expect(put).not.toHaveBeenCalled();
+
+    await act(async () => {
+      expect(press("note", "Enter")).toBe(false);
+      for (let i = 0; i < 20; i++) await Promise.resolve();
+    });
+    expect(put).toHaveBeenCalledExactlyOnceWith({ body: draft, version: first.version });
+    expect(app).toMatchObject({ editorMode: "preview", dirty: false });
+  });
+
+  it("supports Meta+S and preserves global Ctrl+K search outside the note editor", async () => {
+    await act(() => app.setDraft(draft));
+    focusPanel("note");
+    await act(() => {
+      expect(browser.dispatchEvent(Object.assign(new Event("keydown", { cancelable: true }), {
+        key: "s", metaKey: true, repeat: false
+      }))).toBe(false);
+    });
+    expect(put).toHaveBeenCalledExactlyOnceWith({ body: draft, version: first.version });
+
+    focusPanel("dialog");
+    await act(() => {
+      expect(browser.dispatchEvent(Object.assign(new Event("keydown", { cancelable: true }), {
+        key: "k", ctrlKey: true, repeat: false
+      }))).toBe(true);
+    });
+    expect(app.paletteOpen).toBe(false);
+
+    focusPanel("chat");
+    await act(() => {
+      expect(browser.dispatchEvent(Object.assign(new Event("keydown", { cancelable: true }), {
+        key: "k", ctrlKey: true, repeat: false
+      }))).toBe(false);
+    });
+    expect(app.paletteOpen).toBe(true);
+    await act(() => {
+      expect(browser.dispatchEvent(Object.assign(new Event("keydown", { cancelable: true }), {
+        key: "k", ctrlKey: true, repeat: false, isComposing: true
+      }))).toBe(true);
+    });
+    expect(app.paletteOpen).toBe(true);
   });
 
   it.each([
@@ -482,6 +620,33 @@ describe("useApp explicit note saves", () => {
     expect(app.selectedNote?.id).toBe(leaves ? second.id : first.id);
     expect(app.draft).toBe(leaves ? second.body : draft);
     expect(app.dirty).toBe(!leaves);
+  });
+
+  it("invalidates a pending leave confirmation after the workspace has changed away and back", async () => {
+    const pendingChoice = deferredResponse();
+    dialogs.choose.mockReturnValueOnce(pendingChoice.promise.then(async (response) => await response.json() as string));
+    await act(() => app.setDraft(draft));
+    let staleSwitch!: Promise<void>;
+    await act(() => { staleSwitch = app.switchWorkspace("other"); });
+
+    await act(() => app.setDraft(first.body));
+    await act(async () => {
+      await app.switchWorkspace("other");
+      for (let i = 0; i < 20; i++) await Promise.resolve();
+    });
+    expect(app.workspaceId).toBe("other");
+    await act(async () => {
+      await app.switchWorkspace("workspace");
+      for (let i = 0; i < 20; i++) await Promise.resolve();
+    });
+    expect(app.workspaceId).toBe("workspace");
+
+    pendingChoice.resolve(Response.json("discard"));
+    await act(async () => { await staleSwitch; });
+    expect(app.workspaceId).toBe("workspace");
+    expect(app.selectedNote?.id).toBe(first.id);
+    expect(app.draft).toBe(first.body);
+    expect(mutations()).toHaveLength(0);
   });
 
   it("keeps edits made during save-and-leave, blocks duplicates, and waits for a new explicit save", async () => {
@@ -548,6 +713,7 @@ describe("useApp explicit note saves", () => {
     expect(mutations()).toHaveLength(1);
     expect(app.selectedNote?.id).toBe(first.id);
     expect(app).toMatchObject({ draft, savedBody: first.body, version: first.version, dirty: true, saveState: state });
+    expect(app.editorMode).toBe("edit");
     expect(state === "conflict" ? app.conflictMessage : app.saveError).not.toBe("");
   });
 
@@ -663,14 +829,36 @@ describe("useApp explicit note saves", () => {
     expect(mutations()).toHaveLength(0);
     expect(app.selectedNote?.id).toBe(first.id);
     expect(app).toMatchObject({ draft: newer, savedBody: first.body, version: first.version, dirty: true, saveState: "conflict" });
+    expect(app.editorMode).toBe("edit");
   });
 
-  it("only prevents unload while the current draft is dirty", async () => {
+  it("prevents unload for dirty drafts and saves in progress", async () => {
     const unload = () => !browser.dispatchEvent(new Event("beforeunload", { cancelable: true }));
     expect(unload()).toBe(false);
     await act(() => app.setDraft(draft));
     expect(unload()).toBe(true);
     await act(async () => { await app.saveNote(); });
+    expect(unload()).toBe(false);
+
+    const pending = deferredResponse();
+    const proposalBody = "# Proposed body\n";
+    const version = app.version;
+    put.mockReturnValueOnce(pending.promise);
+    await act(() => {
+      app.setProposal({ base: app.savedBody, body: proposalBody, version, instruction: "replace", noteId: first.id });
+    });
+    let applying!: Promise<void>;
+    await act(async () => {
+      applying = app.applyNoteProposal();
+      for (let i = 0; i < 12; i++) await Promise.resolve();
+    });
+    expect(app.dirty).toBe(false);
+    expect(app.saveState).toBe("saving");
+    expect(unload()).toBe(true);
+    await act(async () => {
+      pending.resolve(Response.json({ note: { ...first, body: proposalBody, version: version + 1 } }));
+      await applying;
+    });
     expect(unload()).toBe(false);
   });
 });

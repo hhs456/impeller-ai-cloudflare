@@ -3,6 +3,9 @@ import { ApiError, api, downloadFile, isAccessFailure, redirectToAccess } from "
 import { createFrameBatcher, loadAndSelectVariant, mergeEmbeddingStatuses, mergeInterruptedAssistant, mergeOlderMessages, mergeToolEvent, noteConversationPayload, noteProposalPayload } from "./chat-state";
 import { applyTheme, readStoredNumber, readTheme, writeStoredNumber } from "./theme";
 import { searchCompleteNotes } from "./note-search";
+import { EditorHistory } from "./editor-history";
+import type { EditorHistoryEntry } from "./editor-history";
+import type { EditorSelection } from "./editor-commands";
 import type { Theme } from "./theme";
 import { decodeWikiTarget, filterNotes, parseSourceIds, titleFromPath } from "./utils";
 import { buildNoteIndex, noteTagKey, parseNoteMarkdown, readNoteAliasKeys } from "../../shared/note-markdown";
@@ -124,10 +127,10 @@ export function useApp(dialogs: DialogActions) {
   const [draft, setDraftState] = useState("");
   const [savedBody, setSavedBody] = useState("");
   const [version, setVersion] = useState(0);
-  const [saveState, setSaveState] = useState<SaveState>("saved");
+  const [saveState, setSaveStateState] = useState<SaveState>("saved");
   const [saveError, setSaveError] = useState("");
   const [wikiImpact, setWikiImpact] = useState<WikiImpact | null>(null);
-  const [editorMode, setEditorMode] = useState<EditorMode>("edit");
+  const [editorMode, setEditorMode] = useState<EditorMode>("preview");
   const [mobilePanel, setMobilePanel] = useState<MobilePanel>("edit");
   const [query, setQuery] = useState("");
 
@@ -180,6 +183,7 @@ export function useApp(dialogs: DialogActions) {
   const [theme, setTheme] = useState<Theme>(() => readTheme());
 
   const saveInFlight = useRef(new Set<string>());
+  const saveStateRef = useRef<SaveState>("saved");
   const draftRevision = useRef(0);
   const impactRequest = useRef(0);
   const draftRef = useRef(draft);
@@ -218,6 +222,13 @@ export function useApp(dialogs: DialogActions) {
   const messagesViewport = useRef<HTMLDivElement>(null);
   const suppressAutoScroll = useRef(false);
   const pendingPreviousAnswers = useRef(new Map<string, Message>());
+  const draftHistory = useRef(new EditorHistory());
+
+  const setSaveState = useCallback((next: SaveState | ((current: SaveState) => SaveState)) => {
+    const value = typeof next === "function" ? next(saveStateRef.current) : next;
+    saveStateRef.current = value;
+    setSaveStateState(value);
+  }, []);
 
   const selectedWorkspace = bootstrap?.workspaces.find((workspace) => workspace.id === workspaceId);
   const selectedNote = notes.find((note) => note.id === noteId);
@@ -237,8 +248,8 @@ export function useApp(dialogs: DialogActions) {
   useEffect(() => { if (noteIdRef.current === selectedNote?.id) selectedNoteRef.current = selectedNote; }, [selectedNote]);
   useEffect(() => { conversationIdRef.current = conversationId; }, [conversationId]);
 
-  const setDraft = useCallback((next: string) => {
-    if (next === draftRef.current) return;
+  const commitDraft = useCallback((next: string) => {
+    if (next === draftRef.current) return false;
     draftRef.current = next;
     draftRevision.current++;
     impactRequest.current++;
@@ -246,7 +257,33 @@ export function useApp(dialogs: DialogActions) {
     setWikiImpact(null);
     setSaveError("");
     setSaveState((state) => state === "blocked" || state === "error" ? "saved" : state);
+    return true;
   }, []);
+  const setDraft = useCallback((next: string, options: { kind?: "input" | "command" | "replace"; selection?: EditorSelection } = {}) => {
+    if (options.kind === "replace") draftHistory.current.reset(noteIdRef.current, next, options.selection);
+    else draftHistory.current.record(noteIdRef.current, next, options.selection, options.kind === "command" ? "command" : "input");
+    commitDraft(next);
+  }, [commitDraft]);
+  const setDraftSelection = useCallback((selection: EditorSelection) => {
+    draftHistory.current.updateSelection(noteIdRef.current, selection);
+  }, []);
+  const beginDraftComposition = useCallback((selection?: EditorSelection) => {
+    draftHistory.current.beginComposition(noteIdRef.current, draftRef.current, selection);
+  }, []);
+  const endDraftComposition = useCallback((next: string, selection?: EditorSelection) => {
+    draftHistory.current.endComposition(noteIdRef.current, next, selection);
+    commitDraft(next);
+  }, [commitDraft]);
+  const undoDraft = useCallback((): EditorHistoryEntry | null => {
+    const entry = draftHistory.current.undo(noteIdRef.current);
+    if (entry) commitDraft(entry.value);
+    return entry;
+  }, [commitDraft]);
+  const redoDraft = useCallback((): EditorHistoryEntry | null => {
+    const entry = draftHistory.current.redo(noteIdRef.current);
+    if (entry) commitDraft(entry.value);
+    return entry;
+  }, [commitDraft]);
   const getDraft = useCallback(() => draftRef.current, []);
 
   const setTagDraft = useCallback((next: string) => {
@@ -273,19 +310,21 @@ export function useApp(dialogs: DialogActions) {
     setVersion(versionRef.current);
   }, []);
 
-  const loadNote = useCallback((note?: Note) => {
+  const loadNote = useCallback((note?: Note, newSession = false) => {
     draftRevision.current++;
     impactRequest.current++;
     noteIdRef.current = note?.id ?? "";
     selectedNoteRef.current = note;
     setNoteId(noteIdRef.current);
     setBaseline(note);
+    draftHistory.current.reset(noteIdRef.current, savedBodyRef.current);
     setDraft(savedBodyRef.current);
     setSaveState("saved");
+    if (newSession && note) setEditorMode("preview");
     setConflictMessage("");
     setSaveError("");
     setWikiImpact(null);
-  }, [setBaseline, setDraft]);
+  }, [setBaseline, setDraft, setSaveState]);
 
   const setWorkspaceId = useCallback((next: string) => {
     if (workspaceIdRef.current === next) return;
@@ -958,6 +997,7 @@ export function useApp(dialogs: DialogActions) {
     if (editing) {
       if (!remote || remote.version !== requestedVersion) {
         setSaveState("conflict");
+        setEditorMode("edit");
         setConflictMessage(remote ? "遠端已有更新版本。這份草稿仍保留，可重新載入或另存副本。"
           : "遠端筆記已刪除或移動。這份草稿仍保留，可重新載入或另存副本。");
       }
@@ -975,7 +1015,7 @@ export function useApp(dialogs: DialogActions) {
     if (noteIdRef.current) reconcileNotes(next, noteIdRef.current, versionRef.current);
     else {
       setNotes(next);
-      if (next.length) loadNote(next[0]);
+      if (next.length) loadNote(next[0], true);
     }
   }, [loadNote, reconcileNotes]);
 
@@ -1119,6 +1159,7 @@ export function useApp(dialogs: DialogActions) {
     if (error.code === "note_version_conflict" || (error.status === 409 && error.current && !error.code) || error.status === 404) {
       if (error.current) updateStoredNote(error.current);
       setSaveState("conflict");
+      if (hasDirtyDraft()) setEditorMode("edit");
       setConflictMessage(error.message);
     } else {
       const blocked = error.status === 409 || error.status === 503;
@@ -1127,7 +1168,7 @@ export function useApp(dialogs: DialogActions) {
       if (blocked) setWikiImpact({ status: "blocked", error });
     }
     return error;
-  }, [updateStoredNote]);
+  }, [hasDirtyDraft, updateStoredNote]);
 
   const checkWikiImpact = useCallback(async () => {
     const id = noteIdRef.current;
@@ -1176,6 +1217,7 @@ export function useApp(dialogs: DialogActions) {
         if (revision !== draftRevision.current && note.body !== submittedDraft) {
           // A replacement (e.g. a proposal) is not the base of edits made while it was in flight.
           setSaveState("conflict");
+          setEditorMode("edit");
           setConflictMessage("已建立新版本，但儲存期間又編輯了舊草稿。這份草稿仍保留，可重新載入或另存副本。");
           setWikiImpact(null);
           return true;
@@ -1183,6 +1225,7 @@ export function useApp(dialogs: DialogActions) {
         if (revision === draftRevision.current) {
           draftRef.current = note.body;
           setDraftState(note.body);
+          draftHistory.current.syncCurrent(id, note.body);
         }
         selectedNoteRef.current = note;
         setBaseline(note);
@@ -1216,9 +1259,52 @@ export function useApp(dialogs: DialogActions) {
   const saveNote = useCallback(async () => {
     const id = noteIdRef.current;
     if (!id || !hasDirtyDraft()) return !saveInFlight.current.has(id);
-    return submitNote(id, { body: draftRef.current, version: versionRef.current },
+    const workspace = workspaceIdRef.current;
+    const entry = workspaceEntryRef.current;
+    const login = loginGenerationRef.current;
+    const returnToEditor = () => {
+      if (editorMode === "preview" && noteIdRef.current === id && workspaceIdRef.current === workspace
+        && workspaceEntryRef.current === entry && loginGenerationRef.current === login) setEditorMode("edit");
+    };
+    if (saveStateRef.current === "conflict") { returnToEditor(); return false; }
+    const saved = await submitNote(id, { body: draftRef.current, version: versionRef.current },
       (error) => toast({ tone: "error", title: "儲存筆記失敗", detail: error.message }));
-  }, [hasDirtyDraft, submitNote, toast]);
+    if (!saved) returnToEditor();
+    return saved;
+  }, [editorMode, hasDirtyDraft, submitNote, toast]);
+
+  const saveAndView = useCallback(async () => {
+    const id = noteIdRef.current;
+    const workspace = workspaceIdRef.current;
+    const entry = workspaceEntryRef.current;
+    const login = loginGenerationRef.current;
+    const revision = draftRevision.current;
+    const version = versionRef.current;
+    const sameSession = () => noteIdRef.current === id && workspaceIdRef.current === workspace
+      && workspaceEntryRef.current === entry && loginGenerationRef.current === login;
+    const returnToEditor = () => {
+      if (editorMode === "preview" && sameSession()) setEditorMode("edit");
+    };
+    if (!id) return false;
+    if (saveInFlight.current.has(id) || saveStateRef.current === "conflict") {
+      if (hasDirtyDraft()) returnToEditor();
+      return false;
+    }
+    if (!hasDirtyDraft()) {
+      if (saveStateRef.current !== "saved") return false;
+      setEditorMode("preview");
+      return true;
+    }
+
+    const saved = await saveNote();
+    if (!saved || !sameSession() || draftRevision.current !== revision || versionRef.current === version
+      || saveInFlight.current.has(id) || hasDirtyDraft() || saveStateRef.current !== "saved") {
+      returnToEditor();
+      return false;
+    }
+    setEditorMode("preview");
+    return true;
+  }, [editorMode, hasDirtyDraft, saveNote]);
 
   const requireSaved = useCallback(() => {
     if (!hasDirtyDraft() && !saveInFlight.current.has(noteIdRef.current)) return true;
@@ -1229,8 +1315,11 @@ export function useApp(dialogs: DialogActions) {
   const guardDraft = useCallback(async (): Promise<(() => boolean) | null> => {
     const id = noteIdRef.current;
     const workspace = workspaceIdRef.current;
+    const entry = workspaceEntryRef.current;
+    const login = loginGenerationRef.current;
     const revision = draftRevision.current;
-    const stillHere = () => noteIdRef.current === id && workspaceIdRef.current === workspace;
+    const stillHere = () => noteIdRef.current === id && workspaceIdRef.current === workspace
+      && workspaceEntryRef.current === entry && loginGenerationRef.current === login;
     if (saveInFlight.current.has(id)) {
       toast({ tone: "warning", title: "請等候目前的儲存完成" });
       return null;
@@ -1265,15 +1354,20 @@ export function useApp(dialogs: DialogActions) {
   }, []);
 
   useEffect(() => {
-    const guard = (event: BeforeUnloadEvent) => { if (hasDirtyDraft() || tagDirty) { event.preventDefault(); event.returnValue = ""; } };
+    const guard = (event: BeforeUnloadEvent) => {
+      if (hasDirtyDraft() || tagDirty || saveState === "saving") { event.preventDefault(); event.returnValue = ""; }
+    };
     window.addEventListener("beforeunload", guard);
     return () => window.removeEventListener("beforeunload", guard);
-  }, [hasDirtyDraft, tagDirty]);
+  }, [hasDirtyDraft, saveState, tagDirty]);
 
   const selectNote = useCallback(async (note: Note, draftAlreadyGuarded = false) => {
     if (note.id === noteIdRef.current) {
+      const entry = workspaceEntryRef.current;
+      const login = loginGenerationRef.current;
       await ensureNotesFresh(note.workspace_id).catch(() => null);
-      if (workspaceIdRef.current !== note.workspace_id || noteIdRef.current !== note.id) return false;
+      if (workspaceIdRef.current !== note.workspace_id || noteIdRef.current !== note.id
+        || workspaceEntryRef.current !== entry || loginGenerationRef.current !== login) return false;
       const noteConversation = conversations.find((conversation) => conversation.note_id === note.id);
       if (selectedConversation?.note_id !== note.id) setConversationId(noteConversation?.id ?? "");
       setSelectedTagTarget(null);
@@ -1288,7 +1382,7 @@ export function useApp(dialogs: DialogActions) {
     if (!proceed() || workspaceIdRef.current !== note.workspace_id) return false;
     note = canonicalNotesRef.current?.find((item) => item.id === note.id) ?? note;
     abortActiveChat();
-    loadNote(note);
+    loadNote(note, true);
     setSelectedTagTarget(null);
     setTagTab("notes");
     const noteConversation = conversations.find((conversation) => conversation.note_id === note.id);
@@ -1301,7 +1395,7 @@ export function useApp(dialogs: DialogActions) {
     if (next === workspaceIdRef.current) return;
     const proceed = await guardDraft();
     if (!proceed?.()) return;
-    if (!await guardTagDraft()) return;
+    if (!await guardTagDraft() || !proceed()) return;
     abortActiveChat();
     setWorkspaceId(next);
     setConversationId("");
@@ -1313,7 +1407,7 @@ export function useApp(dialogs: DialogActions) {
     if (!trimmed) return false;
     const proceed = await guardDraft();
     if (!proceed?.()) return false;
-    if (!await guardTagDraft()) return false;
+    if (!await guardTagDraft() || !proceed()) return false;
     try {
       const result = await api<{ workspace: { id: string } }>("/api/workspaces", { method: "POST", body: JSON.stringify({ name: trimmed }) });
       await loadBootstrap();
@@ -1366,10 +1460,10 @@ export function useApp(dialogs: DialogActions) {
     const workspace = selectedWorkspace;
     if (!workspace) return;
     let proceed = await guardDraft();
-    if (!proceed?.() || !await guardTagDraft()) return;
+    if (!proceed?.() || !await guardTagDraft() || !proceed()) return;
     try { await loadCompleteNotes(workspace.id, true); }
     catch (cause) { void fail(cause, "確認刪除工作區前同步筆記失敗"); return; }
-    if (workspaceIdRef.current !== workspace.id) return;
+    if (!proceed() || workspaceIdRef.current !== workspace.id) return;
     let currentNoteCount = canonicalNotesRef.current?.length ?? notes.length;
     while (true) {
       const ok = await dialogs.confirm({
@@ -1379,12 +1473,13 @@ export function useApp(dialogs: DialogActions) {
       });
       if (!ok || workspace.id !== workspaceIdRef.current) return;
       proceed = await guardDraft();
-      if (!proceed?.() || !await guardTagDraft()) return;
+      if (!proceed?.() || !await guardTagDraft() || !proceed()) return;
       if (invalidatedNoteWorkspacesRef.current.has(workspace.id)) {
         try { await loadCompleteNotes(workspace.id, true); }
         catch (cause) { void fail(cause, "確認刪除工作區前同步筆記失敗"); return; }
+        if (workspaceIdRef.current !== workspace.id) return;
         proceed = await guardDraft();
-        if (!proceed?.() || !await guardTagDraft()) return;
+        if (!proceed?.() || !await guardTagDraft() || !proceed()) return;
         const updatedCount = canonicalNotesRef.current?.length ?? 0;
         if (updatedCount !== currentNoteCount) { currentNoteCount = updatedCount; continue; }
       }
@@ -1412,7 +1507,7 @@ export function useApp(dialogs: DialogActions) {
     if (!path || workspaceId !== workspaceIdRef.current) return;
     const proceed = await guardDraft();
     if (!proceed?.()) return;
-    if (!await guardTagDraft()) return;
+    if (!await guardTagDraft() || !proceed()) return;
     const title = titleFromPath(path);
     try {
       const result = await mutateNotes([workspaceId], () => api<{ note: Note }>("/api/notes", {
@@ -1422,7 +1517,7 @@ export function useApp(dialogs: DialogActions) {
         setNotes((current) => [...current.filter((item) => item.id !== result.note.id), result.note].sort((a, b) => a.path.localeCompare(b.path)));
         updateStoredNote(result.note);
       }
-      if (proceed()) { abortActiveChat(); loadNote(result.note); setTagTab("notes"); setMobilePanel("edit"); }
+      if (proceed()) { abortActiveChat(); loadNote(result.note, true); setTagTab("notes"); setMobilePanel("edit"); }
       toast({ tone: "success", title: "筆記已建立", detail: result.note.path });
     } catch (cause) { void fail(cause, "建立筆記失敗"); }
   }, [abortActiveChat, dialogs, fail, guardDraft, guardTagDraft, loadNote, mutateNotes, toast, updateStoredNote, workspaceId]);
@@ -1451,18 +1546,20 @@ export function useApp(dialogs: DialogActions) {
   const createWorkspaceTag = useCallback(async (name: string) => {
     const requestedWorkspaceId = workspaceIdRef.current;
     if (!requestedWorkspaceId || workspaceIdRef.current !== requestedWorkspaceId) return;
-    if (!await guardTagDraft()) return;
+    const noteProceed = await guardDraft();
+    if (!noteProceed?.() || !await guardTagDraft() || !noteProceed()) return;
     try {
       const result = await api<{ tag: WorkspaceTag; existing: boolean }>(`/api/workspaces/${encodeURIComponent(requestedWorkspaceId)}/tags`, {
         method: "POST", body: JSON.stringify({ name })
       });
       if (workspaceIdRef.current !== requestedWorkspaceId || !result.tag) return;
+      if (!noteProceed() || !await guardTagDraft() || !noteProceed()) { setTagRefresh((value) => value + 1); return; }
       syncTagDraft(result.tag);
       setTagTab("tags"); setSelectedTagId(result.tag.id); setTagRefresh((value) => value + 1);
       toast({ tone: result.existing ? "info" : "success", title: result.existing ? "名稱已存在" : "標籤頁已建立",
         detail: result.existing ? `已開啟「${result.tag.name}」的既有標籤頁。` : `「${result.tag.name}」目前有 0 篇使用筆記。` });
     } catch (cause) { void fail(cause, "新增標籤頁失敗"); throw cause; }
-  }, [fail, guardTagDraft, syncTagDraft, toast]);
+  }, [fail, guardDraft, guardTagDraft, syncTagDraft, toast]);
 
   const saveWorkspaceTagDescription = useCallback(async (tagId: string, description: string) => {
     const requestedWorkspaceId = workspaceIdRef.current;
@@ -1678,7 +1775,7 @@ export function useApp(dialogs: DialogActions) {
       setSelectedTagId("");
       if (target.kind === "note") {
         const note = notes.find((item) => item.id === (target.note?.id ?? target.id));
-        if (note && !await selectNote(note, true)) return;
+        if (note && (!await selectNote(note, true) || !noteProceed())) return;
         setSelectedTagTarget(target);
         setTagTab("notes"); setMobilePanel("edit");
         return;
@@ -1692,7 +1789,7 @@ export function useApp(dialogs: DialogActions) {
     void (async () => {
       if (tagId === selectedTagId && !selectedTagTarget) { setTagTab("tags"); setMobilePanel("edit"); return; }
       const noteProceed = await guardDraft();
-      if (!noteProceed?.() || !await guardTagDraft()) return;
+      if (!noteProceed?.() || !await guardTagDraft() || !noteProceed()) return;
       const tag = workspaceTags.find((item) => item.id === tagId);
       if (!tag) return;
       syncTagDraft(tag);
@@ -1858,7 +1955,7 @@ export function useApp(dialogs: DialogActions) {
         setNotes((current) => [...current.filter((item) => item.id !== result.note.id), result.note].sort((a, b) => a.path.localeCompare(b.path)));
         updateStoredNote(result.note);
         if (noteIdRef.current === selectedNote.id && draftRevision.current === revision && versionRef.current === baseVersion
-          && !saveInFlight.current.has(selectedNote.id)) loadNote(result.note);
+          && !saveInFlight.current.has(selectedNote.id)) loadNote(result.note, true);
       }
       toast({ tone: "success", title: "草稿已另存副本", detail: result.note.path });
     } catch (cause) { void fail(cause, "另存副本失敗"); }
@@ -1872,6 +1969,7 @@ export function useApp(dialogs: DialogActions) {
     if (!proceed?.()) return;
     try {
       await loadCompleteNotes(workspace, true);
+      if (!proceed()) return;
     } catch (cause) { void fail(cause, "重新載入筆記失敗"); }
   }, [fail, guardDraft, loadCompleteNotes]);
 
@@ -1882,10 +1980,11 @@ export function useApp(dialogs: DialogActions) {
     if (!initialGuard?.() || noteIdRef.current !== selected.id) return;
     try { await loadCompleteNotes(selected.workspace_id, true); }
     catch (cause) { void fail(cause, "確認刪除筆記前同步失敗"); return; }
-    if (workspaceIdRef.current !== selected.workspace_id || noteIdRef.current !== selected.id) return;
+    if (workspaceIdRef.current !== selected.workspace_id || noteIdRef.current !== selected.id || !initialGuard()) return;
     let current = canonicalNotesRef.current?.find((note) => note.id === selected.id);
     if (!current) {
       setSaveState("conflict");
+      if (hasDirtyDraft()) setEditorMode("edit");
       setConflictMessage("遠端筆記已刪除。這份草稿仍保留，可另存副本或重新載入。");
       return;
     }
@@ -1903,10 +2002,12 @@ export function useApp(dialogs: DialogActions) {
       if (invalidatedNoteWorkspacesRef.current.has(current.workspace_id)) {
         try { await loadCompleteNotes(current.workspace_id, true); }
         catch (cause) { void fail(cause, "確認刪除筆記前同步失敗"); return; }
+        if (!proceed() || workspaceIdRef.current !== current.workspace_id || noteIdRef.current !== current.id) return;
       }
       const updated = canonicalNotesRef.current?.find((note) => note.id === current!.id);
       if (!updated) {
         setSaveState("conflict");
+        if (hasDirtyDraft()) setEditorMode("edit");
         setConflictMessage("遠端筆記已刪除。這份草稿仍保留，可另存副本或重新載入。");
         return;
       }
@@ -1928,9 +2029,10 @@ export function useApp(dialogs: DialogActions) {
       if (workspaceIdRef.current === current.workspace_id) {
         if (noteIdRef.current === current.id && hasDirtyDraft()) {
           setSaveState("conflict");
+          setEditorMode("edit");
           setConflictMessage("遠端筆記已刪除。這份草稿仍保留，可另存副本或重新載入。");
         } else if (noteIdRef.current === current.id || !noteIdRef.current) {
-          loadNote(canonicalNotesRef.current?.[0] ?? notes.find((note) => note.id !== current.id));
+          loadNote(canonicalNotesRef.current?.[0] ?? notes.find((note) => note.id !== current.id), true);
         }
       }
       toast({ tone: "success", title: "筆記已刪除" });
@@ -2004,7 +2106,9 @@ export function useApp(dialogs: DialogActions) {
     if (!proceed?.() || current.sourceWorkspaceId !== workspaceIdRef.current || previewRequest !== manualMoveRequest.current) return;
     if (base !== versionRef.current) {
       await previewManualMove(current.targetWorkspaceId);
-      setManualMove((state) => state ? { ...state, error: "草稿已儲存，請檢閱更新後的影響再確認移動。" } : state);
+      if (proceed() && current.sourceWorkspaceId === workspaceIdRef.current && previewRequest === manualMoveRequest.current) {
+        setManualMove((state) => state ? { ...state, error: "草稿已儲存，請檢閱更新後的影響再確認移動。" } : state);
+      }
       return;
     }
 
@@ -2028,6 +2132,7 @@ export function useApp(dialogs: DialogActions) {
           setNotes((items) => items.filter((item) => item.id !== moved.id));
         } else if (noteIdRef.current === moved.id && !proceed()) {
           setSaveState("conflict");
+          setEditorMode("edit");
           setConflictMessage("遠端筆記已移至其他工作區。這份草稿仍保留，可另存副本或重新載入。");
         }
         setBootstrap((data) => data ? { ...data, workspaces: data.workspaces.map((workspace) => workspace.id === current.sourceWorkspaceId
@@ -2783,10 +2888,13 @@ export function useApp(dialogs: DialogActions) {
     const applied = await submitNote(selectedNote.id, { body: proposal.body, version: proposal.version },
       (error) => void fail(error, "套用提案失敗"));
     if (applied) {
+      if (saveStateRef.current === "saved" && !hasDirtyDraft() && noteIdRef.current === selectedNote.id) {
+        draftHistory.current.reset(selectedNote.id, draftRef.current);
+      }
       setProposal((current) => current === proposal ? null : current);
       toast({ tone: "success", title: "提案已套用" });
     }
-  }, [fail, guardDraft, proposal, selectedNote, submitNote, toast]);
+  }, [fail, guardDraft, hasDirtyDraft, proposal, selectedNote, submitNote, toast]);
 
   const openWikiTarget = useCallback(async (encodedTarget: string) => {
     if (!workspaceId || selectedNoteRef.current?.workspace_id !== workspaceId) return;
@@ -2816,7 +2924,7 @@ export function useApp(dialogs: DialogActions) {
       }));
       if (workspaceIdRef.current !== workspaceId) return;
       setNotes((current) => [...current, created.note].sort((a, b) => a.path.localeCompare(b.path)));
-      if (proceed()) { abortActiveChat(); loadNote(created.note); setTagTab("notes"); setMobilePanel("edit"); }
+      if (proceed()) { abortActiveChat(); loadNote(created.note, true); setTagTab("notes"); setMobilePanel("edit"); }
     } catch (cause) { void fail(cause, "建立頁面失敗"); }
   }, [abortActiveChat, dialogs, fail, guardDraft, loadNote, mutateNotes, notes, selectNote, toast, workspaceId]);
 
@@ -2932,20 +3040,32 @@ export function useApp(dialogs: DialogActions) {
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
+      if (event.isComposing || event.keyCode === 229) return;
+      if (document.querySelector(".dialog-scrim")) return;
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
         event.preventDefault();
         if (workspaceId) setPaletteOpen((current) => !current);
         return;
       }
+      const focused = document.activeElement as HTMLElement | null;
+      const editor = focused?.closest(".note-editor-panel");
+      const center = editor?.closest(".workspace-col-mid");
+      if (!center || window.matchMedia?.("(max-width: 940px)").matches && !center.classList.contains("mobile-active")) return;
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "s") {
-        if (!selectedNote || settingsOpen || window.matchMedia?.("(max-width: 940px)").matches) return;
+        if (!selectedNote) return;
         event.preventDefault();
         if (!event.repeat) void saveNote();
+        return;
+      }
+      if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
+        if (!selectedNote) return;
+        event.preventDefault();
+        if (!event.repeat) void saveAndView();
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [saveNote, selectedNote, settingsOpen, workspaceId]);
+  }, [saveAndView, saveNote, selectedNote, workspaceId]);
 
   const tagTargetsAvailable = tagTargetsEnabled && tagTargetsStatus.status === "ready";
 
@@ -3024,7 +3144,9 @@ export function useApp(dialogs: DialogActions) {
       setTagRefresh((value) => value + 1);
       setTagDetailRefresh((value) => value + 1);
     },
-    draft, getDraft, setDraft, savedBody, version, saveState, saveError, dirty, saveNote, reloadRemoteNote, addNoteTag,
+    draft, getDraft, setDraft, draftRevision: draftRevision.current, setDraftSelection, beginDraftComposition, endDraftComposition,
+    undoDraft, redoDraft, canUndoDraft: draftHistory.current.canUndo, canRedoDraft: draftHistory.current.canRedo,
+    savedBody, version, saveState, saveError, dirty, saveNote, saveAndView, reloadRemoteNote, addNoteTag,
     wikiImpact, checkWikiImpact,
     saveDraftAsCopy, renameOrMoveNote, deleteNote, currentBacklinks,
     editorMode, setEditorMode, mobilePanel, setMobilePanel, query, setQuery,

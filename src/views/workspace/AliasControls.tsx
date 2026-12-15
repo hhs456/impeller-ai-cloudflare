@@ -28,7 +28,7 @@ export function applyAliasEdit(app: AppController, edit: (values: string[]) => s
   const result = writeNoteAliasDraft(body, values);
   if (!result.ok) return result.reason === "invalid-aliases"
     ? "無法套用這個別名變更，請檢查名稱後再試。" : aliasEditNotice(result.reason);
-  if (result.body !== body) app.setDraft(result.body);
+  if (result.body !== body) app.setDraft(result.body, { kind: "command" });
 }
 
 export function duplicateAlias(values: string[], key: string | null, except = -1) {
