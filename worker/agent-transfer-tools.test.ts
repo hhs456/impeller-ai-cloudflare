@@ -213,6 +213,9 @@ class AgentTransferChatDb extends TransferDb {
   credential: { active_ciphertext: string; active_nonce: string; pending_ciphertext: null; pending_nonce: null; validated_at: number } | null = null;
   messages: Array<{ id: string; conversation_id: string; owner_id: string; role: string; content: string }> = [];
   claims: Array<{ attempt_id: string; request_id: string; conversation_id: string; owner_id: string; state: string; lease_until: number; claim_token: string; message_id: string }> = [];
+  toolApprovals: Array<Record<string, unknown>> = [];
+  noteSearchReads = 0;
+  workspaceNoteListReads = 0;
   actionApprovals: Array<Record<string, unknown>> = [];
   fileHandoffs: Array<{ id: string; owner_id: string; workspace_id: string; conversation_id: string; request_id: string;
     file_hash: string; file_name: string; payload_json: string; summary_json: string; status: string; expires_at: number }> = [];
@@ -235,6 +238,9 @@ class AgentTransferChatDb extends TransferDb {
     if (sql.includes("SELECT name FROM workspaces WHERE id = ? AND owner_id = ?")) {
       return (this.workspaces.find((workspace) => workspace.id === values[0] && workspace.owner_id === values[1]) as T | undefined) ?? null;
     }
+    if (sql.includes("SELECT id FROM workspaces WHERE id = ? AND owner_id = ?")) {
+      return (this.workspaces.find((workspace) => workspace.id === values[0] && workspace.owner_id === values[1]) as T | undefined) ?? null;
+    }
     if (sql.includes("FROM agent_file_handoffs WHERE id = ? AND owner_id = ? AND workspace_id = ?")) {
       return (this.fileHandoffs.find((handoff) => handoff.id === values[0] && handoff.owner_id === values[1]
         && handoff.workspace_id === values[2] && handoff.conversation_id === values[3] && handoff.request_id === values[4]
@@ -249,6 +255,14 @@ class AgentTransferChatDb extends TransferDb {
     }
     if (sql.includes("FROM agent_action_approvals WHERE token = ?")) {
       return (this.actionApprovals.find((row) => row.token === values[0]) as T | undefined) ?? null;
+    }
+    if (sql.includes("FROM agent_tool_approvals WHERE token = ?")) {
+      return (this.toolApprovals.find((row) => row.token === values[0]) as T | undefined) ?? null;
+    }
+    if (sql.includes("FROM agent_tool_approvals") && sql.includes("capability = ?") && sql.includes("status = 'pending'")) {
+      return (this.toolApprovals.find((row) => row.owner_id === values[0] && row.conversation_id === values[1]
+        && row.message_id === values[2] && row.request_id === values[3] && row.session_key === values[4]
+        && row.capability === values[5] && row.status === "pending" && Number(row.expires_at) > Number(values[6])) as T | undefined) ?? null;
     }
     if (sql.includes("FROM notes WHERE id = ? AND owner_id = ?")) {
       return (this.notes.find((note) => note.id === values[0] && note.owner_id === values[1]) as T | undefined) ?? null;
@@ -270,7 +284,19 @@ class AgentTransferChatDb extends TransferDb {
       return this.notes.filter((item) => item.owner_id === values[0] && item.workspace_id === values[1]) as T[];
     }
     if (sql.includes("WITH recent_turns AS")) return [];
-    if (sql.includes("FROM agent_tool_approvals")) return [];
+    if (sql.includes("FROM agent_tool_approvals")) {
+      return this.toolApprovals.filter((row) => row.owner_id === values[0] && row.conversation_id === values[1]
+        && row.message_id === values[2] && row.request_id === values[3] && row.session_key === values[4]) as T[];
+    }
+    if (sql.includes("SELECT id, path, title FROM notes WHERE owner_id = ?") && sql.includes("workspace_id IN")) {
+      this.noteSearchReads++;
+      return [];
+    }
+    if (sql.includes("SELECT id, path, title, version, updated_at FROM notes")) {
+      this.workspaceNoteListReads++;
+      return this.notes.filter((note) => note.owner_id === values[0] && note.workspace_id === values[1])
+        .map(({ id, path, title, version }) => ({ id, path, title, version, updated_at: "2026-12-18 00:00:00" })) as T[];
+    }
     if (sql.includes("SELECT response_message_id")) return [];
     if (sql.includes("SELECT id, role, content FROM messages")) {
       return this.messages.filter((message) => message.owner_id === values[0] && message.conversation_id === values[1]) as T[];
@@ -279,6 +305,30 @@ class AgentTransferChatDb extends TransferDb {
   }
 
   override async run(sql: string, values: unknown[]) {
+    if (sql.startsWith("DELETE FROM agent_tool_approvals WHERE owner_id = ? AND conversation_id = ? AND request_id = ?")) {
+      const [owner, conversation, request] = values;
+      const before = this.toolApprovals.length;
+      this.toolApprovals = this.toolApprovals.filter((row) => row.owner_id !== owner || row.conversation_id !== conversation || row.request_id !== request);
+      return { meta: { changes: before - this.toolApprovals.length } };
+    }
+    if (sql.startsWith("INSERT INTO agent_tool_approvals")) {
+      const [token, owner_id, conversation_id, message_id, request_id, session_key, capability, purpose, target,
+        sequence, total, expires_at] = values;
+      if (!this.toolApprovals.some((row) => row.owner_id === owner_id && row.conversation_id === conversation_id
+        && row.request_id === request_id && row.capability === capability)) {
+        this.toolApprovals.push({ token, owner_id, conversation_id, message_id, request_id, session_key, capability,
+          purpose, target, sequence, total, expires_at, status: "pending" });
+      }
+      return { meta: { changes: 1 } };
+    }
+    if (sql.startsWith("UPDATE agent_tool_approvals SET status = ?")) {
+      const [status, token, owner, conversation, message, request, session, now] = values;
+      const row = this.toolApprovals.find((item) => item.token === token && item.owner_id === owner && item.conversation_id === conversation
+        && item.message_id === message && item.request_id === request && item.session_key === session && item.status === "pending"
+        && Number(item.expires_at) > Number(now));
+      if (row) row.status = String(status);
+      return { meta: { changes: row ? 1 : 0 } };
+    }
     if (sql.startsWith("UPDATE agent_file_handoffs SET conversation_id = ?, request_id = ?, status = 'bound'")) {
       const [conversationId, requestId, id, ownerId] = values;
       const handoff = this.fileHandoffs.find((item) => item.id === id && item.owner_id === ownerId && item.status === "pending");
@@ -338,6 +388,14 @@ class AgentTransferChatDb extends TransferDb {
       return { meta: { changes: 1 } };
     }
     if (sql.startsWith("UPDATE agent_tool_runs SET state = 'waiting'")) {
+      if (sql.includes("tool_count = 0")) {
+        const [continuation, owner, conversation, message, request] = values;
+        const run = this.runs.find((item) => item.owner_id === owner && item.conversation_id === conversation
+          && item.message_id === message && item.request_id === request);
+        if (!run) return { meta: { changes: 0 } };
+        run.state = "waiting"; run.tool_count = 0; run.continuation_json = String(continuation);
+        return { meta: { changes: 1 } };
+      }
       const [toolCount, continuation, owner, conversation, message, request] = values;
       const run = this.runs.find((item) => item.owner_id === owner && item.conversation_id === conversation && item.message_id === message && item.request_id === request);
       if (!run) return { meta: { changes: 0 } };
@@ -546,6 +604,190 @@ describe("cross-workspace transfer preflight", () => {
   });
 });
 
+describe("Agent capability consent continuation", () => {
+  it("uses a read-only note inventory for a task without requiring list wording", async () => {
+    const email = "workspace-note-list@example.com";
+    const owner = `email:${email}`;
+    const encryptionKey = "50".repeat(32);
+    const encrypted = await encryptCredential(encryptionKey, owner, "openrouter", "test-router-key");
+    const db = new AgentTransferChatDb(owner);
+    db.credential = { active_ciphertext: encrypted.ciphertext, active_nonce: encrypted.nonce,
+      pending_ciphertext: null, pending_nonce: null, validated_at: Date.now() };
+    const responses: Promise<unknown>[] = [];
+    const context: AppContext = { waitUntil: (promise) => { responses.push(promise); } };
+    const upstream = (event: unknown) => new Response(`data: ${JSON.stringify(event)}\n\ndata: [DONE]\n\n`, {
+      headers: { "content-type": "text/event-stream" }
+    });
+    const fetchStub = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/models")) return new Response(JSON.stringify({ data: [{ id: "openai/gpt-4o-mini", name: "Test model",
+        context_length: 32000, supported_parameters: ["tools"], pricing: { prompt: "0", completion: "0" },
+        top_provider: { max_completion_tokens: 1024 } }] }), { headers: { "content-type": "application/json" } });
+      if (url.endsWith("/chat/completions")) {
+        const body = JSON.parse(String(init?.body)) as { messages?: Array<{ role?: string; content?: string }> };
+        if (!body.messages?.some((message) => message.role === "tool")) return upstream({ choices: [{ delta: { tool_calls: [{ index: 0,
+          id: "list-notes", function: { name: "list_workspace_notes", arguments: JSON.stringify({ workspaceId: "source" }) } }] } }] });
+        expect(body.messages.find((message) => message.role === "tool")?.content).not.toContain("Content");
+        return upstream({ choices: [{ delta: { content: "我會用研究區的筆記 metadata 規劃簡報素材。" } }] });
+      }
+      return new Response("not found", { status: 404 });
+    });
+    vi.stubGlobal("fetch", fetchStub);
+    const env = { DB: db, AI: { run: async (_model: string, input: { text: string[] }) => ({ data: input.text.map(() => Array(8).fill(0.1)) }) },
+      NOTE_INDEX: { query: async () => ({ matches: [] }), deleteByIds: async () => undefined, upsert: async () => undefined },
+      ASSETS: { fetch: async () => new Response("not found", { status: 404 }) }, APP_ENV: "development",
+      DEV_AUTH_EMAIL: email, ACCESS_ALLOWED_EMAIL: email, USER_SETTINGS_ENCRYPTION_KEY: encryptionKey } as unknown as Env;
+    try {
+      const response = await worker.fetch(new Request("http://localhost/api/chat", { method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ conversationId: "control-chat", requestId: "inventory-request", content: "請用研究區現有資料找出可作為簡報素材的筆記" })
+      }), env, context);
+      const text = await response.text();
+      expect(response.status, text).toBe(200);
+      expect(text).toContain("我會用研究區的筆記 metadata");
+      expect(db.workspaceNoteListReads, text).toBe(1);
+      expect(fetchStub.mock.calls.filter(([url]) => String(url).endsWith("/chat/completions"))).toHaveLength(2);
+      await Promise.all(responses);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("waits for one-time consent before private search and resumes without another model call", async () => {
+    const email = "capability-consent@example.com";
+    const owner = `email:${email}`;
+    const encryptionKey = "51".repeat(32);
+    const encrypted = await encryptCredential(encryptionKey, owner, "openrouter", "test-router-key");
+    const db = new AgentTransferChatDb(owner);
+    db.controlConversation.notes_enabled = 0;
+    db.credential = { active_ciphertext: encrypted.ciphertext, active_nonce: encrypted.nonce,
+      pending_ciphertext: null, pending_nonce: null, validated_at: Date.now() };
+    const responses: Promise<unknown>[] = [];
+    const context: AppContext = { waitUntil: (promise) => { responses.push(promise); } };
+    const upstream = (event: unknown) => new Response(`data: ${JSON.stringify(event)}\n\ndata: [DONE]\n\n`, {
+      headers: { "content-type": "text/event-stream" }
+    });
+    const fetchStub = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/models")) return new Response(JSON.stringify({ data: [{ id: "openai/gpt-4o-mini", name: "Test model",
+        context_length: 32000, supported_parameters: ["tools"], pricing: { prompt: "0", completion: "0" },
+        top_provider: { max_completion_tokens: 1024 } }] }), { headers: { "content-type": "application/json" } });
+      if (url.endsWith("/chat/completions")) {
+        const body = JSON.parse(String(init?.body)) as { messages?: Array<{ role?: string }> };
+        const toolSteps = body.messages?.filter((message) => message.role === "tool").length ?? 0;
+        if (toolSteps === 0) return upstream({ choices: [{ delta: { tool_calls: [{ index: 0,
+          id: "private-search", function: { name: "search_notes", arguments: JSON.stringify({ query: "簡報素材" }) } }] } }] });
+        if (toolSteps === 1) return upstream({ choices: [{ delta: { tool_calls: [{ index: 0,
+          id: "private-read", function: { name: "read_note", arguments: JSON.stringify({ note: "Guides/Plan.md" }) } }] } }] });
+        return upstream({ choices: [{ delta: { content: "目前允許範圍內沒有符合筆記。" } }] });
+      }
+      return new Response("not found", { status: 404 });
+    });
+    vi.stubGlobal("fetch", fetchStub);
+    const env = { DB: db, AI: { run: async (_model: string, input: { text: string[] }) => ({ data: input.text.map(() => Array(8).fill(0.1)) }) },
+      NOTE_INDEX: { query: async () => ({ matches: [] }), deleteByIds: async () => undefined, upsert: async () => undefined },
+      ASSETS: { fetch: async () => new Response("not found", { status: 404 }) }, APP_ENV: "development",
+      DEV_AUTH_EMAIL: email, ACCESS_ALLOWED_EMAIL: email, USER_SETTINGS_ENCRYPTION_KEY: encryptionKey } as unknown as Env;
+    const request = (requestId: string, approvalToken?: string, approvalDecision?: "approved" | "denied") => worker.fetch(new Request("http://localhost/api/chat", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ conversationId: "control-chat", requestId, content: "幫我找出可用素材",
+        ...(approvalToken && approvalDecision ? { approvalToken, approvalDecision } : {}) })
+    }), env, context);
+
+    try {
+      const paused = await request("private-search-request");
+      const pausedText = await paused.text();
+      expect(paused.status, pausedText).toBe(200);
+      expect(pausedText).toContain("event: consent");
+      expect(db.noteSearchReads).toBe(0);
+      expect(fetchStub.mock.calls.filter(([url]) => String(url).endsWith("/chat/completions"))).toHaveLength(1);
+      const event = pausedText.match(/event: consent\ndata: ([^\r\n]+)/u);
+      expect(event?.[1]).toBeTruthy();
+      const consent = JSON.parse(event![1]!) as { token: string };
+
+      const resumed = await request("private-search-request", consent.token, "approved");
+      const resumedText = await resumed.text();
+      expect(resumed.status, resumedText).toBe(200);
+      expect(resumedText).toContain("目前允許範圍內沒有符合筆記");
+      expect(resumedText).not.toContain("event: consent");
+      expect(db.noteSearchReads, resumedText).toBe(2);
+      expect(fetchStub.mock.calls.filter(([url]) => String(url).endsWith("/chat/completions"))).toHaveLength(3);
+      expect(db.toolApprovals).toHaveLength(0);
+
+      const refusedPause = await request("private-refusal-request");
+      const refusedPauseText = await refusedPause.text();
+      const refusedEvent = refusedPauseText.match(/event: consent\ndata: ([^\r\n]+)/u);
+      expect(refusedEvent?.[1]).toBeTruthy();
+      const refusedConsent = JSON.parse(refusedEvent![1]!) as { token: string };
+      const refused = await request("private-refusal-request", refusedConsent.token, "denied");
+      const refusedText = await refused.text();
+      expect(refused.status, refusedText).toBe(200);
+      expect(refusedText).toContain("已拒絕");
+      expect(refusedText).not.toContain("event: consent");
+      expect(db.noteSearchReads).toBe(2);
+      expect(db.toolApprovals).toHaveLength(0);
+      await Promise.all(responses);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("restores the pre-model fallback pause after one-time approval", async () => {
+    const email = "fallback-consent@example.com";
+    const owner = `email:${email}`;
+    const encryptionKey = "53".repeat(32);
+    const encrypted = await encryptCredential(encryptionKey, owner, "openrouter", "test-router-key");
+    const db = new AgentTransferChatDb(owner);
+    db.controlConversation.notes_enabled = 0;
+    db.credential = { active_ciphertext: encrypted.ciphertext, active_nonce: encrypted.nonce,
+      pending_ciphertext: null, pending_nonce: null, validated_at: Date.now() };
+    const responses: Promise<unknown>[] = [];
+    const context: AppContext = { waitUntil: (promise) => { responses.push(promise); } };
+    const fetchStub = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/models")) return new Response(JSON.stringify({ data: [{ id: "openai/gpt-4o-mini", name: "No tools model",
+        context_length: 32000, supported_parameters: [], pricing: { prompt: "0", completion: "0" },
+        top_provider: { max_completion_tokens: 1024 } }] }), { headers: { "content-type": "application/json" } });
+      if (url.endsWith("/chat/completions")) return new Response(`data: ${JSON.stringify({ choices: [{ delta: { content: "已依核准範圍處理筆記查詢。" } }] })}\n\ndata: [DONE]\n\n`, {
+        headers: { "content-type": "text/event-stream" }
+      });
+      return new Response("not found", { status: 404 });
+    });
+    vi.stubGlobal("fetch", fetchStub);
+    const env = { DB: db, AI: { run: async (_model: string, input: { text: string[] }) => ({ data: input.text.map(() => Array(8).fill(0.1)) }) },
+      NOTE_INDEX: { query: async () => ({ matches: [] }), deleteByIds: async () => undefined, upsert: async () => undefined },
+      ASSETS: { fetch: async () => new Response("not found", { status: 404 }) }, APP_ENV: "development",
+      DEV_AUTH_EMAIL: email, ACCESS_ALLOWED_EMAIL: email, USER_SETTINGS_ENCRYPTION_KEY: encryptionKey } as unknown as Env;
+    const request = (approvalToken?: string, approvalDecision?: "approved" | "denied") => worker.fetch(new Request("http://localhost/api/chat", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ conversationId: "control-chat", requestId: "fallback-request", content: "請調閱 Guides/Plan.md 筆記全文",
+        ...(approvalToken && approvalDecision ? { approvalToken, approvalDecision } : {}) })
+    }), env, context);
+
+    try {
+      const paused = await request();
+      const pausedText = await paused.text();
+      expect(paused.status, pausedText).toBe(200);
+      expect(pausedText).toContain("event: consent");
+      expect(fetchStub.mock.calls.filter(([url]) => String(url).endsWith("/chat/completions"))).toHaveLength(0);
+      expect(db.noteSearchReads).toBe(0);
+      const event = pausedText.match(/event: consent\ndata: ([^\r\n]+)/u);
+      expect(event?.[1]).toBeTruthy();
+      const consent = JSON.parse(event![1]!) as { token: string };
+
+      const resumed = await request(consent.token, "approved");
+      const resumedText = await resumed.text();
+      expect(resumed.status, resumedText).toBe(200);
+      expect(resumedText).toContain("已依核准範圍處理筆記查詢");
+      expect(resumedText).not.toContain("event: consent");
+      expect(fetchStub.mock.calls.filter(([url]) => String(url).endsWith("/chat/completions"))).toHaveLength(1);
+      expect(db.noteSearchReads).toBe(1);
+      await Promise.all(responses);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});
+
 describe("Agent transfer chat confirmation", () => {
   it("pauses for confirmation, then moves an anchored note and conversation on approval", async () => {
     const email = "transfer-e2e@example.com";
@@ -559,6 +801,7 @@ describe("Agent transfer chat confirmation", () => {
     const context: AppContext = { waitUntil: (promise) => { responses.push(promise); } };
     const toolArguments = JSON.stringify({ sourceWorkspaceId: "source", targetWorkspaceId: "target", noteIds: ["n1"],
       notePaths: ["Guides/Plan.md"], expectedVersions: [2], mode: "move", expectedConflicts: [] });
+    let multipleWriteBatch = true;
     const upstream = (event: unknown) => new Response(`data: ${JSON.stringify(event)}\n\ndata: [DONE]\n\n`, {
       headers: { "content-type": "text/event-stream" }
     });
@@ -569,8 +812,12 @@ describe("Agent transfer chat confirmation", () => {
         top_provider: { max_completion_tokens: 1024 } }] }), { headers: { "content-type": "application/json" } });
       if (url.endsWith("/chat/completions")) {
         const requestBody = JSON.parse(String(init?.body)) as { messages?: Array<{ role?: string }> };
-        if (!requestBody.messages?.some((message) => message.role === "tool")) return upstream({ choices: [{ delta: { tool_calls: [{ index: 0, id: "transfer-call",
-          function: { name: "transfer_notes", arguments: toolArguments } }] } }] });
+        if (!requestBody.messages?.some((message) => message.role === "tool")) return upstream({ choices: [{ delta: { tool_calls: [
+          { index: 0, id: "transfer-call", function: { name: "transfer_notes", arguments: toolArguments } },
+          multipleWriteBatch
+            ? { index: 1, id: "second-write-call", function: { name: "update_workspace", arguments: JSON.stringify({ workspaceId: "source", name: "Should not change" }) } }
+            : { index: 1, id: "extra-list-call", function: { name: "list_workspace_notes", arguments: JSON.stringify({ workspaceId: "source" }) } }
+        ] } }] });
         return upstream({ choices: [{ delta: { content: "筆記與錨定對話已移轉。" } }] });
       }
       return new Response("not found", { status: 404 });
@@ -587,6 +834,15 @@ describe("Agent transfer chat confirmation", () => {
     }), env, context);
 
     try {
+      const multiWrite = await request("transfer-multiple-write");
+      const multiWriteText = await multiWrite.text();
+      expect(multiWrite.status, multiWriteText).toBe(200);
+      expect(multiWriteText).not.toContain("event: action_approval");
+      expect(multiWriteText).toContain("整批均未執行");
+      expect(db.workspaces.find((workspace) => workspace.id === "source")?.name).toBe("Source");
+      expect(db.notes.find((note) => note.id === "n1")?.workspace_id).toBe("source");
+
+      multipleWriteBatch = false;
       const preview = await request("transfer-request-denied");
       const previewText = await preview.text();
       expect(preview.status, previewText).toBe(200);
@@ -597,6 +853,7 @@ describe("Agent transfer chat confirmation", () => {
       expect(approval.impact).toContain("成組移動");
       expect(db.notes.find((note) => note.id === "n1")?.workspace_id).toBe("source");
       expect(db.conversations.find((conversation) => conversation.id === "anchor-chat")?.workspace_id).toBe("source");
+      expect(db.workspaceNoteListReads).toBe(0);
 
       const denied = await request("transfer-request-denied", approval.token, "denied");
       expect(denied.status).toBe(200);
@@ -616,6 +873,7 @@ describe("Agent transfer chat confirmation", () => {
       expect(db.notes.find((note) => note.id === "n1")).toMatchObject({ workspace_id: "target", version: 3 });
       expect(db.conversations.find((conversation) => conversation.id === "anchor-chat")?.workspace_id).toBe("target");
       expect(db.conversations.find((conversation) => conversation.id === "control-chat")?.workspace_id).toBe("source");
+      expect(db.workspaceNoteListReads).toBe(0);
       await Promise.all(responses);
     } finally {
       vi.unstubAllGlobals();

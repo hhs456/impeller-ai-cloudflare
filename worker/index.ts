@@ -3,7 +3,7 @@ import { authenticate } from "./auth";
 import { extractTags, extractWikiLinks, findMentionedNotes, normalizeNotePath, noteTitle, prioritizeNoteSources, resolveProposalWebEnabled, splitIntoChunks } from "./domain";
 import { estimateUsage, fitContext, parseProviderUsage, rankGraphNodes } from "./ai";
 import { isCurrentAgentApproval } from "./agent-approval";
-import { buildAgentActionConfirmation, hashAgentToolArguments, isApprovedAgentAction, isCurrentAgentActionApproval, isExplicitAgentManagementIntent, isExplicitAgentNoteIntent, isExplicitNoteAnchorIntent, matchesAgentActionApproval, type AgentActionApprovalBinding, type AgentActionApprovalRow } from "./agent-actions";
+import { buildAgentActionConfirmation, hashAgentToolArguments, isAgentWriteTool, isApprovedAgentAction, isCurrentAgentActionApproval, isExplicitAgentManagementIntent, isExplicitAgentNoteIntent, isExplicitNoteAnchorIntent, isReadOnlyAgentListTool, matchesAgentActionApproval, requiresAgentActionConfirmation, type AgentActionApprovalBinding, type AgentActionApprovalRow } from "./agent-actions";
 import { buildAgentOperationDescription, buildAgentUIGuide, findAgentOperations, sanitizeAgentUIContext } from "./agent-operations";
 import { executeAgentWorkspaceTool, type AgentWorkspaceToolName } from "./agent-workspace-tools";
 import { findSimilarOwnedNotes } from "./agent-note-tools";
@@ -80,6 +80,7 @@ type ChatPromptMessage = { role: string; content: string; [key: string]: unknown
 type AgentModelRound = { providerUsage: ReturnType<typeof parseProviderUsage>; promptText: string; outputText: string };
 type AgentProposalPayload = { proposalId?: string; base: string; body: string; version: number; instruction: string; noteId: string; sources: Array<Record<string, unknown>> };
 type AgentContinuation = {
+  phase?: "model";
   messages: ChatPromptMessage[];
   calls: AgentToolCall[];
   toolOrder: number;
@@ -98,6 +99,7 @@ type AgentContinuation = {
   incompleteNoteRead: boolean;
   noteReadProgress: Record<string, NoteReadProgress>;
   toolEvents: Array<{ id: string; order: number; name: string; label: string; status: string; detail?: string }>;
+  permittedWorkspaceIds?: string[];
   timeline?: ChatTimelineEntry[];
   contextSummary: { graphLayers: number; graphNodes: number; excerptCount: number; omitted: number; retrievalUnavailable: boolean };
 };
@@ -471,6 +473,11 @@ async function loadSemanticNoteSources(
 
 function queryTerms(query: string) {
   return [...new Set(query.match(/[\p{L}\p{N}]{2,}/gu) ?? [])].slice(-24);
+}
+
+function webQueryUsesUserTerms(query: string, messages: Array<{ role: string; content: string }>) {
+  const userText = messages.filter((message) => message.role === "user").map((message) => message.content.toLocaleLowerCase()).join("\n");
+  return queryTerms(query.toLocaleLowerCase()).every((term) => userText.includes(term));
 }
 
 export async function loadNoteSources(env: Env, ownerId: string, workspaceIds: string[], query: string, limit = 5, excludeIds: string[] = []) {
@@ -1037,6 +1044,10 @@ async function handleChat(request: Request, env: Env, context: AppContext, ident
 
   if (input.approvalToken || input.approvalDecision) {
     if (typeof input.approvalToken !== "string" || !["approved", "denied"].includes(input.approvalDecision ?? "")) return failBeforeStream(error("本輪工具授權資料無效。", 400));
+    const activePause = await env.DB.prepare(`SELECT continuation_json FROM agent_tool_runs WHERE owner_id = ? AND conversation_id = ?
+      AND message_id = ? AND request_id = ? AND state = 'waiting'`)
+      .bind(identity.ownerId, conversation.id, targetMessageId, requestId).first<{ continuation_json: string | null }>();
+    if (!activePause?.continuation_json) return failBeforeStream(error("本輪 Agent 暫停狀態已失效，請重新提出問題。", 410));
     const approval = await env.DB.prepare(`SELECT token, owner_id, conversation_id, message_id, request_id, session_key, capability, status, expires_at
       FROM agent_tool_approvals WHERE token = ?`)
       .bind(input.approvalToken).first<import("./agent-approval").AgentApprovalRow>();
@@ -1067,6 +1078,7 @@ async function handleChat(request: Request, env: Env, context: AppContext, ident
     try { savedContinuation = JSON.parse(savedRun.continuation_json) as AgentContinuation; }
     catch { return failBeforeStream(error("本輪 Agent 暫停狀態無法恢復，請重新提出問題。", 409)); }
   }
+  const resumingModel = savedContinuation?.phase === "model";
   const inspectCreateNoteSimilarity = async (args: Record<string, unknown>) => {
     const workspaceId = typeof args.workspaceId === "string" ? args.workspaceId : "";
     const notePath = typeof args.path === "string" ? normalizeNotePath(args.path) : null;
@@ -1095,11 +1107,26 @@ async function handleChat(request: Request, env: Env, context: AppContext, ident
       .bind(workspaceId, identity.ownerId).first<{ name: string }>().catch(() => null);
     return buildAgentActionConfirmation("create_note", args, review, workspace?.name ?? "指定工作區");
   };
-  const resolveAgentActionConfirmation = async (toolName: string, args: Record<string, unknown>) => {
+  const resolveAgentActionConfirmation = async (toolName: string, args: Record<string, unknown>, proposalPreview?: AgentProposalPayload | null) => {
     const noteSimilarity = toolName === "create_note" ? await inspectCreateNoteSimilarity(args) : null;
     let confirmation = toolName === "create_note"
       ? noteSimilarity ? await buildCreateNoteReviewConfirmation(args, noteSimilarity) : null
-      : toolName === "import_notes" ? null : buildAgentActionConfirmation(toolName, args);
+      : toolName === "import_notes" ? null : toolName === "update_ai_preferences"
+        ? buildAgentActionConfirmation(toolName, { ...preferences, ...args })
+        : toolName === "apply_note_edit" ? null : buildAgentActionConfirmation(toolName, args);
+    if (toolName === "apply_note_edit") {
+      let proposal = proposalPreview && proposalPreview.proposalId === args.proposalId ? proposalPreview : null;
+      if (!proposal) {
+        const row = await env.DB.prepare(`SELECT proposal_json FROM messages WHERE owner_id = ? AND conversation_id = ?
+          AND role = 'assistant' AND is_control = 0 AND proposal_json IS NOT NULL AND json_valid(proposal_json)
+          AND json_extract(proposal_json, '$.proposalId') = ? ORDER BY created_at DESC LIMIT 1`)
+          .bind(identity.ownerId, conversation.id, String(args.proposalId ?? "")).first<{ proposal_json: string }>();
+        try { proposal = row ? JSON.parse(row.proposal_json) as AgentProposalPayload : null; } catch { proposal = null; }
+      }
+      if (proposal && (proposal.noteId !== args.noteId || proposal.version !== args.expectedVersion)) proposal = null;
+      if (!proposal) return null;
+      confirmation = buildAgentActionConfirmation(toolName, args, undefined, undefined, undefined, proposal);
+    }
     if (toolName === "import_notes") {
       const preview = await loadAgentImportPreview(env, identity.ownerId, conversation.id, requestId, args);
       if (!preview || !sameOrderedStrings(args.expectedConflicts, preview.expectedConflicts)) return null;
@@ -1111,7 +1138,7 @@ async function handleChat(request: Request, env: Env, context: AppContext, ident
     if (!confirmation) return null;
     if (toolName === "transfer_notes") {
       const plan = await prepareAgentTransfer(env, identity.ownerId, args);
-      if (!plan || plan.blocked.length) return null;
+      if (!plan || plan.blocked.length || plan.linkImpactsTruncated) return null;
       confirmation = { ...confirmation, ...buildAgentTransferConfirmation(plan) };
     }
     if (toolName === "edit_user_message" || toolName === "rollback_user_message") {
@@ -1120,7 +1147,14 @@ async function handleChat(request: Request, env: Env, context: AppContext, ident
       if (!snapshot) return null;
       confirmation = snapshot.confirmation;
     }
-    return confirmation;
+    return confirmation && confirmation.target.length + confirmation.impact.length <= 200_000 ? confirmation : null;
+  };
+  const actionConfirmationCache = new Map<string, ReturnType<typeof buildAgentActionConfirmation>>();
+  const getActionConfirmation = async (call: AgentToolCall, args: Record<string, unknown>, proposalPreview?: AgentProposalPayload | null) => {
+    if (!actionConfirmationCache.has(call.id)) {
+      actionConfirmationCache.set(call.id, await resolveAgentActionConfirmation(call.name, args, proposalPreview));
+    }
+    return actionConfirmationCache.get(call.id) ?? null;
   };
   if (input.actionApprovalToken) {
     if (typeof input.actionApprovalToken !== "string" || !["approved", "denied"].includes(input.actionApprovalDecision ?? "")) {
@@ -1130,7 +1164,7 @@ async function handleChat(request: Request, env: Env, context: AppContext, ident
       .bind(input.actionApprovalToken).first<AgentActionApprovalRow>();
     const call = savedContinuation?.calls.find((item) => item.id === approval?.tool_call_id);
     const args = call ? validateToolArguments(call.name, call.arguments) : null;
-    const confirmation = call && args ? await resolveAgentActionConfirmation(call.name, args) : null;
+    const confirmation = call && args ? await getActionConfirmation(call, args, savedContinuation?.proposalPayload) : null;
     const expected: AgentActionApprovalBinding | null = approval && call && args && confirmation
       ? { ownerId: identity.ownerId, conversationId: conversation.id, messageId: targetMessageId, requestId,
         sessionKey: identity.sessionKey ?? identity.ownerId, toolCallId: call.id, toolName: call.name,
@@ -1146,6 +1180,7 @@ async function handleChat(request: Request, env: Env, context: AppContext, ident
       .bind(input.actionApprovalDecision, input.actionApprovalToken, identity.ownerId, conversation.id, targetMessageId,
         requestId, identity.sessionKey ?? identity.ownerId, expected.toolCallId, expected.argumentsHash, Date.now()).run();
     if (!decided.meta.changes) return failBeforeStream(error("操作確認已失效或已使用；未執行任何操作。", 410));
+    if (savedContinuation) savedContinuation.calls = [call!];
     actionApprovalAccepted = input.actionApprovalDecision === "approved";
   }
   if (input.approvalToken || input.actionApprovalToken) {
@@ -1154,23 +1189,23 @@ async function handleChat(request: Request, env: Env, context: AppContext, ident
       .bind(identity.ownerId, conversation.id, requestId).run();
   }
 
-  const approvalRows = await env.DB.prepare(`SELECT capability, purpose, target, status, sequence, total FROM agent_tool_approvals
-    WHERE owner_id = ? AND conversation_id = ? AND message_id = ? AND request_id = ? AND session_key = ? AND expires_at > ?`)
-    .bind(identity.ownerId, conversation.id, targetMessageId, requestId, identity.sessionKey ?? identity.ownerId, Date.now())
-    .all<{ capability: ApprovalCapability; purpose: string; target: string; status: "pending" | "approved" | "denied"; sequence: number; total: number }>();
+  const approvalRows = await env.DB.prepare(`SELECT capability, purpose, target, status, sequence, total, expires_at FROM agent_tool_approvals
+    WHERE owner_id = ? AND conversation_id = ? AND message_id = ? AND request_id = ? AND session_key = ?`)
+    .bind(identity.ownerId, conversation.id, targetMessageId, requestId, identity.sessionKey ?? identity.ownerId)
+    .all<{ capability: ApprovalCapability; purpose: string; target: string; status: "pending" | "approved" | "denied"; sequence: number; total: number; expires_at: number }>();
   const approvalByCapability = new Map(approvalRows.results.map((row) => [row.capability, row]));
-  const approvedCapabilities = new Set<ApprovalCapability>(approvalRows.results.filter((row) => row.status === "approved").map((row) => row.capability));
+  const approvedCapabilities = new Set<ApprovalCapability>(approvalRows.results.filter((row) => row.status === "approved" && row.expires_at > Date.now()).map((row) => row.capability));
   const deniedCapabilities = new Set<ApprovalCapability>(approvalRows.results.filter((row) => row.status === "denied").map((row) => row.capability));
   if (savedContinuation) updateCapabilitySystemPrompt(savedContinuation.messages, approvedCapabilities, deniedCapabilities);
   const explicitIntents = detectExplicitCapabilityIntents(content);
   const requestApproval = async (capability: ApprovalCapability, purpose: string, target: string) => {
     const prior = approvalByCapability.get(capability);
-    if (prior?.status === "denied") return null;
+    if (prior && (prior.status !== "pending" || prior.expires_at <= Date.now())) return null;
     const decided = approvalRows.results.filter((row) => row.status !== "pending").length;
     const knownTotal = explicitIntents.filter((intent) => intent.capability === "notes"
       ? !conversation.notes_enabled : !conversation.web_enabled).length;
     const position = nextConsentPosition(decided, knownTotal);
-    let approvalToken = prior?.status === "pending" ? null : id();
+    let approvalToken = prior ? null : id();
     if (!prior) {
       approvalToken = id();
       await env.DB.prepare(`INSERT INTO agent_tool_approvals
@@ -1181,7 +1216,7 @@ async function handleChat(request: Request, env: Env, context: AppContext, ident
           purpose = excluded.purpose, target = excluded.target, status = 'pending', expires_at = excluded.expires_at
         WHERE agent_tool_approvals.expires_at <= ? OR agent_tool_approvals.status = 'pending'
           OR agent_tool_approvals.session_key != excluded.session_key`)
-        .bind(approvalToken, identity.ownerId, conversation.id, targetMessageId, requestId, identity.sessionKey ?? identity.ownerId,
+        .bind(approvalToken!, identity.ownerId, conversation.id, targetMessageId, requestId, identity.sessionKey ?? identity.ownerId,
           capability, position.sequence, position.total, purpose.slice(0, 300), target.slice(0, 300), Date.now() + 5 * 60 * 1000, Date.now()).run();
     }
     const pending = await env.DB.prepare(`SELECT token, purpose, target, sequence, total FROM agent_tool_approvals
@@ -1194,20 +1229,6 @@ async function handleChat(request: Request, env: Env, context: AppContext, ident
       ...(agentFileHandoff ? { agentFileHandoffId: agentFileHandoff.id } : {}),
       requestId, targetMessageId, conversationId: conversation.id };
   };
-
-  for (const intent of explicitIntents) {
-    const enabled = intent.capability === "notes" ? Boolean(conversation.notes_enabled) : Boolean(conversation.web_enabled);
-    const available = intent.capability !== "web" || (await credentialStatuses(env, identity.ownerId)).tavily.configured;
-    if (available && needsCapabilityConsent(intent.capability, content, { enabled,
-      approved: approvedCapabilities.has(intent.capability), denied: deniedCapabilities.has(intent.capability) })) {
-      const approval = await requestApproval(intent.capability, intent.purpose, intent.target);
-      if (approval) {
-        await updateChatAttempt(env, attemptId, claimToken, identity.ownerId, "failed");
-        const body = `event: consent\ndata: ${JSON.stringify(approval)}\n\ndata: [DONE]\n\n`;
-        return new Response(body, { headers: { "content-type": "text/event-stream; charset=utf-8", "cache-control": "no-cache, no-transform" } });
-      }
-    }
-  }
 
   let catalog: ModelInfo[];
   try { catalog = await requestModelCatalog(openRouterKey, request.signal, identity.ownerId); }
@@ -1253,25 +1274,36 @@ async function handleChat(request: Request, env: Env, context: AppContext, ident
       return failBeforeStream(error("無法驗證檢索工作區，請稍後重試。", 503));
     }
   }
+  if (savedContinuation) {
+    if (!Array.isArray(savedContinuation.permittedWorkspaceIds)) {
+      return failBeforeStream(error("本輪 Agent 暫停資料缺少已驗證的工作區範圍，請重新提出問題。", 410));
+    }
+    const currentIds = new Set(permittedIds);
+    const initialScope = savedContinuation.permittedWorkspaceIds;
+    permittedIds = initialScope.filter((workspaceId) => currentIds.has(workspaceId));
+    if (permittedIds.length !== initialScope.length) {
+      return failBeforeStream(error("本輪續跑的筆記來源權限已變更，為避免重用先前內容，請重新提出問題。", 410));
+    }
+  }
   const { layers, noteLimit } = noteRetrievalLimits(Boolean(conversation.notes_enabled), Boolean(anchor));
-  const sources: Array<Record<string, unknown>> = savedContinuation ? [...savedContinuation.sources] : [];
+  const sources: Array<Record<string, unknown>> = savedContinuation && !resumingModel ? [...savedContinuation.sources] : [];
   let noteContext = { anchorText: "", graphText: "", excerpts: [] as Array<Record<string, unknown>>, omitted: 0, graphNodes: 0, retrievalUnavailable: false };
-  let webContext = savedContinuation?.webContext ?? "";
-  let webSources: Array<Record<string, unknown>> = savedContinuation?.sources.filter((source) => source.type === "web") ?? [];
+  let webContext = resumingModel ? "" : savedContinuation?.webContext ?? "";
+  let webSources: Array<Record<string, unknown>> = resumingModel ? [] : savedContinuation?.sources.filter((source) => source.type === "web") ?? [];
   let tavilyKey: string | null = null;
-  let webSearchStatus = savedContinuation?.webSearchStatus ?? "";
-  let noteReadIncomplete = savedContinuation?.incompleteNoteRead ?? false;
+  let webSearchStatus = resumingModel ? "" : savedContinuation?.webSearchStatus ?? "";
+  let noteReadIncomplete = resumingModel ? false : savedContinuation?.incompleteNoteRead ?? false;
   let directFallbackNoteId: string | null = null;
-  if (savedContinuation) noteContext = savedContinuation.noteContext;
+  if (savedContinuation && !resumingModel) noteContext = savedContinuation.noteContext;
   try {
     const query = recentMessages.slice(-10).map((message) => `${message.role}: ${message.content}`).join("\n").slice(-12000);
     const directNamedRead = explicitIntents.some((intent) => intent.capability === "notes")
       && /(?:調閱|讀取|閱讀|查看|打開|開啟|檢視)/u.test(content);
-    if (!savedContinuation && conversation.notes_enabled && permittedIds.length && (model.supportsTools || !directNamedRead)) {
+    if ((!savedContinuation || resumingModel) && conversation.notes_enabled && permittedIds.length && (model.supportsTools || !directNamedRead)) {
       noteContext = await assembleNoteContext(env, identity.ownerId, anchor, permittedIds, query, { layers, noteLimit });
       sources.push(...noteContext.excerpts);
     }
-    if (!savedContinuation && !model.supportsTools && (conversation.notes_enabled || approvedCapabilities.has("notes")) && permittedIds.length
+    if ((!savedContinuation || resumingModel) && !model.supportsTools && (conversation.notes_enabled || approvedCapabilities.has("notes")) && permittedIds.length
       && /(?:調閱|讀取|閱讀|查看|打開|開啟|檢視)/u.test(content)) {
       const reference = extractExplicitNoteReference(content);
       if (reference) {
@@ -1299,10 +1331,14 @@ async function handleChat(request: Request, env: Env, context: AppContext, ident
         }
       }
     }
-    if (conversation.web_enabled || approvedCapabilities.has("web")) {
-      tavilyKey = await activeCredential(env, identity.ownerId, "tavily");
+    if (model.supportsTools || conversation.web_enabled || approvedCapabilities.has("web")) {
+      try { tavilyKey = await activeCredential(env, identity.ownerId, "tavily"); }
+      catch (cause) {
+        if (!model.supportsTools || conversation.web_enabled || approvedCapabilities.has("web")) throw cause;
+        tavilyKey = null;
+      }
       if (!tavilyKey && conversation.web_enabled) return failBeforeStream(error("此對話已開啟網路搜尋，但尚未設定 Tavily Key。請先前往 AI 設定頁完成設定。", 503));
-      if (!savedContinuation && !model.supportsTools) {
+      if ((!savedContinuation || resumingModel) && !model.supportsTools && (conversation.web_enabled || approvedCapabilities.has("web"))) {
         try {
           if (!tavilyKey) throw new Error("Tavily Key 尚未設定");
           webSearchStatus = "已使用提問前網路搜尋（此模型不支援工具呼叫）";
@@ -1358,8 +1394,8 @@ async function handleChat(request: Request, env: Env, context: AppContext, ident
     ...(referenceMessage() ? [referenceMessage()!] : []),
     ...recentMessages
   ];
-  let messages: ChatPromptMessage[] = savedContinuation?.messages ?? buildMessages();
-  let fitted = savedContinuation ? true : fitContext(messages, model.contextLength, maxTokens);
+  let messages: ChatPromptMessage[] = savedContinuation && !resumingModel ? savedContinuation.messages : buildMessages();
+  let fitted = savedContinuation && !resumingModel ? true : fitContext(messages, model.contextLength, maxTokens);
   let omittedContext = noteContext.omitted;
   let graphTrimmed = false;
   while (!fitted && webSources.length) {
@@ -1394,7 +1430,7 @@ async function handleChat(request: Request, env: Env, context: AppContext, ident
     fitted = fitContext(messages, model.contextLength, maxTokens);
   }
   if (!fitted) return failBeforeStream(error("筆記全文、對話歷史與最新訊息已超出模型上下文預算。請縮短筆記或開始新對話。", 413));
-  const contextSummary = savedContinuation?.contextSummary ?? { graphLayers: conversation.notes_enabled ? layers : 0,
+  const contextSummary = savedContinuation && !resumingModel ? savedContinuation.contextSummary : { graphLayers: conversation.notes_enabled ? layers : 0,
     graphNodes: noteContext.graphNodes, excerptCount: noteContext.excerpts.length,
     omitted: omittedContext + Number(graphTrimmed), retrievalUnavailable: noteContext.retrievalUnavailable };
 
@@ -1405,6 +1441,29 @@ async function handleChat(request: Request, env: Env, context: AppContext, ident
     .map(({ capability: _capability, label: _label, ...tool }) => tool) : undefined;
   const maxToolCalls = Math.max(1, Math.min(10,
     Math.trunc(savedContinuation?.maxToolCalls ?? preferences.maxToolCalls)));
+  if (!model.supportsTools) {
+    for (const intent of explicitIntents) {
+      const enabled = intent.capability === "notes" ? Boolean(conversation.notes_enabled) : Boolean(conversation.web_enabled);
+      if (intent.capability === "web" && !tavilyKey) continue;
+      if (!needsCapabilityConsent(intent.capability, { enabled,
+        approved: approvedCapabilities.has(intent.capability), denied: deniedCapabilities.has(intent.capability) })) continue;
+      const approval = await requestApproval(intent.capability, intent.purpose, intent.target);
+      if (!approval) continue;
+      const continuation: AgentContinuation = { phase: "model", messages: [], calls: [], toolOrder: 0,
+        answer: "", reasoning: "", modelRounds: [], savedRounds: 0, toolCount: 0, maxToolCalls,
+        sources: [], noteContext: { anchorText: "", graphText: "", excerpts: [], omitted: 0, graphNodes: 0, retrievalUnavailable: false },
+        webContext: "", webSearchStatus: "", proposalPayload: null, pendingProposalUsage: null,
+        incompleteNoteRead: false, noteReadProgress: {}, toolEvents: [], permittedWorkspaceIds: [...permittedIds],
+        contextSummary: { graphLayers: 0, graphNodes: 0,
+          excerptCount: 0, omitted: 0, retrievalUnavailable: false } };
+      await env.DB.prepare(`UPDATE agent_tool_runs SET state = 'waiting', tool_count = 0, continuation_json = ?, updated_at = datetime('now')
+        WHERE owner_id = ? AND conversation_id = ? AND message_id = ? AND request_id = ?`)
+        .bind(JSON.stringify(continuation), identity.ownerId, conversation.id, targetMessageId, requestId).run();
+      await updateChatAttempt(env, attemptId, claimToken, identity.ownerId, "failed");
+      const body = `event: consent\ndata: ${JSON.stringify(approval)}\n\ndata: [DONE]\n\n`;
+      return new Response(body, { headers: { "content-type": "text/event-stream; charset=utf-8", "cache-control": "no-cache, no-transform" } });
+    }
+  }
   const consumeActionApproval = async (
     call: AgentToolCall, args: Record<string, unknown>, confirmation: NonNullable<ReturnType<typeof buildAgentActionConfirmation>>
   ): Promise<"consumed" | "denied" | "invalid"> => {
@@ -1426,7 +1485,7 @@ async function handleChat(request: Request, env: Env, context: AppContext, ident
     return consumed.meta.changes ? "consumed" : "invalid";
   };
   let upstream: Response | null = null;
-  if (!savedContinuation) try {
+  if (!savedContinuation || resumingModel) try {
     upstream = await fetch("https://openrouter.ai/api/v1/chat/completions", {
       method: "POST",
       headers: { authorization: `Bearer ${openRouterKey}`, "content-type": "application/json",
@@ -1438,7 +1497,7 @@ async function handleChat(request: Request, env: Env, context: AppContext, ident
   } catch {
     return failBeforeStream(error("無法連線至 OpenRouter；請重試這則訊息。", 502));
   }
-  if (!savedContinuation && (!upstream?.ok || !upstream.body)) {
+  if ((!savedContinuation || resumingModel) && (!upstream?.ok || !upstream.body)) {
     return failBeforeStream(error("OpenRouter 回覆失敗，請稍後重試。", 502));
   }
 
@@ -1521,16 +1580,19 @@ async function handleChat(request: Request, env: Env, context: AppContext, ident
         let stateChanged = false;
         let changedConversationId: string | null = null;
         let agentImportExecuted = false;
-        let modelRounds: AgentModelRound[] = savedContinuation?.modelRounds ?? [
-          { providerUsage, promptText: JSON.stringify(messages), outputText: toolCalls.size ? JSON.stringify([...toolCalls.values()]) : answerStream.value }
-        ];
-        let savedRounds = savedContinuation?.savedRounds ?? 0;
-        let currentMessages: ChatPromptMessage[] = savedContinuation?.messages ?? [...messages];
-        let pendingCalls = savedContinuation?.calls ?? [...toolCalls.values()].map((call) => ({ ...call, id: call.id || id() }));
-        let toolCount = savedContinuation?.toolCount ?? persistedToolCount;
-        let toolOrder = savedContinuation?.toolOrder ?? toolCount;
-        let incompleteNoteRead = savedContinuation?.incompleteNoteRead ?? noteReadIncomplete;
-        const noteReadProgress: Record<string, NoteReadProgress> = savedContinuation?.noteReadProgress ?? {};
+        let modelRounds: AgentModelRound[] = resumingModel
+          ? [{ providerUsage, promptText: JSON.stringify(messages), outputText: toolCalls.size ? JSON.stringify([...toolCalls.values()]) : answerStream.value }]
+          : savedContinuation?.modelRounds ?? [
+            { providerUsage, promptText: JSON.stringify(messages), outputText: toolCalls.size ? JSON.stringify([...toolCalls.values()]) : answerStream.value }
+          ];
+        let savedRounds = resumingModel ? 0 : savedContinuation?.savedRounds ?? 0;
+        let currentMessages: ChatPromptMessage[] = savedContinuation && !resumingModel ? savedContinuation.messages : [...messages];
+        let pendingCalls = savedContinuation && !resumingModel ? savedContinuation.calls
+          : [...toolCalls.values()].map((call) => ({ ...call, id: call.id || id() }));
+        let toolCount = resumingModel ? 0 : savedContinuation?.toolCount ?? persistedToolCount;
+        let toolOrder = resumingModel ? 0 : savedContinuation?.toolOrder ?? toolCount;
+        let incompleteNoteRead = resumingModel ? noteReadIncomplete : savedContinuation?.incompleteNoteRead ?? noteReadIncomplete;
+        const noteReadProgress: Record<string, NoteReadProgress> = resumingModel ? {} : savedContinuation?.noteReadProgress ?? {};
         let toolChainStopped = false;
         let pausedForConsent = false;
         let pausedForActionApproval = false;
@@ -1539,7 +1601,7 @@ async function handleChat(request: Request, env: Env, context: AppContext, ident
           const continuation: AgentContinuation = { messages: currentMessages, calls: pendingCalls, answer: answerStream.value,
             reasoning: timelineBuilder.text, timeline: timelineBuilder.timeline, modelRounds, savedRounds, toolCount, toolOrder,
             maxToolCalls, sources, noteContext, webContext, webSearchStatus, proposalPayload, pendingProposalUsage,
-            incompleteNoteRead, noteReadProgress, toolEvents, contextSummary };
+            incompleteNoteRead, noteReadProgress, toolEvents, permittedWorkspaceIds: [...permittedIds], contextSummary };
           await env.DB.prepare(`UPDATE agent_tool_runs SET state = 'waiting', tool_count = ?, continuation_json = ?, updated_at = datetime('now')
             WHERE owner_id = ? AND conversation_id = ? AND message_id = ? AND request_id = ?`)
             .bind(toolCount, JSON.stringify(continuation), identity.ownerId, conversation.id, targetMessageId, requestId).run();
@@ -1562,20 +1624,41 @@ async function handleChat(request: Request, env: Env, context: AppContext, ident
           let actionCallIndex = -1;
           let actionCallArgs: Record<string, unknown> | null = null;
           let actionCallConfirmation: ReturnType<typeof buildAgentActionConfirmation> = null;
+          let actionPreflightFailed = false;
+          const writeCalls = pendingCalls.filter((call) => isAgentWriteTool(call.name) && validateToolArguments(call.name, call.arguments));
+          if (writeCalls.length > 1) {
+            toolChainStopped = true;
+            for (const call of pendingCalls) emitTool(call.name, "同批包含多項寫入，整批未執行", undefined, call.id, toolOrder + 1);
+            answerStream.append(`${answerStream.value ? "\n\n" : ""}同一批工具呼叫包含多項寫入；為避免逐張確認後連續變更，整批均未執行。請一次確認一項操作。`);
+            break;
+          }
           for (let index = 0; index < pendingCalls.length; index++) {
             const call = pendingCalls[index]!;
+            const args = validateToolArguments(call.name, call.arguments);
+            if (!args) continue;
             const capability = getToolCapability(call.name);
             if (capability === "notes" && !conversation.notes_enabled && !approvedCapabilities.has("notes")) continue;
             if (capability === "web" && !conversation.web_enabled && !approvedCapabilities.has("web")) continue;
             if ((capability === "notes" || capability === "web") && deniedCapabilities.has(capability)) continue;
-            if (capability === "workspace" && !isExplicitAgentManagementIntent(call.name, content)) continue;
-            if (capability === "notes" && ["create_note", "rename_note", "apply_note_edit", "import_notes", "transfer_notes", "export_workspace"].includes(call.name)
+            const protectedAction = requiresAgentActionConfirmation(call.name);
+            if (capability === "workspace" && !isReadOnlyAgentListTool(call.name) && !protectedAction
+              && !isExplicitAgentManagementIntent(call.name, content)) continue;
+            if (capability === "notes" && !protectedAction && ["create_note", "rename_note", "apply_note_edit", "import_notes", "transfer_notes", "export_workspace"].includes(call.name)
               && !isExplicitAgentNoteIntent(call.name, content)) continue;
-            const args = validateToolArguments(call.name, call.arguments);
-            const confirmation = args ? await resolveAgentActionConfirmation(call.name, args) : null;
+            const confirmation = args ? await getActionConfirmation(call, args, proposalPayload) : null;
+            if (protectedAction && !confirmation) {
+              actionCallIndex = index; actionCallArgs = args; actionPreflightFailed = true; break;
+            }
             if (args && confirmation) {
               actionCallIndex = index; actionCallArgs = args; actionCallConfirmation = confirmation; break;
             }
+          }
+          if (actionPreflightFailed) {
+            const call = pendingCalls[actionCallIndex]!;
+            toolChainStopped = true;
+            emitTool(call.name, "確認預檢失敗，未執行", undefined, call.id, toolOrder + actionCallIndex + 1);
+            answerStream.append(`${answerStream.value ? "\n\n" : ""}操作無法產生完整且可驗證的確認內容，因此沒有執行。請檢查目標或重新預覽。`);
+            break;
           }
           if (actionCallIndex >= 0) {
             const call = pendingCalls[actionCallIndex]!;
@@ -1642,12 +1725,16 @@ async function handleChat(request: Request, env: Env, context: AppContext, ident
               break;
             }
           }
-          const unauthorized = pendingCalls.find((call) => {
+          const unauthorized = pendingCalls.find((call, index) => {
+            if (index >= maxToolCalls - toolCount || !TOOL_CATALOG[call.name]) return false;
+            if (call.name === "search_web" && !tavilyKey) return false;
+            if (call.name === "propose_note_edit" && !anchor) return false;
+            if (["search_notes", "read_note"].includes(call.name) && !permittedIds.length) return false;
             const capability = getToolCapability(call.name);
-            if (!capability || capability === "ui" || capability === "workspace") return false;
+            if (!capability || capability === "ui" || capability === "workspace" || !validateToolArguments(call.name, call.arguments)) return false;
             const enabled = capability === "notes" ? Boolean(conversation.notes_enabled)
               : capability === "web" ? Boolean(conversation.web_enabled) : true;
-            return needsCapabilityConsent(capability, content, { enabled,
+            return needsCapabilityConsent(capability, { enabled,
               approved: approvedCapabilities.has(capability), denied: deniedCapabilities.has(capability) });
           });
           if (unauthorized) {
@@ -1703,7 +1790,7 @@ async function handleChat(request: Request, env: Env, context: AppContext, ident
             const call = pendingCalls[index]!;
             const toolCallId = String(providerCalls[index]!.id);
             const parsedArgs = validateToolArguments(call.name, call.arguments);
-            const actionConfirmation = parsedArgs ? await resolveAgentActionConfirmation(call.name, parsedArgs) : null;
+            const actionConfirmation = parsedArgs ? await getActionConfirmation(call, parsedArgs, proposalPayload) : null;
             const traceId = toolCallId || id();
             const priorTrace = toolEvents.find((item) => item.id === traceId);
             const order = priorTrace?.order ?? ++toolOrder;
@@ -1715,10 +1802,14 @@ async function handleChat(request: Request, env: Env, context: AppContext, ident
             const capability = getToolCapability(call.name);
             const enabled = capability === "notes" ? Boolean(conversation.notes_enabled)
               : capability === "web" ? Boolean(conversation.web_enabled) : true;
-            if ((capability === "notes" || capability === "web") && !enabled && !approvedCapabilities.has(capability)) {
-              result = deniedCapabilities.has(capability) ? `使用者已拒絕「${label}」能力；不可再次請求或使用相關資料。`
-                : `「${label}」能力尚未獲准，未執行任何資料存取。`;
-              emitTool(call.name, deniedCapabilities.has(capability) ? "已拒絕" : "未執行", detail, traceId, order);
+            if ((capability === "notes" || capability === "web") && deniedCapabilities.has(capability)) {
+              result = `使用者已拒絕「${label}」能力；不可再次請求或使用相關資料。`;
+              toolFailure = true;
+              emitTool(call.name, "已拒絕", detail, traceId, order);
+            } else if ((capability === "notes" || capability === "web") && !enabled && !approvedCapabilities.has(capability)) {
+              result = `「${label}」能力尚未獲准，未執行任何資料存取。`;
+              toolFailure = true;
+              emitTool(call.name, "未執行", detail, traceId, order);
             } else if (!TOOL_CATALOG[call.name]) {
               result = "不支援此工具，沒有執行任何操作。";
               toolFailure = true;
@@ -1727,11 +1818,13 @@ async function handleChat(request: Request, env: Env, context: AppContext, ident
               result = "工具參數格式無效，沒有執行任何操作。";
               toolFailure = true;
               emitTool(call.name, "參數無效", detail, traceId, order);
-            } else if (capability === "workspace" && !isExplicitAgentManagementIntent(call.name, content)) {
+            } else if (capability === "workspace" && !isReadOnlyAgentListTool(call.name)
+              && !requiresAgentActionConfirmation(call.name) && !isExplicitAgentManagementIntent(call.name, content)) {
               result = "目前訊息沒有明確要求此管理操作，未執行任何變更。請先向使用者澄清；不得把詢問操作方法解讀為執行指令。";
               toolFailure = true;
               emitTool(call.name, "缺少明確指令，未執行", detail, traceId, order);
-            } else if (capability === "notes" && ["create_note", "rename_note", "apply_note_edit", "propose_note_edit", "preview_import", "import_notes", "transfer_notes", "export_workspace"].includes(call.name)
+            } else if (capability === "notes" && !requiresAgentActionConfirmation(call.name)
+              && ["create_note", "rename_note", "apply_note_edit", "propose_note_edit", "preview_import", "import_notes", "transfer_notes", "export_workspace"].includes(call.name)
               && !isExplicitAgentNoteIntent(call.name, content)) {
               result = "目前訊息沒有明確要求此筆記寫入操作，未執行任何變更。請先向使用者澄清；不得把詢問方法解讀為修改指令。";
               toolFailure = true;
@@ -1976,6 +2069,10 @@ async function handleChat(request: Request, env: Env, context: AppContext, ident
                         result = JSON.stringify({ error: "建立條件已變更或相似內容檢查無法啟動；未建立筆記，請重新提出要求。" });
                         toolFailure = true;
                         emitTool(call.name, "建立條件已變更，未建立", notePath, traceId, order);
+                      } else if (similarity.status !== "clear" && !similarityConfirmation) {
+                        result = JSON.stringify({ error: "相似筆記候選或確認內容無法完整呈現；未建立筆記，請縮小目標或重新提出要求。" });
+                        toolFailure = true;
+                        emitTool(call.name, "確認預覽不完整，未建立", notePath, traceId, order);
                       } else if (similarityConfirmation && (!actionConfirmation || actionConfirmation.actionId !== similarityConfirmation.actionId
                         || actionConfirmation.target !== similarityConfirmation.target || actionConfirmation.impact !== similarityConfirmation.impact)) {
                         result = JSON.stringify({ error: "相似內容或索引狀態需要逐次確認；未建立筆記。" });
@@ -2177,6 +2274,7 @@ async function handleChat(request: Request, env: Env, context: AppContext, ident
                 } else if (call.name === "search_web") {
                   const query = typeof args.query === "string" ? args.query.trim().slice(0, 500) : "";
                   if (!query || !tavilyKey) throw new Error("網路搜尋未提供有效字詞或 Tavily 憑證。");
+                  if (!webQueryUsesUserTerms(query, recentMessages)) throw new Error("搜尋字詞不可帶入私人筆記或其他非使用者訊息內容；未送出網路請求。");
                   emitActivity("正在搜尋網路");
                   const web = await loadWebSources(tavilyKey, query, request.signal);
                   const priorWeb = sources.filter((source) => source.type === "web").length;
@@ -2369,6 +2467,8 @@ async function handleChat(request: Request, env: Env, context: AppContext, ident
           AND request_id = ? AND status IN ('pending', 'approved')`).bind(identity.ownerId, conversation.id, requestId).run();
         await env.DB.prepare(`UPDATE agent_action_approvals SET target = '', impact = '' WHERE owner_id = ? AND conversation_id = ?
           AND request_id = ?`).bind(identity.ownerId, conversation.id, requestId).run();
+        await env.DB.prepare(`DELETE FROM agent_tool_approvals WHERE owner_id = ? AND conversation_id = ? AND request_id = ?`)
+          .bind(identity.ownerId, conversation.id, requestId).run();
         await env.DB.prepare(`UPDATE agent_file_handoffs SET status = 'expired', payload_json = '', summary_json = ''
           WHERE owner_id = ? AND conversation_id = ? AND request_id = ? AND status = 'bound'`)
           .bind(identity.ownerId, conversation.id, requestId).run();

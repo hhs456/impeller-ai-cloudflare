@@ -56,9 +56,9 @@ export const AGENT_OPERATION_CATALOG: AgentOperation[] = [
   },
   {
     id: "notes.list-workspace", area: "筆記", action: "列出工作區筆記", mode: "agent", status: "available", toolName: "list_workspace_notes",
-    intent: "明確列出指定自有工作區的筆記目錄", target: "工作區識別碼",
-    preconditions: "使用者明確要求目錄清單；Worker 重新驗證工作區所有權；不讀取正文。",
-    scope: "只回傳識別碼、標題、路徑與版本。", result: "清單過長時標明有更多結果，不推測未列項目。",
+    intent: "完成使用者明確要求的任務需要判斷指定工作區有哪些筆記可用，或使用者要求筆記目錄", target: "可信上下文中的工作區或經必要唯讀查詢確認的工作區",
+    preconditions: "Agent 可依本輪任務需要查詢，不要求使用者先轉述；Worker 重新驗證工作區所有權；不讀取正文。",
+    scope: "最多回傳 100 篇筆記的識別碼、標題、路徑與版本；不因列出清單授權讀取正文。", result: "受 100 篇上限限制時以 hasMore 明確標示，不虛構續頁。",
     desktop: "左側檔案面板的工作區與筆記樹。", android: "底部「檔案」面板的工作區與筆記樹。"
   },
   {
@@ -123,7 +123,7 @@ export const AGENT_OPERATION_CATALOG: AgentOperation[] = [
   },
   {
     id: "workspaces.list", area: "工作區", action: "列出工作區", mode: "agent", status: "available", toolName: "list_workspaces",
-    intent: "查看目前使用者有權存取的工作區", target: "目前已驗證使用者",
+    intent: "完成使用者明確要求的任務需要解析工作區目標，或使用者詢問工作區清單", target: "目前已驗證使用者",
     preconditions: "由 Worker 重新查詢 owner 範圍；超過單頁時使用 nextCursor 續讀。", scope: "只回傳目前使用者擁有的工作區摘要，不包含筆記正文。",
     result: "回傳工作區識別碼、名稱、說明、筆記數及續讀狀態；多頁時 Agent 應合併至完整或明確標示部分清單。", desktop: "左側檔案面板頂端的工作區選擇器。",
     android: "底部「檔案」面板頂端的工作區選擇器。"
@@ -161,9 +161,9 @@ export const AGENT_OPERATION_CATALOG: AgentOperation[] = [
   },
   {
     id: "conversations.list", area: "對話", action: "列出對話", mode: "agent", status: "available", toolName: "list_conversations",
-    intent: "查看指定工作區中的對話", target: "工作區識別碼",
+    intent: "完成使用者明確要求的任務需要查找指定工作區的對話，或使用者詢問對話清單", target: "可信上下文中的工作區或經必要唯讀查詢確認的工作區",
     preconditions: "由 Worker 驗證工作區所有權。", scope: "只回傳該工作區的對話摘要，不讀取訊息正文。",
-    result: "回傳對話識別碼、標題、錨定狀態及設定摘要。", desktop: "右側對話面板頂端的對話選擇器。",
+    result: "最多回傳 100 個對話摘要並以 hasMore 說明是否受限；不讀取訊息正文。", desktop: "右側對話面板頂端的對話選擇器。",
     android: "底部「對話」面板頂端的對話選擇器。"
   },
   {

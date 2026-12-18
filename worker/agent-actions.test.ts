@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
-  buildAgentActionConfirmation, hashAgentToolArguments, isApprovedAgentAction, isCurrentAgentActionApproval,
-  isExplicitAgentManagementIntent, isExplicitAgentNoteIntent, isExplicitNoteAnchorIntent, matchesAgentActionApproval,
+  buildAgentActionConfirmation, hashAgentToolArguments, isAgentWriteTool, isApprovedAgentAction, isCurrentAgentActionApproval,
+  isExplicitAgentManagementIntent, isExplicitAgentNoteIntent, isExplicitNoteAnchorIntent, isReadOnlyAgentListTool,
+  matchesAgentActionApproval, requiresAgentActionConfirmation,
   type AgentActionApprovalBinding, type AgentActionApprovalRow
 } from "./agent-actions";
 
@@ -20,15 +21,16 @@ const approval: AgentActionApprovalRow = {
 
 describe("Agent action confirmation binding", () => {
   it("creates deterministic confirmations only for registered write actions", () => {
-    expect(buildAgentActionConfirmation("apply_note_edit", { noteTitle: "A.md", proposalId: "p1", expectedVersion: 4 }))
-      .toMatchObject({ actionId: "notes.apply-edit", label: "套用筆記修改提案", target: expect.stringContaining("基礎版本 4") });
+    expect(buildAgentActionConfirmation("apply_note_edit", { noteTitle: "A.md", proposalId: "p1", expectedVersion: 4 },
+      undefined, undefined, undefined, { base: "old", body: "new", version: 4 }))
+      .toMatchObject({ actionId: "notes.apply-edit", label: "套用筆記修改提案", target: expect.stringContaining("基礎版本 V4") });
     expect(buildAgentActionConfirmation("unknown_tool", {})).toBeNull();
     expect(buildAgentActionConfirmation("rollback_user_message", { conversationId: "c1", messageId: "m1" })?.impact)
       .toContain("永久移除");
     const instructions = "private but non-secret instruction ".repeat(30);
     expect(buildAgentActionConfirmation("update_ai_preferences", { systemInstructions: instructions })?.target).toContain(instructions);
     expect(buildAgentActionConfirmation("edit_user_message", { conversationId: "c1", messageId: "m1", content: instructions })?.target)
-      .toContain(JSON.stringify(instructions));
+      .toContain(instructions);
     const newImport = buildAgentActionConfirmation("import_notes", { conflictMode: "skip", fileName: "notes.zip", fileHash: "hash",
       workspaceId: "w1", expectedConflicts: [] }, undefined, "研究工作區", [{ path: "Folder/New.md", conflict: false }]);
     expect(newImport).toMatchObject({ actionId: "files.import", label: "匯入 ZIP 筆記" });
@@ -46,14 +48,14 @@ describe("Agent action confirmation binding", () => {
     expect(overwriteImport?.target).toContain("New.md（新增）");
     const candidateReview = { status: "similar" as const, candidates: [
       { id: "n1", path: "Docs/Plan.md", title: "Plan", version: 4, score: 0.934 }
-    ], hasMore: true };
+    ], hasMore: false };
     const similar = buildAgentActionConfirmation("create_note", { path: "Docs/New-plan.md", workspaceId: "internal-id" }, candidateReview, "研究工作區");
     expect(similar).toMatchObject({ actionId: "notes.create-similar", label: "確認後建立筆記" });
     expect(similar?.target).toContain("工作區 研究工作區");
     expect(similar?.target).not.toContain("internal-id");
     expect(similar?.target).toContain("Plan（Docs/Plan.md，相似度 0.93，版本 V4）");
-    expect(similar?.target).toContain("另有未列項目");
     expect(similar?.impact).toContain("不會覆寫或修改候選筆記");
+    expect(buildAgentActionConfirmation("create_note", { path: "Docs/New-plan.md" }, { ...candidateReview, hasMore: true }, "研究工作區")).toBeNull();
     const unavailable = buildAgentActionConfirmation("create_note", { path: "Docs/New.md" }, {
       status: "unavailable", reason: "unindexed-notes", pendingCount: 3
     });
@@ -61,6 +63,25 @@ describe("Agent action confirmation binding", () => {
     expect(unavailable?.target).toContain("部分筆記尚未完成索引，共 3 篇");
     expect(unavailable?.impact).toContain("核准此風險後才新增");
     expect(buildAgentActionConfirmation("create_note", { path: "Docs/New.md" }, { status: "clear" })).toBeNull();
+    const longContent = "full note body ".repeat(80);
+    const creation = buildAgentActionConfirmation("create_note", { path: "Docs/New.md", body: longContent, anchorCurrentConversation: true }, {
+      status: "similar", candidates: [{ id: "n1", path: "Docs/Plan.md", title: "Plan", version: 1, score: 0.9 }], hasMore: false
+    });
+    expect(creation?.target).toContain(longContent);
+    expect(creation?.target).toContain("並錨定目前對話");
+    expect(creation?.impact).toContain("目前一般對話錨定至此筆記");
+    const proposal = buildAgentActionConfirmation("apply_note_edit", { noteTitle: "Plan", proposalId: "p1", expectedVersion: 3 },
+      undefined, undefined, undefined, { base: "old body", body: "new body", version: 3 });
+    expect(proposal?.target).toContain("目前正文：\nold body\n\n套用後正文：\nnew body");
+  });
+
+  it("separates read-only list tools from writes and marks mandatory confirmations", () => {
+    expect(isReadOnlyAgentListTool("list_workspace_notes")).toBe(true);
+    expect(isReadOnlyAgentListTool("update_workspace")).toBe(false);
+    expect(requiresAgentActionConfirmation("transfer_notes")).toBe(true);
+    expect(requiresAgentActionConfirmation("create_note")).toBe(false);
+    expect(isAgentWriteTool("update_conversation")).toBe(true);
+    expect(isAgentWriteTool("search_notes")).toBe(false);
   });
 
   it("hashes exact arguments independent of JSON key order", async () => {

@@ -769,7 +769,9 @@
 .tool-consent-heading > span { padding: 2px 6px; border: 1px solid var(--line); border-radius: var(--r-pill); color: var(--accent-strong); font-family: var(--font-mono); font-size: 10px; }
 .tool-consent-card p { margin: 0; font-size: var(--fs-xs); line-height: 1.55; }
 .tool-consent-card code { overflow-wrap: anywhere; color: var(--text-3); font-size: var(--fs-2xs); }
-.tool-action-target { max-height: 220px; margin: 0; overflow: auto; overflow-wrap: anywhere; white-space: pre-wrap; color: var(--text-2); font-family: var(--font-mono); font-size: var(--fs-2xs); line-height: 1.45; }
+.tool-action-details { display: grid; gap: 8px; min-width: 0; }
+.tool-action-details > summary { width: fit-content; color: var(--text-3); font-size: var(--fs-2xs); cursor: pointer; }
+.tool-action-target { margin: 0; overflow-wrap: anywhere; white-space: pre-wrap; color: var(--text-2); font-family: var(--font-mono); font-size: var(--fs-2xs); line-height: 1.45; }
 .tool-consent-card > small { color: var(--text-4); font-size: var(--fs-2xs); line-height: 1.5; }
 .tool-consent-actions { display: flex; justify-content: flex-end; gap: 7px; margin-top: 2px; }
 .tool-consent-actions button { min-height: 32px; padding: 5px 10px; border: 1px solid var(--line); border-radius: var(--r-sm); background: var(--surface); color: var(--text-2); font-size: var(--fs-xs); }

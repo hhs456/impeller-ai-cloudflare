@@ -26,11 +26,20 @@ export async function resolveAgentMessageAction(
     .bind(ownerId, conversationId, requestId, now).first();
   if (activeOtherRequest) return null;
   const after = `(created_at > ? OR (created_at = ? AND id > ?))`;
-  const count = await env.DB.prepare(`SELECT COUNT(*) AS count FROM messages WHERE owner_id = ? AND conversation_id = ?
+  const count = await env.DB.prepare(`SELECT COUNT(*) AS count, MIN(created_at) AS range_start, MAX(created_at) AS range_end,
+      SUM(CASE WHEN role = 'user' THEN 1 ELSE 0 END) AS user_count,
+      SUM(CASE WHEN role = 'assistant' THEN 1 ELSE 0 END) AS assistant_count
+    FROM messages WHERE owner_id = ? AND conversation_id = ?
     AND id != ? AND (reply_to_message_id = ? OR ${after})`)
     .bind(ownerId, conversationId, currentMessageId, messageId, target.created_at, target.created_at, target.id)
-    .first<{ count: number }>();
+    .first<{ count: number; range_start: string | null; range_end: string | null; user_count: number | null; assistant_count: number | null }>();
   const descendantCount = Number(count?.count) || 0;
+  const affectedRange = descendantCount
+    ? `${count?.range_start ?? "未知"} 至 ${count?.range_end ?? "未知"}（created_at、id 順序；含直接回覆）`
+    : "沒有後續訊息";
+  const affectedMessages = descendantCount
+    ? `${descendantCount} 則訊息（使用者 ${Number(count?.user_count) || 0}、助理 ${Number(count?.assistant_count) || 0}）；範圍 ${affectedRange}`
+    : affectedRange;
   const currentHash = await hashAgentToolArguments({ content: target.content });
   const newContent = toolName === "edit_user_message" ? String(args.content ?? "") : null;
   const isEdit = toolName === "edit_user_message";
@@ -38,10 +47,10 @@ export async function resolveAgentMessageAction(
     messageId, oldContent: target.content, createdAt: target.created_at, descendantCount,
     confirmation: {
       ...base,
-      target: `${base.target}\n目前內容 SHA-256：${currentHash}`,
+      target: `${base.target}\n目前完整內容：\n${target.content.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/gu, " ")}\n\n目前內容 SHA-256：${currentHash}`,
       impact: isEdit
-        ? `會移除該訊息的回答版本及 ${descendantCount} 則後續訊息，再更新正文；本次指令會保留。${newContent === target.content ? "新內容與舊內容相同。" : ""}`
-        : `會移除該訊息的回答版本及 ${descendantCount} 則後續訊息；保留原使用者訊息與本次指令。`
+        ? `會移除該訊息的回答版本及 ${affectedMessages}，再更新正文；本次指令會保留。${newContent === target.content ? "新內容與舊內容相同。" : ""}`
+        : `會移除該訊息的回答版本及 ${affectedMessages}；保留原使用者訊息與本次指令。`
     }
   };
 }
@@ -52,7 +61,7 @@ export async function executeAgentMessageAction(
 ) {
   const base: AgentActionConfirmation = toolName === "edit_user_message"
     ? { actionId: "messages.edit", label: "編輯對話訊息",
-      target: `對話 ${String(args.conversationId)}；訊息 ${String(args.messageId)}；新內容（JSON 字串）：${JSON.stringify(args.content)}`,
+      target: `對話 ${String(args.conversationId)}；訊息 ${String(args.messageId)}；新內容：\n${String(args.content ?? "").replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/gu, " ")}`,
       impact: "" }
     : { actionId: "messages.rollback", label: "回退對話訊息",
       target: `對話 ${String(args.conversationId)}；保留訊息 ${String(args.messageId)}`,

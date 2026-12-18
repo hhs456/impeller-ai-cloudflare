@@ -525,8 +525,11 @@ const MessageRow = memo(function MessageRow({
             <span>單次操作</span>
             <b>確認執行：{message.pending_action_approval.label}</b>
           </div>
-          <pre className="tool-action-target">{message.pending_action_approval.target}</pre>
-          <p>{message.pending_action_approval.impact}</p>
+          <details className="tool-action-details">
+            <summary>檢視完整變更與影響</summary>
+            <pre className="tool-action-target">{message.pending_action_approval.target}</pre>
+            <p>{message.pending_action_approval.impact}</p>
+          </details>
           <small>確認僅綁定以上目標與內容，5 分鐘內有效且只能使用一次。批准後 Worker 仍會重新驗證權限與版本；拒絕不執行。</small>
           <div className="tool-consent-actions">
             <button type="button" disabled={actionsDisabled} onClick={() => onResolveActionApproval(message, "denied")}>拒絕操作</button>

@@ -70,7 +70,7 @@ describe("Agent capability catalog", () => {
     expect(prompt).toContain("建立筆記只使用使用者提供、本輪對話或本輪已授權且實際取得的筆記／網頁來源");
     expect(prompt).toContain("引用檢索來源時只使用本輪提供的 [N#]/[W#]");
     expect(prompt).toContain("相似內容或索引檢查不完整必須逐次確認");
-    expect(prompt).toContain("工作區清單若有 nextCursor，原樣續讀至 hasMore 為 false");
+    expect(prompt).toContain("工作區清單每頁最多 50 筆，必須傳回 nextCursor 直到 hasMore=false");
     expect(prompt).toContain("明確表示清單不完整");
   });
 
@@ -90,13 +90,12 @@ describe("Agent capability catalog", () => {
     expect(detectExplicitCapabilityIntents("這個主題最近有什麼變化？")).toEqual([]);
   });
 
-  it("requires consent only while the toggle is off and this turn is neither approved nor denied", () => {
-    const request = "請調閱 X 筆記全文";
-    expect(needsCapabilityConsent("notes", request, { enabled: false, approved: false, denied: false })).toBe(true);
-    expect(needsCapabilityConsent("notes", request, { enabled: true, approved: false, denied: false })).toBe(false);
-    expect(needsCapabilityConsent("notes", request, { enabled: false, approved: true, denied: false })).toBe(false);
-    expect(needsCapabilityConsent("notes", request, { enabled: false, approved: false, denied: true })).toBe(false);
-    expect(needsCapabilityConsent("web", "我在研究天氣話題", { enabled: false, approved: false, denied: false })).toBe(false);
+  it("requests consent for a selected capability independently from wording", () => {
+    expect(needsCapabilityConsent("notes", { enabled: false, approved: false, denied: false })).toBe(true);
+    expect(needsCapabilityConsent("notes", { enabled: true, approved: false, denied: false })).toBe(false);
+    expect(needsCapabilityConsent("notes", { enabled: false, approved: true, denied: false })).toBe(false);
+    expect(needsCapabilityConsent("notes", { enabled: false, approved: false, denied: true })).toBe(false);
+    expect(needsCapabilityConsent("web", { enabled: false, approved: false, denied: false })).toBe(true);
   });
 
   it("updates only the newly approved or denied capability in a resumed Agent prompt", () => {

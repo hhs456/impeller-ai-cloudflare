@@ -42,9 +42,24 @@ export type AgentActionApprovalBinding = {
 
 type AgentImportFileTarget = { path: string; conflict: boolean; existingVersion?: number };
 
-function displayValue(value: unknown, maxLength = 180) {
+function displayValue(value: unknown) {
   const text = typeof value === "string" ? value : JSON.stringify(value);
-  return (text || "未指定").replace(/[\u0000-\u001f\u007f]/gu, " ").slice(0, maxLength);
+  return (text || "未指定").replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/gu, " ");
+}
+
+export function requiresAgentActionConfirmation(toolName: string) {
+  return ["apply_note_edit", "update_ai_preferences", "import_notes", "transfer_notes",
+    "edit_user_message", "rollback_user_message"].includes(toolName);
+}
+
+export function isReadOnlyAgentListTool(toolName: string) {
+  return ["list_workspaces", "list_workspace_notes", "list_conversations"].includes(toolName);
+}
+
+export function isAgentWriteTool(toolName: string) {
+  return ["create_workspace", "update_workspace", "create_conversation", "update_conversation", "update_ai_preferences",
+    "create_note", "rename_note", "propose_note_edit", "apply_note_edit", "import_notes", "transfer_notes",
+    "edit_user_message", "rollback_user_message", "select_answer_variant"].includes(toolName);
 }
 
 export function buildAgentActionConfirmation(
@@ -52,30 +67,38 @@ export function buildAgentActionConfirmation(
   args: Record<string, unknown>,
   noteSimilarity?: SimilarNoteSearch,
   workspaceName?: string,
-  importFiles?: AgentImportFileTarget[]
+  importFiles?: AgentImportFileTarget[],
+  proposalPreview?: { base: string; body: string; version: number }
 ): AgentActionConfirmation | null {
   switch (toolName) {
     case "create_note":
       if (!noteSimilarity || noteSimilarity.status === "clear") return null;
-      return noteSimilarity.status === "similar" ? {
-        actionId: "notes.create-similar", label: "確認後建立筆記",
-        target: `工作區 ${displayValue(workspaceName ?? "指定工作區")}；新筆記 ${displayValue(args.path)}；可能相似項目：${noteSimilarity.candidates.map((note) => `${displayValue(note.title)}（${displayValue(note.path)}，相似度 ${note.score.toFixed(2)}，版本 V${note.version}）`).join("；")}${noteSimilarity.hasMore ? "；另有未列項目" : ""}`,
-        impact: "相似度僅是候選，不代表內容相同；核准後只新增指定路徑，不會覆寫或修改候選筆記。"
-      } : {
-        actionId: "notes.create-similarity-unavailable", label: "在檢查不完整時建立筆記",
-        target: `工作區 ${displayValue(workspaceName ?? "指定工作區")}；新筆記 ${displayValue(args.path)}；相似內容檢查未完成（${noteSimilarity.reason === "unindexed-notes" ? `部分筆記尚未完成索引，共 ${noteSimilarity.pendingCount} 篇` : noteSimilarity.reason === "embedding-unavailable" ? "無法產生比對向量" : "向量搜尋無法使用"}）。`,
-        impact: "可能存在未被比對的相似筆記；只有核准此風險後才新增。寫入仍會拒絕同路徑／同標題且絕不覆寫。"
-      };
+      if (noteSimilarity.status === "similar" && noteSimilarity.hasMore) return null;
+      {
+        const anchor = args.anchorCurrentConversation === true ? "；並錨定目前對話" : "";
+        const anchoringImpact = args.anchorCurrentConversation === true ? "建立後會將目前一般對話錨定至此筆記；" : "";
+        const initialBody = typeof args.body === "string" ? args.body : `# ${String(args.path ?? "").replace(/\.md$/iu, "").split("/").at(-1)}\n\n`;
+        return noteSimilarity.status === "similar" ? {
+          actionId: "notes.create-similar", label: "確認後建立筆記",
+          target: `工作區 ${displayValue(workspaceName ?? "指定工作區")}；新筆記 ${displayValue(args.path)}${anchor}；初始正文：\n${displayValue(initialBody)}\n可能相似項目：${noteSimilarity.candidates.map((note) => `${displayValue(note.title)}（${displayValue(note.path)}，相似度 ${note.score.toFixed(2)}，版本 V${note.version}）`).join("；")}${noteSimilarity.hasMore ? "；另有未列項目" : ""}`,
+          impact: `${anchoringImpact}相似度僅是候選，不代表內容相同；核准後只新增指定路徑，不會覆寫或修改候選筆記。`
+        } : {
+          actionId: "notes.create-similarity-unavailable", label: "在檢查不完整時建立筆記",
+          target: `工作區 ${displayValue(workspaceName ?? "指定工作區")}；新筆記 ${displayValue(args.path)}${anchor}；初始正文：\n${displayValue(initialBody)}\n相似內容檢查未完成（${noteSimilarity.reason === "unindexed-notes" ? `部分筆記尚未完成索引，共 ${noteSimilarity.pendingCount} 篇` : noteSimilarity.reason === "embedding-unavailable" ? "無法產生比對向量" : "向量搜尋無法使用"}）。`,
+          impact: `${anchoringImpact}可能存在未被比對的相似筆記；只有核准此風險後才新增。寫入仍會拒絕同路徑／同標題且絕不覆寫。`
+        };
+      }
     case "apply_note_edit":
+      if (!proposalPreview) return null;
       return {
         actionId: "notes.apply-edit", label: "套用筆記修改提案",
-        target: `筆記 ${displayValue(args.noteTitle ?? args.noteId)}；提案 ${displayValue(args.proposalId)}；基礎版本 ${displayValue(args.expectedVersion)}`,
-        impact: "將套用已檢視的提案內容；Worker 執行前會重新檢查筆記所有權與版本。"
+        target: `筆記 ${displayValue(args.noteTitle ?? args.noteId)}；提案 ${displayValue(args.proposalId)}；基礎版本 V${displayValue(proposalPreview.version)}；\n目前正文：\n${displayValue(proposalPreview.base)}\n\n套用後正文：\n${displayValue(proposalPreview.body)}`,
+        impact: `將以以上完整正文取代 V${displayValue(proposalPreview.version)}；Worker 執行前會重新檢查筆記所有權與版本。`
       };
     case "update_ai_preferences":
       return {
         actionId: "preferences.update", label: "變更全域 AI 偏好",
-        target: `全域偏好完整差異：\n${JSON.stringify(args, null, 2)}`,
+        target: `變更後全域偏好設定：\n${JSON.stringify(args, null, 2)}`,
         impact: "變更會套用至全域偏好，可能影響後續多段對話；不會修改 API Key。"
       };
     case "import_notes":
@@ -87,7 +110,7 @@ export function buildAgentActionConfirmation(
           const action = file.conflict
             ? overwrite ? `覆寫 V${displayValue(file.existingVersion)}` : `略過 V${displayValue(file.existingVersion)}`
             : "新增";
-          return `${displayValue(file.path, 240)}（${action}）`;
+          return `${displayValue(file.path)}（${action}）`;
         }).join("；") ?? "等待 Worker 驗證檔案清單";
         return {
           actionId: hasOverwrites ? "files.import-overwrite" : "files.import",
@@ -105,7 +128,7 @@ export function buildAgentActionConfirmation(
     case "edit_user_message":
       return {
         actionId: "messages.edit", label: "編輯對話訊息",
-        target: `對話 ${displayValue(args.conversationId)}；訊息 ${displayValue(args.messageId)}；新內容（JSON 字串）：${JSON.stringify(args.content)}`,
+        target: `對話 ${displayValue(args.conversationId)}；訊息 ${displayValue(args.messageId)}；新內容：\n${displayValue(args.content)}`,
         impact: "會移除該訊息的舊回答版本與後續訊息，再以新內容重新產生回答。"
       };
     case "rollback_user_message":
