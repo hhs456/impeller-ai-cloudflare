@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ApiError, api, deleteNoteRequest, downloadFile, isAccessFailure, redirectToAccess, saveNoteRequest } from "./api";
 import { createFrameBatcher, loadAndSelectVariant, mergeEmbeddingStatuses, mergeInterruptedAssistant, mergeOlderMessages, mergeToolEvent, noteConversationPayload, noteProposalPayload } from "./chat-state";
 import { applyTheme, readStoredNumber, readTheme, writeStoredNumber } from "./theme";
@@ -18,6 +18,9 @@ import { useToast } from "../ui/toast";
 import type { useDialogs } from "./useDialogs";
 import { activateNoteCacheScope, getNoteCacheGeneration, invalidateNoteSnapshots, NOTE_CACHE_TTL_MS, readFreshNoteSnapshot, subscribeNoteCache, writeNoteSnapshot } from "./note-cache";
 import type { NoteCacheGeneration } from "./note-cache";
+import { historyWorkspaceIndex, parseWorkspacePath, writeWorkspacePath } from "./workspace-route";
+import { readWorkspaceViewState, writeWorkspaceViewState } from "./workspace-view-state";
+import type { WorkspaceViewState } from "./workspace-view-state";
 
 export type SettingsTab = "providers" | "models" | "generation";
 
@@ -133,11 +136,14 @@ export function useApp(dialogs: DialogActions) {
   const [wikiImpact, setWikiImpact] = useState<WikiImpact | null>(null);
   const [editorMode, setEditorMode] = useState<EditorMode>("preview");
   const [mobilePanel, setMobilePanel] = useState<MobilePanel>("edit");
+  const [workspaceViewState, setWorkspaceViewState] = useState<WorkspaceViewState | null>(null);
   const [query, setQuery] = useState("");
 
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [conversationId, setConversationId] = useState("");
   const [messages, setMessages] = useState<Message[]>([]);
+  const [messagesReadyConversationId, setMessagesReadyConversationId] = useState("");
+  const [chatNearBottom, setChatNearBottom] = useState(true);
   const [conversationUsage, setConversationUsage] = useState<AiCallUsage[]>([]);
   const [conversationPage, setConversationPage] = useState<ConversationPage>({ hasOlder: false, olderCursor: null });
   const [loadingOlder, setLoadingOlder] = useState(false);
@@ -204,6 +210,14 @@ export function useApp(dialogs: DialogActions) {
   const noteCacheInvalidatedRef = useRef(true);
   const invalidatedNoteWorkspacesRef = useRef(new Set<string>());
   const workspaceEntryRef = useRef(0);
+  const navigationSequenceRef = useRef(0);
+  const workspaceViewStateRef = useRef<WorkspaceViewState | null>(null);
+  const pendingViewWriteRef = useRef(false);
+  const pendingViewRestoreRef = useRef<{ workspaceId: string; entry: number; state: WorkspaceViewState } | null>(null);
+  const restoredNoteAnchorRef = useRef<{ noteId: string; conversationId: string } | null>(null);
+  const initialRouteResolvedRef = useRef(false);
+  const historyIndexRef = useRef(0);
+  const ignoreCorrectedPopstateRef = useRef(false);
   const noteRequestSequenceRef = useRef(new Map<string, number>());
   const noteReadsInFlightRef = useRef(new Map<string, { generation: NoteCacheGeneration | null; cacheScope: string; login: number; entry: number; sequence: number; force: boolean; promise: Promise<Note[] | null> }>());
   const loadCompleteNotesRef = useRef<(targetWorkspace: string, force?: boolean) => Promise<Note[] | null>>(async () => null);
@@ -219,10 +233,13 @@ export function useApp(dialogs: DialogActions) {
   const activeChatConversationId = useRef<string | null>(null);
   const chatAbort = useRef<AbortController | null>(null);
   const preferredMoveConversationId = useRef<string | null>(null);
+  const noteConversationRequestRef = useRef(0);
   const manualMoveRequest = useRef(0);
   const messagesEnd = useRef<HTMLDivElement>(null);
   const messagesViewport = useRef<HTMLDivElement>(null);
   const suppressAutoScroll = useRef(false);
+  const chatNearBottomRef = useRef(true);
+  const chatRestorePendingRef = useRef(false);
   const pendingPreviousAnswers = useRef(new Map<string, Message>());
   const draftHistory = useRef(new EditorHistory());
 
@@ -249,6 +266,19 @@ export function useApp(dialogs: DialogActions) {
 
   useEffect(() => { if (noteIdRef.current === selectedNote?.id) selectedNoteRef.current = selectedNote; }, [selectedNote]);
   useEffect(() => { conversationIdRef.current = conversationId; }, [conversationId]);
+
+  useLayoutEffect(() => {
+    setMessages([]);
+    setMessagesReadyConversationId("");
+    setConversationUsage([]);
+    setConversationPage({ hasOlder: false, olderCursor: null });
+    setReasoningState({});
+    const saved = workspaceViewStateRef.current?.scroll[`chat:${conversationId}`];
+    chatRestorePendingRef.current = Boolean(conversationId && saved);
+    chatNearBottomRef.current = !saved || saved.bottom === true;
+    setChatNearBottom(chatNearBottomRef.current);
+    if (messagesViewport.current) messagesViewport.current.scrollTop = 0;
+  }, [conversationId]);
 
   const commitDraft = useCallback((next: string) => {
     if (next === draftRef.current) return false;
@@ -334,6 +364,10 @@ export function useApp(dialogs: DialogActions) {
     workspaceIdRef.current = next;
     tagTargetsDisabledWorkspaceRef.current = "";
     loadNote();
+    workspaceViewStateRef.current = null;
+    pendingViewRestoreRef.current = null;
+    restoredNoteAnchorRef.current = null;
+    setWorkspaceViewState(null);
     setNotes([]);
     canonicalNotesRef.current = null;
     setCanonicalNotes(null);
@@ -360,6 +394,52 @@ export function useApp(dialogs: DialogActions) {
     setWorkspaceIdState(next);
   }, [loadNote, syncTagDraft]);
 
+  const restoreWorkspaceView = useCallback((data: Bootstrap, id: string, forcedConversationId?: string | null) => {
+    const state = readWorkspaceViewState(data.identity?.cacheScope ?? "", id);
+    const entry = workspaceEntryRef.current;
+    const requestedConversationId = forcedConversationId === undefined ? state.conversationId : forcedConversationId ?? "";
+    const conversation = forcedConversationId !== undefined ? undefined
+      : data.conversations.find((item) => item.id === requestedConversationId && item.workspace_id === id)
+        ?? (requestedConversationId && state.noteId ? data.conversations.find((item) => item.workspace_id === id && item.note_id === state.noteId) : undefined);
+    const restored = { ...state, conversationId: forcedConversationId !== undefined ? requestedConversationId : conversation?.id ?? "" };
+    workspaceViewStateRef.current = restored;
+    pendingViewRestoreRef.current = { workspaceId: id, entry, state: restored };
+    setWorkspaceViewState(restored);
+    setConversationId(restored.conversationId);
+    setMobilePanel(restored.mobilePanel);
+    setEditorMode(restored.editorMode);
+    setTagTab(restored.tagTab);
+    restoredNoteAnchorRef.current = restored.noteId && restored.conversationId
+      ? { noteId: restored.noteId, conversationId: restored.conversationId } : null;
+  }, []);
+
+  const persistWorkspaceView = useCallback((patch: Partial<WorkspaceViewState>) => {
+    const current = workspaceViewStateRef.current;
+    if (!current || current.workspaceId !== workspaceIdRef.current) return;
+    const next = { ...current, ...patch,
+      scroll: patch.scroll ? { ...current.scroll, ...patch.scroll } : current.scroll };
+    workspaceViewStateRef.current = next;
+    setWorkspaceViewState(next);
+    writeWorkspaceViewState(next);
+  }, []);
+
+  const stageWorkspaceView = useCallback((patch: Partial<WorkspaceViewState>) => {
+    const current = workspaceViewStateRef.current;
+    if (!current || current.workspaceId !== workspaceIdRef.current) return;
+    workspaceViewStateRef.current = { ...current, ...patch,
+      scroll: patch.scroll ? { ...current.scroll, ...patch.scroll } : current.scroll };
+    pendingViewWriteRef.current = true;
+  }, []);
+
+  const flushWorkspaceViewState = useCallback(() => {
+    if (!pendingViewWriteRef.current) return;
+    const current = workspaceViewStateRef.current;
+    pendingViewWriteRef.current = false;
+    if (!current || current.workspaceId !== workspaceIdRef.current) return;
+    setWorkspaceViewState(current);
+    writeWorkspaceViewState(current);
+  }, []);
+
   const hasDirtyDraft = useCallback(() => draftRef.current !== savedBodyRef.current, []);
 
   useEffect(() => {
@@ -380,6 +460,7 @@ export function useApp(dialogs: DialogActions) {
     const data = await api<Bootstrap>("/api/bootstrap");
     const nextCacheScope = data.identity?.cacheScope ?? "";
     if (activeCacheScopeRef.current && activeCacheScopeRef.current !== nextCacheScope) {
+      flushWorkspaceViewState();
       loginGenerationRef.current++;
       workspaceEntryRef.current++;
       const previousScope = activeCacheScopeRef.current;
@@ -388,6 +469,15 @@ export function useApp(dialogs: DialogActions) {
       workspaceIdRef.current = "";
       setWorkspaceIdState("");
       loadNote();
+      setConversationId("");
+      setMessages([]);
+      setQuery("");
+      workspaceViewStateRef.current = null;
+      pendingViewRestoreRef.current = null;
+      restoredNoteAnchorRef.current = null;
+      setWorkspaceViewState(null);
+      initialRouteResolvedRef.current = true;
+      historyIndexRef.current = writeWorkspacePath(null, "replace");
       setNotes([]);
       canonicalNotesRef.current = null;
       setCanonicalNotes(null);
@@ -403,12 +493,8 @@ export function useApp(dialogs: DialogActions) {
     setBootstrap(data);
     setSettingsDraft((current) => (settingsOpen ? current ?? data.settings.preferences : data.settings.preferences));
     setConversations(data.conversations);
-    if (!workspaceIdRef.current || (!data.workspaces.some((workspace) => workspace.id === workspaceIdRef.current)
-      && !hasDirtyDraft() && !saveInFlight.current.has(noteIdRef.current))) {
-      setWorkspaceId(data.workspaces[0]?.id ?? "");
-    }
     return data;
-  }, [hasDirtyDraft, setWorkspaceId, settingsOpen]);
+  }, [flushWorkspaceViewState, settingsOpen]);
 
   const refreshModelCatalog = useCallback(async () => {
     setModelLoading(true);
@@ -434,7 +520,24 @@ export function useApp(dialogs: DialogActions) {
     window.addEventListener("online", updateOnline);
     window.addEventListener("offline", updateOnline);
     void loadBootstrap()
-      .then((data) => { if (data.settings.credentials.openrouter.configured) void refreshModelCatalog(); })
+      .then((data) => {
+        if (!initialRouteResolvedRef.current) {
+          const route = parseWorkspacePath(window.location.pathname);
+          const workspace = route.valid && route.workspaceId
+            ? data.workspaces.find((item) => item.id === route.workspaceId) : undefined;
+          if (workspace) {
+            setWorkspaceId(workspace.id);
+            restoreWorkspaceView(data, workspace.id);
+            historyIndexRef.current = historyWorkspaceIndex(window.history.state) ?? 0;
+            writeWorkspacePath(workspace.id, "replace");
+          } else {
+            setWorkspaceId("");
+            historyIndexRef.current = writeWorkspacePath(null, "replace");
+          }
+          initialRouteResolvedRef.current = true;
+        }
+        if (data.settings.credentials.openrouter.configured) void refreshModelCatalog();
+      })
       .catch((cause: unknown) => {
         const message = cause instanceof Error ? cause.message : "載入工作區失敗";
         if (isAccessFailure(message) || (cause instanceof ApiError && cause.status === undefined)) setAccessBlocked(true);
@@ -897,13 +1000,28 @@ export function useApp(dialogs: DialogActions) {
   useEffect(() => {
     if (!selectedNote) return;
     const currentNoteId = selectedNote.id;
+    const restoredSelection = restoredNoteAnchorRef.current;
+    if (restoredSelection?.noteId === currentNoteId && restoredSelection.conversationId
+      && restoredSelection.conversationId === conversationIdRef.current) {
+      if (preferredMoveConversationId.current === conversationIdRef.current) preferredMoveConversationId.current = null;
+      return;
+    }
+    const entry = workspaceEntryRef.current;
+    const login = loginGenerationRef.current;
+    const request = ++noteConversationRequestRef.current;
+    const startingConversationId = conversationIdRef.current;
     let active = true;
     const stillTargetingNote = () => {
-      if (!active || noteIdRef.current !== currentNoteId || activeChatRequest.current) return false;
+      if (!active || request !== noteConversationRequestRef.current || noteIdRef.current !== currentNoteId
+        || workspaceEntryRef.current !== entry || loginGenerationRef.current !== login
+        || conversationIdRef.current !== startingConversationId || activeChatRequest.current) return false;
       if (preferredMoveConversationId.current && conversationIdRef.current === preferredMoveConversationId.current) {
         preferredMoveConversationId.current = null;
         return false;
       }
+      const restored = restoredNoteAnchorRef.current;
+      if (restored?.noteId === currentNoteId && restored.conversationId
+        && restored.conversationId === conversationIdRef.current) return false;
       const current = conversations.find((item) => item.id === conversationIdRef.current);
       return !current || current.note_id === currentNoteId;
     };
@@ -940,6 +1058,7 @@ export function useApp(dialogs: DialogActions) {
         if (activeChatRequest.current && activeChatConversationId.current === currentConversationId) return;
         const calls = (usage ?? []) as AiCallUsage[];
         setMessages(attachMessageUsage(result, calls));
+        setMessagesReadyConversationId(currentConversationId);
         setConversationUsage(calls);
         setConversationPage(page ?? { hasOlder: false, olderCursor: null });
         setReasoningState({});
@@ -950,9 +1069,38 @@ export function useApp(dialogs: DialogActions) {
   }, [conversationId]);
 
   useEffect(() => {
+    const viewport = messagesViewport.current;
+    if (!viewport) return;
+    const onScroll = () => {
+      const nearBottom = viewport.scrollHeight - viewport.clientHeight - viewport.scrollTop <= 36;
+      chatNearBottomRef.current = nearBottom;
+      setChatNearBottom((current) => current === nearBottom ? current : nearBottom);
+    };
+    viewport.addEventListener("scroll", onScroll, { passive: true });
+    onScroll();
+    return () => viewport.removeEventListener("scroll", onScroll);
+  }, [conversationId]);
+
+  useEffect(() => {
     if (suppressAutoScroll.current) { suppressAutoScroll.current = false; return; }
-    messagesEnd.current?.scrollIntoView({ behavior: chatLoading ? "auto" : "smooth", block: "end" });
-  }, [messages, chatLoading]);
+    if (chatRestorePendingRef.current) {
+      if (messagesReadyConversationId !== conversationIdRef.current) return;
+      chatRestorePendingRef.current = false;
+      return;
+    }
+    if (!chatNearBottomRef.current) return;
+    const viewport = messagesViewport.current;
+    if (viewport) viewport.scrollTop = viewport.scrollHeight;
+    else messagesEnd.current?.scrollIntoView({ behavior: chatLoading ? "auto" : "smooth", block: "end" });
+  }, [chatLoading, messages, messagesReadyConversationId]);
+
+  const jumpToChatBottom = useCallback(() => {
+    const viewport = messagesViewport.current;
+    if (!viewport) return;
+    viewport.scrollTop = viewport.scrollHeight;
+    chatNearBottomRef.current = true;
+    setChatNearBottom(true);
+  }, []);
 
   const loadOlderMessages = useCallback(async () => {
     if (!conversationId || !conversationPage.hasOlder || !conversationPage.olderCursor || loadingOlder) return;
@@ -1048,6 +1196,8 @@ export function useApp(dialogs: DialogActions) {
 
   const setCanonicalSnapshot = useCallback((workspace: string, next: Note[], syncedAt: number) => {
     if (workspaceIdRef.current !== workspace) return;
+    setBootstrap((current) => current ? { ...current, workspaces: current.workspaces.map((item) => item.id === workspace
+      ? { ...item, note_count: next.length } : item) } : current);
     canonicalNotesRef.current = next;
     setCanonicalNotes(next);
     noteSyncedAtRef.current = syncedAt;
@@ -1057,7 +1207,17 @@ export function useApp(dialogs: DialogActions) {
     if (noteIdRef.current) reconcileNotes(next, noteIdRef.current, versionRef.current);
     else {
       setNotes(next);
-      if (next.length) loadNote(next[0], true);
+      const pending = pendingViewRestoreRef.current;
+      if (pending?.workspaceId === workspace && pending.entry === workspaceEntryRef.current) {
+        pendingViewRestoreRef.current = null;
+        const restoredNote = next.find((note) => note.id === pending.state.noteId);
+        const target = restoredNote ?? next[0];
+        if (target) loadNote(target, !restoredNote);
+        setEditorMode(pending.state.editorMode);
+        setConversationId(pending.state.conversationId);
+        restoredNoteAnchorRef.current = target && pending.state.conversationId
+          ? { noteId: target.id, conversationId: pending.state.conversationId } : null;
+      } else if (next.length) loadNote(next[0], true);
     }
   }, [loadNote, reconcileNotes]);
 
@@ -1084,6 +1244,9 @@ export function useApp(dialogs: DialogActions) {
           if (!force && generation !== null && !invalidatedNoteWorkspacesRef.current.has(targetWorkspace)) {
             try {
               const snapshot = await readFreshNoteSnapshot(cacheScope, targetWorkspace);
+              if (loginGenerationRef.current !== login || activeCacheScopeRef.current !== cacheScope
+                || workspaceEntryRef.current !== entry || workspaceIdRef.current !== targetWorkspace
+                || noteRequestSequenceRef.current.get(targetWorkspace) !== sequence) return null;
               const cached = snapshot && completeNoteList(snapshot.notes, targetWorkspace);
               if (snapshot && cached && sameNoteCacheGeneration(snapshot.generation, generation)
                 && noteRequestSequenceRef.current.get(targetWorkspace) === sequence
@@ -1119,10 +1282,12 @@ export function useApp(dialogs: DialogActions) {
         if (!current) return null;
         const syncedAt = Date.now();
         if (cacheScope && generation !== null) await writeNoteSnapshot(cacheScope, targetWorkspace, complete, syncedAt, generation).catch(() => false);
-        if (current) {
-          invalidatedNoteWorkspacesRef.current.delete(targetWorkspace);
-          setCanonicalSnapshot(targetWorkspace, complete, syncedAt);
-        }
+        const stillCurrent = workspaceIdRef.current === targetWorkspace && workspaceEntryRef.current === entry
+          && loginGenerationRef.current === login && activeCacheScopeRef.current === cacheScope
+          && noteRequestSequenceRef.current.get(targetWorkspace) === sequence;
+        if (!stillCurrent) return null;
+        invalidatedNoteWorkspacesRef.current.delete(targetWorkspace);
+        setCanonicalSnapshot(targetWorkspace, complete, syncedAt);
         return complete;
       } catch (cause) {
         if (workspaceIdRef.current === targetWorkspace && workspaceEntryRef.current === entry
@@ -1405,6 +1570,7 @@ export function useApp(dialogs: DialogActions) {
 
   const selectNote = useCallback(async (note: Note, draftAlreadyGuarded = false) => {
     if (note.id === noteIdRef.current) {
+      restoredNoteAnchorRef.current = null;
       const entry = workspaceEntryRef.current;
       const login = loginGenerationRef.current;
       await ensureNotesFresh(note.workspace_id).catch(() => null);
@@ -1422,6 +1588,7 @@ export function useApp(dialogs: DialogActions) {
     if (!proceed?.()) return false;
     await ensureNotesFresh(note.workspace_id).catch(() => null);
     if (!proceed() || workspaceIdRef.current !== note.workspace_id) return false;
+    restoredNoteAnchorRef.current = null;
     note = canonicalNotesRef.current?.find((item) => item.id === note.id) ?? note;
     abortActiveChat();
     loadNote(note, true);
@@ -1433,16 +1600,66 @@ export function useApp(dialogs: DialogActions) {
     return true;
   }, [abortActiveChat, conversations, ensureNotesFresh, guardDraft, loadNote, selectedConversation]);
 
-  const switchWorkspace = useCallback(async (next: string) => {
-    if (next === workspaceIdRef.current) return;
+  const navigateWorkspace = useCallback(async (next: string, historyMode: "push" | "replace" | "pop" = "push",
+    forcedConversationId?: string | null, navigationBootstrap?: Bootstrap) => {
+    flushWorkspaceViewState();
+    const sequence = ++navigationSequenceRef.current;
+    const targetBootstrap = navigationBootstrap ?? bootstrap;
+    if (next && !targetBootstrap?.workspaces.some((workspace) => workspace.id === next)) return false;
+    if (next === workspaceIdRef.current) return true;
     const proceed = await guardDraft();
-    if (!proceed?.()) return;
-    if (!await guardTagDraft() || !proceed()) return;
+    if (!proceed?.() || navigationSequenceRef.current !== sequence) return false;
+    if (!await guardTagDraft() || !proceed() || navigationSequenceRef.current !== sequence) return false;
     abortActiveChat();
     setWorkspaceId(next);
     setConversationId("");
     setQuery("");
-  }, [abortActiveChat, guardDraft, guardTagDraft, setWorkspaceId]);
+    setSettingsOpen(false);
+    setPaletteOpen(false);
+    if (next && targetBootstrap) restoreWorkspaceView(targetBootstrap, next, forcedConversationId);
+    if (historyMode !== "pop") historyIndexRef.current = writeWorkspacePath(next || null, historyMode);
+    return true;
+  }, [abortActiveChat, bootstrap, flushWorkspaceViewState, guardDraft, guardTagDraft, restoreWorkspaceView, setWorkspaceId]);
+
+  const switchWorkspace = useCallback(async (next: string) => {
+    await navigateWorkspace(next);
+  }, [navigateWorkspace]);
+
+  useEffect(() => {
+    if (!initialRouteResolvedRef.current) return;
+    const onPopState = async (event: PopStateEvent) => {
+      if (ignoreCorrectedPopstateRef.current) {
+        const route = parseWorkspacePath(window.location.pathname);
+        const correctedToCurrent = historyWorkspaceIndex(event.state) === historyIndexRef.current
+          && route.valid && (route.workspaceId ?? "") === workspaceIdRef.current;
+        ignoreCorrectedPopstateRef.current = false;
+        if (correctedToCurrent) return;
+      }
+      const targetIndex = historyWorkspaceIndex(event.state);
+      const route = parseWorkspacePath(window.location.pathname);
+      const workspace = route.valid && route.workspaceId
+        ? bootstrap?.workspaces.find((item) => item.id === route.workspaceId) : undefined;
+      const invalid = !route.valid || Boolean(route.workspaceId && !workspace);
+      const next = workspace?.id ?? "";
+      const expectedSequence = navigationSequenceRef.current + 1;
+      const accepted = await navigateWorkspace(next, "pop");
+      if (accepted) {
+        historyIndexRef.current = targetIndex ?? historyIndexRef.current;
+        if (invalid) historyIndexRef.current = writeWorkspacePath(null, "replace");
+      } else if (navigationSequenceRef.current === expectedSequence
+        && targetIndex !== null && targetIndex !== historyIndexRef.current) {
+        ignoreCorrectedPopstateRef.current = true;
+        window.history.go(historyIndexRef.current - targetIndex);
+      }
+    };
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, [bootstrap?.workspaces, navigateWorkspace]);
+
+  useEffect(() => {
+    if (!initialRouteResolvedRef.current || !workspaceId || bootstrap?.workspaces.some((item) => item.id === workspaceId)) return;
+    void navigateWorkspace("", "replace");
+  }, [bootstrap?.workspaces, navigateWorkspace, workspaceId]);
 
   const createWorkspaceWithName = useCallback(async (name: string) => {
     const trimmed = name.trim();
@@ -1452,15 +1669,15 @@ export function useApp(dialogs: DialogActions) {
     if (!await guardTagDraft() || !proceed()) return false;
     try {
       const result = await api<{ workspace: { id: string } }>("/api/workspaces", { method: "POST", body: JSON.stringify({ name: trimmed }) });
-      await loadBootstrap();
-      if (proceed()) { abortActiveChat(); setWorkspaceId(result.workspace.id); }
+      const refreshedBootstrap = await loadBootstrap();
+      if (proceed()) await navigateWorkspace(result.workspace.id, "push", undefined, refreshedBootstrap);
       toast({ tone: "success", title: "工作區已建立", detail: trimmed });
       return true;
     } catch (cause) {
       void fail(cause, "建立工作區失敗");
       return false;
     }
-  }, [abortActiveChat, fail, guardDraft, guardTagDraft, loadBootstrap, setWorkspaceId, toast]);
+  }, [fail, guardDraft, guardTagDraft, loadBootstrap, navigateWorkspace, toast]);
 
   const createWorkspace = useCallback(async () => {
     const name = await dialogs.prompt({
@@ -1532,13 +1749,13 @@ export function useApp(dialogs: DialogActions) {
       await mutateNotes([workspace.id], async () => {
         if (!proceed()) throw new ApiError("刪除已取消，因為目前草稿或選取狀態已變更。");
         const result = await api<{ ok: true }>(`/api/workspaces/${encodeURIComponent(workspace.id)}`, { method: "DELETE" });
-        if (proceed()) setWorkspaceId("");
         return result;
       });
       await loadBootstrap();
+      await navigateWorkspace("", "replace");
       toast({ tone: "success", title: "工作區已刪除" });
     } catch (cause) { void fail(cause, "刪除工作區失敗"); }
-  }, [abortActiveChat, dialogs, fail, guardDraft, guardTagDraft, loadBootstrap, loadCompleteNotes, mutateNotes, notes.length, selectedWorkspace, setWorkspaceId, toast]);
+  }, [abortActiveChat, dialogs, fail, guardDraft, guardTagDraft, loadBootstrap, loadCompleteNotes, mutateNotes, navigateWorkspace, notes.length, selectedWorkspace, toast]);
 
   const createNote = useCallback(async () => {
     if (!workspaceId) return;
@@ -2181,11 +2398,12 @@ export function useApp(dialogs: DialogActions) {
           ? { ...workspace, note_count: Math.max(0, (workspace.note_count ?? 1) - 1) }
           : workspace.id === current.targetWorkspaceId ? { ...workspace, note_count: (workspace.note_count ?? 0) + 1 } : workspace) } : data);
       }
-      try { await loadBootstrap(); }
+      let refreshedBootstrap: Bootstrap | undefined;
+      try { refreshedBootstrap = await loadBootstrap(); }
       catch { toast({ tone: "warning", title: "資料已移動", detail: "工作區清單同步失敗，已保留本機移動結果。" }); }
       if (proceed()) {
         if (result.conversation) preferredMoveConversationId.current = result.conversation.id;
-        setWorkspaceId(current.targetWorkspaceId);
+        await navigateWorkspace(current.targetWorkspaceId, "push", result.conversation?.id ?? null, refreshedBootstrap);
         setConversationId(result.conversation?.id ?? "");
       } else if (result.note && workspaceIdRef.current === current.sourceWorkspaceId) {
         await loadCompleteNotes(current.sourceWorkspaceId, true).catch(() => null);
@@ -2202,7 +2420,7 @@ export function useApp(dialogs: DialogActions) {
         error: cause instanceof Error ? cause.message : "移動失敗，請重新預覽。"
       } : state);
     }
-  }, [guardDraft, loadBootstrap, loadCompleteNotes, manualMove, mutateNotes, previewManualMove, setWorkspaceId, toast]);
+  }, [guardDraft, loadBootstrap, loadCompleteNotes, manualMove, mutateNotes, navigateWorkspace, previewManualMove, toast]);
 
   const updateConversation = useCallback(async (patch: Record<string, unknown>) => {
     if (!selectedConversation) return;
@@ -2293,6 +2511,7 @@ export function useApp(dialogs: DialogActions) {
     let streamedTimeline = messages.find((message) => message.id === optimisticAssistantId)?.timeline ?? [];
     activeChatRequest.current = requestId;
     activeChatConversationId.current = targetConversation.id;
+    setMessagesReadyConversationId(targetConversation.id);
     const approvalMessageId = options?.approval?.targetMessageId ?? options?.actionApproval?.targetMessageId;
     const replyToMessageId = options?.replyToMessageId ?? (approvalMessageId !== requestId ? approvalMessageId : undefined);
     const anchor = replyToMessageId ?? requestId;
@@ -3169,9 +3388,14 @@ export function useApp(dialogs: DialogActions) {
     writeStoredNumber(CHAT_KEY, next);
   }, []);
 
+  useEffect(() => {
+    if (!workspaceId || pendingViewRestoreRef.current?.workspaceId === workspaceId) return;
+    persistWorkspaceView({ noteId, conversationId, mobilePanel, editorMode, tagTab });
+  }, [conversationId, editorMode, mobilePanel, noteId, persistWorkspaceView, tagTab, workspaceId]);
+
   return {
     loading, accessBlocked, bootstrap, theme, toggleTheme, online, conflictMessage,
-    workspaceId, switchWorkspace, selectedWorkspace,
+    workspaceId, switchWorkspace, selectedWorkspace, workspaceViewState, persistWorkspaceView, stageWorkspaceView, flushWorkspaceViewState,
     notes, visibleNotes, noteId, selectNote, createNote, selectedNote,
     workspaceTags, tagIndexStatus, tagLoading, tagSearch, setTagSearch, tagTab, setTagTab, selectedTag, selectedTagId,
     tagTargetsEnabled, tagTargetsAvailable, tagTargets, tagTargetsStatus, tagTargetsLoading, noteTargetIds, selectedTagTarget, selectedTagTargetNotes,
@@ -3196,8 +3420,8 @@ export function useApp(dialogs: DialogActions) {
     conversations, workspaceConversations, conversationId, setConversationId,
     selectedConversation, newConversation, selectConversation, renameConversation, editConversationSubtitle, deleteConversation, updateConversation,
     rollbackMessage, editMessage, selectAnswerVariant,
-    messages, chatInput, setChatInput, chatLoading, chatError, setChatError,
-    selectedSources, setSelectedSources, sendMessage, stopChat, messagesEnd, messagesViewport,
+    messages, messagesReadyConversationId, chatInput, setChatInput, chatLoading, chatError, setChatError,
+    selectedSources, setSelectedSources, sendMessage, stopChat, messagesEnd, messagesViewport, chatNearBottom, jumpToChatBottom,
     conversationPage, loadingOlder, loadOlderMessages, reasoningState, loadMessageReasoning, switchingVariant,
     preNotesEnabled, setPreNotesEnabled, preWebEnabled, setPreWebEnabled,
     importPreview, tagImportPreview, tagImportChoices, setTagImportChoices, importName, importSkipped, importBusy, handleImport, runImport, setImportPreview, closeImportPreview,

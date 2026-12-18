@@ -2,7 +2,7 @@ import {
   ChevronRight, Download, FileText, Folder, FolderOpen, FolderPlus,
   MessagesSquare, MoreHorizontal, Pencil, Plus, Search, Trash2, Upload, X
 } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Badge, IconButton } from "../../ui/primitives";
 import { Menu, MenuItem, MenuLabel, MenuSeparator } from "../../ui/overlay";
 import { buildNoteTree, fileNameOf, relativeTime } from "../../lib/utils";
@@ -11,14 +11,21 @@ import type { AppController } from "../../lib/useApp";
 import { TagPanel } from "./TagPanel";
 
 export function FilesPanel({ app }: { app: AppController }) {
-  const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
+  const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set(app.workspaceViewState?.collapsedFolders ?? []));
   const searching = Boolean(app.query.trim());
   const tree = buildNoteTree(app.visibleNotes);
+
+  useEffect(() => {
+    if (app.workspaceViewState?.workspaceId === app.workspaceId) {
+      setCollapsed(new Set(app.workspaceViewState.collapsedFolders));
+    }
+  }, [app.workspaceId, app.workspaceViewState?.workspaceId]);
 
   const toggleFolder = (path: string) => setCollapsed((current) => {
     const next = new Set(current);
     if (next.has(path)) next.delete(path);
     else next.add(path);
+    app.persistWorkspaceView({ collapsedFolders: [...next] });
     return next;
   });
 
@@ -70,7 +77,7 @@ export function FilesPanel({ app }: { app: AppController }) {
       </div>
       {app.tagResolveMessage && <div className="note-link-warning" role="status">{app.tagResolveMessage}</div>}
 
-      <div className="file-tree" role="tree" aria-label="筆記清單">
+      <div className="file-tree" data-view-scroll="files" role="tree" aria-label="筆記清單">
         {app.visibleNotes.length === 0 && (
           <div className="tree-empty">
             {searching ? <>

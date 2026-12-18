@@ -17,7 +17,11 @@ export function Topbar({ app }: { app: AppController }) {
 
   return (
     <header className="topbar">
-      <a className="brand" href="/" aria-label="Impeller AI 首頁">
+      <a className="brand" href="/" aria-label="Impeller AI 首頁" onClick={(event) => {
+        if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+        event.preventDefault();
+        void app.switchWorkspace("");
+      }}>
         <LogoMark size={28} />
         <span className="brand-name">Impeller AI</span>
       </a>

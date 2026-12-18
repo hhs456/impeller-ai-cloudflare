@@ -1,5 +1,5 @@
 import {
-  ArrowUp, BookText, Brain, Check, ChevronLeft, ChevronRight, Copy, FileArchive, Globe, Layers, MessageSquarePlus,
+  ArrowDown, ArrowUp, BookText, Brain, Check, ChevronLeft, ChevronRight, Copy, FileArchive, Globe, Layers, MessageSquarePlus,
   FolderInput, MoreHorizontal, PencilLine, Quote, RefreshCw, RotateCcw, Square, Trash2, X
 } from "lucide-react";
 import { memo, useCallback, useEffect, useRef, useState } from "react";
@@ -169,7 +169,7 @@ export function ChatPanel({ app }: { app: AppController }) {
             )}
           </div>
 
-          <div className="message-list" ref={app.messagesViewport}>
+          <div className="message-list" data-view-scroll="chat" ref={app.messagesViewport}>
             {app.conversationPage.hasOlder && (
               <button type="button" className="load-older" onClick={() => void app.loadOlderMessages()} disabled={app.loadingOlder}>
                 {app.loadingOlder ? "正在載入較舊訊息…" : "載入較舊訊息"}
@@ -204,6 +204,9 @@ export function ChatPanel({ app }: { app: AppController }) {
               />
             ))}
             <div ref={app.messagesEnd} />
+            {!app.chatNearBottom && <button type="button" className="chat-jump-bottom" onClick={app.jumpToChatBottom} aria-label="回到最新訊息">
+              <ArrowDown size={15} aria-hidden="true" />回到最新訊息
+            </button>}
           </div>
 
           {app.chatError && (
@@ -431,7 +434,7 @@ const MessageRow = memo(function MessageRow({
   };
 
   return (
-    <article className={`msg ${mine ? "msg-user" : "msg-assistant"} ${streaming && !message.content ? "is-empty" : ""}`}>
+    <article className={`msg ${mine ? "msg-user" : "msg-assistant"} ${streaming && !message.content ? "is-empty" : ""}`} data-message-id={message.id}>
       <div className="msg-meta">
         <span className="msg-role">{mine ? "你" : "Assistant"}</span>
         {message.created_at && <time className="msg-time" dateTime={message.created_at}>{formatMessageTime(message.created_at)}</time>}

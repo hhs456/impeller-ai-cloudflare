@@ -88,7 +88,7 @@ export function TagPanel({ available, tags, targets, indexStatus, targetsStatus,
       <small>不含 #；若名稱已存在，會開啟既有標籤頁。</small>
       {error && <p className="tag-panel-error" role="alert">{error}</p>}
     </form>}
-    <div className="tag-list-scroll" role="listbox" aria-label={showTargets ? "標籤目標列表" : "管理標籤頁列表"}>
+    <div className="tag-list-scroll" data-view-scroll="tags" role="listbox" aria-label={showTargets ? "標籤目標列表" : "管理標籤頁列表"}>
       {showTargets ? targetsStatus.status === "ready" ? filteredTargets.map((target) => <button key={`${target.kind}:${target.id}`} type="button" role="option"
         aria-selected={selectedTarget?.kind === target.kind && selectedTarget.id === target.id}
         className={`tag-list-item${selectedTarget?.kind === target.kind && selectedTarget.id === target.id ? " is-active" : ""}`}

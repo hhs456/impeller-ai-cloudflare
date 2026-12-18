@@ -23,6 +23,7 @@ let indexStatusRequests: string[] = [];
 let indexedNotes = new Map<string, Note>();
 let indexStatusValue: "pending" | "failed" | "ready" = "ready";
 let indexStatusSequence: Array<"pending" | "failed" | "ready"> = [];
+let noteConversationDeferred: ReturnType<typeof deferredResponse> | null = null;
 
 function deferredResponse() {
   let resolve!: (response: Response) => void;
@@ -45,7 +46,7 @@ describe("useApp explicit note saves", () => {
     if (init?.method && init.method !== "GET") throw new Error(`Unexpected ${init.method} ${path}`);
     if (path === "/api/bootstrap") return Response.json({
       identity: { email: "test@example.com", cacheScope: "test-cache-scope" },
-      workspaces: [{ id: "workspace", name: "Test", description: "" }], conversations: [],
+      workspaces: [{ id: "workspace", name: "Test", description: "" }, { id: "other", name: "Other", description: "" }], conversations: [],
       settings: { credentials: { openrouter: { configured: false } }, preferences: {} }
     });
     if (path === "/api/workspaces/workspace/notes") return list();
@@ -87,15 +88,19 @@ describe("useApp explicit note saves", () => {
       notes: [{ id: first.id, path: first.path, title: first.title, version: first.version, matched_labels: "legacy", occurrences: 2 }],
       hasMore: false, nextCursor: null
     });
-    if (path.endsWith("/conversation")) return Response.json({ conversation: null });
+    if (path.endsWith("/conversation")) return noteConversationDeferred?.promise ?? Response.json({ conversation: null });
     if (path.endsWith("/backlinks")) return Response.json({ backlinks: [] });
     throw new Error(`Unexpected GET ${path}`);
   });
   const mutations = () => fetchMock.mock.calls.filter(([, init]) => init?.method && init.method !== "GET");
   const noteListRequests = () => fetchMock.mock.calls.filter(([path]) => path === "/api/workspaces/workspace/notes").length;
+  const viewStorage = new Map<string, string>();
   let app: ReturnType<typeof useApp>;
   let root: Root;
-  let browser: EventTarget & { document: EventTarget; matchMedia: (query: string) => { matches: boolean } };
+  let container: HTMLElement;
+  let browser: EventTarget & { document: EventTarget; matchMedia: (query: string) => { matches: boolean };
+    location: { pathname: string; search: string; hash: string }; history: { state: unknown; go: ReturnType<typeof vi.fn> };
+    sessionStorage: { getItem: (key: string) => string | null; setItem: (key: string, value: string) => void } };
 
   function Harness() {
     app = useApp(dialogs);
@@ -105,12 +110,14 @@ describe("useApp explicit note saves", () => {
   beforeEach(async () => {
     vi.useFakeTimers();
     vi.clearAllMocks();
+    viewStorage.clear();
     semanticEnabled = true;
     semanticStatus = "ready";
     indexStatusRequests = [];
     indexedNotes = new Map();
     indexStatusValue = "ready";
     indexStatusSequence = [];
+    noteConversationDeferred = null;
     dialogs.choose.mockReset().mockResolvedValue(null);
     dialogs.prompt.mockReset().mockResolvedValue(null);
     list.mockReset().mockImplementation(() => Response.json({ notes: [first, second] }));
@@ -120,20 +127,39 @@ describe("useApp explicit note saves", () => {
     // React renders no host nodes: only the root container's event targets and document are needed.
     const document = Object.assign(new EventTarget(), { nodeType: 9, visibilityState: "visible", documentElement: { dataset: {} },
       activeElement: null as HTMLElement | null, querySelector: () => null });
-    browser = Object.assign(new EventTarget(), { document, HTMLIFrameElement: class {}, setTimeout, clearTimeout, matchMedia: () => ({ matches: false }) });
-    const container = Object.assign(new EventTarget(), {
+    const location = { pathname: "/w/workspace", search: "", hash: "" };
+    const history = {
+      state: null as unknown,
+      pushState(state: unknown, _title: string, path?: string | URL | null) { this.state = state; if (path) location.pathname = String(path); },
+      replaceState(state: unknown, _title: string, path?: string | URL | null) { this.state = state; if (path) location.pathname = String(path); },
+      go: vi.fn()
+    };
+    browser = Object.assign(new EventTarget(), { document, HTMLIFrameElement: class {}, setTimeout, clearTimeout,
+      matchMedia: () => ({ matches: false }), location, history, sessionStorage: {
+        getItem: (key: string) => viewStorage.get(key) ?? null,
+        setItem: (key: string, value: string) => { viewStorage.set(key, value); }
+      } });
+    container = Object.assign(new EventTarget(), {
       nodeType: 1, tagName: "DIV", namespaceURI: "http://www.w3.org/1999/xhtml", ownerDocument: document
-    });
+    }) as unknown as HTMLElement;
     vi.stubGlobal("window", browser);
     vi.stubGlobal("document", document);
     vi.stubGlobal("navigator", { onLine: true });
     vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
     vi.stubGlobal("fetch", fetchMock);
-    root = createRoot(container as unknown as HTMLElement);
+    root = createRoot(container);
     await act(() => root.render(createElement(Harness)));
     expect(app.selectedNote?.id).toBe(first.id);
     expect(app.editorMode).toBe("preview");
   });
+
+  async function reopenAt(pathname: string) {
+    await act(() => root.unmount());
+    browser.location.pathname = pathname;
+    browser.history.state = null;
+    root = createRoot(container);
+    await act(() => root.render(createElement(Harness)));
+  }
 
   afterEach(async () => {
     await act(() => root?.unmount());
@@ -680,6 +706,71 @@ describe("useApp explicit note saves", () => {
     expect(app.selectedNote?.id).toBe(leaves ? second.id : first.id);
     expect(app.draft).toBe(leaves ? second.body : draft);
     expect(app.dirty).toBe(!leaves);
+  });
+
+  it("uses the home route and workspace routes for explicit navigation", async () => {
+    await act(async () => { await app.switchWorkspace(""); });
+    expect(app.workspaceId).toBe("");
+    expect(browser.location.pathname).toBe("/");
+    expect(app.selectedNote).toBeUndefined();
+
+    await act(async () => { await app.switchWorkspace("other"); });
+    expect(app.workspaceId).toBe("other");
+    expect(browser.location.pathname).toBe("/w/other");
+  });
+
+  it("returns to the original managed history entry when a guarded pop is cancelled", async () => {
+    await act(async () => { await app.switchWorkspace("other"); });
+    await act(() => app.setDraft(draft));
+    dialogs.choose.mockResolvedValueOnce(null);
+    browser.history.state = { __impellerWorkspaceIndex: 0 };
+    browser.location.pathname = "/w/workspace";
+    await act(async () => {
+      browser.dispatchEvent(Object.assign(new Event("popstate"), { state: browser.history.state }));
+      for (let i = 0; i < 20; i++) await Promise.resolve();
+    });
+
+    expect(app.workspaceId).toBe("other");
+    expect(browser.history.go).toHaveBeenCalledExactlyOnceWith(1);
+    expect(dialogs.choose).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not let a late note-chat anchor replace a newer conversation selection", async () => {
+    const pending = deferredResponse();
+    noteConversationDeferred = pending;
+    await act(async () => { expect(await app.selectNote(second)).toBe(true); });
+    await act(() => app.setConversationId("manual-selection"));
+    await act(async () => {
+      pending.resolve(Response.json({ conversation: null }));
+      for (let i = 0; i < 20; i++) await Promise.resolve();
+    });
+
+    expect(app.conversationId).toBe("manual-selection");
+  });
+
+  it("keeps the root on the home view and replaces unavailable workspace routes", async () => {
+    const requestsBeforeHome = noteListRequests();
+    await reopenAt("/");
+    expect(app.workspaceId).toBe("");
+    expect(browser.location.pathname).toBe("/");
+    expect(noteListRequests()).toBe(requestsBeforeHome);
+
+    await reopenAt("/w/missing");
+    expect(app.workspaceId).toBe("");
+    expect(browser.location.pathname).toBe("/");
+  });
+
+  it("restores only a saved note and view state after the complete note list is ready", async () => {
+    browser.sessionStorage.setItem("impeller.workspace-view.v1:test-cache-scope:workspace", JSON.stringify({
+      version: 1, cacheScope: "test-cache-scope", workspaceId: "workspace", noteId: second.id,
+      conversationId: "", mobilePanel: "chat", editorMode: "edit", tagTab: "tags",
+      collapsedFolders: ["Archive"], scroll: {}
+    }));
+    await reopenAt("/w/workspace");
+
+    expect(app.selectedNote?.id).toBe(second.id);
+    expect(app).toMatchObject({ mobilePanel: "chat", editorMode: "edit", tagTab: "tags" });
+    expect(viewStorage.get("impeller.workspace-view.v1:test-cache-scope:workspace")).toContain('"noteId":"second"');
   });
 
   it("invalidates a pending leave confirmation after the workspace has changed away and back", async () => {

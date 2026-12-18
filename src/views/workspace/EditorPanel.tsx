@@ -375,6 +375,7 @@ export function EditorPanel({ app, aliasManageRef, onManageAliases }: {
               <textarea
                 ref={source}
                 className="md-source"
+                data-view-scroll="editor-source"
                 aria-label="Markdown 原始碼"
                 value={app.draft}
                 spellCheck={false}
@@ -404,7 +405,7 @@ export function EditorPanel({ app, aliasManageRef, onManageAliases }: {
               />
             )}
             {app.editorMode !== "edit" && (
-              <div className="md-render" onClickCapture={deferLinkClick} onDoubleClick={locateSource}>
+              <div className="md-render" data-view-scroll="editor-preview" onClickCapture={deferLinkClick} onDoubleClick={locateSource}>
                 <MarkdownBody source={renderedMarkdown} sourceOffsets={previewSource}
                   onWikiLink={(target) => void app.openWikiTarget(target)} />
               </div>
