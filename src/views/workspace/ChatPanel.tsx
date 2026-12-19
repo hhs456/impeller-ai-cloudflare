@@ -14,6 +14,10 @@ import type { Message, Source } from "../../lib/types";
 
 export function ChatPanel({ app }: { app: AppController }) {
   const conversation = app.selectedConversation;
+  const requestOwnsChat = app.chatLoading && app.chatRequestOwner?.workspaceId === app.workspaceId
+    && (app.chatRequestOwner.conversationId
+      ? app.chatRequestOwner.conversationId === conversation?.id
+      : Boolean(app.chatRequestOwner.noteId && app.chatRequestOwner.noteId === app.selectedNote?.id));
   const showEmpty = !conversation && !app.selectedNote;
   const conversationLabel = (item: (typeof app.workspaceConversations)[number]) => item.note_id
     ? `${app.notes.find((note) => note.id === item.note_id)?.title ?? "筆記"} · ${item.subtitle || item.title}`
@@ -169,42 +173,44 @@ export function ChatPanel({ app }: { app: AppController }) {
             )}
           </div>
 
-          <div className="message-list" data-view-scroll="chat" ref={app.messagesViewport}>
-            {app.conversationPage.hasOlder && (
-              <button type="button" className="load-older" onClick={() => void app.loadOlderMessages()} disabled={app.loadingOlder}>
-                {app.loadingOlder ? "正在載入較舊訊息…" : "載入較舊訊息"}
-              </button>
-            )}
-            {app.messages.length === 0 && (
-              <div className="chat-blank">
-                <span className="blank-mark"><Quote size={18} strokeWidth={1.8} aria-hidden="true" /></span>
-                <b>從一個問題開始</b>
-                <p>筆記檢索與網路搜尋各自獨立，開啟後才會納入這段的脈絡。</p>
-              </div>
-            )}
-            {app.messages.map((message) => (
-              <MessageRow
-                key={message.id}
-                message={message}
-                streaming={app.chatLoading && message.role === "assistant" && message.id.startsWith("pending-")}
-                actionsDisabled={app.chatLoading}
-                notes={app.notes}
-                onOpenNote={openNote}
-                onOpenProposal={openProposal}
-                onResolveConsent={resolveConsent}
-                onResolveActionApproval={resolveActionApproval}
-                onDownload={(item) => void app.downloadAgentExport(item)}
-                onRegenerate={regenerate}
-                onEdit={editMessage}
-                onRollback={rollbackMessage}
-                onSelectVariant={selectVariant}
-                variantLoading={app.switchingVariant === message.reply_to_message_id}
-                reasoningState={app.reasoningState[message.id]}
-                onLoadReasoning={loadReasoning}
-              />
-            ))}
-            <div ref={app.messagesEnd} />
-            {!app.chatNearBottom && <button type="button" className="chat-jump-bottom" onClick={app.jumpToChatBottom} aria-label="回到最新訊息">
+          <div className="chat-message-stage">
+            <div className="message-list" data-view-scroll="chat" ref={app.messagesViewport}>
+              {app.conversationPage.hasOlder && (
+                <button type="button" className="load-older" onClick={() => void app.loadOlderMessages()} disabled={app.loadingOlder}>
+                  {app.loadingOlder ? "正在載入較舊訊息…" : "載入較舊訊息"}
+                </button>
+              )}
+              {app.messages.length === 0 && (
+                <div className="chat-blank">
+                  <span className="blank-mark"><Quote size={18} strokeWidth={1.8} aria-hidden="true" /></span>
+                  <b>從一個問題開始</b>
+                  <p>筆記檢索與網路搜尋各自獨立，開啟後才會納入這段的脈絡。</p>
+                </div>
+              )}
+              {app.messages.map((message) => (
+                <MessageRow
+                  key={message.id}
+                  message={message}
+                  streaming={requestOwnsChat && message.role === "assistant" && message.id.startsWith("pending-")}
+                  actionsDisabled={requestOwnsChat}
+                  notes={app.notes}
+                  onOpenNote={openNote}
+                  onOpenProposal={openProposal}
+                  onResolveConsent={resolveConsent}
+                  onResolveActionApproval={resolveActionApproval}
+                  onDownload={(item) => void app.downloadAgentExport(item)}
+                  onRegenerate={regenerate}
+                  onEdit={editMessage}
+                  onRollback={rollbackMessage}
+                  onSelectVariant={selectVariant}
+                  variantLoading={app.switchingVariant === message.reply_to_message_id}
+                  reasoningState={app.reasoningState[message.id]}
+                  onLoadReasoning={loadReasoning}
+                />
+              ))}
+              <div ref={app.messagesEnd} />
+            </div>
+            {!app.chatNearBottom && app.chatHasOverflow && <button type="button" className="chat-jump-bottom" onClick={app.jumpToChatBottom} aria-label="回到最新訊息">
               <ArrowDown size={15} aria-hidden="true" />回到最新訊息
             </button>}
           </div>
@@ -268,6 +274,10 @@ function Composer({ app }: { app: AppController }) {
   const isAndroid = typeof navigator !== "undefined" && /Android/i.test(navigator.userAgent);
   const [mobileInput, setMobileInput] = useState(() => typeof window !== "undefined" && window.matchMedia("(max-width: 940px)").matches);
   const conversation = app.selectedConversation;
+  const requestOwnsChat = app.chatLoading && app.chatRequestOwner?.workspaceId === app.workspaceId
+    && (app.chatRequestOwner.conversationId
+      ? app.chatRequestOwner.conversationId === conversation?.id
+      : Boolean(app.chatRequestOwner.noteId && app.chatRequestOwner.noteId === app.selectedNote?.id));
   const sourceWorkspaces = (app.bootstrap?.workspaces ?? []).filter((workspace) => workspace.id !== app.workspaceId);
   const tavilyReady = Boolean(app.bootstrap?.settings.credentials.tavily.configured);
   const webDisabled = !tavilyReady && !(conversation ? conversation.web_enabled : app.preWebEnabled);
@@ -379,11 +389,13 @@ function Composer({ app }: { app: AppController }) {
           <span className="composer-hint">{mobileInput || isAndroid
             ? <><Kbd>Enter</Kbd> 換行 · 按箭頭送出</>
             : <><Kbd>Enter</Kbd> 傳送 · <Kbd>Shift</Kbd>+<Kbd>Enter</Kbd> 換行</>}</span>
-          {app.chatLoading ? (
+          {requestOwnsChat ? (
             <Button size="sm" variant="danger" className="composer-stop" aria-label="停止生成"
               icon={<Square size={12} strokeWidth={2.4} aria-hidden="true" />} onClick={() => void app.stopChat()}>停止</Button>
+          ) : app.chatLoading ? (
+            <span className="composer-status" role="status">另一則對話正在產生回答</span>
           ) : (
-            <button type="submit" className="send-btn" disabled={!app.chatInput.trim()} aria-label="傳送訊息">
+            <button type="submit" className="send-btn" disabled={!app.chatInput.trim() || app.chatLoading} aria-label="傳送訊息">
               <ArrowUp size={16} strokeWidth={2.4} aria-hidden="true" />
             </button>
           )}

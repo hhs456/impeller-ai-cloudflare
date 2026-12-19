@@ -14,7 +14,7 @@ import { DEFAULT_PREFERENCES, decryptCredential, encryptCredential, isModelId, i
 import { APPLICATION_VERSION, buildCapabilityDescription, CAPABILITY_CATALOG, detectExplicitCapabilityIntents, getToolCapability, needsCapabilityConsent, nextConsentPosition, TOOL_CATALOG, updateCapabilitySystemPrompt, validateToolArguments, type ApprovalCapability } from "./capabilities";
 import { extractExplicitNoteReference, isNextNoteOffset, matchNoteReference, sliceNoteChunk, type NoteReadProgress } from "./note-tools";
 import { handleManualWorkspaceMove } from "./manual-workspace-moves";
-import { createAssistantAnswerBuffer, replaySavedToolEvents } from "./chat-stream";
+import { consumeSSEStream, createAssistantAnswerBuffer, replaySavedToolEvents } from "./chat-stream";
 import { ChatTimelineBuilder, MAX_REASONING_LENGTH, parseChatTimeline } from "./chat-timeline";
 import { openRouterAttributionHeaders } from "./openrouter-attribution";
 import { noteTagKey, parseNoteMarkdown, readNoteAliasKeys } from "../shared/note-markdown";
@@ -833,6 +833,7 @@ async function replayChatResponse(env: Env, conversationId: string, requestId: s
     ...(assistant.proposal_json ? [`event: proposal\ndata: ${assistant.proposal_json}\n\n`] : []),
     ...(assistant.context_json ? [`event: context\ndata: ${assistant.context_json}\n\n`] : []),
     `data: ${JSON.stringify({ choices: [{ delta: { content: assistant.content } }] })}\n\n`,
+    `event: complete\ndata: ${JSON.stringify({ messageId: assistant.id })}\n\n`,
     "data: [DONE]\n\n"
   ].join("");
   return new Response(events, { headers: { "content-type": "text/event-stream; charset=utf-8", "cache-control": "no-cache, no-transform" } });
@@ -1486,6 +1487,7 @@ async function handleChat(request: Request, env: Env, context: AppContext, ident
   };
   let upstream: Response | null = null;
   if (!savedContinuation || resumingModel) try {
+    if (request.signal.aborted) return failBeforeStream(error("聊天請求已取消。", 499));
     upstream = await fetch("https://openrouter.ai/api/v1/chat/completions", {
       method: "POST",
       headers: { authorization: `Bearer ${openRouterKey}`, "content-type": "application/json",
@@ -1512,9 +1514,9 @@ async function handleChat(request: Request, env: Env, context: AppContext, ident
       if (savedContinuation?.timeline?.length) emitTimeline();
       if (savedContinuation?.reasoning) controller.enqueue(encoder.encode(`event: reasoning\ndata: ${JSON.stringify({ text: savedContinuation.reasoning })}\n\n`));
       const emitActivity = (status: string) => controller.enqueue(encoder.encode(`event: activity\ndata: ${JSON.stringify({ status })}\n\n`));
-      const answerStream = createAssistantAnswerBuffer(savedContinuation?.answer ?? "", Boolean(tools), (text) => {
+      const answerStream = createAssistantAnswerBuffer(savedContinuation?.answer ?? "", (text) => {
         controller.enqueue(encoder.encode(`data: ${JSON.stringify({ choices: [{ delta: { content: text } }] })}\n\n`));
-      });
+      }, Boolean(savedContinuation));
       const emitReasoning = (text: string) => {
         timelineBuilder.appendReasoning(text);
         controller.enqueue(encoder.encode(`event: reasoning\ndata: ${JSON.stringify({ text })}\n\n`
@@ -1534,46 +1536,34 @@ async function handleChat(request: Request, env: Env, context: AppContext, ident
       replaySavedToolEvents(savedContinuation?.toolEvents ?? [], (event) => emitToolEvent(event, false));
       emitActivity(conversation.notes_enabled || conversation.web_enabled ? "正在整理脈絡" : "正在產生回答");
       const reader = upstream?.body?.getReader() ?? null;
-      const decoder = new TextDecoder();
-      let buffer = "";
+      if (upstream && !reader) throw new Error("OpenRouter 回覆沒有串流正文。");
       let providerUsage: ReturnType<typeof parseProviderUsage> = savedContinuation?.modelRounds[0]?.providerUsage ?? null;
       const toolCalls = new Map<number, { id: string; name: string; arguments: string }>();
-      const inspectLine = (line: string) => {
-        if (!line.startsWith("data: ") || line === "data: [DONE]") return;
-        try {
-          const chunk = JSON.parse(line.slice(6)) as {
-            usage?: unknown;
-            choices?: Array<{ delta?: { content?: string; reasoning?: string; reasoning_content?: string; tool_calls?: Array<{ id?: string; index?: number; function?: { name?: string; arguments?: string } }> } }>;
-          };
-          const usage = parseProviderUsage(chunk.usage);
-          if (usage) providerUsage = usage;
-          const delta = chunk.choices?.[0]?.delta;
-          const reasoning = delta?.reasoning ?? delta?.reasoning_content ?? "";
-          if (reasoning) emitReasoning(reasoning);
-          const text = delta?.content ?? "";
-          answerStream.append(text);
-          for (const call of delta?.tool_calls ?? []) {
-            const index = call.index ?? 0;
-            const existing = toolCalls.get(index) ?? { id: "", name: "", arguments: "" };
-            existing.id = `${existing.id}${call.id ?? ""}`.slice(0, 100);
-            existing.name = `${existing.name}${call.function?.name ?? ""}`.slice(0, 100);
-            existing.arguments = `${existing.arguments}${call.function?.arguments ?? ""}`.slice(0, 8000);
-            toolCalls.set(index, existing);
-          }
-        } catch { /* Ignore incomplete provider events. */ }
+      const inspectData = (data: string) => {
+        const chunk = JSON.parse(data) as {
+          error?: unknown;
+          usage?: unknown;
+          choices?: Array<{ delta?: { content?: string; reasoning?: string; reasoning_content?: string; tool_calls?: Array<{ id?: string; index?: number; function?: { name?: string; arguments?: string } }> } }>;
+        };
+        if (chunk.error) throw new Error("OpenRouter 串流回傳錯誤。");
+        const usage = parseProviderUsage(chunk.usage);
+        if (usage) providerUsage = usage;
+        const delta = chunk.choices?.[0]?.delta;
+        const reasoning = delta?.reasoning ?? delta?.reasoning_content ?? "";
+        if (reasoning) emitReasoning(reasoning);
+        const text = delta?.content ?? "";
+        answerStream.append(text);
+        for (const call of delta?.tool_calls ?? []) {
+          const index = call.index ?? 0;
+          const existing = toolCalls.get(index) ?? { id: "", name: "", arguments: "" };
+          existing.id = `${existing.id}${call.id ?? ""}`.slice(0, 100);
+          existing.name = `${existing.name}${call.function?.name ?? ""}`.slice(0, 100);
+          existing.arguments = `${existing.arguments}${call.function?.arguments ?? ""}`.slice(0, 8000);
+          toolCalls.set(index, existing);
+        }
       };
       try {
-        if (reader) {
-          while (true) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            buffer += decoder.decode(value, { stream: true });
-            const lines = buffer.split("\n");
-            buffer = lines.pop() ?? "";
-            for (const line of lines) inspectLine(line);
-          }
-          if (buffer) inspectLine(buffer);
-        }
+        if (reader) await consumeSSEStream(reader, inspectData);
 
         let proposalPayload = savedContinuation?.proposalPayload ?? null;
         let pendingProposalUsage = savedContinuation?.pendingProposalUsage ?? null;
@@ -1787,6 +1777,7 @@ async function handleChat(request: Request, env: Env, context: AppContext, ident
           let limitReached = false;
           let toolFailure = false;
           for (let index = 0; index < pendingCalls.length; index++) {
+            if (request.signal.aborted) throw new Error("聊天請求已取消。");
             const call = pendingCalls[index]!;
             const toolCallId = String(providerCalls[index]!.id);
             const parsedArgs = validateToolArguments(call.name, call.arguments);
@@ -2371,6 +2362,7 @@ async function handleChat(request: Request, env: Env, context: AppContext, ident
           const promptText = JSON.stringify(currentMessages);
           let followup: Response;
           try {
+            if (request.signal.aborted) throw new Error("聊天請求已取消。");
             followup = await fetch("https://openrouter.ai/api/v1/chat/completions", {
               method: "POST",
               headers: { authorization: `Bearer ${openRouterKey}`, "content-type": "application/json",
@@ -2393,52 +2385,40 @@ async function handleChat(request: Request, env: Env, context: AppContext, ident
           let nextUsage: ReturnType<typeof parseProviderUsage> = null;
           let nextText = "";
           const followupReader = followup.body.getReader();
-          const followupDecoder = new TextDecoder();
-          let followupBuffer = "";
-          const inspectFollowupLine = (line: string) => {
-            if (!line.startsWith("data: ") || line === "data: [DONE]") return;
-            try {
-              const chunk = JSON.parse(line.slice(6)) as { usage?: unknown; choices?: Array<{ delta?: {
-                content?: string; reasoning?: string; reasoning_content?: string;
-                tool_calls?: Array<{ id?: string; index?: number; function?: { name?: string; arguments?: string } }>;
-              } }> };
-              const usage = parseProviderUsage(chunk.usage);
-              if (usage) nextUsage = usage;
-              const delta = chunk.choices?.[0]?.delta;
-              const reasoning = delta?.reasoning ?? delta?.reasoning_content ?? "";
-              if (reasoning) emitReasoning(reasoning);
-              const text = delta?.content ?? "";
-              if (text) {
-                nextText += text;
-                answerStream.append(text);
-              }
-              for (const call of delta?.tool_calls ?? []) {
-                const callIndex = call.index ?? 0;
-                const existing = nextCalls.get(callIndex) ?? { id: "", name: "", arguments: "" };
-                existing.id += call.id ?? ""; existing.name += call.function?.name ?? "";
-                existing.arguments += call.function?.arguments ?? ""; nextCalls.set(callIndex, existing);
-              }
-            } catch { /* Ignore incomplete provider events. */ }
-          };
-          try {
-            while (true) {
-              const { done, value } = await followupReader.read();
-              if (done) break;
-              followupBuffer += followupDecoder.decode(value, { stream: true });
-              const lines = followupBuffer.split("\n"); followupBuffer = lines.pop() ?? "";
-              for (const line of lines) inspectFollowupLine(line);
+          const inspectFollowupData = (data: string) => {
+            const chunk = JSON.parse(data) as { usage?: unknown; error?: unknown; choices?: Array<{ delta?: {
+              content?: string; reasoning?: string; reasoning_content?: string;
+              tool_calls?: Array<{ id?: string; index?: number; function?: { name?: string; arguments?: string } }>;
+            } }> };
+            if (chunk.error) throw new Error("OpenRouter 串流回傳錯誤。");
+            const usage = parseProviderUsage(chunk.usage);
+            if (usage) nextUsage = usage;
+            const delta = chunk.choices?.[0]?.delta;
+            const reasoning = delta?.reasoning ?? delta?.reasoning_content ?? "";
+            if (reasoning) emitReasoning(reasoning);
+            const text = delta?.content ?? "";
+            if (text) {
+              nextText += text;
+              answerStream.append(text);
             }
-            followupBuffer += followupDecoder.decode();
-            if (followupBuffer) inspectFollowupLine(followupBuffer);
-          } finally { try { followupReader.releaseLock(); } catch { /* provider stream closed */ } }
+            for (const call of delta?.tool_calls ?? []) {
+              const callIndex = call.index ?? 0;
+              const existing = nextCalls.get(callIndex) ?? { id: "", name: "", arguments: "" };
+              existing.id += call.id ?? ""; existing.name += call.function?.name ?? "";
+              existing.arguments += call.function?.arguments ?? ""; nextCalls.set(callIndex, existing);
+            }
+          };
+          await consumeSSEStream(followupReader, inspectFollowupData);
           modelRounds.push({ providerUsage: nextUsage, promptText, outputText: nextCalls.size ? JSON.stringify([...nextCalls.values()]) : nextText });
           pendingCalls = [...nextCalls.values()];
         }
           if (pausedForConsent || pausedForActionApproval) return;
         if (pendingCalls.length) answerStream.append("\n\n已停止後續工具鏈，因達到安全輪數上限。");
         if (incompleteNoteRead) answerStream.append("\n\n（指定筆記未能完整讀取；以上內容不是全文，請勿視為已讀全文。）");
-        const responseText = answerStream.value || "模型沒有產生文字回覆。";
+        if (!answerStream.value) answerStream.append("模型沒有產生文字回覆。");
+        const responseText = answerStream.value;
         const reasoningText = timelineBuilder.text;
+        if (request.signal.aborted) throw new Error("聊天請求已取消。");
         await env.DB.prepare(`INSERT INTO messages (id, conversation_id, owner_id, role, content, sources, proposal_json, context_json, reply_to_message_id, reasoning, tool_events_json, timeline_json)
           VALUES (?, ?, ?, 'assistant', ?, ?, ?, ?, ?, ?, ?, ?)`)
           .bind(assistantId, conversation.id, identity.ownerId, responseText, JSON.stringify(sources),
@@ -2472,11 +2452,11 @@ async function handleChat(request: Request, env: Env, context: AppContext, ident
         await env.DB.prepare(`UPDATE agent_file_handoffs SET status = 'expired', payload_json = '', summary_json = ''
           WHERE owner_id = ? AND conversation_id = ? AND request_id = ? AND status = 'bound'`)
           .bind(identity.ownerId, conversation.id, requestId).run();
-        answerStream.flush();
         if (proposalPayload) controller.enqueue(encoder.encode(`event: proposal\ndata: ${JSON.stringify(proposalPayload)}\n\n`));
         if (stateChanged) controller.enqueue(encoder.encode(`event: state_changed\ndata: ${JSON.stringify({ conversationId: changedConversationId })}\n\n`));
         controller.enqueue(encoder.encode(`event: context\ndata: ${JSON.stringify(contextSummary)}\n\n`));
         controller.enqueue(encoder.encode(`event: activity\ndata: ${JSON.stringify({ status: "完成" })}\n\n`));
+        controller.enqueue(encoder.encode(`event: complete\ndata: ${JSON.stringify({ messageId: assistantId })}\n\n`));
         controller.enqueue(encoder.encode("data: [DONE]\n\n"));
         controller.close();
       } catch {
@@ -3828,7 +3808,7 @@ async function routeApi(request: Request, env: Env, context: AppContext, identit
         .bind(identity.ownerId, conversationId, approval.request_id, Date.now()).first<{ id: string }>();
       const continuation = await loadActiveWaitingContinuation(env, identity.ownerId, conversationId,
         identity.sessionKey ?? identity.ownerId, approval.message_id, approval.request_id);
-      messages.splice(userIndex + 1, 0, { id: `pending-${approval.request_id}-assistant`, role: "assistant", content: "",
+      messages.splice(userIndex + 1, 0, { id: `pending-${approval.request_id}-assistant`, role: "assistant", content: continuation?.answer ?? "",
         created_at: messages[userIndex]!.created_at,
         ...(continuation ? { pending_request_id: approval.request_id, has_reasoning: Boolean(continuation.reasoning),
           ...(continuation.timeline?.length ? { timeline: continuation.timeline } : {}),
@@ -3848,7 +3828,7 @@ async function routeApi(request: Request, env: Env, context: AppContext, identit
       if (userIndex < 0) continue;
       const continuation = await loadActiveWaitingContinuation(env, identity.ownerId, conversationId,
         identity.sessionKey ?? identity.ownerId, approval.message_id, approval.request_id);
-      messages.splice(userIndex + 1, 0, { id: `pending-${approval.request_id}-assistant`, role: "assistant", content: "",
+      messages.splice(userIndex + 1, 0, { id: `pending-${approval.request_id}-assistant`, role: "assistant", content: continuation?.answer ?? "",
         created_at: messages[userIndex]!.created_at,
         ...(continuation ? { pending_request_id: approval.request_id, has_reasoning: Boolean(continuation.reasoning),
           ...(continuation.timeline?.length ? { timeline: continuation.timeline } : {}),

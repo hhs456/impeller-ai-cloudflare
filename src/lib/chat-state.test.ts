@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { createFrameBatcher, loadAndSelectVariant, mergeEmbeddingStatuses, mergeInterruptedAssistant, mergeOlderMessages, mergeToolEvent, noteConversationPayload, noteProposalPayload, proposalApplicationState, shouldLoadReasoning, sliceReasoningSegment, sortToolEvents } from "./chat-state";
+import { createFrameBatcher, loadAndSelectVariant, mergeEmbeddingStatuses, mergeInterruptedAssistant, mergeOlderMessages, mergeToolEvent,
+  noteConversationPayload, noteProposalPayload, proposalApplicationState, resolveChatFollowState, shouldLoadReasoning, sliceReasoningSegment,
+  sortToolEvents } from "./chat-state";
 import type { Message, MessageVariant } from "./types";
 
 const message = (id: string): Message => ({ id, role: "user", content: id });
@@ -8,6 +10,13 @@ describe("chat state helpers", () => {
   it("prepends only unique messages from an older cursor page", () => {
     const merged = mergeOlderMessages([message("m3"), message("m4")], [message("m1"), message("m2"), message("m3"), message("m2")]);
     expect(merged.map((item) => item.id)).toEqual(["m1", "m2", "m3", "m4"]);
+  });
+
+  it("pauses chat following on any manual upward scroll and resumes only at the actual bottom", () => {
+    expect(resolveChatFollowState(true, false, true, 90, 100, 10)).toEqual({ following: false, pausedByUser: true });
+    expect(resolveChatFollowState(false, true, true, 110, 90, 10)).toEqual({ following: false, pausedByUser: true });
+    expect(resolveChatFollowState(false, true, true, 119, 110, 1)).toEqual({ following: true, pausedByUser: false });
+    expect(resolveChatFollowState(false, false, false, 64, 64, 36)).toEqual({ following: true, pausedByUser: false });
   });
 
   it("syncs index status only for the same note version", () => {
@@ -71,7 +80,17 @@ describe("chat state helpers", () => {
     expect(restored.map((item) => item.id)).toEqual([anchor.id, interrupted.id, "later-user"]);
     expect(restored[1]?.activity).toBe("回答已停止");
     expect(restored[1]?.tools?.map((item) => item.id)).toEqual(["call-1", "call-2"]);
-    expect(mergeInterruptedAssistant(refreshed, { ...interrupted, tools: undefined })).toBe(refreshed);
+    const textOnly = mergeInterruptedAssistant(refreshed, { ...interrupted, tools: undefined });
+    expect(textOnly.map((item) => item.id)).toEqual([anchor.id, interrupted.id, "later-user"]);
+  });
+
+  it("prefers the committed answer when the interrupted request completed on the server", () => {
+    const anchor: Message = { ...message("user-1"), selected_reply_id: "answer-1" };
+    const committed: Message = { id: "answer-1", role: "assistant", content: "complete", reply_to_message_id: anchor.id };
+    const interrupted: Message = { id: "pending-r-assistant", role: "assistant", content: "partial",
+      activity: "回答中斷", reply_to_message_id: anchor.id };
+    const history = [anchor, committed, interrupted];
+    expect(mergeInterruptedAssistant(history, interrupted, null)).toEqual([anchor, committed]);
   });
 
   it("keeps an interrupted reasoning-only timeline without inventing tools", () => {

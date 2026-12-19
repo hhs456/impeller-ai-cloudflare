@@ -23,6 +23,7 @@ export function WorkspaceView({ app }: { app: AppController }) {
   const workspaceRef = useRef<HTMLDivElement>(null);
   const restoredScrollKeys = useRef(new Set<string>());
   const restoredWorkspaceId = useRef(app.workspaceId);
+  const previousChatConversation = useRef(app.conversationId);
   const previousView = useRef({ query: app.query, tagSearch: app.tagSearch, tagTab: app.tagTab, editorMode: app.editorMode });
   const manageButton = useRef<HTMLButtonElement>(null);
   const restoreAliasFocus = useRef(false);
@@ -44,6 +45,11 @@ export function WorkspaceView({ app }: { app: AppController }) {
   }, []);
 
   useLayoutEffect(() => {
+    if (previousChatConversation.current !== app.conversationId) {
+      if (previousChatConversation.current) restoredScrollKeys.current.delete(`chat:${previousChatConversation.current}`);
+      if (app.conversationId) restoredScrollKeys.current.delete(`chat:${app.conversationId}`);
+      previousChatConversation.current = app.conversationId;
+    }
     if (restoredWorkspaceId.current !== app.workspaceId) {
       restoredWorkspaceId.current = app.workspaceId;
       restoredScrollKeys.current.clear();
@@ -82,13 +88,13 @@ export function WorkspaceView({ app }: { app: AppController }) {
       const node = root.querySelector<HTMLElement>(target.selector);
       if (!node || !node.clientHeight) continue;
       if (target.key.startsWith("chat:") && app.messagesReadyConversationId !== app.conversationId) continue;
-      if (position.bottom) node.scrollTop = node.scrollHeight;
-      else if (position.anchorId && target.key.startsWith("chat:")) {
-        const anchor = [...node.querySelectorAll<HTMLElement>("[data-message-id]")]
-          .find((message) => message.dataset.messageId === position.anchorId);
-        if (anchor) node.scrollTop += anchor.getBoundingClientRect().top - node.getBoundingClientRect().top - (position.anchorOffset ?? 0);
-        else node.scrollTop = 0;
-      } else node.scrollTop = Math.min(position.top, Math.max(0, node.scrollHeight - node.clientHeight));
+       if (position.bottom) node.scrollTop = Math.max(0, node.scrollHeight - node.clientHeight);
+       else if (position.anchorId && target.key.startsWith("chat:")) {
+         const anchor = [...node.querySelectorAll<HTMLElement>("[data-message-id]")]
+           .find((message) => message.dataset.messageId === position.anchorId);
+         if (anchor) node.scrollTop += anchor.getBoundingClientRect().top - node.getBoundingClientRect().top - (position.anchorOffset ?? 0);
+         else node.scrollTop = Math.min(position.top, Math.max(0, node.scrollHeight - node.clientHeight));
+       } else node.scrollTop = Math.min(position.top, Math.max(0, node.scrollHeight - node.clientHeight));
       restoredScrollKeys.current.add(target.key);
     }
   }, [app.conversationId, app.editorMode, app.messagesReadyConversationId, app.mobilePanel, app.noteSyncedAt, app.query,
@@ -117,7 +123,7 @@ export function WorkspaceView({ app }: { app: AppController }) {
         if (prior) window.clearTimeout(prior);
         const position: { top: number; bottom?: boolean; anchorId?: string; anchorOffset?: number } = { top: Math.max(0, node.scrollTop) };
         if (key.startsWith("chat:")) {
-          const bottom = node.scrollHeight - node.clientHeight - node.scrollTop <= 36;
+          const bottom = node.scrollHeight - node.clientHeight - node.scrollTop <= 1;
           const viewportTop = node.getBoundingClientRect().top;
           const firstVisible = [...node.querySelectorAll<HTMLElement>("[data-message-id]")]
             .find((message) => message.getBoundingClientRect().bottom > viewportTop);

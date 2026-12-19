@@ -211,8 +211,11 @@ class AgentTransferChatDb extends TransferDb {
   preferences = { default_model: "openai/gpt-4o-mini", notes_enabled: 1, web_enabled: 0, temperature: 0.2,
     max_tokens: 1024, max_tool_calls: 4, system_instructions: "" };
   credential: { active_ciphertext: string; active_nonce: string; pending_ciphertext: null; pending_nonce: null; validated_at: number } | null = null;
-  messages: Array<{ id: string; conversation_id: string; owner_id: string; role: string; content: string }> = [];
-  claims: Array<{ attempt_id: string; request_id: string; conversation_id: string; owner_id: string; state: string; lease_until: number; claim_token: string; message_id: string }> = [];
+  messages: Array<{ id: string; conversation_id: string; owner_id: string; role: string; content: string; sources?: string;
+    proposal_json?: string | null; context_json?: string | null; reply_to_message_id?: string | null; reasoning?: string | null;
+    tool_events_json?: string | null; timeline_json?: string | null }> = [];
+  claims: Array<{ attempt_id: string; request_id: string; conversation_id: string; owner_id: string; state: string; lease_until: number;
+    claim_token: string; message_id: string; response_message_id?: string | null }> = [];
   toolApprovals: Array<Record<string, unknown>> = [];
   noteSearchReads = 0;
   workspaceNoteListReads = 0;
@@ -271,11 +274,19 @@ class AgentTransferChatDb extends TransferDb {
       return (this.actionApprovals.find((row) => row.owner_id === values[0] && row.conversation_id === values[1]
         && row.request_id === values[2] && row.tool_call_id === values[3]) as T | undefined) ?? null;
     }
-    if (sql.includes("FROM messages WHERE id = ? AND conversation_id = ? AND owner_id = ?")) {
+    if (sql.includes("FROM messages") && sql.includes("WHERE id = ? AND conversation_id = ? AND owner_id = ?")) {
       return this.messages.find((message) => message.id === values[0] && message.conversation_id === values[1]
         && message.owner_id === values[2]) as T ?? null;
     }
-    if (sql.includes("FROM chat_request_claims") && sql.includes("response_message_id")) return null;
+    if (sql.includes("FROM messages") && sql.includes("reply_to_message_id = ?")) {
+      const replies = this.messages.filter((message) => message.conversation_id === values[0] && message.owner_id === values[1]
+        && message.role === "assistant" && message.reply_to_message_id === values[2]);
+      return (replies.find((message) => message.id === values[3]) ?? replies.at(-1) ?? null) as T | null;
+    }
+    if (sql.includes("FROM chat_request_claims") && sql.includes("response_message_id")) {
+      return (this.claims.find((claim) => claim.attempt_id === values[0] && claim.owner_id === values[1]
+        && claim.conversation_id === values[2]) ?? null) as T | null;
+    }
     return super.first(sql, values);
   }
 
@@ -355,7 +366,9 @@ class AgentTransferChatDb extends TransferDb {
     if (sql.startsWith("INSERT INTO messages")) {
       const role = sql.includes("'user'") ? "user" : "assistant";
       this.messages.push({ id: String(values[0]), conversation_id: String(values[1]), owner_id: String(values[2]), role,
-        content: String(values[3] ?? "") });
+        content: String(values[3] ?? ""), ...(role === "assistant" ? { sources: String(values[4] ?? "[]"), proposal_json: values[5] as string | null,
+          context_json: values[6] as string | null, reply_to_message_id: values[7] as string | null,
+          reasoning: values[8] as string | null, tool_events_json: values[9] as string | null, timeline_json: values[10] as string | null } : {}) });
       return { meta: { changes: 1 } };
     }
     if (sql.startsWith("INSERT INTO chat_request_claims")) {
@@ -372,11 +385,18 @@ class AgentTransferChatDb extends TransferDb {
       claim.state = "processing"; claim.lease_until = Number(leaseUntil); claim.claim_token = String(claimToken);
       return { meta: { changes: 1 } };
     }
+    if (sql.startsWith("UPDATE chat_request_claims SET response_message_id = ?")) {
+      const [responseMessageId, attemptId, claimToken] = values;
+      const claim = this.claims.find((item) => item.attempt_id === attemptId && item.claim_token === claimToken);
+      if (claim) claim.response_message_id = String(responseMessageId);
+      return { meta: { changes: Number(Boolean(claim)) } };
+    }
     if (sql.startsWith("UPDATE chat_request_claims SET state = ?")) {
-      const [state, leaseUntil, _replyId, attemptId, claimToken] = values;
+      const [state, leaseUntil, responseMessageId, attemptId, claimToken] = values;
       const claim = this.claims.find((item) => item.attempt_id === attemptId && item.claim_token === claimToken);
       if (!claim) return { meta: { changes: 0 } };
       claim.state = String(state); claim.lease_until = Number(leaseUntil);
+      if (responseMessageId) claim.response_message_id = String(responseMessageId);
       return { meta: { changes: 1 } };
     }
     if (sql.startsWith("INSERT OR IGNORE INTO agent_tool_runs")) {
@@ -601,6 +621,101 @@ describe("cross-workspace transfer preflight", () => {
     const { env } = setup();
     expect(await prepareAgentTransfer(env, "owner-a", { ...args, targetWorkspaceId: "source" })).toBeNull();
     expect(await prepareAgentTransfer(env, "owner-a", { ...args, noteIds: ["n1", "foreign"], notePaths: args.notePaths, expectedVersions: args.expectedVersions })).toBeNull();
+  });
+});
+
+describe("Worker chat stream completion", () => {
+  it("streams tool-mode text, replays the committed id, and aborts before commit", async () => {
+    const email = "chat-stream-completion@example.com";
+    const owner = `email:${email}`;
+    const encryptionKey = "5a".repeat(32);
+    const encrypted = await encryptCredential(encryptionKey, owner, "openrouter", "test-router-key");
+    const db = new AgentTransferChatDb(owner);
+    db.credential = { active_ciphertext: encrypted.ciphertext, active_nonce: encrypted.nonce,
+      pending_ciphertext: null, pending_nonce: null, validated_at: Date.now() };
+    const responses: Promise<unknown>[] = [];
+    const context: AppContext = { waitUntil: (promise) => { responses.push(promise); } };
+    const encoder = new TextEncoder();
+    let finishUpstream: (() => void) | null = null;
+    const fetchStub = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/models")) return new Response(JSON.stringify({ data: [{ id: "openai/gpt-4o-mini", name: "Test model",
+        context_length: 32000, supported_parameters: ["tools"], pricing: { prompt: "0", completion: "0" },
+        top_provider: { max_completion_tokens: 1024 } }] }), { headers: { "content-type": "application/json" } });
+      if (url.endsWith("/chat/completions")) return new Response(new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(encoder.encode(`data: ${JSON.stringify({ choices: [{ delta: { content: "即時正文" } }] })}\n\n`));
+          init?.signal?.addEventListener("abort", () => controller.error(new Error("upstream cancelled")), { once: true });
+          finishUpstream = () => {
+            controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+            controller.close();
+          };
+        }
+      }), { headers: { "content-type": "text/event-stream" } });
+      return new Response("not found", { status: 404 });
+    });
+    vi.stubGlobal("fetch", fetchStub);
+    const env = { DB: db, AI: { run: async (_model: string, input: { text: string[] }) => ({ data: input.text.map(() => Array(8).fill(0.1)) }) },
+      NOTE_INDEX: { query: async () => ({ matches: [] }), deleteByIds: async () => undefined, upsert: async () => undefined },
+      ASSETS: { fetch: async () => new Response("not found", { status: 404 }) }, APP_ENV: "development",
+      DEV_AUTH_EMAIL: email, ACCESS_ALLOWED_EMAIL: email, USER_SETTINGS_ENCRYPTION_KEY: encryptionKey } as unknown as Env;
+    const request = (requestId = "stream-request", signal?: AbortSignal) => worker.fetch(new Request("http://localhost/api/chat", { method: "POST",
+      headers: { "content-type": "application/json" }, signal,
+      body: JSON.stringify({ conversationId: "control-chat", requestId, content: "請即時回答" }) }), env, context);
+
+    try {
+      const response = await request();
+      expect(response.status).toBe(200);
+      const reader = response.body!.getReader();
+      const decoder = new TextDecoder();
+      let text = "";
+      while (!text.includes('"content":"即時正文')) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        text += decoder.decode(value, { stream: true });
+      }
+      expect(text).toContain('"content":"即時正文');
+      expect(finishUpstream).toBeTypeOf("function");
+      finishUpstream!();
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        text += decoder.decode(value, { stream: true });
+      }
+      text += decoder.decode();
+      const complete = text.match(/event: complete\ndata: (\{[^\r\n]+\})/u)?.[1];
+      expect(complete).toBeTruthy();
+      const messageId = (JSON.parse(complete!) as { messageId: string }).messageId;
+      expect(db.messages.find((message) => message.id === messageId)?.content).toBe("即時正文");
+
+      const replay = await request();
+      const replayText = await replay.text();
+      expect(replayText.match(/event: complete\ndata: (\{[^\r\n]+\})/u)?.[1]).toBe(complete);
+      expect(fetchStub.mock.calls.filter(([url]) => String(url).endsWith("/chat/completions"))).toHaveLength(1);
+
+      const abortController = new AbortController();
+      const cancelledResponse = await request("cancel-request", abortController.signal);
+      const cancelledReader = cancelledResponse.body!.getReader();
+      let cancelledText = "";
+      while (!cancelledText.includes('"content":"即時正文')) {
+        const { done, value } = await cancelledReader.read();
+        if (done) break;
+        cancelledText += decoder.decode(value, { stream: true });
+      }
+      expect(cancelledText).toContain('"content":"即時正文');
+      abortController.abort();
+      while (true) {
+        const { done, value } = await cancelledReader.read();
+        if (done) break;
+        cancelledText += decoder.decode(value, { stream: true });
+      }
+      expect(cancelledText).not.toContain("event: complete");
+      expect(db.messages.some((message) => message.reply_to_message_id === "cancel-request")).toBe(false);
+      expect(db.claims.find((claim) => claim.request_id === "cancel-request")?.state).toBe("failed");
+      await Promise.all(responses);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });
 

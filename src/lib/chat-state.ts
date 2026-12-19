@@ -32,8 +32,13 @@ export function sortToolEvents(events: ToolEvent[]) {
     .map(({ event }) => event);
 }
 
-export function mergeInterruptedAssistant(messages: Message[], interrupted: Message) {
-  if (!interrupted.tools?.length && !interrupted.timeline?.length) return messages;
+export function mergeInterruptedAssistant(messages: Message[], interrupted: Message, previousSelectedReplyId?: string | null) {
+  if (!interrupted.content && !interrupted.tools?.length && !interrupted.timeline?.length) return messages;
+  const anchor = messages.find((message) => message.id === interrupted.reply_to_message_id && message.role === "user");
+  if (anchor?.selected_reply_id && anchor.selected_reply_id !== previousSelectedReplyId
+    && messages.some((message) => message.id === anchor.selected_reply_id && message.role === "assistant")) {
+    return interrupted.id === anchor.selected_reply_id ? messages : messages.filter((message) => message.id !== interrupted.id);
+  }
   const index = messages.findIndex((message) => message.id === interrupted.id);
   if (index >= 0) {
     const current = messages[index]!;
@@ -46,6 +51,15 @@ export function mergeInterruptedAssistant(messages: Message[], interrupted: Mess
   const next = messages.slice();
   next.splice(anchorIndex >= 0 ? anchorIndex + 1 : next.length, 0, { ...interrupted, tools: sortToolEvents(interrupted.tools ?? []) });
   return next;
+}
+
+export function resolveChatFollowState(currentlyFollowing: boolean, pausedByUser: boolean, userInitiated: boolean,
+  scrollTop: number, previousScrollTop: number, distanceFromBottom: number) {
+  if (userInitiated) {
+    if (scrollTop < previousScrollTop) return { following: false, pausedByUser: true };
+    if (distanceFromBottom <= 1) return { following: true, pausedByUser: false };
+  }
+  return { following: !pausedByUser && (currentlyFollowing || distanceFromBottom <= 36), pausedByUser };
 }
 
 export function mergeEmbeddingStatuses<T extends { id: string; version: number; embedding_status: string }>(

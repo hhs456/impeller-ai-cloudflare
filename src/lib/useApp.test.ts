@@ -1,7 +1,7 @@
 import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { Note } from "./types";
+import type { Conversation, Message, Note } from "./types";
 import { searchCompleteNotes } from "./note-search";
 import { useApp } from "./useApp";
 
@@ -24,6 +24,14 @@ let indexedNotes = new Map<string, Note>();
 let indexStatusValue: "pending" | "failed" | "ready" = "ready";
 let indexStatusSequence: Array<"pending" | "failed" | "ready"> = [];
 let noteConversationDeferred: ReturnType<typeof deferredResponse> | null = null;
+let chatConversationDeferred: ReturnType<typeof deferredResponse> | null = null;
+let chatResponseDeferred: ReturnType<typeof deferredResponse> | null = null;
+let chatStreamController: ReadableStreamDefaultController<Uint8Array> | null = null;
+let chatRequestId = "";
+let chatConversations = new Map<string, Conversation>();
+let chatHistory = new Map<string, Message[]>();
+let chatHistoryDeferred = new Map<string, Array<ReturnType<typeof deferredResponse>>>();
+let frameCallbacks: FrameRequestCallback[] = [];
 
 function deferredResponse() {
   let resolve!: (response: Response) => void;
@@ -41,6 +49,19 @@ describe("useApp explicit note saves", () => {
   const put = vi.fn<(body: { body: string; version: number; path?: string }) => Response | Promise<Response>>();
   const preflight = vi.fn<(body: { body: string; version: number }) => Response | Promise<Response>>();
   const fetchMock = vi.fn(async (path: string, init?: RequestInit): Promise<Response> => {
+    if (init?.method === "POST" && path === "/api/conversations") {
+      if (chatConversationDeferred) return chatConversationDeferred.promise;
+      const payload = JSON.parse(String(init.body)) as { workspaceId: string; noteId?: string };
+      const conversation: Conversation = { id: "created-chat", workspace_id: payload.workspaceId, note_id: payload.noteId,
+        title: "筆記對話", model: "test-model", notes_enabled: 0, web_enabled: 0 };
+      chatConversations.set(conversation.note_id ?? conversation.id, conversation);
+      return Response.json({ conversation });
+    }
+    if (init?.method === "POST" && path === "/api/chat") {
+      chatRequestId = (JSON.parse(String(init.body)) as { requestId: string }).requestId;
+      if (chatResponseDeferred) return chatResponseDeferred.promise;
+      throw new Error("Unexpected chat request without a configured response");
+    }
     if (init?.method === "PUT" && path === "/api/notes/first") return put(JSON.parse(String(init.body)));
     if (init?.method === "POST" && path === "/api/notes/first/wiki-impact") return preflight(JSON.parse(String(init.body)));
     if (init?.method && init.method !== "GET") throw new Error(`Unexpected ${init.method} ${path}`);
@@ -88,7 +109,18 @@ describe("useApp explicit note saves", () => {
       notes: [{ id: first.id, path: first.path, title: first.title, version: first.version, matched_labels: "legacy", occurrences: 2 }],
       hasMore: false, nextCursor: null
     });
-    if (path.endsWith("/conversation")) return noteConversationDeferred?.promise ?? Response.json({ conversation: null });
+    if (path.startsWith("/api/conversations/")) {
+      const id = decodeURIComponent(path.slice("/api/conversations/".length).split("?")[0]!);
+      const conversation = [...chatConversations.values()].find((item) => item.id === id);
+      const pending = chatHistoryDeferred.get(id)?.shift();
+      if (pending) return pending.promise;
+      return Response.json({ conversation, messages: chatHistory.get(id) ?? [], usage: [], page: { hasOlder: false, olderCursor: null } });
+    }
+    if (path.endsWith("/conversation")) {
+      if (noteConversationDeferred) return noteConversationDeferred.promise;
+      const noteId = path.split("/")[3] ?? "";
+      return Response.json({ conversation: chatConversations.get(noteId) ?? null });
+    }
     if (path.endsWith("/backlinks")) return Response.json({ backlinks: [] });
     throw new Error(`Unexpected GET ${path}`);
   });
@@ -118,6 +150,16 @@ describe("useApp explicit note saves", () => {
     indexStatusValue = "ready";
     indexStatusSequence = [];
     noteConversationDeferred = null;
+    chatConversationDeferred = null;
+    chatResponseDeferred = null;
+    chatStreamController = null;
+    chatRequestId = "";
+    chatConversations = new Map();
+    chatHistory = new Map();
+    chatHistoryDeferred = new Map();
+    frameCallbacks = [];
+    vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => { frameCallbacks.push(callback); return frameCallbacks.length; });
+    vi.stubGlobal("cancelAnimationFrame", (id: number) => { frameCallbacks[id - 1] = () => {}; });
     dialogs.choose.mockReset().mockResolvedValue(null);
     dialogs.prompt.mockReset().mockResolvedValue(null);
     list.mockReset().mockImplementation(() => Response.json({ notes: [first, second] }));
@@ -746,6 +788,178 @@ describe("useApp explicit note saves", () => {
     });
 
     expect(app.conversationId).toBe("manual-selection");
+  });
+
+  it("keeps a note chat attached to its original conversation across a note switch", async () => {
+    const createResponse = deferredResponse();
+    const streamResponse = deferredResponse();
+    chatConversationDeferred = createResponse;
+    chatResponseDeferred = streamResponse;
+    const conversation: Conversation = { id: "chat-a", workspace_id: "workspace", note_id: first.id,
+      title: "筆記對話", model: "test-model", notes_enabled: 0, web_enabled: 0 };
+    let send: Promise<void> | undefined;
+    const flushFrames = () => frameCallbacks.splice(0).forEach((callback) => callback(0));
+
+    await act(() => app.setChatInput("question from A"));
+    await act(async () => {
+      send = app.sendMessage();
+      for (let i = 0; i < 20; i++) await Promise.resolve();
+    });
+    expect(app.chatLoading).toBe(true);
+    expect(fetchMock.mock.calls.some(([path]) => path === "/api/conversations" )).toBe(true);
+
+    await act(async () => {
+      expect(await app.selectNote(second)).toBe(true);
+      for (let i = 0; i < 20; i++) await Promise.resolve();
+    });
+    await act(async () => { await app.sendMessage({ retry: "must not start in B" }); });
+    expect(fetchMock.mock.calls.filter(([path]) => path === "/api/chat")).toHaveLength(0);
+
+    const stream = new ReadableStream<Uint8Array>({ start(controller) { chatStreamController = controller; } });
+    createResponse.resolve(Response.json({ conversation }));
+    chatConversations.set(first.id, conversation);
+    await act(async () => {
+      streamResponse.resolve(new Response(stream, { headers: { "content-type": "text/event-stream" } }));
+      for (let i = 0; i < 30; i++) await Promise.resolve();
+    });
+    expect(fetchMock.mock.calls.filter(([path]) => path === "/api/chat")).toHaveLength(1);
+    chatHistory.set(conversation.id, [{ id: chatRequestId, role: "user", content: "question from A" }]);
+
+    const encoder = new TextEncoder();
+    await act(async () => {
+      chatStreamController!.enqueue(encoder.encode('data: {"choices":[{"delta":{"content":"A partial"}}]}\n\n'));
+      for (let i = 0; i < 15; i++) await Promise.resolve();
+      flushFrames();
+    });
+    expect(app.messages.some((message) => message.content === "A partial")).toBe(false);
+
+    const staleHistory = deferredResponse();
+    chatHistoryDeferred.set(conversation.id, [staleHistory]);
+    await act(async () => {
+      expect(await app.selectNote(first)).toBe(true);
+      for (let i = 0; i < 30; i++) await Promise.resolve();
+      flushFrames();
+    });
+    expect(app.conversationId).toBe(conversation.id);
+    await act(async () => {
+      await app.refreshWorkspace();
+      for (let i = 0; i < 40; i++) await Promise.resolve();
+      flushFrames();
+    });
+    expect(app.messages.some((message) => message.content === "A partial")).toBe(true);
+
+    await act(async () => {
+      expect(await app.selectNote(second)).toBe(true);
+      for (let i = 0; i < 25; i++) await Promise.resolve();
+    });
+    expect(app.messages.some((message) => message.content.includes("A partial"))).toBe(false);
+    chatHistory.set(conversation.id, [
+      { id: chatRequestId, role: "user", content: "question from A", selected_reply_id: "assistant-formal" },
+      { id: "assistant-formal", role: "assistant", content: "A partial answer", activity: "完成", reply_to_message_id: chatRequestId }
+    ]);
+    await act(async () => {
+      chatStreamController!.enqueue(encoder.encode('data: {"choices":[{"delta":{"content":" answer"}}]}\n\n'));
+      chatStreamController!.enqueue(encoder.encode('event: complete\ndata: {"messageId":"assistant-formal"}\n\ndata: [DONE]\n\n'));
+      chatStreamController!.close();
+      for (let i = 0; i < 30; i++) await Promise.resolve();
+      flushFrames();
+      await send;
+    });
+    await act(async () => {
+      staleHistory.resolve(Response.json({ conversation, messages: [], usage: [], page: { hasOlder: false, olderCursor: null } }));
+      for (let i = 0; i < 20; i++) await Promise.resolve();
+    });
+    await act(async () => {
+      expect(await app.selectNote(first)).toBe(true);
+      for (let i = 0; i < 30; i++) await Promise.resolve();
+    });
+    expect(app.messages.find((message) => message.id === "assistant-formal")?.content).toBe("A partial answer");
+    expect(app.messages.filter((message) => message.role === "assistant")).toHaveLength(1);
+    expect(app.messages.find((message) => message.role === "assistant")).toMatchObject({
+      id: "assistant-formal", content: "A partial answer", activity: "完成"
+    });
+  });
+
+  it("retains plain-text output when a chat stream is stopped", async () => {
+    const streamResponse = deferredResponse();
+    chatResponseDeferred = streamResponse;
+    let send: Promise<void> | undefined;
+
+    await act(() => app.setChatInput("stop after first text"));
+    await act(async () => {
+      send = app.sendMessage();
+      for (let i = 0; i < 30; i++) await Promise.resolve();
+    });
+    const stream = new ReadableStream<Uint8Array>({ start(controller) { chatStreamController = controller; } });
+    await act(async () => {
+      streamResponse.resolve(new Response(stream, { headers: { "content-type": "text/event-stream" } }));
+      for (let i = 0; i < 30; i++) await Promise.resolve();
+    });
+    const encoder = new TextEncoder();
+    await act(async () => {
+      chatStreamController!.enqueue(encoder.encode('data: {"choices":[{"delta":{"content":"keep this partial"}}]}\n\n'));
+      for (let i = 0; i < 15; i++) await Promise.resolve();
+    });
+    await act(async () => {
+      app.stopChat();
+      chatStreamController!.error(new DOMException("The operation was aborted", "AbortError"));
+      await send;
+    });
+
+    expect(app.chatLoading).toBe(false);
+    expect(app.messages.find((message) => message.content === "keep this partial")).toMatchObject({
+      activity: "回答已停止", id: expect.stringMatching(/^pending-/)
+    });
+  });
+
+  it("replaces a paused answer prefix with the first continuation delta", async () => {
+    const firstResponse = deferredResponse();
+    chatResponseDeferred = firstResponse;
+    await act(() => app.setChatInput("request with approval"));
+    let initialSend: Promise<void> | undefined;
+    await act(async () => {
+      initialSend = app.sendMessage();
+      for (let i = 0; i < 30; i++) await Promise.resolve();
+    });
+    const encoder = new TextEncoder();
+    const pausedStream = new ReadableStream<Uint8Array>({ start(controller) {
+      controller.enqueue(encoder.encode('data: {"choices":[{"delta":{"content":"saved prefix"}}]}\n\n'
+        + 'event: consent\ndata: {"token":"consent-token","capability":"notes","label":"筆記","purpose":"read","target":"Plan.md","sequence":1,"total":1}\n\n'
+        + "data: [DONE]\n\n"));
+      controller.close();
+    } });
+    await act(async () => {
+      firstResponse.resolve(new Response(pausedStream, { headers: { "content-type": "text/event-stream" } }));
+      await initialSend;
+    });
+    const pausedMessage = app.messages.find((message) => message.pending_consent);
+    expect(pausedMessage?.content).toBe("saved prefix");
+    expect(app.chatLoading).toBe(false);
+
+    const resumedResponse = deferredResponse();
+    chatResponseDeferred = resumedResponse;
+    let resumedController: ReadableStreamDefaultController<Uint8Array> | null = null;
+    const resumedStream = new ReadableStream<Uint8Array>({ start(controller) { resumedController = controller; } });
+    let resumed: Promise<void> | undefined;
+    await act(async () => {
+      resumed = app.sendMessage({ retry: "request with approval", approval: { token: "consent-token", decision: "approved", requestId: chatRequestId,
+        targetMessageId: chatRequestId, conversationId: "created-chat" } });
+      for (let i = 0; i < 30; i++) await Promise.resolve();
+      resumedResponse.resolve(new Response(resumedStream, { headers: { "content-type": "text/event-stream" } }));
+      for (let i = 0; i < 30; i++) await Promise.resolve();
+    });
+    await act(async () => {
+      resumedController!.enqueue(encoder.encode('data: {"choices":[{"delta":{"content":"saved prefix continued"}}]}\n\n'));
+      for (let i = 0; i < 15; i++) await Promise.resolve();
+      frameCallbacks.splice(0).forEach((callback) => callback(0));
+    });
+    expect(app.messages.find((message) => message.id === pausedMessage?.id)?.content).toBe("saved prefix continued");
+    await act(async () => {
+      resumedController!.enqueue(encoder.encode('event: complete\ndata: {"messageId":"resumed-formal"}\n\ndata: [DONE]\n\n'));
+      resumedController!.close();
+      await resumed;
+    });
+    expect(app.messages.find((message) => message.id === "resumed-formal")?.content).toBe("saved prefix continued");
   });
 
   it("keeps the root on the home view and replaces unavailable workspace routes", async () => {
