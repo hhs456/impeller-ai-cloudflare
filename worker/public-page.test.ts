@@ -7,14 +7,15 @@ function createEnv(status = 200) {
 }
 
 describe("public landing worker", () => {
-  it("serves the standalone landing page at the root with restrictive headers", async () => {
+  it("serves the shared landing app at the root with restrictive headers", async () => {
     const { env, fetch } = createEnv();
     const response = await worker.fetch(new Request("https://public.example/"), env);
 
     expect(fetch).toHaveBeenCalledOnce();
-    expect(new URL(fetch.mock.calls[0]![0].url).pathname).toBe("/about");
+    expect(new URL(fetch.mock.calls[0]![0].url).pathname).toBe("/");
     expect(response.status).toBe(200);
-    expect(response.headers.get("content-security-policy")).toContain("default-src 'none'");
+    expect(response.headers.get("content-security-policy")).toContain("script-src 'self'");
+    expect(response.headers.get("content-security-policy")).toContain("connect-src 'none'");
     expect(response.headers.get("referrer-policy")).toBe("no-referrer");
     expect(response.headers.get("x-content-type-options")).toBe("nosniff");
   });
