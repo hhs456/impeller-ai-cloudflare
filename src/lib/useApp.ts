@@ -171,6 +171,7 @@ export function useApp(dialogs: DialogActions) {
   }, []);
   const [messages, setMessages] = useState<Message[]>([]);
   const [messagesReadyConversationId, setMessagesReadyConversationId] = useState("");
+  const [exportingConversationIds, setExportingConversationIds] = useState<Set<string>>(() => new Set());
   const [chatNearBottom, setChatNearBottom] = useState(true);
   const [chatHasOverflow, setChatHasOverflow] = useState(false);
   const [conversationUsage, setConversationUsage] = useState<AiCallUsage[]>([]);
@@ -264,6 +265,7 @@ export function useApp(dialogs: DialogActions) {
   const activeChatContext = useRef<ActiveChatContext | null>(null);
   const chatTransientMessages = useRef(new Map<string, ChatTransientMessage>());
   const conversationHistoryRequest = useRef(0);
+  const exportingConversationIdsRef = useRef(new Set<string>());
   const preferredMoveConversationId = useRef<string | null>(null);
   const noteConversationRequestRef = useRef(0);
   const manualMoveRequest = useRef(0);
@@ -3233,6 +3235,25 @@ export function useApp(dialogs: DialogActions) {
     catch (cause) { void fail(cause, "匯出聊天失敗"); }
   }, [fail, workspaceId]);
 
+  const exportConversation = useCallback(async (targetConversationId: string, format: "markdown" | "json") => {
+    const target = conversations.find((item) => item.id === targetConversationId);
+    const generatingTarget = chatLoading && (!chatRequestOwner || chatRequestOwner.conversationId === targetConversationId
+      || Boolean(target?.note_id && !chatRequestOwner.conversationId && chatRequestOwner.noteId === target.note_id));
+    if (!workspaceId || messagesReadyConversationId !== targetConversationId || generatingTarget || switchingVariant
+      || exportingConversationIdsRef.current.has(targetConversationId)) return;
+    exportingConversationIdsRef.current.add(targetConversationId);
+    setExportingConversationIds(new Set(exportingConversationIdsRef.current));
+    const extension = format === "markdown" ? "md" : "json";
+    try {
+      await downloadFile(`/api/conversations/${encodeURIComponent(targetConversationId)}/export?format=${format}`,
+        `conversation-${targetConversationId}.${extension}`);
+    } catch (cause) { void fail(cause, "匯出對話失敗"); }
+    finally {
+      exportingConversationIdsRef.current.delete(targetConversationId);
+      setExportingConversationIds(new Set(exportingConversationIdsRef.current));
+    }
+  }, [chatLoading, chatRequestOwner, conversations, fail, messagesReadyConversationId, switchingVariant, workspaceId]);
+
   const downloadAgentExport = useCallback(async (message: Message) => {
     if (!message.download_action) return;
     try {
@@ -3632,7 +3653,7 @@ export function useApp(dialogs: DialogActions) {
     modelQuery, setModelQuery, modelLoading, modelError, refreshModelCatalog,
     credentialKeys, setCredentialKeys, credentialBusy, saveCredential, deleteCredential,
     paletteOpen, setPaletteOpen, paletteQuery, setPaletteQuery, searchHits, searchBusy, noteSyncedAt, noteSyncError,
-    exportNotes, exportChats, downloadAgentExport, refreshWorkspace, createWorkspace, createWorkspaceWithName, renameWorkspace,
+    exportNotes, exportChats, exportConversation, exportingConversationIds, downloadAgentExport, refreshWorkspace, createWorkspace, createWorkspaceWithName, renameWorkspace,
     editWorkspaceDescription, deleteWorkspace, fail,
     sidebarWidth, chatWidth, resizeSidebar, resizeChat,
     openrouterReady

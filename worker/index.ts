@@ -22,6 +22,7 @@ import { enableNoteHashtagTargets, getNoteHashtagIndexState, indexNoteHashtags, 
 import { loadNoteHashtagGraphNeighbors, loadNoteHashtagTargetsForNote } from "./note-hashtag-graph";
 import { listNoteHashtagSources, listNoteHashtagTagSources, listNoteHashtagTargets, resolveNoteHashtagTarget } from "./note-hashtag-targets";
 import { checkWikiNoteChange, checkWikiNoteDeletion, deleteWikiNote, loadWikiSnapshot, renameAgentWikiNote, wikiBacklinks, WIKI_ALIAS_LINK_ERROR, WIKI_DELETE_LINK_ERROR, WIKI_RENAME_LINK_ERROR, WIKI_SNAPSHOT_ERRORS, writeWikiNoteChange } from "./wiki-links";
+import { contentDisposition, formatConversationMarkdown, makeConversationExportFilename, type ConversationExportRow } from "./conversation-export";
 import { addTagAlias, commitTagDelete, commitTagMerge, commitTagNameRemoval, commitTagRename, createTagPage, getTagPage,
   indexTagNote, listTagNotes, listTagPages, previewTagDelete, previewTagMerge, previewTagNameRemoval, previewTagRename,
   commitTagRewrite, getTagIndexState, getTagPageTagIndexState, parseTagPageMarkdown, previewTagRewrite, serializeTagPage, TAG_DESCRIPTION_MAX_BYTES,
@@ -3605,10 +3606,66 @@ async function routeApi(request: Request, env: Env, context: AppContext, identit
     return json({ conversation });
   }
   const conversationMatch = path.match(/^\/api\/conversations\/([^/]+)$/);
+  const conversationExportMatch = path.match(/^\/api\/conversations\/([^/]+)\/export$/);
   const pendingReasoningMatch = path.match(/^\/api\/conversations\/([^/]+)\/pending\/([^/]+)\/reasoning$/);
   const messageReasoningMatch = path.match(/^\/api\/conversations\/([^/]+)\/messages\/([^/]+)\/reasoning$/);
   const messageDetailMatch = path.match(/^\/api\/conversations\/([^/]+)\/messages\/([^/]+)$/);
   const conversationMessageActionMatch = path.match(/^\/api\/conversations\/([^/]+)\/messages\/([^/]+)\/(rollback|edit|variant)$/);
+  if (conversationExportMatch && method === "GET") {
+    const format = url.searchParams.get("format");
+    if (format !== "markdown" && format !== "json") return error("匯出格式無效。", 400);
+    const conversationId = decodeURIComponent(conversationExportMatch[1]!);
+    if (format === "json") {
+      const conversation = await env.DB.prepare("SELECT * FROM conversations WHERE id = ? AND owner_id = ?")
+        .bind(conversationId, identity.ownerId).first<Record<string, unknown> & {
+          id: string; title: string; note_id?: string | null; subtitle?: string | null;
+        }>();
+      if (!conversation) return error("找不到對話。", 404);
+      const [messages, aiCalls] = await Promise.all([
+        env.DB.prepare("SELECT * FROM messages WHERE owner_id = ? AND conversation_id = ? ORDER BY created_at, id")
+          .bind(identity.ownerId, conversationId).all(),
+        env.DB.prepare(`SELECT id, conversation_id, message_id, call_type, provider, model, input_tokens, output_tokens,
+          cached_tokens, cost_usd, input_price_per_million, output_price_per_million, usage_status, cost_source, created_at
+          FROM ai_calls WHERE owner_id = ? AND conversation_id = ? ORDER BY created_at, id`)
+          .bind(identity.ownerId, conversationId).all()
+      ]);
+      let displayTitle = conversation.title;
+      if (conversation.note_id) {
+        const note = await env.DB.prepare("SELECT title FROM notes WHERE id = ? AND owner_id = ?")
+          .bind(conversation.note_id, identity.ownerId).first<{ title: string }>();
+        displayTitle = `${note?.title ?? "筆記"} · ${conversation.subtitle || conversation.title}`;
+      }
+      const names = makeConversationExportFilename(displayTitle, "json");
+      return json({ conversations: [conversation], messages: messages.results, aiCalls: aiCalls.results }, 200,
+        { "content-disposition": contentDisposition(names.filename, names.filenameStar) });
+    }
+
+    const conversation = await env.DB.prepare(`SELECT c.title, c.note_id, c.subtitle, n.title AS anchor_note_title
+      FROM conversations c LEFT JOIN notes n ON n.id = c.note_id AND n.owner_id = c.owner_id
+      WHERE c.id = ? AND c.owner_id = ?`)
+      .bind(conversationId, identity.ownerId).first<{ title: string; note_id: string | null; subtitle: string | null; anchor_note_title: string | null }>();
+    if (!conversation) return error("找不到對話。", 404);
+    const messageRows = await env.DB.prepare(`SELECT u.role, u.content, u.created_at, u.selected_reply_id,
+      a.content AS assistant_content, a.created_at AS assistant_created_at, a.sources AS assistant_sources,
+      a.tool_events_json AS assistant_tool_events_json, a.timeline_json AS assistant_timeline_json
+      FROM messages u INDEXED BY idx_messages_user_cursor
+      LEFT JOIN messages a ON a.id = u.selected_reply_id AND a.owner_id = u.owner_id AND a.conversation_id = u.conversation_id
+        AND a.reply_to_message_id = u.id AND a.role = 'assistant' AND a.is_control = 0
+        AND a.content NOT IN (${LEGACY_CONSENT_STATUS_CONTENTS.map(() => "?").join(",")})
+      WHERE u.owner_id = ? AND u.conversation_id = ? AND u.role = 'user' AND u.is_control = 0
+      ORDER BY u.created_at, u.id`)
+      .bind(...LEGACY_CONSENT_STATUS_CONTENTS, identity.ownerId, conversationId).all<ConversationExportRow>();
+    const title = conversation.note_id
+      ? `${conversation.anchor_note_title ?? "筆記"} · ${conversation.subtitle || conversation.title}`
+      : conversation.title;
+    const markdown = formatConversationMarkdown(title, messageRows.results);
+    const names = makeConversationExportFilename(title, "md");
+    return new Response(markdown, { headers: {
+      "content-type": "text/markdown; charset=utf-8",
+      "content-disposition": contentDisposition(names.filename, names.filenameStar),
+      "cache-control": "no-store"
+    } });
+  }
   if (pendingReasoningMatch && method === "GET") {
     const conversationId = decodeURIComponent(pendingReasoningMatch[1]!);
     const requestId = decodeURIComponent(pendingReasoningMatch[2]!);

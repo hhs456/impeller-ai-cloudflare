@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { api, deleteNoteRequest, restartAccessSession } from "./api";
+import { api, deleteNoteRequest, downloadFile, restartAccessSession } from "./api";
 
 describe("api Access redirects", () => {
   afterEach(() => {
@@ -81,5 +81,25 @@ describe("api Access redirects", () => {
     expect(logoutUrl.origin).toBe("https://impeller-ai.tinkerpump.workers.dev");
     expect(logoutUrl.pathname).toBe("/cdn-cgi/access/logout");
     expect(logoutUrl.searchParams.get("returnTo")).toBe("https://impeller-ai.tinkerpump.workers.dev/?tab=notes#recent");
+  });
+
+  it("prefers a valid UTF-8 filename* and falls back to the legacy name when decoding fails", async () => {
+    const link = { href: "", download: "", click: vi.fn() };
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(new Response("markdown", { headers: {
+        "content-disposition": "attachment; filename=\"conversation.md\"; filename*=UTF-8''%E5%B0%8D%E8%A9%B1.md"
+      } }))
+      .mockResolvedValueOnce(new Response("json", { headers: {
+        "content-disposition": "attachment; filename=\"fallback.json\"; filename*=UTF-8''%E0%A4%A"
+      } }));
+    vi.stubGlobal("fetch", fetchMock);
+    vi.stubGlobal("document", { createElement: () => link });
+    vi.stubGlobal("URL", { createObjectURL: () => "blob:test", revokeObjectURL: vi.fn() });
+
+    await downloadFile("/export.md", "default.md");
+    expect(link.download).toBe("對話.md");
+    await downloadFile("/export.json", "default.json");
+    expect(link.download).toBe("fallback.json");
+    expect(link.click).toHaveBeenCalledTimes(2);
   });
 });

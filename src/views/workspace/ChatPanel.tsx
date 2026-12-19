@@ -1,5 +1,5 @@
 import {
-  ArrowDown, ArrowUp, BookText, Brain, Check, ChevronLeft, ChevronRight, Copy, FileArchive, Globe, Layers, MessageSquarePlus,
+  ArrowDown, ArrowUp, BookText, Brain, Braces, Check, ChevronLeft, ChevronRight, Copy, FileArchive, FileText, Globe, Layers, MessageSquarePlus,
   FolderInput, MoreHorizontal, PencilLine, Quote, RefreshCw, RotateCcw, Square, Trash2, X
 } from "lucide-react";
 import { memo, useCallback, useEffect, useRef, useState } from "react";
@@ -14,6 +14,11 @@ import type { Message, Source } from "../../lib/types";
 
 export function ChatPanel({ app }: { app: AppController }) {
   const conversation = app.selectedConversation;
+  const exportTargetGenerating = Boolean(conversation && app.chatLoading && (!app.chatRequestOwner
+    || app.chatRequestOwner.conversationId === conversation.id
+    || (conversation.note_id && !app.chatRequestOwner.conversationId && app.chatRequestOwner.noteId === conversation.note_id)));
+  const exportDisabled = Boolean(conversation && (app.messagesReadyConversationId !== conversation.id || exportTargetGenerating
+    || app.switchingVariant || app.exportingConversationIds.has(conversation.id)));
   const requestOwnsChat = app.chatLoading && app.chatRequestOwner?.workspaceId === app.workspaceId
     && (app.chatRequestOwner.conversationId
       ? app.chatRequestOwner.conversationId === conversation?.id
@@ -100,11 +105,15 @@ export function ChatPanel({ app }: { app: AppController }) {
         <div className="head-tools">
           <IconButton label="新對話" icon={<MessageSquarePlus />} size="sm" variant="secondary" onClick={() => void app.newConversation()} />
           {conversation && (
-            <Menu ariaLabel="對話操作" icon={<MoreHorizontal size={16} strokeWidth={2} aria-hidden="true" />} width={200}>
+            <Menu ariaLabel="對話操作" icon={<MoreHorizontal size={16} strokeWidth={2} aria-hidden="true" />} width={248}>
               {(close) => <>
                 {conversation.note_id
                   ? <MenuItem icon={<PencilLine size={15} strokeWidth={1.9} aria-hidden="true" />} onClick={() => { close(); void app.editConversationSubtitle(); }}>編輯筆記對話副標題</MenuItem>
                   : <MenuItem icon={<PencilLine size={15} strokeWidth={1.9} aria-hidden="true" />} onClick={() => { close(); void app.renameConversation(); }}>重新命名對話</MenuItem>}
+                <MenuItem icon={<FileText size={15} strokeWidth={1.9} aria-hidden="true" />} disabled={exportDisabled}
+                  onClick={() => { close(); void app.exportConversation(conversation.id, "markdown"); }}>匯出 Markdown</MenuItem>
+                <MenuItem icon={<Braces size={15} strokeWidth={1.9} aria-hidden="true" />} disabled={exportDisabled}
+                  onClick={() => { close(); void app.exportConversation(conversation.id, "json"); }}>匯出 JSON（原始資料）</MenuItem>
                 <MenuItem icon={<FolderInput size={15} strokeWidth={1.9} aria-hidden="true" />} disabled={app.chatLoading}
                   onClick={() => { close(); void app.openManualMove("conversation", conversation.id); }}>移至其他工作區</MenuItem>
                 <MenuSeparator />

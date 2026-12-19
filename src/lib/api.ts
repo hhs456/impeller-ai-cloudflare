@@ -125,7 +125,14 @@ export async function downloadFile(path: string, fallbackName: string) {
   const blob = await response.blob();
   const link = document.createElement("a");
   link.href = URL.createObjectURL(blob);
-  link.download = response.headers.get("content-disposition")?.match(/filename="([^"]+)/)?.[1] ?? fallbackName;
+  const disposition = response.headers.get("content-disposition") ?? "";
+  const legacyName = disposition.match(/filename="([^"]+)/i)?.[1];
+  const extendedName = disposition.match(/filename\*\s*=\s*UTF-8''([^;]+)/i)?.[1]?.trim().replace(/^"|"$/g, "");
+  let decodedName: string | undefined;
+  if (extendedName) {
+    try { decodedName = decodeURIComponent(extendedName); } catch { /* Fall back to the legacy filename parameter. */ }
+  }
+  link.download = decodedName || legacyName || fallbackName;
   link.click();
   URL.revokeObjectURL(link.href);
 }
