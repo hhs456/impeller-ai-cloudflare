@@ -98,6 +98,13 @@ describe("offline Wiki saves", () => {
     });
   });
 
+  it("includes membership for YAML edits with unchanged aliases", async () => {
+    snapshot();
+    invokeMock.mockResolvedValueOnce({ status: 200, body: { note } });
+    expect((await save(note.body.replace("aliases:", "priority: 1\naliases:"))).status).toBe(200);
+    expect(JSON.parse(invokeMock.mock.calls[2]![1].body).wikiMembership).toEqual([["n", 1], ["s", 3]]);
+  });
+
   it("skips workspace snapshots for ordinary body edits", async () => {
     invokeMock.mockResolvedValueOnce({ status: 200, body: note })
       .mockResolvedValueOnce({ status: 200, body: { note } });

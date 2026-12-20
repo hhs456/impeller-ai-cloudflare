@@ -3977,6 +3977,23 @@ fn insert_note(
     Ok(json!({ "note": note }))
 }
 
+// Match shared/note-markdown.ts delimiters. Changed YAML can contain escaped alias keys.
+fn wiki_frontmatter(body: &str) -> Option<&str> {
+    let rest = body.strip_prefix('\u{feff}').unwrap_or(body)
+        .strip_prefix("---")?.trim_start_matches([' ', '\t']);
+    let source = rest.strip_prefix("\r\n").or_else(|| rest.strip_prefix(['\r', '\n']))?;
+    for (i, _) in source.match_indices("---") {
+        if i != 0 && !source[..i].ends_with(['\r', '\n', '\u{2028}', '\u{2029}']) {
+            continue;
+        }
+        let tail = source[i + 3..].trim_start_matches([' ', '\t']);
+        if tail.is_empty() || tail.starts_with(['\r', '\n', '\u{2028}', '\u{2029}']) {
+            return Some(&source[..i]);
+        }
+    }
+    None
+}
+
 fn update_note(
     connection: &Connection,
     note_id: &str,
@@ -4008,11 +4025,14 @@ fn update_note(
     let note = json!({ "id": existing.id, "workspace_id": existing.workspace_id, "path": path,
         "title": title_from_path(path), "body": content, "version": next_version,
         "embedding_status": "pending" });
+    let needs_snapshot = path != existing.path
+        || wiki_frontmatter(existing.value["body"].as_str().unwrap_or_default())
+            != wiki_frontmatter(content);
     // Match the exact ordered membership read by wiki_snapshot before committing the edit.
     if input
         .get("workspaceId")
         .is_some_and(|id| id != existing.workspace_id.as_str())
-        || (input.get("wikiMembership").is_some()
+        || ((needs_snapshot || input.get("wikiMembership").is_some())
             && input["wikiMembership"] != wiki_membership(&transaction, &existing.workspace_id)?)
     {
         return Err((
@@ -4302,7 +4322,10 @@ fn rename_agent_note(
             "錨定筆記不可由 Agent 改名；請在編輯面板操作。",
         ));
     }
-    let body = json!({ "body": note.value["body"], "path": new_path, "version": expected_version })
+    let members: Vec<_> = snapshot["notes"].as_array().into_iter().flatten()
+        .map(|n| json!([n["id"], n["version"]])).collect();
+    let body = json!({ "body": note.value["body"], "path": new_path, "version": expected_version,
+        "wikiMembership": members })
         .to_string();
     update_note(connection, note_id, Some(&body))
 }
@@ -5547,6 +5570,15 @@ mod tests {
             [target["id"], target["version"]],
             [source["id"], changed.body["note"]["version"]]
         ]);
+        for mut input in [
+            json!({"path":"New.md","body":"Original"}),
+            json!({"body":"\u{feff}---\r\naliases: [B]\r\n---\r\nOriginal"}),
+        ] {
+            input["version"] = target["version"].clone();
+            let refused = store.request(&url, "PUT", Some(&input.to_string()));
+            assert_eq!(refused.status, 409);
+            assert_eq!(refused.body["code"], "wiki_snapshot_changed");
+        }
         let stale = save(id, before);
         assert_eq!(stale.status, 409);
         assert_eq!(stale.body["code"], "wiki_snapshot_changed");

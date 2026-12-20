@@ -36,7 +36,7 @@ type PositionedNode = {
   children?: PositionedNode[];
 };
 
-function findFrontmatter(body: string) {
+export function findFrontmatter(body: string) {
   const opening = /^\uFEFF?---[\t ]*(\r\n|\n|\r|$)/.exec(body);
   if (!opening) return { status: "missing" as const };
   const start = opening[0].length;

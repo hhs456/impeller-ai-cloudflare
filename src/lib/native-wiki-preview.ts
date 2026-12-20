@@ -1,4 +1,4 @@
-import { readNoteAliasKeys } from "../../shared/note-markdown";
+import { findFrontmatter, readNoteAliasKeys } from "../../shared/note-markdown";
 import { checkWikiNoteChange, WIKI_ALIAS_LINK_ERROR, WIKI_RENAME_LINK_ERROR, WIKI_SNAPSHOT_ERRORS } from "../../shared/wiki-impact";
 import { normalizeNotePath, noteTitle } from "../../worker/domain";
 import type { NativeWikiNote } from "./native-wiki";
@@ -39,7 +39,15 @@ export async function handleNativeWikiChange(encodedId: string, payload: string,
       })
     });
   };
-  if (!added.size && !removed && path === note.path) return finish();
+  const unchangedNames = !added.size && !removed && path === note.path;
+  if (unchangedNames) {
+    if (!save) return finish();
+    const source = (text: string) => {
+      const header = findFrontmatter(text);
+      return header.status === "closed" ? header.source : undefined;
+    };
+    if (source(note.body) === source(body)) return finish();
+  }
 
   const snapshot = await request(`/api/workspaces/${encodeURIComponent(note.workspace_id)}/wiki-snapshot`);
   const limit = () => Response.json({ error: WIKI_SNAPSHOT_ERRORS.limit, code: "wiki_snapshot_limit" }, { status: 503 });
@@ -48,6 +56,7 @@ export async function handleNativeWikiChange(encodedId: string, payload: string,
   const current = notes.find(n => n.id === note.id);
   if (!current) return conflict(WIKI_SNAPSHOT_ERRORS.changed, "wiki_snapshot_changed");
   if (current.version !== note.version) return stale(current);
+  if (unchangedNames) return finish(notes);
   if (path !== note.path && notes.some(n => n.id !== note.id && n.path === path)) {
     return conflict("此路徑已有筆記。", "note_path_conflict");
   }
