@@ -14,6 +14,7 @@ const TABS = [
 ];
 
 export function SettingsView({ app }: { app: AppController }) {
+  const nativeBuild = import.meta.env.MODE === "native";
   const settings = app.bootstrap?.settings;
   const draft = app.settingsDraft;
   const saved = settings?.preferences;
@@ -37,8 +38,10 @@ export function SettingsView({ app }: { app: AppController }) {
         </div>
         <h1>AI 設定</h1>
         <p>
-          憑證以 AES-GCM 加密後存放在你的私人 D1，跨裝置同步但不以明文落地。
-          生成偏好儲存後立即生效，既有對話的模型與檢索開關不會被覆寫。
+          {nativeBuild
+            ? "供應商憑證僅存放在此裝置的作業系統安全憑證儲存區，不會寫入 SQLite 或同步至伺服器。"
+            : "憑證以 AES-GCM 加密後存放在你的私人 D1，跨裝置同步但不以明文落地。"}
+          {" "}生成偏好儲存後立即生效，既有對話的模型與檢索開關不會被覆寫。
         </p>
         <Segmented ariaLabel="設定分頁" value={app.settingsTab} options={TABS} onChange={app.setSettingsTab} />
       </div>
@@ -46,12 +49,15 @@ export function SettingsView({ app }: { app: AppController }) {
       {!settings?.encryptionConfigured && (
         <div className="settings-alert" role="alert">
           <AlertTriangle size={15} strokeWidth={2} aria-hidden="true" />
-          <span>部署尚未設定 <code>USER_SETTINGS_ENCRYPTION_KEY</code>，因此目前無法安全儲存憑證。請先為這個 Worker 加入 secret 再重新載入。</span>
+          <span>{nativeBuild
+            ? "作業系統安全憑證儲存區目前無法使用，因此無法安全儲存憑證。"
+            : <>部署尚未設定 <code>USER_SETTINGS_ENCRYPTION_KEY</code>，因此目前無法安全儲存憑證。請先為這個 Worker 加入 secret 再重新載入。</>}
+          </span>
         </div>
       )}
 
       <div className="settings-body">
-        {app.settingsTab === "providers" && <ProvidersTab app={app} />}
+        {app.settingsTab === "providers" && <ProvidersTab app={app} nativeBuild={nativeBuild} />}
         {app.settingsTab === "models" && <ModelsTab app={app} />}
         {app.settingsTab === "generation" && draft && <GenerationTab app={app} />}
       </div>
@@ -59,7 +65,7 @@ export function SettingsView({ app }: { app: AppController }) {
       {draft && (
         <div className="settings-savebar">
           <span className="savebar-state">
-            {dirty ? <><span className="dot dot-warning" />有未儲存的變更</> : <><span className="dot dot-ok" />已與伺服器同步</>}
+            {dirty ? <><span className="dot dot-warning" />有未儲存的變更</> : <><span className="dot dot-ok" />{nativeBuild ? "已與本機同步" : "已與伺服器同步"}</>}
           </span>
           <div>
             <Button variant="ghost" onClick={close}>關閉</Button>
@@ -71,7 +77,7 @@ export function SettingsView({ app }: { app: AppController }) {
   );
 }
 
-function ProvidersTab({ app }: { app: AppController }) {
+function ProvidersTab({ app, nativeBuild }: { app: AppController; nativeBuild: boolean }) {
   const status = app.bootstrap?.settings.credentials;
   return (
     <div className="settings-cols">
@@ -80,6 +86,7 @@ function ProvidersTab({ app }: { app: AppController }) {
           key={provider}
           app={app}
           provider={provider}
+          nativeBuild={nativeBuild}
           state={status?.[provider]}
           encryptionReady={Boolean(app.bootstrap?.settings.encryptionConfigured)}
         />
@@ -89,10 +96,11 @@ function ProvidersTab({ app }: { app: AppController }) {
 }
 
 function ProviderCard({
-  app, provider, state, encryptionReady
+  app, provider, nativeBuild, state, encryptionReady
 }: {
   app: AppController;
   provider: Provider;
+  nativeBuild: boolean;
   state: CredentialState | undefined;
   encryptionReady: boolean;
 }) {
@@ -113,8 +121,12 @@ function ProviderCard({
       </header>
       <p className="card-desc">
         {required
-          ? "聊天生成與 AI 筆記提案都依賴這個 Key。測試會呼叫 /v1/key 驗證有效性。"
-          : "只有在對話中啟用網路搜尋時才會使用。測試會發送一筆最小搜尋請求，可能消耗 Tavily 額度。"}
+          ? nativeBuild
+            ? "原生聊天生成使用此 Key；AI 筆記提案、筆記檢索與核准流程尚未移植。測試會呼叫 /v1/key 驗證有效性。"
+            : "聊天生成與 AI 筆記提案都依賴這個 Key。測試會呼叫 /v1/key 驗證有效性。"
+          : nativeBuild
+            ? "原生網路搜尋與相關核准流程尚未移植，因此目前不會用於聊天。測試會發送一筆最小搜尋請求，可能消耗 Tavily 額度。"
+            : "只有在對話中啟用網路搜尋時才會使用。測試會發送一筆最小搜尋請求，可能消耗 Tavily 額度。"}
       </p>
       {state?.configured && <div className="masked">目前 Key：<code>{state.masked}</code></div>}
       <Field
@@ -151,6 +163,7 @@ function ProviderCard({
 }
 
 function ModelsTab({ app }: { app: AppController }) {
+  const nativeBuild = import.meta.env.MODE === "native";
   const draft = app.settingsDraft;
   const tavilyReady = Boolean(app.bootstrap?.settings.credentials.tavily.configured);
 
@@ -233,14 +246,19 @@ function ModelsTab({ app }: { app: AppController }) {
           <header className="card-head"><div><span className="card-kicker">檢索預設</span><h2>新對話的開關</h2></div></header>
           <Toggle
             label="預設參照工作區筆記"
-            description="新對話會啟用筆記檢索，並附上引用片段。仍可逐段對話調整。"
+            description={nativeBuild
+              ? "原生筆記檢索與核准尚未移植。已啟用時可關閉；啟用中的對話會拒絕送出模型請求。"
+              : "新對話會啟用筆記檢索，並附上引用片段。仍可逐段對話調整。"}
             checked={draft.notesEnabled}
+            disabled={nativeBuild && !draft.notesEnabled}
             onChange={(next) => app.setSettingsDraft({ ...draft, notesEnabled: next })}
           />
           <Toggle
             label="預設啟用網路搜尋"
-            description={tavilyReady ? "透過 Tavily 搜尋公開網頁作為參考。" : "需先在供應商憑證設定並測試 Tavily Key。"}
-            disabled={!tavilyReady}
+            description={nativeBuild
+              ? "原生網路搜尋與核准尚未移植。已啟用時可關閉；啟用中的對話會拒絕送出模型請求。"
+              : tavilyReady ? "透過 Tavily 搜尋公開網頁作為參考。" : "需先在供應商憑證設定並測試 Tavily Key。"}
+            disabled={nativeBuild ? !draft.webEnabled : !tavilyReady}
             checked={draft.webEnabled}
             onChange={(next) => app.setSettingsDraft({ ...draft, webEnabled: next })}
           />

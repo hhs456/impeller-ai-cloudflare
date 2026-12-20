@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 import { nativeWikiBacklinks, type NativeWikiNote } from "./native-wiki";
 import { handleNativeTagRewrite, syncNativeTagIndex } from "./native-tags";
 import { nativeConversationExportResponse } from "./native-conversation-export";
@@ -7,6 +7,63 @@ import { setApiTransport } from "./api";
 
 type NativeReply = { status: number; body: unknown };
 
+function chatStreamRequest(init?: RequestInit) {
+  if (typeof init?.body !== "string") {
+    return Promise.resolve(Response.json({ error: "聊天請求格式無效。" }, { status: 400 }));
+  }
+  let requestId = "";
+  try {
+    requestId = (JSON.parse(init.body) as { requestId?: string }).requestId ?? "";
+  } catch {
+    return Promise.resolve(Response.json({ error: "聊天請求格式無效。" }, { status: 400 }));
+  }
+
+  const encoder = new TextEncoder();
+  const channel = new Channel<string>();
+  const signal = init.signal;
+  let abortStream = () => {};
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      let closed = false;
+      let requestStarted = false;
+      const close = () => {
+        if (closed) return;
+        closed = true;
+        signal?.removeEventListener("abort", abort);
+        controller.close();
+      };
+      const abort = () => {
+        if (closed) return;
+        closed = true;
+        if (requestStarted) void invoke("cancel_native_chat", { requestId });
+        controller.close();
+      };
+      abortStream = abort;
+      channel.onmessage = (event) => {
+        if (!closed) controller.enqueue(encoder.encode(event));
+      };
+      if (signal?.aborted) {
+        abort();
+        return;
+      }
+      signal?.addEventListener("abort", abort, { once: true });
+      requestStarted = true;
+      void invoke("native_chat_stream", { input: init.body, onEvent: channel }).then(close, () => {
+        if (!closed) {
+          controller.enqueue(encoder.encode("event: error\ndata: {\"error\":\"原生 AI 串流無法使用。\"}\n\ndata: [DONE]\n\n"));
+          close();
+        }
+      });
+    },
+    cancel() {
+      abortStream();
+    }
+  });
+  return Promise.resolve(new Response(stream, {
+    headers: { "content-type": "text/event-stream; charset=utf-8", "cache-control": "no-cache, no-transform" }
+  }));
+}
+
 async function localRequest(path: string, init?: RequestInit) {
   try {
     const reply = await invoke<NativeReply>("local_api_request", {
@@ -14,10 +71,13 @@ async function localRequest(path: string, init?: RequestInit) {
       method: init?.method ?? "GET",
       body: typeof init?.body === "string" ? init.body : null
     });
-    return Response.json(reply.body, { status: reply.status });
+    return Response.json(reply.body, { status: reply.status, headers: { "cache-control": "no-store" } });
   } catch (cause) {
-    const message = cause instanceof Error ? cause.message : "原生本機資料服務無法使用。";
-    return Response.json({ error: message }, { status: 500 });
+    const isCredentialRequest = path.startsWith("/api/settings/credentials");
+    const message = isCredentialRequest
+      ? "原生安全憑證操作失敗。"
+      : cause instanceof Error ? cause.message : "原生本機資料服務無法使用。";
+    return Response.json({ error: message }, { status: 500, headers: { "cache-control": "no-store" } });
   }
 }
 
@@ -118,6 +178,8 @@ async function handleConversationExport(path: string) {
 setApiTransport({
   async request(path, init) {
     const normalizedPath = normalizeTagTargetQuery(path);
+    const method = (init?.method ?? "GET").toUpperCase();
+    if (normalizedPath === "/api/chat" && method === "POST") return chatStreamRequest(init);
     if ((init?.method ?? "GET").toUpperCase() === "GET") {
       const conversationExport = await handleConversationExport(normalizedPath);
       if (conversationExport) return conversationExport;
@@ -130,7 +192,6 @@ setApiTransport({
       const tags = await loadWorkspaceTags(normalizedPath);
       if (tags) return tags;
     }
-    const method = (init?.method ?? "GET").toUpperCase();
     const response = await localRequest(normalizedPath, normalizeTagNameKey(normalizedPath, init));
     const workspaceId = tagMutationWorkspace(normalizedPath, method);
     if (response.ok && workspaceId) await syncNativeTagIndex(workspaceId, localRequest);

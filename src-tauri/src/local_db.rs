@@ -7,12 +7,21 @@ use uuid::Uuid;
 
 #[derive(Serialize)]
 pub struct ApiReply {
-    status: u16,
-    body: Value,
+    pub status: u16,
+    pub body: Value,
 }
 
 pub struct LocalStore {
     connection: std::sync::Mutex<Connection>,
+}
+
+#[derive(Default)]
+pub struct ChatUsage {
+    pub call_id: String,
+    pub input_tokens: Option<i64>,
+    pub output_tokens: Option<i64>,
+    pub cached_tokens: Option<i64>,
+    pub cost_usd: Option<f64>,
 }
 
 impl LocalStore {
@@ -35,6 +44,269 @@ impl LocalStore {
             Err((status, body)) => ApiReply { status, body },
         }
     }
+
+    pub fn prepare_chat(
+        &self,
+        conversation_id: &str,
+        request_id: &str,
+        content: &str,
+        reply_to_message_id: Option<&str>,
+    ) -> ApiReply {
+        let mut connection = match self.connection.lock() {
+            Ok(connection) => connection,
+            Err(_) => return failure(500, "本機資料庫目前無法使用。"),
+        };
+        match prepare_chat(
+            &mut connection,
+            conversation_id,
+            request_id,
+            content,
+            reply_to_message_id,
+        ) {
+            Ok(body) => ApiReply { status: 200, body },
+            Err((status, body)) => ApiReply { status, body },
+        }
+    }
+
+    pub fn complete_chat(
+        &self,
+        conversation_id: &str,
+        target_message_id: &str,
+        assistant_message_id: &str,
+        content: &str,
+        model: &str,
+        usage: &ChatUsage,
+    ) -> ApiReply {
+        let mut connection = match self.connection.lock() {
+            Ok(connection) => connection,
+            Err(_) => return failure(500, "本機資料庫目前無法使用。"),
+        };
+        match complete_chat(
+            &mut connection,
+            conversation_id,
+            target_message_id,
+            assistant_message_id,
+            content,
+            model,
+            usage,
+        ) {
+            Ok(body) => ApiReply { status: 200, body },
+            Err((status, body)) => ApiReply { status, body },
+        }
+    }
+}
+
+fn prepare_chat(
+    connection: &mut Connection,
+    conversation_id: &str,
+    request_id: &str,
+    content: &str,
+    reply_to_message_id: Option<&str>,
+) -> Result<Value, (u16, Value)> {
+    if request_id.is_empty()
+        || request_id.len() > 100
+        || request_id.chars().any(char::is_control)
+        || content.trim().is_empty()
+        || content.chars().count() > 20_000
+    {
+        return Err(failure_value(400, "訊息內容或請求識別碼格式無效。"));
+    }
+    let conversation = conversation_by_id(connection, conversation_id)?
+        .ok_or_else(|| failure_value(404, "找不到對話。"))?;
+    if conversation["notes_enabled"] == 1 || conversation["web_enabled"] == 1 {
+        return Err(failure_value(
+            503,
+            "此對話已啟用筆記或網路工具；原生工具／核准流程尚未移植，未送出模型請求。",
+        ));
+    }
+
+    let target_message_id = reply_to_message_id.unwrap_or(request_id);
+    if let Some(reply_to) = reply_to_message_id {
+        let parent_is_user = connection
+            .query_row(
+                "SELECT role = 'user' AND is_control = 0 FROM messages
+                 WHERE id = ?1 AND conversation_id = ?2",
+                params![reply_to, conversation_id],
+                |row| row.get::<_, bool>(0),
+            )
+            .optional()
+            .map_err(database_error)?
+            .unwrap_or(false);
+        if !parent_is_user {
+            return Err(failure_value(404, "找不到要重試的使用者訊息。"));
+        }
+        let already_completed = connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM ai_calls WHERE id = ?1 AND conversation_id = ?2)",
+                params![request_id, conversation_id],
+                |row| row.get::<_, bool>(0),
+            )
+            .map_err(database_error)?;
+        if already_completed {
+            return Err(failure_value(
+                409,
+                "此聊天請求已完成，為避免重複生成未再次送出。",
+            ));
+        }
+    } else {
+        let already_exists = connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM messages WHERE id = ?1)",
+                [request_id],
+                |row| row.get::<_, bool>(0),
+            )
+            .map_err(database_error)?;
+        if already_exists {
+            return Err(failure_value(
+                409,
+                "此訊息請求已存在，為避免重複生成未再次送出。",
+            ));
+        }
+        let transaction = connection.transaction().map_err(database_error)?;
+        transaction
+            .execute(
+                "INSERT INTO messages(id, conversation_id, role, content)
+                 VALUES(?1, ?2, 'user', ?3)",
+                params![request_id, conversation_id, content],
+            )
+            .map_err(database_error)?;
+        transaction
+            .execute(
+                "UPDATE conversations SET updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?1",
+                [conversation_id],
+            )
+            .map_err(database_error)?;
+        transaction.commit().map_err(database_error)?;
+    }
+
+    let history = get_conversation(
+        connection,
+        conversation_id,
+        &format!("/api/conversations/{conversation_id}"),
+    )?;
+    let preferences = settings_payload(connection)?;
+    Ok(json!({
+        "conversation": conversation,
+        "messages": history["messages"],
+        "preferences": preferences["preferences"],
+        "targetMessageId": target_message_id
+    }))
+}
+
+fn complete_chat(
+    connection: &mut Connection,
+    conversation_id: &str,
+    target_message_id: &str,
+    assistant_message_id: &str,
+    content: &str,
+    model: &str,
+    usage: &ChatUsage,
+) -> Result<Value, (u16, Value)> {
+    if assistant_message_id.is_empty()
+        || assistant_message_id.len() > 100
+        || content.len() > 100_000
+        || model.is_empty()
+        || model.len() > 160
+    {
+        return Err(failure_value(400, "模型回覆欄位格式無效。"));
+    }
+    let transaction = connection.transaction().map_err(database_error)?;
+    let valid_parent = transaction
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM messages WHERE id = ?1 AND conversation_id = ?2
+             AND role = 'user' AND is_control = 0)",
+            params![target_message_id, conversation_id],
+            |row| row.get::<_, bool>(0),
+        )
+        .map_err(database_error)?;
+    if !valid_parent {
+        return Err(failure_value(404, "找不到對話中的使用者訊息。"));
+    }
+    transaction
+        .execute(
+            "INSERT INTO messages(id, conversation_id, role, content, reply_to_message_id)
+             VALUES(?1, ?2, 'assistant', ?3, ?4)",
+            params![
+                assistant_message_id,
+                conversation_id,
+                content,
+                target_message_id
+            ],
+        )
+        .map_err(database_error)?;
+    transaction
+        .execute(
+            "UPDATE messages SET selected_reply_id = ?1 WHERE id = ?2 AND conversation_id = ?3",
+            params![assistant_message_id, target_message_id, conversation_id],
+        )
+        .map_err(database_error)?;
+    let usage_status = if usage.input_tokens.is_some() || usage.output_tokens.is_some() {
+        "actual"
+    } else {
+        "unavailable"
+    };
+    let cost_source = if usage.cost_usd.is_some() {
+        "actual"
+    } else {
+        "unavailable"
+    };
+    let call_id = if usage.call_id.is_empty() {
+        new_id("call")
+    } else {
+        usage.call_id.clone()
+    };
+    transaction
+        .execute(
+            "INSERT INTO ai_calls(id, conversation_id, message_id, call_type, provider, model,
+                input_tokens, output_tokens, cached_tokens, cost_usd, usage_status, cost_source)
+             VALUES(?1, ?2, ?3, 'chat', 'openrouter', ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                call_id,
+                conversation_id,
+                assistant_message_id,
+                model,
+                usage.input_tokens,
+                usage.output_tokens,
+                usage.cached_tokens,
+                usage.cost_usd,
+                usage_status,
+                cost_source
+            ],
+        )
+        .map_err(database_error)?;
+    transaction
+        .execute(
+            "UPDATE conversations SET updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?1",
+            [conversation_id],
+        )
+        .map_err(database_error)?;
+    transaction.commit().map_err(database_error)?;
+    let call = connection
+        .query_row(
+            "SELECT created_at FROM ai_calls WHERE id = ?1",
+            [&call_id],
+            |row| row.get::<_, String>(0),
+        )
+        .map_err(database_error)?;
+    Ok(json!({
+        "messageId": assistant_message_id,
+        "usage": {
+            "id": call_id,
+            "message_id": assistant_message_id,
+            "call_type": "chat",
+            "provider": "openrouter",
+            "model": model,
+            "input_tokens": usage.input_tokens,
+            "output_tokens": usage.output_tokens,
+            "cached_tokens": usage.cached_tokens,
+            "cost_usd": usage.cost_usd,
+            "input_price_per_million": null,
+            "output_price_per_million": null,
+            "usage_status": usage_status,
+            "cost_source": cost_source,
+            "created_at": call
+        }
+    }))
 }
 
 fn configure(connection: &Connection) -> Result<(), rusqlite::Error> {
@@ -3636,6 +3908,102 @@ mod tests {
             "provider/model:free"
         );
         assert_eq!(conversation.body["conversation"]["notes_enabled"], 1);
+
+        drop(store);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(path.with_extension("sqlite-wal"));
+        let _ = fs::remove_file(path.with_extension("sqlite-shm"));
+    }
+
+    #[test]
+    fn native_chat_persists_selected_answers_and_blocks_unported_tools() {
+        let path = std::env::temp_dir().join(format!("impeller-chat-{}.sqlite", Uuid::new_v4()));
+        let store = LocalStore::open(&path).unwrap();
+        let workspace = store.request("/api/workspaces", "POST", Some(r#"{"name":"Chat"}"#));
+        let workspace_id = workspace.body["workspace"]["id"].as_str().unwrap();
+        let conversation = store.request(
+            "/api/conversations",
+            "POST",
+            Some(&json!({ "workspaceId": workspace_id, "model": "openai/test-model" }).to_string()),
+        );
+        let conversation_id = conversation.body["conversation"]["id"].as_str().unwrap();
+
+        let prepared = store.prepare_chat(conversation_id, "request-1", "first question", None);
+        assert_eq!(prepared.status, 200);
+        assert_eq!(prepared.body["messages"].as_array().unwrap().len(), 1);
+        let first = store.complete_chat(
+            conversation_id,
+            "request-1",
+            "answer-1",
+            "first answer",
+            "openai/test-model",
+            &ChatUsage {
+                input_tokens: Some(10),
+                output_tokens: Some(4),
+                ..ChatUsage::default()
+            },
+        );
+        assert_eq!(first.status, 200);
+        assert_eq!(first.body["usage"]["input_tokens"], 10);
+
+        let retry = store.prepare_chat(
+            conversation_id,
+            "request-2",
+            "first question",
+            Some("request-1"),
+        );
+        assert_eq!(retry.status, 200);
+        assert_eq!(retry.body["targetMessageId"], "request-1");
+        let second = store.complete_chat(
+            conversation_id,
+            "request-1",
+            "answer-2",
+            "second answer",
+            "openai/test-model",
+            &ChatUsage {
+                call_id: "request-2".into(),
+                ..ChatUsage::default()
+            },
+        );
+        assert_eq!(second.status, 200);
+        let duplicate_retry = store.prepare_chat(
+            conversation_id,
+            "request-2",
+            "first question",
+            Some("request-1"),
+        );
+        assert_eq!(duplicate_retry.status, 409);
+        let history = store.request(
+            &format!("/api/conversations/{conversation_id}"),
+            "GET",
+            None,
+        );
+        assert_eq!(history.body["messages"].as_array().unwrap().len(), 2);
+        assert_eq!(history.body["messages"][0]["selected_reply_id"], "answer-2");
+        assert_eq!(history.body["usage"].as_array().unwrap().len(), 2);
+
+        let tool_conversation = store.request(
+            "/api/conversations",
+            "POST",
+            Some(&json!({ "workspaceId": workspace_id, "notesEnabled": true }).to_string()),
+        );
+        let tool_conversation_id = tool_conversation.body["conversation"]["id"]
+            .as_str()
+            .unwrap();
+        let blocked = store.prepare_chat(
+            tool_conversation_id,
+            "request-tool",
+            "search my notes",
+            None,
+        );
+        assert_eq!(blocked.status, 503);
+        assert!(blocked.body["error"].as_str().unwrap().contains("未移植"));
+        let tool_history = store.request(
+            &format!("/api/conversations/{tool_conversation_id}"),
+            "GET",
+            None,
+        );
+        assert!(tool_history.body["messages"].as_array().unwrap().is_empty());
 
         drop(store);
         let _ = fs::remove_file(&path);
