@@ -42,6 +42,19 @@ it("routes offline core requests through local IPC with fetch blocked", async ()
   }
 });
 
+it.each([false, true])("loads offline backlinks from a flat IPC note (linked: %s)", async (linked) => {
+  const target = { id: "target", workspace_id: "w", path: "Target.md", title: "Target", body: "" };
+  const source = { id: "source", path: "Source.md", title: "Source" };
+  invokeMock.mockReset()
+    .mockResolvedValueOnce({ status: 200, body: target })
+    .mockResolvedValueOnce({ status: 200, body: { notes: [target, { ...source, body: linked ? "[[Target]]" : "" }] } });
+  await expect(api("/api/notes/target/backlinks")).resolves.toEqual({ backlinks: linked ? [source] : [] });
+  expect(invokeMock.mock.calls).toEqual([
+    ["local_api_request", { path: "/api/notes/target", method: "GET", body: null }],
+    ["local_api_request", { path: "/api/workspaces/w/wiki-snapshot", method: "GET", body: null }]
+  ]);
+});
+
 describe("native chat stream transport", () => {
   beforeEach(() => invokeMock.mockReset());
 

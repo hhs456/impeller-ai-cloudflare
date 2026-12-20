@@ -133,7 +133,7 @@ async function loadBacklinks(path: string) {
   }
   const noteResponse = await localRequest(`/api/notes/${encodeURIComponent(noteId)}`);
   if (!noteResponse.ok) return noteResponse;
-  const { note } = await noteResponse.json() as { note: NativeWikiNote & { workspace_id: string } };
+  const note = await noteResponse.json() as { workspace_id: string };
 
   const notesResponse = await localRequest(`/api/workspaces/${encodeURIComponent(note.workspace_id)}/wiki-snapshot`);
   if (!notesResponse.ok) return notesResponse;
