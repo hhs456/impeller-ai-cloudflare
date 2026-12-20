@@ -58,6 +58,9 @@ fn query(history: &[Value]) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n");
+    tail(&text)
+}
+fn tail(text: &str) -> String {
     let mut units = 0;
     let mut start = text.len();
     for (i, c) in text.char_indices().rev() {
@@ -173,6 +176,7 @@ fn anchor_context(
     db: &Connection,
     s: &SearchScope,
     terms: &[&str],
+    mode: Mode,
 ) -> Option<(String, String, Vec<Value>)> {
     let Some(id) = &s.anchor else {
         return Some(Default::default());
@@ -261,15 +265,22 @@ fn anchor_context(
     }
     let first = neighbors(&notes, &[a]);
     let seeds = first.iter().take(16).map(|v| v.0).collect::<Vec<_>>();
-    let second = neighbors(&notes, &seeds);
+    let second = match mode {
+        Mode::Chat => neighbors(&notes, &seeds),
+        Mode::Proposal => Vec::new(),
+    };
     let mut seen = HashSet::from([a]);
     let mut graph = format!(
-        "錨定筆記正向連結：{}\n兩層圖譜節點（最多 40 個；僅 metadata）：",
+        "錨定筆記正向連結：{}\n{}圖譜節點（最多 40 個；僅 metadata）：",
         outgoing
             .iter()
             .map(|(t, _)| t.as_str())
             .collect::<Vec<_>>()
-            .join("、")
+            .join("、"),
+        match mode {
+            Mode::Chat => "兩層",
+            Mode::Proposal => "一層",
+        }
     );
     for (depth, mut layer) in [("第一層", first), ("第二層", second)] {
         layer.sort_by_key(|(_, r, t)| (r[0] == "共享標籤", std::cmp::Reverse(t.len())));
@@ -310,7 +321,23 @@ fn anchor_context(
     ))
 }
 
-fn local(db: &Connection, s: &SearchScope, q: &str) -> Option<Context> {
+#[path = "native_proposal.rs"]
+pub(crate) mod proposal;
+#[derive(Clone, Copy)]
+enum Mode {
+    Chat,
+    Proposal,
+}
+impl Mode {
+    fn limit(self) -> usize {
+        match self {
+            Self::Chat => 10,
+            Self::Proposal => 5,
+        }
+    }
+}
+
+fn local(db: &Connection, s: &SearchScope, q: &str, mode: Mode) -> Option<Context> {
     let mut terms = Vec::new();
     for t in q
         .split(|c: char| !c.is_alphanumeric())
@@ -321,7 +348,7 @@ fn local(db: &Connection, s: &SearchScope, q: &str) -> Option<Context> {
         }
     }
     let terms = &terms[terms.len().saturating_sub(24)..];
-    let (anchor, graph, links) = anchor_context(db, s, terms)?;
+    let (anchor, graph, links) = anchor_context(db, s, terms, mode)?;
     let mut sources = Vec::new();
     for mut item in direct_candidates(db, s, q, 100).ok()? {
         if contains_note(&links, &item["noteId"]) {
@@ -330,12 +357,12 @@ fn local(db: &Connection, s: &SearchScope, q: &str) -> Option<Context> {
         item["excerpt"] = json!(excerpt(&body(db, item["noteId"].as_str()?)?, terms));
         item["relation"] = json!("直接提及");
         sources.push(item);
-        if sources.len() == TOP_CHUNKS {
+        if sources.len() == mode.limit() {
             break;
         }
     }
     sources.extend(links);
-    sources.truncate(TOP_CHUNKS);
+    sources.truncate(mode.limit());
     Some(Context {
         anchor,
         graph,
@@ -362,31 +389,43 @@ pub(super) async fn assemble(
     history: &[Value],
     provider: &impl EmbeddingProvider,
 ) -> Option<Context> {
-    let q = query(history);
+    retrieve(store, query(history), provider, Mode::Chat, |db| {
+        scope(db, id)
+    })
+    .await
+}
+
+async fn retrieve(
+    store: &LocalStore,
+    q: String,
+    provider: &impl EmbeddingProvider,
+    mode: Mode,
+    resolve: impl Fn(&Connection) -> Option<SearchScope>,
+) -> Option<Context> {
     let (s, cfg, mut ctx, available) = {
         let db = store.connection.lock().ok()?;
-        let s = scope(&db, id)?;
+        let s = resolve(&db)?;
         if !s.notes_enabled {
             return Some(Context::default());
         }
-        let ctx = local(&db, &s, &q)?;
+        let ctx = local(&db, &s, &q, mode)?;
         let cfg = settings(&db).ok()?;
         let available = cfg.enabled
             && cfg.chunker == CURRENT_CHUNKER
-            && ctx.sources.len() < TOP_CHUNKS
+            && ctx.sources.len() < mode.limit()
             && s.workspaces
                 .iter()
                 .any(|w| coverage(&db, w, &cfg).is_ok_and(|(_, n)| n > 0));
         (s, cfg, ctx, available)
     };
-    let mut unavailable = ctx.sources.len() < TOP_CHUNKS;
+    let mut unavailable = ctx.sources.len() < mode.limit();
     if available {
         let embedding = provider.embed(&cfg, &[clip(&q, 4000)]).await.ok();
         let db = store.connection.lock().ok()?;
-        if scope(&db, id)? != s {
+        if resolve(&db)? != s {
             return None;
         }
-        ctx = local(&db, &s, &q)?;
+        ctx = local(&db, &s, &q, mode)?;
         if let Some(e) = embedding {
             ctx.usage = json!(e.usage);
             ctx.usage["model"] = json!(cfg.model);
@@ -396,7 +435,7 @@ pub(super) async fn assemble(
                     .iter()
                     .any(|w| !coverage(&db, w, &cfg).is_ok_and(|(n, k)| n == k));
                 for item in rank(&db, &s, &cfg, &e.vectors[0]).ok()? {
-                    if ctx.sources.len() >= TOP_CHUNKS {
+                    if ctx.sources.len() >= mode.limit() {
                         break;
                     }
                     if !contains_note(&ctx.sources, &item["noteId"]) {

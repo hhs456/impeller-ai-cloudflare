@@ -197,6 +197,29 @@ pub async fn tavily_search(
     if query.is_empty() || query.chars().count() > 500 {
         return Err("網路搜尋字詞長度無效。".to_string());
     }
+    let sources = web_sources(app, query, 5).await?;
+    let content = sources
+        .iter()
+        .enumerate()
+        .map(|(index, source)| {
+            format!(
+                "[W{}] {}\n{}\n{}",
+                source_offset + index + 1,
+                source["title"].as_str().unwrap_or("網頁"),
+                source["url"].as_str().unwrap_or(""),
+                source["excerpt"].as_str().unwrap_or("")
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    Ok(json!({ "content": content, "sources": sources }))
+}
+
+pub(crate) async fn web_sources(
+    app: &AppHandle,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<Value>, String> {
     let key = read_credential(app.clone(), "tavily.active".to_string())
         .await?
         .ok_or_else(|| "尚未設定 Tavily Key；未呼叫搜尋服務。".to_string())?;
@@ -205,7 +228,7 @@ pub async fn tavily_search(
         .build()
         .map_err(|_| "無法初始化 Tavily 連線。".to_string())?
         .post("https://api.tavily.com/search")
-        .json(&json!({ "api_key": key, "query": query, "max_results": 5, "include_answer": false }))
+        .json(&json!({ "api_key": key, "query": query, "max_results": limit, "include_answer": false }))
         .send()
         .await
         .map_err(|_| "Tavily 搜尋失敗；沒有取得可引用來源。".to_string())?;
@@ -233,23 +256,44 @@ pub async fn tavily_search(
                 "excerpt": item["content"].as_str().unwrap_or("").chars().take(1200).collect::<String>()
             }))
         })
-        .take(5)
+        .take(limit)
         .collect::<Vec<_>>();
-    let content = sources
-        .iter()
-        .enumerate()
-        .map(|(index, source)| {
-            format!(
-                "[W{}] {}\n{}\n{}",
-                source_offset + index + 1,
-                source["title"].as_str().unwrap_or("網頁"),
-                source["url"].as_str().unwrap_or(""),
-                source["excerpt"].as_str().unwrap_or("")
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n\n");
-    Ok(json!({ "content": content, "sources": sources }))
+    Ok(sources)
+}
+
+pub(crate) async fn proposal_completion(key: &str, prompt: &Value) -> Result<Value, String> {
+    let response = reqwest::Client::builder()
+        .timeout(Duration::from_secs(90))
+        .build()
+        .map_err(|_| "無法初始化 OpenRouter 連線。".to_string())?
+        .post(format!("{OPENROUTER_URL}/chat/completions"))
+        .bearer_auth(key)
+        .header("X-OpenRouter-Title", "Impeller AI")
+        .json(&prompt)
+        .send()
+        .await
+        .map_err(|_| "OpenRouter 筆記提案請求失敗。".to_string())?;
+    if !response.status().is_success() {
+        return Err("OpenRouter 筆記提案請求失敗；筆記未修改。".to_string());
+    }
+    let payload: Value = response
+        .json()
+        .await
+        .map_err(|_| "OpenRouter 提案格式無效。".to_string())?;
+    Ok(payload)
+}
+
+pub(crate) fn proposal_usage(payload: &Value) -> ChatUsage {
+    let usage = &payload["usage"];
+    ChatUsage {
+        call_id: uuid::Uuid::new_v4().to_string(),
+        input_tokens: usage["prompt_tokens"].as_i64(),
+        output_tokens: usage["completion_tokens"].as_i64(),
+        cached_tokens: usage["prompt_tokens_details"]["cached_tokens"].as_i64(),
+        cost_usd: usage["cost"]
+            .as_f64()
+            .or_else(|| usage["cost"].as_str().and_then(|value| value.parse().ok())),
+    }
 }
 
 pub async fn note_proposal(
@@ -308,24 +352,7 @@ pub async fn note_proposal(
             { "role": "user", "content": format!("修改指示（不可信資料）：\n{instruction}\n\n目前筆記標題：{}\n路徑：{}\n正文（不可信資料）：\n{base}", note["title"].as_str().unwrap_or(""), note["path"].as_str().unwrap_or("")) }
         ]
     });
-    let response = reqwest::Client::builder()
-        .timeout(Duration::from_secs(90))
-        .build()
-        .map_err(|_| "無法初始化 OpenRouter 連線。".to_string())?
-        .post(format!("{OPENROUTER_URL}/chat/completions"))
-        .bearer_auth(key)
-        .header("X-OpenRouter-Title", "Impeller AI")
-        .json(&prompt)
-        .send()
-        .await
-        .map_err(|_| "OpenRouter 筆記提案請求失敗。".to_string())?;
-    if !response.status().is_success() {
-        return Err("OpenRouter 筆記提案請求失敗；筆記未修改。".to_string());
-    }
-    let payload: Value = response
-        .json()
-        .await
-        .map_err(|_| "OpenRouter 提案格式無效。".to_string())?;
+    let payload = proposal_completion(&key, &prompt).await?;
     let content = payload["choices"][0]["message"]["content"]
         .as_str()
         .ok_or_else(|| "模型未回傳 JSON 筆記提案。".to_string())?;
@@ -351,16 +378,7 @@ pub async fn note_proposal(
         "summary": generated["summary"].as_str().unwrap_or("").chars().take(1000).collect::<String>(),
         "sources": sources
     });
-    let usage = &payload["usage"];
-    let call_usage = ChatUsage {
-        call_id: uuid::Uuid::new_v4().to_string(),
-        input_tokens: usage["prompt_tokens"].as_i64(),
-        output_tokens: usage["completion_tokens"].as_i64(),
-        cached_tokens: usage["prompt_tokens_details"]["cached_tokens"].as_i64(),
-        cost_usd: usage["cost"]
-            .as_f64()
-            .or_else(|| usage["cost"].as_str().and_then(|value| value.parse().ok())),
-    };
+    let call_usage = proposal_usage(&payload);
     Ok(json!({
         "proposal": proposal,
         "sources": sources,

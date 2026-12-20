@@ -680,9 +680,9 @@ mod tests {
     use super::*;
     use std::{cell::RefCell, path::Path};
 
-    struct Fixed<'a> {
-        calls: RefCell<Vec<Vec<String>>>,
-        offline: bool,
+    pub(super) struct Fixed<'a> {
+        pub(super) calls: RefCell<Vec<Vec<String>>>,
+        pub(super) offline: bool,
         before_return: Option<&'a dyn Fn()>,
     }
 
@@ -719,7 +719,7 @@ mod tests {
         }
     }
 
-    fn fixed() -> Fixed<'static> {
+    pub(super) fn fixed() -> Fixed<'static> {
         Fixed {
             calls: RefCell::new(Vec::new()),
             offline: false,
@@ -727,7 +727,7 @@ mod tests {
         }
     }
 
-    fn create(store: &LocalStore, resource: &str, body: Value) -> String {
+    pub(super) fn create(store: &LocalStore, resource: &str, body: Value) -> String {
         let reply = store.request(
             &format!("/api/{resource}s"),
             "POST",
@@ -737,7 +737,7 @@ mod tests {
         reply.body[resource]["id"].as_str().unwrap().to_string()
     }
 
-    fn note(store: &LocalStore, workspace: &str, name: &str, body: &str) -> String {
+    pub(super) fn note(store: &LocalStore, workspace: &str, name: &str, body: &str) -> String {
         create(
             store,
             "note",
@@ -745,7 +745,7 @@ mod tests {
         )
     }
 
-    fn update(store: &LocalStore, path: &str, method: &str, body: Value) {
+    pub(super) fn update(store: &LocalStore, path: &str, method: &str, body: Value) {
         let reply = store.request(path, method, Some(&body.to_string()));
         assert_eq!(reply.status, 200, "{}", reply.body);
     }

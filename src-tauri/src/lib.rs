@@ -71,6 +71,24 @@ async fn local_api_request(
             ));
         }
     }
+    if method.eq_ignore_ascii_case("POST") {
+        if let Some(target) = path
+            .strip_prefix("/api/notes/")
+            .and_then(|p| p.strip_suffix("/proposal"))
+            .filter(|id| !id.is_empty() && !id.contains('/'))
+        {
+            let input = serde_json::from_str(body.as_deref().unwrap_or_default())
+                .map_err(|_| "提案格式無效。".to_string())?;
+            return local_db::semantic::chat::proposal::request(
+                &app,
+                &store,
+                &model_cache,
+                target,
+                input,
+            )
+            .await;
+        }
+    }
     if path == "/api/chat" && method.eq_ignore_ascii_case("POST") {
         return Ok(ApiReply {
             status: 501,
