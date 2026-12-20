@@ -3994,6 +3994,12 @@ fn wiki_frontmatter(body: &str) -> Option<&str> {
     None
 }
 
+// One-shot synthetic workloads on the calling test thread only.
+#[cfg(test)]
+thread_local! {
+    static WIKI_WORKLOAD: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+
 fn validate_wiki_change(
     transaction: &Transaction<'_>,
     workspace_id: &str,
@@ -4011,6 +4017,10 @@ fn validate_wiki_change(
     let context = Context::full(&runtime).map_err(|_| unavailable())?;
     let result = context.with(|ctx| -> rquickjs::Result<String> {
         ctx.eval::<(), _>(include_str!(concat!(env!("OUT_DIR"), "/wiki-check.js")))?;
+        #[cfg(test)]
+        if let Some(workload) = WIKI_WORKLOAD.take() {
+            ctx.eval::<(), _>(workload)?;
+        }
         let check: Function = ctx.eval("wiki.validate")?;
         let bytes = Function::new(ctx.clone(), |text: String| text.len())?;
         check.call((snapshot.to_string(), bytes))
@@ -5635,7 +5645,7 @@ mod tests {
         assert_eq!(unchanged.body["body"], "Original");
         assert_eq!(unchanged.body["version"], target["version"]);
         assert_eq!(pending(), count);
-        let safe = store.request(
+        let save_with_alias = || store.request(
             &url,
             "PUT",
             Some(
@@ -5644,6 +5654,25 @@ mod tests {
                 .to_string(),
             ),
         );
+        // Exercise the real runtime limits before retrying the same valid rename.
+        for (workload, timeout) in [
+            ("void new ArrayBuffer(129 * 1024 * 1024)", false),
+            // Bound the loop even if the interrupt handler is removed.
+            ("for (let end = Date.now() + 10000; Date.now() < end;) {}", true),
+        ] {
+            WIKI_WORKLOAD.set(Some(workload));
+            let start = std::time::Instant::now();
+            let failed = save_with_alias();
+            assert!(WIKI_WORKLOAD.take().is_none());
+            assert_eq!(failed.status, 503);
+            if timeout {
+                assert!(start.elapsed().as_secs() >= 5);
+            }
+            assert!(store.connection.lock().unwrap().is_autocommit());
+            assert_eq!(store.request(&url, "GET", None).body, unchanged.body);
+            assert_eq!(pending(), count);
+        }
+        let safe = save_with_alias();
         assert_eq!(safe.status, 200);
         assert_eq!(pending(), count + 1);
     }
