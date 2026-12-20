@@ -4881,12 +4881,40 @@ mod tests {
     #[test]
     fn workspace_and_note_survive_reopening_the_database() {
         let path = std::env::temp_dir().join(format!("impeller-local-{}.sqlite", Uuid::new_v4()));
+        let dataset_id;
+        let assert_search = |store: &LocalStore, workspace: &str, note: &str| {
+            let hits = store.request(
+                &format!("/api/workspaces/{workspace}/search?q=offline%20marker"),
+                "GET",
+                None,
+            );
+            assert_eq!(hits.status, 200);
+            assert_eq!(hits.body["results"].as_array().unwrap().len(), 1);
+            assert_eq!(hits.body["results"][0]["id"], note);
+            assert_eq!(
+                hits.body["results"][0]["excerpt"],
+                "# First\noffline marker"
+            );
+        };
         let workspace_id;
         let other_workspace_id;
         let note_id;
         let conversation_id;
         {
             let store = LocalStore::open(&path).unwrap();
+            let initial = store.request("/api/bootstrap", "GET", None);
+            assert_eq!(initial.status, 200);
+            assert_eq!(initial.body["workspaces"], json!([]));
+            dataset_id = initial.body["identity"]["datasetId"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            for provider in ["openrouter", "tavily"] {
+                assert_eq!(
+                    initial.body["settings"]["credentials"][provider]["configured"],
+                    false
+                );
+            }
             let workspace =
                 store.request("/api/workspaces", "POST", Some(r#"{"name":"Research"}"#));
             assert_eq!(workspace.status, 200);
@@ -4900,10 +4928,11 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .to_owned();
-            let note_body = json!({ "workspaceId": workspace_id, "path": "ideas/first.md", "body": "# First\n" }).to_string();
+            let note_body = json!({ "workspaceId": workspace_id, "path": "ideas/first.md", "body": "# First\noffline marker" }).to_string();
             let note = store.request("/api/notes", "POST", Some(&note_body));
             assert_eq!(note.status, 200);
             note_id = note.body["note"]["id"].as_str().unwrap().to_owned();
+            assert_search(&store, &workspace_id, &note_id);
             let conversation_body = json!({
                 "workspaceId": workspace_id, "noteId": note_id, "notesEnabled": true
             })
@@ -4931,6 +4960,17 @@ mod tests {
         }
         {
             let store = LocalStore::open(&path).unwrap();
+            let restored = store.request("/api/bootstrap", "GET", None);
+            assert_eq!(restored.status, 200);
+            assert_eq!(restored.body["identity"]["datasetId"], dataset_id);
+            assert!(
+                restored.body["workspaces"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|workspace| workspace["id"] == workspace_id)
+            );
+            assert_search(&store, &workspace_id, &note_id);
             let notes = store.request(
                 &format!("/api/workspaces/{workspace_id}/notes"),
                 "GET",
@@ -4938,7 +4978,7 @@ mod tests {
             );
             assert_eq!(notes.status, 200);
             assert_eq!(notes.body["notes"][0]["id"], note_id);
-            assert_eq!(notes.body["notes"][0]["body"], "# First\n");
+            assert_eq!(notes.body["notes"][0]["body"], "# First\noffline marker");
             let wiki_snapshot = store.request(
                 &format!("/api/workspaces/{workspace_id}/wiki-snapshot"),
                 "GET",

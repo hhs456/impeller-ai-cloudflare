@@ -13,6 +13,35 @@ vi.mock("@tauri-apps/api/core", () => ({
 import { api, apiResponse } from "./api";
 import "./native-api";
 
+it("routes offline core requests through local IPC with fetch blocked", async () => {
+  const blocked = vi.fn(() => { throw new Error("Network disabled"); });
+  vi.stubGlobal("fetch", blocked);
+  invokeMock.mockReset().mockResolvedValue({ status: 200, body: {} });
+  try {
+    const workspace = JSON.stringify({ name: "Research" });
+    const note = JSON.stringify({ workspaceId: "w", path: "ideas/first.md", body: "# First\noffline marker" });
+    const search = "/api/workspaces/w/search?q=offline%20marker";
+    const requests = [
+      ["/api/bootstrap", "GET", null],
+      ["/api/workspaces", "POST", workspace],
+      ["/api/notes", "POST", note],
+      [search, "GET", null],
+      ["/api/bootstrap", "GET", null],
+      ["/api/workspaces/w/notes", "GET", null],
+      [search, "GET", null]
+    ] as const;
+    for (const [path, method, body] of requests) {
+      await api(path, { method, body });
+    }
+    expect(blocked).not.toHaveBeenCalled();
+    expect(invokeMock.mock.calls).toEqual(requests.map(([path, method, body]) =>
+      ["local_api_request", { path, method, body }]));
+  } finally {
+    vi.unstubAllGlobals();
+    invokeMock.mockReset();
+  }
+});
+
 describe("native chat stream transport", () => {
   beforeEach(() => invokeMock.mockReset());
 
