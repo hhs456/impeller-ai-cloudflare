@@ -3942,18 +3942,30 @@ fn create_note(connection: &Connection, body: Option<&str>) -> Result<Value, (u1
     let content = input.get("body").and_then(Value::as_str).unwrap_or("");
     validate_path(path)?;
     workspace_exists(connection, workspace_id)?;
+    let transaction = connection.unchecked_transaction().map_err(database_error)?;
+    let result = insert_note(&transaction, workspace_id, path, content)?;
+    transaction.commit().map_err(database_error)?;
+    Ok(result)
+}
+
+fn insert_note(
+    transaction: &Transaction<'_>,
+    workspace_id: &str,
+    path: &str,
+    content: &str,
+) -> Result<Value, (u16, Value)> {
     let id = new_id("note");
     let revision = new_id("rev");
     let note = json!({ "id": id, "workspace_id": workspace_id, "path": path,
         "title": title_from_path(path), "body": content, "version": 1,
         "embedding_status": "pending" });
-    let transaction = connection.unchecked_transaction().map_err(database_error)?;
+
     transaction.execute(
         "INSERT INTO notes(id, workspace_id, path, title, body, version, revision_id) VALUES(?1, ?2, ?3, ?4, ?5, 1, ?6)",
         params![id, workspace_id, path, title_from_path(path), content, revision],
     ).map_err(|error| note_insert_error(error))?;
     record_operation(
-        &transaction,
+        transaction,
         "note",
         &id,
         workspace_id,
@@ -3961,7 +3973,7 @@ fn create_note(connection: &Connection, body: Option<&str>) -> Result<Value, (u1
         &revision,
         &note,
     )?;
-    transaction.commit().map_err(database_error)?;
+
     Ok(json!({ "note": note }))
 }
 

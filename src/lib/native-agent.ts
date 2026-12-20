@@ -5,6 +5,7 @@ import {
   isAgentWriteTool,
   isExplicitAgentManagementIntent,
   isExplicitAgentNoteIntent,
+  isExplicitNoteAnchorIntent,
   type AgentActionConfirmation
 } from "../../worker/agent-actions";
 import { CAPABILITY_CATALOG, getToolCapability, TOOL_CATALOG, validateToolArguments } from "../../worker/capabilities";
@@ -13,7 +14,6 @@ import { buildAgentUIGuide, findAgentOperations, sanitizeAgentUIContext } from "
 import { apiResponse } from "./api";
 import type { AgentImportHandoff, ImportItem, ImportTagItem } from "./types";
 import { buildNoteIndex, noteTagKey, parseNoteMarkdown } from "../../shared/note-markdown";
-import type { SimilarNoteSearch } from "../../shared/agent-note-types";
 
 type NativeToolCall = {
   requestId: string;
@@ -658,12 +658,11 @@ async function dispatchTool(payload: NativeToolCall): Promise<NativeToolResult> 
     if (!payload.actionApproved) {
       let confirmation: AgentActionConfirmation | null = null;
       if (toolCall.name === "create_note") {
-        const workspace = await localApi<Record<string, unknown>>("/api/bootstrap");
-        const workspaceName = (workspace.workspaces as Array<Record<string, unknown>> | undefined)
-          ?.find((item) => item.id === args.workspaceId)?.name;
-        const similarity: SimilarNoteSearch = { status: "unavailable", reason: "embedding-unavailable" };
-        confirmation = buildAgentActionConfirmation(toolCall.name, args, similarity,
-          typeof workspaceName === "string" ? workspaceName : undefined);
+        if (args.anchorCurrentConversation === true && !isExplicitNoteAnchorIntent(userContent)) {
+          return { content: "只有明確要求時才能錨定對話；未建立筆記。", toolEvent: { name: toolCall.name, status: "未要求錨定" } };
+        }
+        // Rust replaces this internal pause with the SQLite similarity review before display.
+        return actionPause(toolCall.name, args);
       } else if (toolCall.name === "import_notes") {
         const importPlan = await prepareNativeAgentImport(payload, args);
         const importFiles = importPlan.plan.actions.map((action) => ({
@@ -788,15 +787,8 @@ async function dispatchTool(payload: NativeToolCall): Promise<NativeToolResult> 
         const result = await localApi("/api/settings", "PATCH", args);
         return { content: jsonResult(result), stateChanged: true, toolEvent: { name: toolCall.name, status: "已更新" } };
       }
-      case "create_note": {
-        const result = await localApi("/api/notes", "POST", {
-          workspaceId: args.workspaceId,
-          path: args.path,
-          body: args.body ?? "",
-          ...(args.anchorCurrentConversation === true ? { anchorConversationId: conversationId } : {})
-        });
-        return { content: jsonResult(result), stateChanged: true, toolEvent: { name: toolCall.name, status: "已建立", detail: String(args.path) } };
-      }
+      case "create_note":
+        return { content: "建立筆記必須由原生端驗證相似內容確認卡。", toolEvent: { name: toolCall.name, status: "未建立" } };
       case "rename_note": {
         const workspaceId = String(args.workspaceId);
         const target = String(args.note);

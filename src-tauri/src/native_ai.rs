@@ -831,6 +831,19 @@ async fn run_chat_stream(
         }
         let result = if decision == "denied" {
             json!({ "content": "使用者拒絕此工具授權／操作；沒有執行該工具。", "toolEvent": { "name": pending_call.name, "status": "使用者拒絕，未執行" } })
+        } else if expected_type == "action" && pending_call.name == "create_note" {
+            if *cancellation.borrow() {
+                return Err("聊天請求已取消。".to_string());
+            }
+            let once = run.approved_capabilities.iter().any(|item| item == "notes");
+            let created = semantic::similarity::commit(
+                store, &pending_call.arguments, conversation_id, once,
+                &approval["payload"]["nativeCreateReview"],
+            ).unwrap_or_else(create_failed);
+            if created["newAnchor"].is_string() && run.context_scope.is_array() {
+                run.context_scope[1] = created["newAnchor"].clone();
+            }
+            created
         } else if approved_transfer {
             if *cancellation.borrow() {
                 return Err("聊天請求已取消。".to_string());
@@ -1533,6 +1546,13 @@ fn handle_tool_pause(
         payload["targetMessageId"] = json!(run.target_message_id);
         payload["conversationId"] = json!(run.conversation_id);
     }
+    if let Some(event) = result.get("embeddingUsage").filter(|v| v.is_object()) {
+        let usage = serde_json::from_value(event.clone()).map_err(|_| "相似查詢用量格式無效。".to_string())?;
+        run.usages.push(usage);
+        let mut event = event.clone();
+        event["message_id"] = json!(run.target_message_id);
+        send_event(channel, &format!("event: usage\ndata: {event}\n\n"))?;
+    }
     run.pending_tool_call = call.clone();
     run.pending_approval_token = None;
     run.pending_approval_decision = None;
@@ -1575,6 +1595,7 @@ fn handle_tool_pause(
     let mut event = payload;
     if let Some(object) = event.as_object_mut() {
         object.remove("nativeTransferPlan");
+        object.remove("nativeCreateReview");
     }
     event["token"] = approval["token"].clone();
     if approval_type == "capability" {
@@ -1671,6 +1692,18 @@ async fn dispatch_tool_call(
             Err("聊天請求已取消。".to_string())
         }
     }?;
+    if call.name == "create_note" && result["pause"]["kind"] == "action" {
+        if !capability_approved || action_approved || *cancellation.borrow() {
+            return Ok(create_failed("沒有有效的建立授權。"));
+        }
+        let once = run.approved_capabilities.iter().any(|item| item == "notes");
+        return tokio::select! {
+            biased;
+            _ = cancellation.changed() => Err("聊天請求已取消。".to_string()),
+            preview = semantic::similarity::preview(store, &call.arguments, &run.conversation_id, once, key) =>
+                Ok(preview.unwrap_or_else(create_failed)),
+        };
+    }
     if call.name == "transfer_notes" && result["pause"]["kind"] == "action" {
         let args = serde_json::from_str::<Value>(&call.arguments).unwrap_or(Value::Null);
         let preview = store.agent_transfer(&args, None);
@@ -1757,6 +1790,10 @@ async fn dispatch_tool_call(
         });
     }
     Ok(result)
+}
+
+fn create_failed(message: &str) -> Value {
+    json!({ "content": message, "toolEvent": { "name": "create_note", "status": "未建立筆記" } })
 }
 
 fn transfer_failed(message: &str) -> Value {

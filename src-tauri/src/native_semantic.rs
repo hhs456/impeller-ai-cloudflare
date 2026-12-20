@@ -9,6 +9,8 @@ use uuid::Uuid;
 
 #[path = "native_chat_context.rs"]
 pub(crate) mod chat;
+#[path = "native_similarity.rs"]
+pub(crate) mod similarity;
 
 const TOP_CHUNKS: usize = 10;
 const CHUNK_SIZE: usize = 1200;
