@@ -42,6 +42,27 @@ it("routes offline core requests through local IPC with fetch blocked", async ()
   }
 });
 
+it.each([
+  ["safe", "---\naliases: [Old, New]\n---\n", 1, 200, { ok: true }],
+  ["collision", "---\naliases: [Source]\n---\n", 1, 409, { code: "alias_name_conflict" }],
+  ["lost link", "", 1, 409, { code: "wiki_link_impact", affectedLinks: [{ id: "s", target: "Old", status: "missing" }] }],
+  ["changed snapshot", "", 2, 409, { code: "note_version_conflict", current: { version: 2 } }]
+] as const)("previews offline Wiki changes read-only: %s", async (_, body, version, status, expected) => {
+  const note = { id: "n", workspace_id: "w", path: "Note.md", title: "Note", body: "---\naliases: [Old]\n---\n", version: 1 };
+  const source = { ...note, id: "s", path: "Source.md", title: "Source", body: "[[Old]]" };
+  invokeMock.mockReset()
+    .mockResolvedValueOnce({ status: 200, body: note })
+    .mockResolvedValueOnce({ status: 200, body: { notes: [{ ...note, version }, source] } });
+  const response = await apiResponse("/api/notes/n/wiki-impact", { method: "POST", body: JSON.stringify({ body, version: 1 }) });
+  expect(response.status).toBe(status);
+  expect(await response.json()).toMatchObject(expected);
+  expect(invokeMock.mock.calls).toEqual([
+    ["local_api_request", { path: "/api/notes/n", method: "GET", body: null }],
+    ["local_api_request", { path: "/api/workspaces/w/wiki-snapshot", method: "GET", body: null }]
+  ]);
+  invokeMock.mockReset();
+});
+
 it.each([false, true])("loads offline backlinks from a flat IPC note (linked: %s)", async (linked) => {
   const target = { id: "target", workspace_id: "w", path: "Target.md", title: "Target", body: "" };
   const source = { id: "source", path: "Source.md", title: "Source" };

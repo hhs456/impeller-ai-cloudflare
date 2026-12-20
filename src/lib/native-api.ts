@@ -9,6 +9,7 @@ import {
   nativeImportPreviewResponse,
   nativeWorkspaceImportResponse
 } from "./native-agent";
+import { previewNativeWikiChange } from "./native-wiki-preview";
 import { nativeWikiBacklinks, type NativeWikiNote } from "./native-wiki";
 import { handleNativeTagRewrite, syncNativeTagIndex } from "./native-tags";
 import { nativeConversationExportResponse } from "./native-conversation-export";
@@ -231,6 +232,8 @@ setApiTransport({
       if (workspaceExport) return workspaceExport;
     }
     if (method === "POST" && typeof init?.body === "string") {
+      const wiki = normalizedPath.match(/^\/api\/notes\/([^/?]+)\/wiki-impact(?:\?.*)?$/);
+      if (wiki) return previewNativeWikiChange(wiki[1]!, init.body, localRequest);
       const workspaceImport = await nativeWorkspaceImportResponse(normalizedPath, init.body);
       if (workspaceImport) return workspaceImport;
     }
