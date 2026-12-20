@@ -7,7 +7,8 @@ import { buildAgentActionConfirmation, hashAgentToolArguments, isAgentWriteTool,
 import { buildAgentOperationDescription, buildAgentUIGuide, findAgentOperations, sanitizeAgentUIContext } from "./agent-operations";
 import { executeAgentWorkspaceTool, type AgentWorkspaceToolName } from "./agent-workspace-tools";
 import { findSimilarOwnedNotes } from "./agent-note-tools";
-import { classifyImportArchivePath, loadAgentImportPreview, sameOrderedStrings, type AgentFileHandoff } from "./agent-file-tools";
+import { loadAgentImportPreview, sameOrderedStrings, type AgentFileHandoff } from "./agent-file-tools";
+import { classifyImportArchivePath, inspectZipCentralDirectory } from "../shared/zip-import-rules";
 import { buildAgentTransferConfirmation, executeAgentTransfer, prepareAgentTransfer } from "./agent-transfer-tools";
 import { executeAgentMessageAction, resolveAgentMessageAction } from "./agent-message-tools";
 import { DEFAULT_PREFERENCES, decryptCredential, encryptCredential, isModelId, isProvider, maskCredential, parsePreferences } from "./settings";
@@ -2488,40 +2489,6 @@ async function handleChat(request: Request, env: Env, context: AppContext, ident
     }
   });
   return new Response(stream, { headers: { "content-type": "text/event-stream; charset=utf-8", "cache-control": "no-cache, no-transform", "x-accel-buffering": "no" } });
-}
-
-function inspectZipCentralDirectory(buffer: ArrayBuffer): "duplicate" | "unsupported" | null {
-  const view = new DataView(buffer);
-  const bytes = new Uint8Array(buffer);
-  const earliest = Math.max(0, bytes.length - 22 - 0xffff);
-  let end = -1;
-  for (let offset = bytes.length - 22; offset >= earliest; offset--) {
-    if (view.getUint32(offset, true) === 0x06054b50
-      && offset + 22 + view.getUint16(offset + 20, true) === bytes.length) { end = offset; break; }
-  }
-  if (end < 0) return null;
-  const disk = view.getUint16(end + 4, true);
-  const centralDisk = view.getUint16(end + 6, true);
-  const diskEntries = view.getUint16(end + 8, true);
-  const entryCount = view.getUint16(end + 10, true);
-  let offset = view.getUint32(end + 16, true);
-  if (disk || centralDisk || diskEntries !== entryCount) return "unsupported";
-  if (entryCount === 0xffff || offset === 0xffffffff) return "unsupported";
-  const names = new Set<string>();
-  for (let index = 0; index < entryCount; index++) {
-    if (offset + 46 > end || view.getUint32(offset, true) !== 0x02014b50) return null;
-    const nameLength = view.getUint16(offset + 28, true);
-    const extraLength = view.getUint16(offset + 30, true);
-    const commentLength = view.getUint16(offset + 32, true);
-    const nameStart = offset + 46;
-    const nameEnd = nameStart + nameLength;
-    if (nameEnd > end) return null;
-    const name = Array.from(bytes.subarray(nameStart, nameEnd), (byte) => byte.toString(16).padStart(2, "0")).join("");
-    if (names.has(name)) return "duplicate";
-    names.add(name);
-    offset = nameEnd + extraLength + commentLength;
-  }
-  return null;
 }
 
 async function previewImport(request: Request, env: Env, ownerId: string, workspaceId: string) {

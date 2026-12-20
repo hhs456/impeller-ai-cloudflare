@@ -1,5 +1,6 @@
 import { normalizeNotePath } from "./domain";
 import type { Env } from "./types";
+export { classifyImportArchivePath } from "../shared/zip-import-rules";
 
 export type AgentFileHandoff = {
   id: string;
@@ -59,14 +60,4 @@ export async function loadAgentImportPreview(
 
 export function sameOrderedStrings(left: unknown, right: string[]) {
   return Array.isArray(left) && left.length === right.length && left.every((value, index) => value === right[index]);
-}
-
-export function classifyImportArchivePath(originalName: string): { kind: "markdown"; path: string } | { kind: "unsupported" } | { kind: "unsafe" } {
-  const archivePath = originalName.replaceAll("\\", "/");
-  const segments = archivePath.split("/");
-  if (archivePath.startsWith("/") || archivePath.includes(":") || archivePath.includes("\0")
-    || segments.some((part) => !part || part === "." || part === "..") || segments.length > 12) return { kind: "unsafe" };
-  if (!archivePath.toLowerCase().endsWith(".md")) return { kind: "unsupported" };
-  const path = normalizeNotePath(archivePath);
-  return path ? { kind: "markdown", path } : { kind: "unsafe" };
 }

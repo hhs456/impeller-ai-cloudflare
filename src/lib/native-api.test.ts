@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import JSZip from "jszip";
 
 const { invokeMock } = vi.hoisted(() => ({ invokeMock: vi.fn() }));
 
@@ -9,7 +10,7 @@ vi.mock("@tauri-apps/api/core", () => ({
   invoke: invokeMock
 }));
 
-import { apiResponse } from "./api";
+import { api, apiResponse } from "./api";
 import "./native-api";
 
 describe("native chat stream transport", () => {
@@ -76,5 +77,184 @@ describe("native chat stream transport", () => {
     await Promise.resolve();
     expect(body).not.toContain("native_tool_call");
     expect(invokeMock.mock.calls.map(([command]) => command)).toContain("native_tool_result");
+  });
+});
+
+describe("native ZIP import transport", () => {
+  const workspace = "/api/workspaces/mine";
+  const previewZip = async (entries: Record<string, string>) => {
+    const zip = new JSZip();
+    for (const [path, content] of Object.entries(entries)) zip.file(path, content);
+    const bytes = await zip.generateAsync({ type: "arraybuffer", compression: "DEFLATE" });
+    return apiResponse(`${workspace}/import/preview`, { method: "POST", body: new File([bytes], "notes.zip") });
+  };
+
+  beforeEach(() => { invokeMock.mockReset(); });
+
+  it("re-previews a partial import and does not rewrite the already imported note", async () => {
+    const notes: Array<{ id: string; path: string; title: string; body: string; version: number }> = [];
+    const writes: string[] = [];
+    invokeMock.mockImplementation(async (command, { path, method, body }) => {
+      if (command !== "local_api_request") throw new Error(`Unexpected command: ${command}`);
+      if (path === `${workspace}/notes` && method === "GET") return { status: 200, body: { notes } };
+      if (path === `${workspace}/tag-index-status` && method === "GET") return { status: 200, body: { status: "ready" } };
+      if (path === `${workspace}/tags` && method === "GET") return { status: 200, body: { tags: [] } };
+      if (path === "/api/notes" && method === "POST") {
+        const item = JSON.parse(body);
+        writes.push(item.path);
+        const row = { id: item.path, path: item.path, title: item.path.slice(0, -3), body: item.body, version: 1 };
+        if (item.path === "Second.md") {
+          notes.push({ ...row, body: "#user" });
+          return { status: 409, body: { error: "Path conflict" } };
+        }
+        notes.push(row);
+        return { status: 200, body: { note: row } };
+      }
+      throw new Error(`Unexpected request: ${method} ${path}`);
+    });
+
+    const entries = { "First.md": "#first", "Second.md": "#second", "assets/image.png": "asset" };
+    const preview = await previewZip(entries);
+    expect(preview.status).toBe(200);
+    const initial = await preview.json();
+    expect(initial.summary).toEqual({ files: 2, conflicts: 0, skippedUnsupported: 1 });
+    const submit = (items: unknown, conflicts: Record<string, string>) => api(`${workspace}/import`, {
+      method: "POST", body: JSON.stringify({ items, conflicts })
+    });
+    await expect(submit(initial.items, {})).resolves.toMatchObject({
+      complete: false, imported: 1, failedPath: "Second.md", remainingPaths: ["Second.md"]
+    });
+
+    const retry = await (await previewZip(entries)).json();
+    expect(retry.items).toMatchObject([
+      { path: "First.md", unchanged: true, conflict: false },
+      { path: "Second.md", conflict: true, existingVersion: 1 }
+    ]);
+    notes[1]!.version++;
+    await expect(submit(retry.items, { "Second.md": "replace" })).rejects.toMatchObject({ status: 409 });
+    notes[1]!.version--;
+    await expect(submit(retry.items, { "Second.md": "skip" })).resolves.toMatchObject({
+      complete: true, imported: 0, unchanged: 1, skipped: 1
+    });
+    expect(writes).toEqual(["First.md", "Second.md"]);
+    expect(notes.map(({ body }) => body)).toEqual(["#first", "#user"]);
+  });
+
+  it("rejects an entry beyond the supported size before requesting workspace data", async () => {
+    const response = await previewZip({ "First.md": "a".repeat(2 * 1024 * 1024 + 1) });
+    expect(response.status).toBe(409);
+    await expect(response.json()).resolves.toMatchObject({ error: expect.stringContaining("2 MiB") });
+    expect(invokeMock).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { name: "research", finalAliases: ["lab", "study"], steps: [["PATCH", 1], ["POST", 2]], version: 3 },
+    { name: "Research", finalAliases: ["lab", "study"], steps: [["rename", 1], ["PATCH", 2], ["POST", 3]], version: 4 },
+    { name: "lab", finalAliases: ["research", "study"], steps: [["rename", 1], ["PATCH", 2], ["POST", 3]], version: 4 },
+    { name: "science", finalAliases: ["lab", "research", "study"], steps: [["rename", 1], ["PATCH", 2], ["POST", 3]], version: 4 }
+  ])("revalidates ZIP tag versions and overwrites the primary name with $name", async ({ name, finalAliases, steps, version }) => {
+    const id = "550e8400-e29b-41d4-a716-446655440000";
+    const tag = { id, name: "research", aliases: ["lab"], description_md: "old", version: 1 };
+    const writes: Array<[string, number]> = [];
+    invokeMock.mockImplementation(async (command, { path, method, body }) => {
+      if (command !== "local_api_request") throw new Error(`Unexpected command: ${command}`);
+      if (method === "GET" && path === `${workspace}/notes`) return { status: 200, body: { notes: [] } };
+      if (method === "GET" && path === `${workspace}/tag-index-status`) return { status: 200, body: { status: "ready" } };
+      if (method === "GET" && path === `${workspace}/tags`) return { status: 200, body: { tags: [tag] } };
+      if (method === "POST" && path === `${workspace}/tags/${id}/rename-preview`) {
+        expect(JSON.parse(body)).toMatchObject({ name });
+        return { status: 200, body: { references: [{ id: "source", version: 7, occurrences: 2 }] } };
+      }
+      if (method === "POST" && path === `${workspace}/tags/${id}/rename`) {
+        const input = JSON.parse(body);
+        expect(input).toMatchObject({ name, expectedReferences: [{ id: "source", version: 7 }] });
+        writes.push(["rename", input.version]);
+        if (input.version !== tag.version) return { status: 409, body: { error: "Version conflict" } };
+        if (tag.name.toLowerCase() !== name.toLowerCase()) tag.aliases = [...tag.aliases.filter((alias) => alias !== name), tag.name];
+        tag.name = name;
+        tag.version++;
+        return { status: 200, body: { tag } };
+      }
+      if ((method === "PATCH" && path === `${workspace}/tags/${id}`)
+        || (method === "POST" && path === `${workspace}/tags/${id}/aliases`)) {
+        const input = JSON.parse(body);
+        writes.push([method, input.version]);
+        if (input.version !== tag.version) return { status: 409, body: { error: "Version conflict" } };
+        tag.version++;
+        if (method === "PATCH") {
+          tag.description_md = input.description;
+          return { status: 200, body: { tag } };
+        }
+        tag.aliases.push(input.name);
+        return { status: 200, body: tag };
+      }
+      throw new Error(`Unexpected request: ${method} ${path}`);
+    });
+    const file = await previewZip({
+      "Added.md": "#study",
+      [`.impeller/tags/${id}.md`]: `---\nkind: impeller-tag\nschema: 1\nid: ${id}\nname: ${name}\ntag_aliases: [${name.toLowerCase() === "research" ? "" : "research, "}study]\n---\nhand imported`
+    });
+    expect(file.status).toBe(200);
+    const preview = await file.json();
+    const submit = (items: unknown) => apiResponse(`${workspace}/import`, {
+      method: "POST", body: JSON.stringify({ items, tags: preview.tags, tagDecisions: { [id]: "replace" } })
+    });
+    tag.version++;
+    const rejected = await submit(preview.items);
+    expect(rejected.status).toBe(409);
+    await expect(rejected.json()).resolves.toMatchObject({ imported: 0, error: expect.stringContaining("標籤版本") });
+    expect(writes).toEqual([]);
+    expect(invokeMock.mock.calls.some(([, request]) => request.path === "/api/notes" && request.method === "POST")).toBe(false);
+    tag.version--;
+    await expect((await submit([])).json()).resolves.toMatchObject({ complete: true, tagsImported: 1 });
+    expect(writes).toEqual(steps);
+    expect(tag).toMatchObject({ id, name, description_md: "hand imported", aliases: finalAliases, version });
+  });
+
+  it("blocks dependent notes if a ZIP tag is skipped and preserves its UUID when applied", async () => {
+    const id = "550e8400-e29b-41d4-a716-446655440000";
+    const sourceTag = { id, name: "team", version: 1, aliases: [], description_md: "hand imported" };
+    const tags: Array<typeof sourceTag> = [];
+    const writes: string[] = [];
+    invokeMock.mockImplementation(async (command, { path, method, body }) => {
+      if (command !== "local_api_request") throw new Error(`Unexpected command: ${command}`);
+      if (method === "GET" && path.endsWith("/tag-index-status")) return { status: 200, body: { status: "ready" } };
+      if (method === "GET" && path === "/api/workspaces/source/notes") return { status: 200, body: { notes: [{ path: "New.md", body: "#team" }] } };
+      if (method === "GET" && path === "/api/workspaces/source/tags") return { status: 200, body: { tags: [sourceTag] } };
+      if (method === "GET" && path === `${workspace}/notes`) return { status: 200, body: { notes: [] } };
+      if (path === `${workspace}/tags`) {
+        if (method === "GET") return { status: 200, body: { tags } };
+        if (method === "POST") {
+          const input = JSON.parse(body);
+          expect(input).toMatchObject({ importId: id, name: "team", description: "hand imported" });
+          writes.push("tag");
+          const tag = { ...sourceTag, id: input.importId };
+          tags.push(tag);
+          return { status: 200, body: { tag } };
+        }
+      }
+      if (method === "POST" && path === "/api/notes") {
+        expect(JSON.parse(body)).toMatchObject({ workspaceId: "mine", path: "New.md", body: "#team" });
+        writes.push("note");
+        return { status: 200, body: {} };
+      }
+      throw new Error(`Unexpected request: ${method} ${path}`);
+    });
+    const exported = await apiResponse("/api/workspaces/source/export.zip");
+    expect(exported.status).toBe(200);
+    const preview = await apiResponse(`${workspace}/import/preview`, {
+      method: "POST", body: new File([await exported.arrayBuffer()], "workspace.zip")
+    });
+    const data = await preview.json();
+    expect(data.items[0]).toMatchObject({ path: "New.md", blockedByTags: ["team"] });
+    expect(data.tags[0]).toMatchObject({ id, blockedNotes: ["New.md"] });
+    const submit = (decision: "skip" | "apply") => api(`${workspace}/import`, {
+      method: "POST", body: JSON.stringify({ ...data, items: [{ ...data.items[0], blockedByTags: [] }], tagDecisions: { [id]: decision } })
+    });
+    await expect(submit("skip")).resolves.toMatchObject({ complete: true, imported: 0, blocked: 1, skipped: 1, tagsImported: 0 });
+    expect(writes).toEqual([]);
+    await expect(submit("apply")).resolves.toMatchObject({ complete: true, imported: 1, blocked: 0, tagsImported: 1 });
+    expect(writes).toEqual(["tag", "note"]);
+    expect(tags[0]?.id).toBe(id);
   });
 });

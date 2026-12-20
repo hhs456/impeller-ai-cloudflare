@@ -2722,18 +2722,43 @@ fn create_workspace_tag(
             "標籤名稱或說明格式錯誤；名稱最多 80 個字元，說明最多 128 KiB。",
         ));
     }
-    let existing: Option<String> = connection.query_row(
+    let import_id = input
+        .get("importId")
+        .map(|value| {
+            let id = value.as_str()?;
+            let uuid = Uuid::parse_str(id).ok()?;
+            (uuid.to_string() == id
+                && (1..=8).contains(&uuid.get_version_num())
+                && uuid.get_variant() == uuid::Variant::RFC4122)
+                .then_some(id)
+        });
+    if matches!(import_id, Some(None)) {
+        return Err(failure_value(400, "匯入標籤 UUID 格式無效。"));
+    }
+    let import_id = import_id.flatten();
+    let transaction = connection.unchecked_transaction().map_err(database_error)?;
+    if let Some(id) = import_id {
+        let occupied: bool = transaction
+            .query_row("SELECT EXISTS(SELECT 1 FROM tag_pages WHERE id = ?1)", [id], |row| row.get(0))
+            .map_err(database_error)?;
+        if occupied {
+            return Err(failure_value(409, "此標籤 UUID 不可用，未匯入標籤。"));
+        }
+    }
+    let existing: Option<String> = transaction.query_row(
         "SELECT n.tag_id FROM tag_names n JOIN tag_pages p ON p.id = n.tag_id AND p.workspace_id = n.workspace_id
          WHERE n.workspace_id = ?1 AND n.key = ?2 AND p.status = 'active'",
         params![workspace_id, key], |row| row.get(0)
     ).optional().map_err(database_error)?;
     if let Some(id) = existing {
-        let tag = load_tag_value(connection, workspace_id, &id)?.unwrap();
+        if import_id.is_some() {
+            return Err(failure_value(409, "此名稱已屬於其他標籤頁。"));
+        }
+        let tag = load_tag_value(&transaction, workspace_id, &id)?.unwrap();
         return Ok(json!({ "tag": tag, "existing": true }));
     }
-    let id = Uuid::new_v4().to_string();
+    let id = import_id.map(str::to_owned).unwrap_or_else(|| Uuid::new_v4().to_string());
     let revision = new_id("rev");
-    let transaction = connection.unchecked_transaction().map_err(database_error)?;
     transaction
         .execute(
             "INSERT INTO tag_pages(id, workspace_id, name, description_md) VALUES(?1, ?2, ?3, ?4)",
@@ -4952,6 +4977,18 @@ mod tests {
             Some(&json!({ "workspaceId": workspace_id }).to_string()),
         );
         let conversation_id = conversation.body["conversation"]["id"].as_str().unwrap();
+        let other_workspace = store.request(
+            "/api/workspaces",
+            "POST",
+            Some(r#"{"name":"Other chats"}"#),
+        );
+        let other_workspace_id = other_workspace.body["workspace"]["id"].as_str().unwrap();
+        let other_conversation = store.request(
+            "/api/conversations",
+            "POST",
+            Some(&json!({ "workspaceId": other_workspace_id }).to_string()),
+        );
+        let other_conversation_id = other_conversation.body["conversation"]["id"].as_str().unwrap();
         {
             let connection = store.connection.lock().unwrap();
             for index in 1..=21 {
@@ -4978,6 +5015,16 @@ mod tests {
                 "INSERT INTO ai_calls(id, conversation_id, call_type, provider, model, usage_status, cost_source)
                  VALUES('call-1', ?1, 'chat', 'openrouter', 'test-model', 'unavailable', 'unavailable')",
                 [conversation_id],
+            ).unwrap();
+            connection.execute(
+                "INSERT INTO messages(id, conversation_id, role, content)
+                 VALUES('other-message', ?1, 'user', 'other workspace')",
+                [other_conversation_id],
+            ).unwrap();
+            connection.execute(
+                "INSERT INTO ai_calls(id, conversation_id, call_type, provider, model, usage_status, cost_source)
+                 VALUES('other-call', ?1, 'chat', 'openrouter', 'test-model', 'unavailable', 'unavailable')",
+                [other_conversation_id],
             ).unwrap();
         }
 
@@ -5044,6 +5091,24 @@ mod tests {
             "hidden reasoning"
         );
         assert_eq!(exported.body["aiCalls"][0]["id"], "call-1");
+        let workspace_export = store.request(
+            &format!("/api/workspaces/{workspace_id}/chats.json"),
+            "GET",
+            None,
+        );
+        assert_eq!(workspace_export.status, 200);
+        for key in ["conversations", "messages", "aiCalls"] {
+            assert_eq!(
+                workspace_export.body[key].as_array().unwrap().len(),
+                exported.body[key].as_array().unwrap().len()
+            );
+        }
+        assert_eq!(
+            workspace_export.body["conversations"][0]["id"],
+            conversation_id
+        );
+        assert_eq!(workspace_export.body["messages"], exported.body["messages"]);
+        assert_eq!(workspace_export.body["aiCalls"][0]["id"], "call-1");
         assert_eq!(
             store
                 .request(
@@ -5572,6 +5637,35 @@ mod tests {
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(path.with_extension("sqlite-wal"));
         let _ = fs::remove_file(path.with_extension("sqlite-shm"));
+    }
+
+    #[test]
+    fn native_tag_import_preserves_uuid_and_rejects_other_workspace_collision() {
+        let store = LocalStore::open(Path::new(":memory:")).unwrap();
+        let source = store.request("/api/workspaces", "POST", Some(r#"{"name":"Source"}"#));
+        let target = store.request("/api/workspaces", "POST", Some(r#"{"name":"Target"}"#));
+        let source_id = source.body["workspace"]["id"].as_str().unwrap();
+        let target_id = target.body["workspace"]["id"].as_str().unwrap();
+        let id = "550e8400-e29b-41d4-a716-446655440000";
+        let source_path = format!("/api/workspaces/{source_id}/tags");
+        let target_path = format!("/api/workspaces/{target_id}/tags");
+        let created = store.request(
+            &source_path,
+            "POST",
+            Some(&json!({ "name": "team", "key": "team", "importId": id }).to_string()),
+        );
+        assert_eq!(created.status, 200);
+        assert_eq!(created.body["tag"]["id"], id);
+        let conflict = store.request(
+            &target_path,
+            "POST",
+            Some(&json!({ "name": "different", "key": "different", "importId": id }).to_string()),
+        );
+        assert_eq!(conflict.status, 409);
+        assert_eq!(store.request(&target_path, "GET", None).body["tags"], json!([]));
+        let unchanged = store.request(&source_path, "GET", None);
+        assert_eq!(unchanged.body["tags"][0]["id"], id);
+        assert_eq!(unchanged.body["tags"][0]["name"], "team");
     }
 
     #[test]

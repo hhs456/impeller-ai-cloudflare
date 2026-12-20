@@ -1,6 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
 import JSZip from "jszip";
-import { parse as parseYaml } from "yaml";
 import {
   buildAgentActionConfirmation,
   isAgentWriteTool,
@@ -9,10 +8,11 @@ import {
   type AgentActionConfirmation
 } from "../../worker/agent-actions";
 import { CAPABILITY_CATALOG, getToolCapability, TOOL_CATALOG, validateToolArguments } from "../../worker/capabilities";
+import { classifyImportArchivePath, inspectZipCentralDirectory, parseTagPageMarkdown } from "../../shared/zip-import-rules";
 import { buildAgentUIGuide, findAgentOperations, sanitizeAgentUIContext } from "../../worker/agent-operations";
 import { apiResponse } from "./api";
 import type { AgentImportHandoff, ImportItem, ImportTagItem } from "./types";
-import { buildNoteIndex, parseNoteMarkdown } from "../../shared/note-markdown";
+import { buildNoteIndex, noteTagKey, parseNoteMarkdown } from "../../shared/note-markdown";
 import type { SimilarNoteSearch } from "../../shared/agent-note-types";
 
 type NativeToolCall = {
@@ -68,63 +68,114 @@ async function digestFile(file: Blob) {
 }
 
 function normalizeZipPath(value: string) {
-  const path = value.replaceAll("\\", "/").replace(/^\.\//u, "");
-  if (!path || path.startsWith("/") || /^[a-z]:/iu.test(path) || path.split("/").some((part) => part === ".." || part === "")) return null;
-  return path.toLowerCase().endsWith(".md") ? path : null;
+  const classified = classifyImportArchivePath(value);
+  return classified.kind === "markdown" ? classified.path : null;
+}
+
+type WorkspaceTagDefinition = { id: string; name: string; aliases: string[]; description_md: string; version: number };
+
+function tagNameOwners(tags: WorkspaceTagDefinition[]) {
+  const owners = new Map<string, string>();
+  for (const tag of tags) for (const name of [tag.name, ...tag.aliases]) {
+    const key = noteTagKey(name);
+    if (key) owners.set(key, tag.id);
+  }
+  return owners;
+}
+
+function unresolvedTagImports(content: string, tags: ImportTagItem[], owners: Map<string, string>) {
+  const keys = new Set(parseNoteMarkdown(content).tags.map(({ key }) => key));
+  return tags.filter((tag) => [tag.name, ...tag.aliases].some((label) => {
+    const key = noteTagKey(label);
+    return key && keys.has(key) && owners.get(key) !== tag.id;
+  }));
 }
 
 async function unpackWorkspaceZip(workspaceId: string, file: File) {
   if (file.size > 15 * 1024 * 1024) throw new Error("ZIP 壓縮檔超過 15 MiB。");
-  const zip = await JSZip.loadAsync(file, { checkCRC32: true, createFolders: false });
+  const archive = await file.arrayBuffer();
+  const inspection = inspectZipCentralDirectory(archive);
+  if (inspection === "duplicate") throw new Error("ZIP 含重複原始 entry path，已取消匯入。");
+  if (inspection === "unsupported") throw new Error("不支援 ZIP64 或多磁碟 ZIP。");
+  // Inspect all declared sizes before inflating any entry, including unsupported files.
+  const zip = await JSZip.loadAsync(archive, { checkCRC32: false, createFolders: false });
   const entries = Object.values(zip.files).filter((entry) => !entry.dir);
-  if (entries.length > 1000) throw new Error("ZIP 項目超過 1,000 個。");
-  const current = await getWorkspaceNotes(workspaceId);
-  const pathMap = new Map(current.notes.map((note) => [String(note.path).toLocaleLowerCase(), note]));
-  const titleMap = new Set(current.notes.map((note) => String(note.title).toLocaleLowerCase()));
-  const existingTags = (await localApi<{ tags: Array<Record<string, unknown>> }>(`/api/workspaces/${encodeURIComponent(workspaceId)}/tags`)).tags;
-  const items: ImportItem[] = [];
-  const tags: ImportTagItem[] = [];
+  if (entries.length > 500) throw new Error("ZIP 項目超過 500 個。");
+  let declaredTotal = 0;
   const seen = new Set<string>();
-  let skippedUnsupported = 0;
-  let totalBytes = 0;
-  for (const entry of entries) {
-    if (entry.unsafeOriginalName) throw new Error("ZIP 含有路徑穿越項目。");
-    if (seen.has(entry.name.toLocaleLowerCase())) throw new Error(`ZIP 內含重複路徑：${entry.name}`);
-    seen.add(entry.name.toLocaleLowerCase());
+  const planned = entries.map((entry) => {
+    const original = entry.unsafeOriginalName ?? entry.name;
+    const tagMatch = /^\.impeller\/tags\/([0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})\.md$/u.exec(original);
+    const classified = classifyImportArchivePath(original);
+    if (!tagMatch && classified.kind === "unsafe") throw new Error("ZIP 含有不安全的路徑。");
+    const path = tagMatch ? original : classified.kind === "markdown" ? classified.path : null;
+    const key = (path ?? original.replaceAll("\\", "/")).toLocaleLowerCase();
+    if (seen.has(key)) throw new Error(`ZIP 內含重複路徑：${original}`);
+    seen.add(key);
     const permissions = typeof entry.unixPermissions === "number" ? entry.unixPermissions : 0;
     if ((permissions & 0o170000) === 0o120000) throw new Error("ZIP 連結項目不受支援。");
     const declaredSize = (entry as unknown as { _data?: { uncompressedSize?: number } })._data?.uncompressedSize;
-    if (typeof declaredSize === "number" && declaredSize > 2 * 1024 * 1024) throw new Error(`單一 ZIP 項目超過 2 MiB：${entry.name}`);
-    const tagMatch = entry.name.match(/^\.impeller\/tags\/([\w-]+)\.md$/u);
-    if (tagMatch) {
-      const text = await entry.async("string");
-      const separator = text.indexOf("\n---");
-      if (separator < 0 || !text.startsWith("---\n")) throw new Error(`標籤頁格式無效：${entry.name}`);
-      const header = parseYaml(text.slice(4, separator)) as Record<string, unknown>;
-      if (header.kind !== "impeller-tag" || header.schema !== 1 || header.id !== tagMatch[1]) throw new Error(`標籤頁中繼資料無效：${entry.name}`);
-      const name = typeof header.name === "string" ? header.name : "";
-      const aliases = Array.isArray(header.tag_aliases) ? header.tag_aliases.filter((alias): alias is string => typeof alias === "string") : [];
-      const description = text.slice(separator + 5);
-      const conflict = existingTags.find((item) => item.id === header.id || String(item.name).toLocaleLowerCase() === name.toLocaleLowerCase());
-      tags.push({ id: String(header.id), path: entry.name, content: text, name, aliases, description,
-        conflict: conflict ? "content" : null, unchanged: false, existingVersion: typeof conflict?.version === "number" ? conflict.version : undefined,
-        conflictingNames: [], blockedNotes: [] });
-      totalBytes += new TextEncoder().encode(text).length;
-      if (totalBytes > 25 * 1024 * 1024) throw new Error("ZIP 解壓後總大小超過 25 MiB。");
-      continue;
-    }
-    const path = normalizeZipPath(entry.name);
+    if (typeof declaredSize !== "number") throw new Error("ZIP 缺少可驗證的檔案大小。");
+    if (declaredSize > 2 * 1024 * 1024) throw new Error(`單一 ZIP 項目超過 2 MiB：${original}`);
+    declaredTotal += declaredSize;
+    if (declaredTotal > 25 * 1024 * 1024) throw new Error("ZIP 解壓後總大小超過 25 MiB。");
+    return { entry, path, tagMatch };
+  });
+  const current = await getWorkspaceNotes(workspaceId);
+  const pathMap = new Map(current.notes.map((note) => [String(note.path).toLocaleLowerCase(), note]));
+  const titleMap = new Set(current.notes.map((note) => String(note.title).toLocaleLowerCase()));
+  const existingTags = planned.some(({ tagMatch }) => tagMatch)
+    ? (await localApi<{ tags: WorkspaceTagDefinition[] }>(`/api/workspaces/${encodeURIComponent(workspaceId)}/tags`)).tags : [];
+  const existingOwners = tagNameOwners(existingTags);
+  const items: ImportItem[] = [];
+  const tags: ImportTagItem[] = [];
+  let skippedUnsupported = 0;
+  let totalBytes = 0;
+  for (const { entry, path, tagMatch } of planned) {
     if (!path) { skippedUnsupported++; continue; }
     const content = await entry.async("string");
     const bytes = new TextEncoder().encode(content).byteLength;
-    if (bytes > 2 * 1024 * 1024) throw new Error(`單一 Markdown 超過 2 MiB：${path}`);
+    if (bytes > 2 * 1024 * 1024) throw new Error(`單一 ZIP 項目超過 2 MiB：${path}`);
     totalBytes += bytes;
     if (totalBytes > 25 * 1024 * 1024) throw new Error("ZIP 解壓後總大小超過 25 MiB。");
+    if (tagMatch) {
+      const page = parseTagPageMarkdown(content, tagMatch[1]);
+      if (!page) throw new Error(`標籤頁中繼資料無效：${path}`);
+      const existing = existingTags.find(({ id }) => id === page.id);
+      const unchanged = Boolean(existing && existing.name === page.name && existing.description_md === page.description
+        && JSON.stringify([...existing.aliases].sort()) === JSON.stringify([...page.aliases].sort()));
+      tags.push({ ...page, path, content, conflict: existing && !unchanged ? "content" : null, unchanged,
+        existingVersion: existing?.version, conflictingNames: [], blockedNotes: [] });
+      continue;
+    }
     const existing = pathMap.get(path.toLocaleLowerCase());
     const title = path.split("/").at(-1)!.replace(/\.md$/iu, "").toLocaleLowerCase();
     const titleConflict = !existing && titleMap.has(title);
-    items.push({ path, content, conflict: Boolean(existing), existingNoteId: existing?.id as string | undefined,
+    items.push({ path, content, conflict: Boolean(existing), unchanged: existing?.body === content, existingNoteId: existing?.id as string | undefined,
       existingVersion: existing?.version as number | undefined, ...(titleConflict ? { blockedByTags: ["同標題筆記"] } : {}) });
+  }
+  if (tags.length) {
+    const incoming = new Map<string, Set<string>>();
+    for (const tag of tags) for (const label of [tag.name, ...tag.aliases]) {
+      const key = noteTagKey(label)!;
+      const owners = incoming.get(key) ?? new Set<string>();
+      owners.add(tag.id);
+      incoming.set(key, owners);
+    }
+    for (const tag of tags) {
+      tag.conflictingNames = [tag.name, ...tag.aliases].filter((label) => {
+        const key = noteTagKey(label)!;
+        const owner = existingOwners.get(key);
+        return (owner && owner !== tag.id) || incoming.get(key)!.size > 1;
+      });
+      if (tag.conflictingNames.length) tag.conflict = "name";
+    }
+    for (const item of items) {
+      const blocked = unresolvedTagImports(item.content, tags, existingOwners);
+      if (!blocked.length) continue;
+      item.blockedByTags = [...(item.blockedByTags ?? []), ...blocked.map(({ name }) => name)];
+      for (const tag of blocked) tag.blockedNotes.push(item.path);
+    }
   }
   const expectedConflicts = items.filter((item) => item.conflict && item.existingVersion !== undefined)
     .map((item) => `${item.path}@${item.existingVersion}`);
@@ -152,8 +203,9 @@ export async function nativeImportPreviewResponse(path: string, file: File) {
   try {
     const workspaceId = decodeURIComponent(match[1]!);
     const parsed = await unpackWorkspaceZip(workspaceId, file);
-    return Response.json({ items: parsed.items, tags: parsed.tags, summary: {
-      files: parsed.items.length, conflicts: parsed.summary.conflicts, skippedUnsupported: parsed.skippedUnsupported
+    const items = parsed.items.map((item) => item.unchanged ? { ...item, conflict: false } : item);
+    return Response.json({ items, tags: parsed.tags, summary: {
+      files: items.length, conflicts: items.filter((item) => item.conflict).length, skippedUnsupported: parsed.skippedUnsupported
     } }, { headers: { "cache-control": "no-store" } });
   } catch (cause) {
     return Response.json({ error: cause instanceof Error ? cause.message : "ZIP 預覽失敗。" }, { status: 409 });
@@ -333,20 +385,113 @@ export async function nativeWorkspaceImportResponse(path: string, rawBody: strin
     return Response.json({ error: "匯入請求格式無效。" }, { status: 400 });
   }
   const items = Array.isArray(input.items) ? input.items : [];
-  const tags = Array.isArray(input.tags) ? input.tags : [];
-  if (items.length > 500 || tags.length > 500) return Response.json({ error: "匯入項目超過 500 個限制。" }, { status: 413 });
-  let imported = 0, replaced = 0, skipped = 0, unchanged = 0, tagsImported = 0, tagsSkipped = 0;
+  const tagItems = Array.isArray(input.tags) ? input.tags : [];
+  if (items.length + tagItems.length > 500) return Response.json({ error: "匯入項目超過 500 個限制。" }, { status: 413 });
+  let imported = 0, replaced = 0, skipped = 0, unchanged = 0, blocked = 0, tagsImported = 0, tagsSkipped = 0;
   try {
     const current = await getWorkspaceNotes(workspaceId);
     const currentByPath = new Map(current.notes.map((note) => [String(note.path).toLocaleLowerCase(), note]));
-    const actualConflicts = items.filter((item) => currentByPath.has(item.path.toLocaleLowerCase()))
-      .map((item) => `${item.path}@${String(currentByPath.get(item.path.toLocaleLowerCase())!.version)}`).sort();
-    const submittedConflicts = Object.entries(input.conflicts ?? {}).map(([path, mode]) => {
-      const note = currentByPath.get(path.toLocaleLowerCase());
-      return note && (mode === "replace" || mode === "skip") ? `${path}@${String(note.version)}` : `${path}@missing`;
-    }).sort();
-    if (submittedConflicts.some((value) => value.includes("@missing")) || JSON.stringify(actualConflicts) !== JSON.stringify(submittedConflicts)) {
+    const tagPath = `/api/workspaces/${encodeURIComponent(workspaceId)}/tags`;
+    const encoder = new TextEncoder();
+    let totalBytes = 0;
+    const tagIds = new Set<string>();
+    const tags = tagItems.map((tag) => {
+      const page = typeof tag.content === "string" && parseTagPageMarkdown(tag.content, tag.id);
+      if (!page || tag.id !== page.id || tag.path !== `.impeller/tags/${page.id}.md` || tagIds.has(page.id)) {
+        throw new Error("標籤頁 metadata 或檔案 UUID 無效。");
+      }
+      tagIds.add(page.id);
+      totalBytes += encoder.encode(tag.content).byteLength;
+      return { ...tag, ...page };
+    });
+    const conflictingPaths = new Set<string>();
+    const unchangedPaths = new Set<string>();
+    for (const item of items) {
+      const existing = currentByPath.get(item.path.toLocaleLowerCase());
+      if (!existing) continue;
+      if (item.unchanged && existing.body === item.content) unchangedPaths.add(item.path);
+      else conflictingPaths.add(item.path);
+    }
+    const decisions = Object.entries(input.conflicts ?? {});
+    if (decisions.some(([path, mode]) => (!conflictingPaths.has(path) && !unchangedPaths.has(path)) || (mode !== "replace" && mode !== "skip"))
+      || [...conflictingPaths].some((path) => !decisions.some(([submitted]) => submitted === path))) {
       return Response.json({ complete: false, imported: 0, skipped: 0, error: "匯入預覽中的衝突已變更，請重新預覽。" }, { status: 409 });
+    }
+
+    const seen = new Set<string>();
+    for (const item of items) {
+      const normalized = normalizeZipPath(item.path);
+      const key = item.path.toLocaleLowerCase();
+      const contentBytes = typeof item.content === "string" ? encoder.encode(item.content).byteLength : Infinity;
+      if (!normalized || normalized !== item.path || seen.has(key) || contentBytes > 2 * 1024 * 1024) throw new Error(`筆記路徑或內容無效：${item.path}`);
+      seen.add(key);
+      totalBytes += contentBytes;
+      const existing = currentByPath.get(key);
+      if (existing?.id !== item.existingNoteId || existing?.version !== item.existingVersion) {
+        throw new Error("匯入預覽的筆記版本已變更，請重新預覽。");
+      }
+    }
+    if (totalBytes > 25 * 1024 * 1024) throw new Error("筆記與標籤總大小超過 25 MiB。");
+
+    const currentTags = tags.length ? (await localApi<{ tags: WorkspaceTagDefinition[] }>(tagPath)).tags : [];
+    let owners = tagNameOwners(currentTags);
+    const proposedOwners = new Map(owners);
+    const changes = [];
+    for (const tag of tags) {
+      const decision = input.tagDecisions?.[tag.id] ?? "skip";
+      const existing = currentTags.find(({ id }) => id === tag.id);
+      if (decision === "skip" || (decision === "apply" && existing)) { tagsSkipped++; continue; }
+      if (decision !== "apply" && decision !== "replace") throw new Error("標籤匯入選擇格式無效。");
+      if (decision === "replace" && (!existing || tag.existingVersion !== existing.version)) {
+        throw new Error("匯入預覽的標籤版本已變更，請重新預覽。");
+      }
+      const rename = existing && existing.name !== tag.name;
+      const labels = [tag.name, ...tag.aliases];
+      for (const label of labels) {
+        const key = noteTagKey(label)!;
+        const owner = proposedOwners.get(key);
+        if (owner && owner !== tag.id) throw new Error(`標籤名稱 #${label} 已屬於其他標籤，筆記尚未匯入。`);
+        proposedOwners.set(key, tag.id);
+      }
+      const currentKeys = new Set(existing ? [existing.name, ...existing.aliases].map(noteTagKey) : []);
+      const finalKeys = new Set([...currentKeys, ...labels.map(noteTagKey)]);
+      const newAliases = tag.aliases.filter((alias) => !currentKeys.has(noteTagKey(alias)));
+      if (finalKeys.size > 65) throw new Error("更新標籤後別名超過 64 個，筆記尚未匯入。");
+      changes.push({ tag, existing, rename, newAliases });
+    }
+
+    let tagWrites = 0;
+    try {
+      for (const { tag, existing, rename, newAliases } of changes) {
+        const pagePath = `${tagPath}/${tag.id}`;
+        let expectedVersion = tag.existingVersion;
+        if (rename) {
+          const { references } = await localApi<{ references: Array<{ id: string; version: number }> }>(
+            `${pagePath}/rename-preview`, "POST", { name: tag.name });
+          const { tag: renamed } = await localApi<{ tag: WorkspaceTagDefinition }>(`${pagePath}/rename`, "POST", {
+            version: expectedVersion, name: tag.name, expectedReferences: references.map(({ id, version }) => ({ id, version }))
+          });
+          expectedVersion = renamed.version;
+          tagWrites++;
+        }
+        const { tag: saved } = existing
+          ? await localApi<{ tag: WorkspaceTagDefinition }>(pagePath, "PATCH", { version: expectedVersion, description: tag.description })
+          : await localApi<{ tag: WorkspaceTagDefinition }>(tagPath, "POST", { importId: tag.id, name: tag.name, description: tag.description });
+        tagWrites++;
+        if (saved.id !== tag.id) throw new Error("標籤頁識別碼與 ZIP 不相符。");
+        let version = saved.version;
+        for (const name of newAliases) {
+          const updated = await localApi<{ version: number }>(`${pagePath}/aliases`, "POST", { version, name });
+          version = updated.version;
+        }
+        tagsImported++;
+      }
+      if (changes.length) owners = tagNameOwners((await localApi<{ tags: WorkspaceTagDefinition[] }>(tagPath)).tags);
+    } catch (cause) {
+      if (!tagWrites) throw cause;
+      return Response.json({ complete: false, stage: "tags", imported, skipped, unchanged, blocked, tagsImported, tagsSkipped,
+        remainingPaths: items.map(({ path }) => path), error: cause instanceof Error ? cause.message : "標籤匯入未完成。"
+      }, { headers: { "cache-control": "no-store" } });
     }
 
     const working = current.notes.map((note) => ({ id: String(note.id), path: String(note.path), title: String(note.title), body: String(note.body ?? "") }));
@@ -355,14 +500,9 @@ export async function nativeWorkspaceImportResponse(path: string, rawBody: strin
     const wikiBlocked = new Set<string>();
     const safeItems: ImportItem[] = [];
     for (const item of items) {
-      const normalized = normalizeZipPath(item.path);
-      const contentBytes = new TextEncoder().encode(item.content).byteLength;
-      if (!normalized || normalized !== item.path || contentBytes > 2 * 1024 * 1024) throw new Error(`筆記路徑或內容無效：${item.path}`);
       const existing = currentByPath.get(item.path.toLocaleLowerCase());
-      if (item.conflict && (!existing || existing.id !== item.existingNoteId || existing.version !== item.existingVersion)) {
-        throw new Error("匯入預覽的筆記版本已變更，請重新預覽。");
-      }
-      if (!existing && item.blockedByTags?.length) continue;
+      if (!unchangedPaths.has(item.path) && tags.length && unresolvedTagImports(item.content, tags, owners).length) { blocked++; continue; }
+      if (unchangedPaths.has(item.path) || (existing && input.conflicts?.[item.path] === "skip")) continue;
       const title = item.path.split("/").at(-1)!.replace(/\.md$/iu, "");
       if (!existing && current.notes.some((note) => String(note.title).toLocaleLowerCase() === title.toLocaleLowerCase())) continue;
       const proposed = { id: String(existing?.id ?? `import:${item.path}`), path: item.path, title, body: item.content };
@@ -388,48 +528,29 @@ export async function nativeWorkspaceImportResponse(path: string, rawBody: strin
       safeItems.push(item);
     }
 
-    skipped = items.length - safeItems.length;
-    for (const item of safeItems) {
+    unchanged = unchangedPaths.size;
+    skipped = items.length - safeItems.length - unchanged;
+    for (const [index, item] of safeItems.entries()) {
       const existing = currentByPath.get(item.path.toLocaleLowerCase());
-      if (existing) {
-        const mode = input.conflicts?.[item.path] ?? "skip";
-        if (mode === "skip") { skipped++; continue; }
-        if (mode !== "replace" || item.unchanged) { unchanged++; continue; }
-        await localApi(`/api/notes/${encodeURIComponent(String(existing.id))}`, "PUT", { body: item.content, version: existing.version });
-        replaced++;
-      } else {
-        await localApi("/api/notes", "POST", { workspaceId, path: item.path, body: item.content });
-        imported++;
+      try {
+        if (existing) {
+          await localApi(`/api/notes/${encodeURIComponent(String(existing.id))}`, "PUT", { body: item.content, version: existing.version });
+          imported++;
+          replaced++;
+        } else {
+          await localApi("/api/notes", "POST", { workspaceId, path: item.path, body: item.content });
+          imported++;
+        }
+      } catch (cause) {
+        if (!imported && !tagsImported) throw cause;
+        return Response.json({ complete: false, imported, replaced, skipped, unchanged, blocked, tagsImported, tagsSkipped,
+          failedPath: item.path, remainingPaths: safeItems.slice(index).map(({ path }) => path),
+          error: cause instanceof Error ? cause.message : "匯入失敗。"
+        }, { headers: { "cache-control": "no-store" } });
       }
     }
 
-    const currentTagsResponse = await localApi<{ tags: Array<Record<string, unknown>> }>(`/api/workspaces/${encodeURIComponent(workspaceId)}/tags`);
-    for (const tag of tags) {
-      const decision = input.tagDecisions?.[tag.id] ?? "skip";
-      if (decision === "skip") { tagsSkipped++; continue; }
-      const existing = currentTagsResponse.tags.find((row) => row.id === tag.id || String(row.name).toLocaleLowerCase() === tag.name.toLocaleLowerCase());
-      if (existing && decision === "apply") { tagsSkipped++; continue; }
-      if (existing && decision === "replace") {
-        if (String(existing.name).toLocaleLowerCase() !== tag.name.toLocaleLowerCase()) { tagsSkipped++; continue; }
-        let version = Number(existing.version);
-        await localApi(`/api/workspaces/${encodeURIComponent(workspaceId)}/tags/${encodeURIComponent(String(existing.id))}`, "PATCH", { version, description: tag.description });
-        const aliases = Array.isArray(existing.aliases) ? existing.aliases as string[] : [];
-        for (const alias of tag.aliases) if (!aliases.some((name) => name.toLocaleLowerCase() === alias.toLocaleLowerCase())) {
-          const updated = await localApi<Record<string, unknown>>(`/api/workspaces/${encodeURIComponent(workspaceId)}/tags/${encodeURIComponent(String(existing.id))}/aliases`, "POST", { version, name: alias });
-          if (typeof updated.version === "number") version = updated.version;
-        }
-        tagsImported++;
-      } else if (!existing) {
-        const created = await localApi<{ tag: Record<string, unknown> }>(`/api/workspaces/${encodeURIComponent(workspaceId)}/tags`, "POST", { name: tag.name, description: tag.description });
-        let version = Number(created.tag.version ?? 1);
-        for (const alias of tag.aliases.slice(0, 64)) {
-          const updated = await localApi<Record<string, unknown>>(`/api/workspaces/${encodeURIComponent(workspaceId)}/tags/${encodeURIComponent(String(created.tag.id))}/aliases`, "POST", { version, name: alias });
-          if (typeof updated.version === "number") version = updated.version;
-        }
-        tagsImported++;
-      } else tagsSkipped++;
-    }
-    return Response.json({ complete: true, imported, replaced, skipped, unchanged, tagsImported, tagsSkipped, wikiBlocked: [...wikiBlocked].map((path) => ({ path })), blocked: 0 }, { headers: { "cache-control": "no-store" } });
+    return Response.json({ complete: true, imported, replaced, skipped, unchanged, tagsImported, tagsSkipped, wikiBlocked: [...wikiBlocked].map((path) => ({ path })), blocked }, { headers: { "cache-control": "no-store" } });
   } catch (cause) {
     return Response.json({ complete: false, imported, replaced, skipped, unchanged, tagsImported, tagsSkipped,
       error: cause instanceof Error ? cause.message : "匯入失敗。" }, { status: 409 });
