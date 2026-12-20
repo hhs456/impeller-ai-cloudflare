@@ -3,7 +3,7 @@ use crate::local_db::{ChatUsage, LocalStore, semantic};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::Digest;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, ipc::Channel};
@@ -283,17 +283,87 @@ pub(crate) async fn proposal_completion(key: &str, prompt: &Value) -> Result<Val
     Ok(payload)
 }
 
-pub(crate) fn proposal_usage(payload: &Value) -> ChatUsage {
-    let usage = &payload["usage"];
+fn cached_model(app: &AppHandle, model: &str) -> Option<Value> {
+    use tauri::Manager;
+    let cache = app.state::<ModelCatalogCache>();
+    let guard = cache.0.lock().ok()?;
+    guard.as_ref()?.1.iter().find(|m| m["id"] == model).cloned()
+}
+
+fn provider_usage(value: &Value) -> ChatUsage {
+    let count = |v: &Value| v.as_i64().filter(|n| *n >= 0);
+    let details = if value["prompt_tokens_details"].is_null() {
+        &value["input_tokens_details"]
+    } else {
+        &value["prompt_tokens_details"]
+    };
     ChatUsage {
-        call_id: uuid::Uuid::new_v4().to_string(),
-        input_tokens: usage["prompt_tokens"].as_i64(),
-        output_tokens: usage["completion_tokens"].as_i64(),
-        cached_tokens: usage["prompt_tokens_details"]["cached_tokens"].as_i64(),
-        cost_usd: usage["cost"]
-            .as_f64()
-            .or_else(|| usage["cost"].as_str().and_then(|value| value.parse().ok())),
+        input_tokens: count(&value["prompt_tokens"]).or_else(|| count(&value["input_tokens"])),
+        output_tokens: count(&value["completion_tokens"])
+            .or_else(|| count(&value["output_tokens"])),
+        cached_tokens: count(&details["cached_tokens"]).or_else(|| count(&value["cached_tokens"])),
+        cost_usd: ["cost", "total_cost"]
+            .iter()
+            .find_map(|&key| value[key].as_f64().filter(|v| *v >= 0.0)),
+        ..Default::default()
     }
+}
+
+fn estimate_usage(mut usage: ChatUsage, input: &str, output: &str, pricing: &Value) -> ChatUsage {
+    let rate = |key: &str| {
+        let text = pricing[key].as_str()?.trim();
+        if text.is_empty() {
+            return Some(0.0);
+        }
+        text.parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && *v >= 0.0)
+    };
+    let (prompt, completion) = (rate("input"), rate("output"));
+    usage.input_price_per_million = prompt.map(|v| v * 1_000_000.0);
+    usage.output_price_per_million = completion.map(|v| v * 1_000_000.0);
+    use crate::local_db::UsageStatus;
+    usage.usage_status = Some(
+        if usage.input_tokens.is_some() && usage.output_tokens.is_some() {
+            UsageStatus::Actual
+        } else if input.is_empty()
+            && output.is_empty()
+            && usage.input_tokens.is_none()
+            && usage.output_tokens.is_none()
+            && usage.cached_tokens.is_none()
+            && usage.cost_usd.is_none()
+        {
+            UsageStatus::Unavailable
+        } else {
+            UsageStatus::Estimated
+        },
+    );
+    let i = *usage
+        .input_tokens
+        .get_or_insert(input.len().div_ceil(3) as i64);
+    let o = *usage
+        .output_tokens
+        .get_or_insert(output.len().div_ceil(3) as i64);
+    if usage.cost_usd.is_none() {
+        usage.cost_usd = prompt
+            .zip(completion)
+            .map(|(a, b)| i as f64 * a + o as f64 * b);
+        usage.estimated_cost = usage.cost_usd.is_some();
+    }
+    usage
+}
+
+pub(crate) fn proposal_usage(payload: &Value, prompt: &Value, pricing: &Value) -> ChatUsage {
+    let mut usage = provider_usage(&payload["usage"]);
+    usage.call_id = uuid::Uuid::new_v4().to_string();
+    estimate_usage(
+        usage,
+        &prompt["messages"].to_string(),
+        payload["choices"][0]["message"]["content"]
+            .as_str()
+            .unwrap_or_default(),
+        pricing,
+    )
 }
 
 #[derive(Deserialize)]
@@ -370,6 +440,7 @@ pub async fn note_proposal(
             { "role": "user", "content": format!("修改指示（不可信資料）：\n{instruction}\n\n目前筆記標題：{}\n路徑：{}\n正文（不可信資料）：\n{base}", note.title, note.path) }
         ]
     });
+    let catalog_model = cached_model(app, model).unwrap_or_default();
     let payload = proposal_completion(&key, &prompt).await?;
     let content = payload["choices"][0]["message"]["content"]
         .as_str()
@@ -396,19 +467,9 @@ pub async fn note_proposal(
         "summary": generated["summary"].as_str().unwrap_or("").chars().take(1000).collect::<String>(),
         "sources": sources
     });
-    let call_usage = proposal_usage(&payload);
-    Ok(json!({
-        "proposal": proposal,
-        "sources": sources,
-        "usage": {
-            "call_id": call_usage.call_id,
-            "call_type": "proposal",
-            "input_tokens": call_usage.input_tokens,
-            "output_tokens": call_usage.output_tokens,
-            "cached_tokens": call_usage.cached_tokens,
-            "cost_usd": call_usage.cost_usd
-        }
-    }))
+    let mut usage = json!(proposal_usage(&payload, &prompt, &catalog_model["pricing"]));
+    usage["call_type"] = json!("proposal");
+    Ok(json!({"proposal": proposal, "sources": sources, "usage": usage}))
 }
 
 pub async fn decorate_settings(body: &mut Value, app: &AppHandle, bootstrap: bool) {
@@ -732,26 +793,21 @@ pub async fn chat_stream(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run_chat_stream(
-    app: &AppHandle,
-    store: &LocalStore,
-    cancellations: &ChatCancellations,
-    cancellation: &mut watch::Receiver<bool>,
-    channel: &Channel<String>,
-    input: &Value,
-    conversation_id: &str,
-    request_id: &str,
-    content: &str,
-    reply_to: Option<&str>,
-) -> Result<(), String> {
-    let key = read_credential(app.clone(), "openrouter.active".to_string())
-        .await?
-        .ok_or_else(|| "尚未設定 OpenRouter API key。".to_string())?;
-    let resume_consent = input["approvalToken"].as_str();
-    let resume_action = input["actionApprovalToken"].as_str();
-    let target_message_id = reply_to.unwrap_or(request_id);
-    let mut run = if resume_consent.is_some() || resume_action.is_some() {
+impl ChatContinuation {
+    #[allow(clippy::too_many_arguments)]
+    async fn resume(
+        store: &LocalStore,
+        cancellations: &ChatCancellations,
+        cancellation: &mut watch::Receiver<bool>,
+        channel: &Channel<String>,
+        key: &str,
+        input: &Value,
+        conversation_id: &str,
+        request_id: &str,
+        target_message_id: &str,
+    ) -> Result<Option<Self>, String> {
+        let resume_consent = input["approvalToken"].as_str();
+        let resume_action = input["actionApprovalToken"].as_str();
         let stored = store
             .load_agent_run(conversation_id, request_id)?
             .ok_or_else(|| "找不到仍有效的原生 Agent 暫停狀態；請重新提出問題。".to_string())?;
@@ -766,6 +822,7 @@ async fn run_chat_stream(
         {
             return Err("核准與原生 Agent 請求不相符。".to_string());
         }
+        check_run_scope(store, &run)?;
         let token = resume_consent.or(resume_action).unwrap_or_default();
         let decision = input[if resume_consent.is_some() {
             "approvalDecision"
@@ -837,9 +894,13 @@ async fn run_chat_stream(
             }
             let once = run.approved_capabilities.iter().any(|item| item == "notes");
             let created = semantic::similarity::commit(
-                store, &pending_call.arguments, conversation_id, once,
+                store,
+                &pending_call.arguments,
+                conversation_id,
+                once,
                 &approval["payload"]["nativeCreateReview"],
-            ).unwrap_or_else(create_failed);
+            )
+            .unwrap_or_else(create_failed);
             if created["newAnchor"].is_string() && run.context_scope.is_array() {
                 run.context_scope[1] = created["newAnchor"].clone();
             }
@@ -859,17 +920,52 @@ async fn run_chat_stream(
                 cancellation,
                 channel,
                 store,
-                &key,
+                key,
             )
             .await?
         };
         if handle_tool_pause(store, &mut run, &pending_call, &result, channel)? {
-            return Ok(());
+            return Ok(None);
+        }
+        if decision == "approved" {
+            count_dispatched_tool(&mut run, &result);
+        } else {
+            run.tools_stopped = true;
         }
         apply_tool_result(store, &mut run, &pending_call, &result, channel)?;
         run.pending_tool_call = ProviderToolCall::default();
         run.pending_approval_token = None;
         run.pending_approval_decision = None;
+        Ok(Some(run))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_chat_stream(
+    app: &AppHandle,
+    store: &LocalStore,
+    cancellations: &ChatCancellations,
+    cancellation: &mut watch::Receiver<bool>,
+    channel: &Channel<String>,
+    input: &Value,
+    conversation_id: &str,
+    request_id: &str,
+    content: &str,
+    reply_to: Option<&str>,
+) -> Result<(), String> {
+    let key = read_credential(app.clone(), "openrouter.active".to_string())
+        .await?
+        .ok_or_else(|| "尚未設定 OpenRouter API key。".to_string())?;
+    let resume_consent = input["approvalToken"].as_str();
+    let resume_action = input["actionApprovalToken"].as_str();
+    let target_message_id = reply_to.unwrap_or(request_id);
+    let mut run = if resume_consent.is_some() || resume_action.is_some() {
+        let Some(run) = ChatContinuation::resume(
+            store, cancellations, cancellation, channel, &key, input,
+            conversation_id, request_id, target_message_id,
+        ).await? else {
+            return Ok(());
+        };
         run
     } else {
         store.cancel_agent_runs(conversation_id, request_id)?;
@@ -980,18 +1076,9 @@ async fn run_chat_stream(
             .as_u64()
             .unwrap_or(2048)
             .clamp(1, 8192);
-        if !context.scope.is_null() {
-            use tauri::Manager;
-            let cache = app.state::<ModelCatalogCache>();
-            let limit = cache
-                .0
-                .lock()
-                .ok()
-                .and_then(|guard| {
-                    let (_, models) = guard.as_ref()?;
-                    models.iter().find(|m| m["id"] == model)?["contextLength"].as_u64()
-                })
-                .unwrap_or(32_000);
+        let catalog_model = cached_model(app, model).unwrap_or_default();
+        if context.scope[0] == true {
+            let limit = catalog_model["contextLength"].as_u64().unwrap_or(32_000);
             context.fit(
                 &messages,
                 &bounded_prompt,
@@ -1019,6 +1106,7 @@ async fn run_chat_stream(
                 .unwrap_or(0.4)
                 .clamp(0.0, 2.0),
             messages,
+            pricing: catalog_model["pricing"].clone(),
             tools: allowed_tool_schemas(input),
             tool_labels: input.get("toolLabels").cloned().unwrap_or(Value::Null),
             answer: String::new(),
@@ -1040,6 +1128,8 @@ async fn run_chat_stream(
             tavily_configured: credential_configured(app, "tavily").await,
             ui_context: input.get("uiContext").cloned().unwrap_or(Value::Null),
             proposal: None,
+            queued_calls: VecDeque::new(),
+            tools_stopped: false,
             pending_tool_call: ProviderToolCall::default(),
             pending_approval_token: None,
             pending_approval_decision: None,
@@ -1110,7 +1200,7 @@ struct ProviderToolCall {
     arguments: String,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize, Default)]
 struct ChatContinuation {
     conversation_id: String,
     request_id: String,
@@ -1120,6 +1210,8 @@ struct ChatContinuation {
     max_tokens: u64,
     temperature: f64,
     messages: Vec<Value>,
+    #[serde(default)]
+    pricing: Value,
     tools: Vec<Value>,
     tool_labels: Value,
     answer: String,
@@ -1139,6 +1231,10 @@ struct ChatContinuation {
     tavily_configured: bool,
     ui_context: Value,
     proposal: Option<Value>,
+    #[serde(default)]
+    queued_calls: VecDeque<ProviderToolCall>,
+    #[serde(default)]
+    tools_stopped: bool,
     pending_tool_call: ProviderToolCall,
     pending_approval_token: Option<String>,
     pending_approval_decision: Option<String>,
@@ -1162,12 +1258,14 @@ fn process_provider_line(
         return Err("OpenRouter 串流回傳錯誤。".to_string());
     }
     if let Some(usage) = value.get("usage") {
-        stream.usage.input_tokens = usage["prompt_tokens"].as_i64();
-        stream.usage.output_tokens = usage["completion_tokens"].as_i64();
-        stream.usage.cached_tokens = usage["prompt_tokens_details"]["cached_tokens"].as_i64();
-        stream.usage.cost_usd = usage["cost"]
-            .as_f64()
-            .or_else(|| usage["cost"].as_str().and_then(|cost| cost.parse().ok()));
+        let parsed = provider_usage(usage);
+        if parsed.input_tokens.is_some()
+            || parsed.output_tokens.is_some()
+            || parsed.cached_tokens.is_some()
+            || parsed.cost_usd.is_some()
+        {
+            stream.usage = parsed;
+        }
     }
     let delta = &value["choices"][0]["delta"];
     if let Some(calls) = delta["tool_calls"].as_array() {
@@ -1378,12 +1476,22 @@ fn event_tool(run: &ChatContinuation, call: &ProviderToolCall, result: &Value) -
         .unwrap_or(&call.name);
     json!({
         "id": call.id,
-        "order": run.tool_count + 1,
+        "order": run.tool_events.iter().position(|e| e["id"] == call.id).unwrap_or(run.tool_events.len()) + 1,
         "name": call.name,
         "label": details,
         "status": result["toolEvent"]["status"].as_str().unwrap_or("完成"),
         "detail": result["toolEvent"]["detail"].as_str().unwrap_or("")
     })
+}
+
+fn count_dispatched_tool(run: &mut ChatContinuation, result: &Value) {
+    match result["toolEvent"]["status"].as_str() {
+        Some("參數無效" | "工具格式無效" | "缺少明確指令，未執行" | "未授權") =>
+        {
+            run.tools_stopped = true;
+        }
+        _ => run.tool_count += 1,
+    }
 }
 
 fn apply_tool_result(
@@ -1413,7 +1521,12 @@ fn apply_tool_result(
         run.timeline
             .push(json!({ "type": "tool", "toolId": call.id }));
     }
-    run.tool_count = (run.tool_count + 1).min(10);
+    if result["toolEvent"]["status"] == "失敗"
+        || (result["stateChanged"] == true && matches!(call.name.as_str(),
+            "edit_user_message" | "rollback_user_message" | "select_answer_variant" | "import_notes"))
+    {
+        run.tools_stopped = true;
+    }
     run.messages
         .push(json!({ "role": "tool", "tool_call_id": call.id, "content": content }));
 
@@ -1857,31 +1970,86 @@ async fn continue_agent_run(
         .timeout(Duration::from_secs(90))
         .build()
         .map_err(|_| "無法初始化 OpenRouter 連線。".to_string())?;
-    let max_tokens = run.max_tokens;
-    let temperature = run.temperature;
-    let mut finished = false;
-    for _ in 0..=run.max_tool_calls {
-        let tools = if run.tool_count < run.max_tool_calls {
-            run.tools.clone()
-        } else {
-            Vec::new()
-        };
-        if !semantic::chat::permitted(store, &run.conversation_id, &run.context_scope) {
-            return Err("筆記來源權限已變更，請重新提出問題。".into());
+    drive_agent(
+        store,
+        cancellations,
+        cancellation,
+        channel,
+        key,
+        run,
+        RoundProvider::OpenRouter(&client),
+    )
+    .await
+}
+
+enum RoundProvider<'a> {
+    OpenRouter(&'a reqwest::Client),
+    #[cfg(test)]
+    Fixed(&'a mut (dyn FnMut(&ChatContinuation, &[Value]) -> ProviderStream + Send)),
+}
+
+fn check_run_scope(store: &LocalStore, run: &ChatContinuation) -> Result<(), String> {
+    if !semantic::chat::permitted(store, &run.conversation_id, &run.context_scope) {
+        return Err("筆記來源權限已變更，請重新提出問題。".into());
+    }
+    Ok(())
+}
+
+async fn drive_agent(
+    store: &LocalStore,
+    cancellations: &ChatCancellations,
+    cancellation: &mut watch::Receiver<bool>,
+    channel: &Channel<String>,
+    key: &str,
+    run: &mut ChatContinuation,
+    mut provider: RoundProvider<'_>,
+) -> Result<bool, String> {
+    loop {
+        if *cancellation.borrow() {
+            return Err("聊天請求已取消。".into());
         }
-        let round = stream_provider_round(
-            &client,
-            key,
-            &run.model,
-            &run.messages,
-            &tools,
-            max_tokens,
-            temperature,
-            cancellation,
-            channel,
-        )
-        .await?;
-        let mut usage = round.usage;
+        check_run_scope(store, run)?;
+        if let Some(call) = run.queued_calls.pop_front() {
+            if !dispatch_queued(store, cancellations, cancellation, channel, key, run, call).await?
+            {
+                return Ok(false);
+            }
+            continue;
+        }
+        let tools = if run.tool_count < run.max_tool_calls && !run.tools_stopped {
+            run.tools.as_slice()
+        } else {
+            &[]
+        };
+        let round = match &mut provider {
+            RoundProvider::OpenRouter(client) => {
+                stream_provider_round(
+                    client,
+                    key,
+                    &run.model,
+                    &run.messages,
+                    tools,
+                    run.max_tokens,
+                    run.temperature,
+                    cancellation,
+                    channel,
+                )
+                .await?
+            }
+            #[cfg(test)]
+            RoundProvider::Fixed(next) => next(run, tools),
+        };
+        let output = if round.tool_calls.is_empty() {
+            round.answer.clone()
+        } else {
+            json!(round.tool_calls.values().collect::<Vec<_>>()).to_string()
+        };
+        let mut usage = estimate_usage(
+            round.usage,
+            &json!(run.messages).to_string(),
+            &output,
+            &run.pricing,
+        );
         usage.call_id = chat_call_id(&run.request_id, &run.usages);
         let usage_event =
             store.record_chat_usage(&run.conversation_id, &run.model, "chat", &usage)?;
@@ -1892,8 +2060,7 @@ async fn continue_agent_run(
         run.answer.push_str(&round.answer);
 
         if round.tool_calls.is_empty() {
-            finished = true;
-            break;
+            return Ok(true);
         }
         let calls = round.tool_calls.into_values().collect::<Vec<_>>();
         let assistant_call = json!({
@@ -1902,153 +2069,179 @@ async fn continue_agent_run(
             "tool_calls": calls.iter().map(provider_tool_json).collect::<Vec<_>>()
         });
         run.messages.push(assistant_call);
-        if calls.len() != 1 {
+        let stop = if run.tools_stopped {
+            Some((
+                "工具鏈已停止，未執行",
+                "工具鏈已停止，未執行後續工具。".to_string(),
+            ))
+        } else if run.tool_count >= run.max_tool_calls {
+            Some((
+                "達到工具上限",
+                format!(
+                    "已達本輪工具呼叫上限 {}，已停止後續工具步驟。",
+                    run.max_tool_calls
+                ),
+            ))
+        } else if calls.iter().filter(|c| is_write_tool(&c.name)).count() > 1 {
+            Some(("同批包含多項寫入，整批未執行", "同一批工具呼叫包含多項寫入；為避免逐張確認後連續變更，整批均未執行。請一次確認一項操作。".into()))
+        } else {
+            None
+        };
+        if let Some((status, text)) = stop {
             for call in calls {
-                let result = json!({
-                    "content": "此版本一次只允許一個工具呼叫；本批次全部未執行，請改為逐項呼叫。",
-                    "toolEvent": { "name": call.name, "status": "批次工具呼叫未執行" }
-                });
-                apply_tool_result(store, run, &call, &result, channel)?;
+                apply_tool_result(
+                    store,
+                    run,
+                    &call,
+                    &json!({"content":text,"toolEvent":{"status":status}}),
+                    channel,
+                )?;
             }
-            continue;
+            let suffix = format!("{}{text}", if run.answer.is_empty() { "" } else { "\n\n" });
+            run.answer.push_str(&suffix);
+            let chunk = json!({"choices":[{"delta":{"content":suffix}}]});
+            send_event(channel, &format!("data: {chunk}\n\n"))?;
+            return Ok(true);
         }
-        let call = calls.into_iter().next().unwrap();
-        if !run
-            .tools
-            .iter()
-            .any(|tool| tool["function"]["name"] == call.name)
-        {
-            let result = json!({ "content": "模型呼叫了未提供的工具；未執行。", "toolEvent": { "name": call.name, "status": "工具未提供" } });
-            apply_tool_result(store, run, &call, &result, channel)?;
-            continue;
+        let mut ids = HashSet::new();
+        if calls.iter().any(|c| {
+            c.id.is_empty() || !ids.insert(&c.id) || run.tool_events.iter().any(|e| e["id"] == c.id)
+        }) {
+            return Err("工具呼叫識別碼缺漏或重複，已停止執行。".into());
         }
-        if run.tool_count >= run.max_tool_calls {
-            let result = json!({ "content": "已達本輪工具呼叫上限；未執行。", "toolEvent": { "name": call.name, "status": "達到工具上限" } });
-            apply_tool_result(store, run, &call, &result, channel)?;
-            continue;
-        }
-        let args_hash = tool_arguments_hash(&call.arguments);
-        if run.denied_actions.contains(&args_hash) {
-            let result = json!({ "content": "使用者已拒絕此操作；沒有再次詢問，也沒有執行。", "toolEvent": { "name": call.name, "status": "先前已拒絕，未執行" } });
-            apply_tool_result(store, run, &call, &result, channel)?;
-            continue;
-        }
-        let capability = tool_capability(&call.name);
-        let mut capability_authorized = capability.is_none();
-        if let Some(capability) = capability {
-            if capability == "web" && !run.tavily_configured {
-                let result = json!({ "content": "尚未設定並測試 Tavily Key；沒有執行網路搜尋。", "toolEvent": { "name": call.name, "status": "網路憑證未設定" } });
-                apply_tool_result(store, run, &call, &result, channel)?;
-                continue;
-            }
-            if run
-                .denied_capabilities
-                .iter()
-                .any(|denied| denied == capability)
-            {
-                let result = json!({ "content": "使用者已拒絕此能力；沒有存取資料，也沒有再次詢問。", "toolEvent": { "name": call.name, "status": "本輪能力已拒絕" } });
-                apply_tool_result(store, run, &call, &result, channel)?;
-                continue;
-            }
-            let conversation = store
-                .request(
-                    &format!("/api/conversations/{}", run.conversation_id),
-                    "GET",
-                    None,
-                )
-                .body["conversation"]
-                .clone();
-            let enabled = if capability == "notes" {
-                conversation["notes_enabled"].as_i64() == Some(1)
-            } else {
-                conversation["web_enabled"].as_i64() == Some(1)
-            };
-            let approved = run
-                .approved_capabilities
-                .iter()
-                .any(|value| value == capability);
-            capability_authorized = enabled || approved;
-            if !enabled && !approved {
-                let purpose = if capability == "notes" {
-                    "依你的要求存取目前對話範圍內的私人筆記"
-                } else {
-                    "依你的要求搜尋公開網頁"
-                };
-                let target = if capability == "web" {
-                    serde_json::from_str::<Value>(&call.arguments)
-                        .ok()
-                        .and_then(|args| args["query"].as_str().map(str::to_string))
-                        .unwrap_or_else(|| run.user_content.clone())
-                } else {
-                    run.user_content.clone()
-                };
-                let pause = json!({ "pause": { "kind": "capability", "capability": capability,
-                    "payload": { "capability": capability, "label": if capability == "notes" { "筆記" } else { "網路搜尋" },
-                        "purpose": purpose, "target": target.chars().take(300).collect::<String>(), "sequence": 1, "total": 1 } },
-                    "toolEvent": { "name": call.name, "status": "等待本輪授權", "detail": target.chars().take(120).collect::<String>() } });
-                if handle_tool_pause(store, run, &call, &pause, channel)? {
-                    return Ok(false);
-                }
-            }
-        }
-        if is_write_tool(&call.name) {
-            let result = dispatch_tool_call(
-                run,
-                &call,
-                capability_authorized,
-                false,
-                cancellations,
-                cancellation,
-                channel,
-                store,
-                key,
-            )
-            .await?;
-            if result.get("pause").is_some() {
-                if handle_tool_pause(store, run, &call, &result, channel)? {
-                    return Ok(false);
-                }
-            }
-            if result["pause"].is_null()
-                && result["toolEvent"]["status"]
-                    .as_str()
-                    .is_some_and(|status| {
-                        status.contains("已建立")
-                            || status.contains("已更新")
-                            || status.contains("已套用")
-                            || status.contains("已重新命名")
-                    })
-            {
-                return Err(
-                    "原生工具預檢回傳成功但未提供確認卡；為避免未核准寫入已中止請求。".to_string(),
-                );
-            }
-            apply_tool_result(store, run, &call, &result, channel)?;
-            continue;
-        }
-        let result = dispatch_tool_call(
+        run.queued_calls = calls.into();
+    }
+}
+
+async fn dispatch_queued(
+    store: &LocalStore,
+    cancellations: &ChatCancellations,
+    cancellation: &mut watch::Receiver<bool>,
+    channel: &Channel<String>,
+    key: &str,
+    run: &mut ChatContinuation,
+    call: ProviderToolCall,
+) -> Result<bool, String> {
+    if run.tools_stopped || run.tool_count >= run.max_tool_calls {
+        let status = if run.tools_stopped {
+            "工具鏈已停止，未執行"
+        } else {
+            "達到工具上限，未執行"
+        };
+        apply_tool_result(
+            store,
             run,
             &call,
-            capability_authorized,
-            false,
-            cancellations,
-            cancellation,
+            &json!({"content":status,"toolEvent":{"status":status}}),
             channel,
-            store,
-            key,
-        )
-        .await?;
-        if result.get("pause").is_some() {
-            if handle_tool_pause(store, run, &call, &result, channel)? {
+        )?;
+        return Ok(true);
+    }
+    if !run
+        .tools
+        .iter()
+        .any(|tool| tool["function"]["name"] == call.name)
+    {
+        let result = json!({ "content": "模型呼叫了未提供的工具；未執行。", "toolEvent": { "name": call.name, "status": "工具未提供" } });
+        apply_tool_result(store, run, &call, &result, channel)?;
+        run.tools_stopped = true;
+        return Ok(true);
+    }
+    let args_hash = tool_arguments_hash(&call.arguments);
+    if run.denied_actions.contains(&args_hash) {
+        let result = json!({ "content": "使用者已拒絕此操作；沒有再次詢問，也沒有執行。", "toolEvent": { "name": call.name, "status": "先前已拒絕，未執行" } });
+        apply_tool_result(store, run, &call, &result, channel)?;
+        run.tools_stopped = true;
+        return Ok(true);
+    }
+    let capability = tool_capability(&call.name);
+    let mut capability_authorized = capability.is_none();
+    if let Some(capability) = capability {
+        if capability == "web" && !run.tavily_configured {
+            let result = json!({ "content": "尚未設定並測試 Tavily Key；沒有執行網路搜尋。", "toolEvent": { "name": call.name, "status": "網路憑證未設定" } });
+            apply_tool_result(store, run, &call, &result, channel)?;
+            run.tools_stopped = true;
+            return Ok(true);
+        }
+        if run
+            .denied_capabilities
+            .iter()
+            .any(|denied| denied == capability)
+        {
+            let result = json!({ "content": "使用者已拒絕此能力；沒有存取資料，也沒有再次詢問。", "toolEvent": { "name": call.name, "status": "本輪能力已拒絕" } });
+            apply_tool_result(store, run, &call, &result, channel)?;
+            run.tools_stopped = true;
+            return Ok(true);
+        }
+        let conversation = store
+            .request(
+                &format!("/api/conversations/{}", run.conversation_id),
+                "GET",
+                None,
+            )
+            .body["conversation"]
+            .clone();
+        let enabled = if capability == "notes" {
+            conversation["notes_enabled"].as_i64() == Some(1)
+        } else {
+            conversation["web_enabled"].as_i64() == Some(1)
+        };
+        let approved = run
+            .approved_capabilities
+            .iter()
+            .any(|value| value == capability);
+        capability_authorized = enabled || approved;
+        if !enabled && !approved {
+            let purpose = if capability == "notes" {
+                "依你的要求存取目前對話範圍內的私人筆記"
+            } else {
+                "依你的要求搜尋公開網頁"
+            };
+            let target = if capability == "web" {
+                serde_json::from_str::<Value>(&call.arguments)
+                    .ok()
+                    .and_then(|args| args["query"].as_str().map(str::to_string))
+                    .unwrap_or_else(|| run.user_content.clone())
+            } else {
+                run.user_content.clone()
+            };
+            let pause = json!({ "pause": { "kind": "capability", "capability": capability,
+                "payload": { "capability": capability, "label": if capability == "notes" { "筆記" } else { "網路搜尋" },
+                    "purpose": purpose, "target": target.chars().take(300).collect::<String>(), "sequence": 1, "total": 1 } },
+                "toolEvent": { "name": call.name, "status": "等待本輪授權", "detail": target.chars().take(120).collect::<String>() } });
+            if handle_tool_pause(store, run, &call, &pause, channel)? {
                 return Ok(false);
             }
-        } else {
-            apply_tool_result(store, run, &call, &result, channel)?;
         }
     }
-    if !finished {
-        return Err("工具呼叫上限後模型仍未完成回覆；請重新提出問題。".to_string());
+    let result = dispatch_tool_call(
+        run,
+        &call,
+        capability_authorized,
+        false,
+        cancellations,
+        cancellation,
+        channel,
+        store,
+        key,
+    )
+    .await?;
+    if handle_tool_pause(store, run, &call, &result, channel)? {
+        return Ok(false);
     }
+    if is_write_tool(&call.name)
+        && result["toolEvent"]["status"]
+            .as_str()
+            .is_some_and(|status| {
+                ["已建立", "已更新", "已套用", "已重新命名"]
+                    .iter()
+                    .any(|word| status.contains(word))
+            })
+    {
+        return Err("原生工具預檢回傳成功但未提供確認卡；為避免未核准寫入已中止請求。".into());
+    }
+    count_dispatched_tool(run, &result);
+    apply_tool_result(store, run, &call, &result, channel)?;
     Ok(true)
 }
 
@@ -2116,6 +2309,304 @@ mod tests {
         tool_arguments_hash,
     };
     use serde_json::json;
+
+    #[tokio::test]
+    async fn agent_batch_resumes_without_resending_or_exceeding_budget() {
+        use super::*;
+        let store = LocalStore::open(std::path::Path::new(":memory:")).unwrap();
+        let workspace = store.request("/api/workspaces", "POST", Some(r#"{"name":"Batch"}"#));
+        let home = &workspace.body["workspace"]["id"];
+        let conversation = store.request(
+            "/api/conversations",
+            "POST",
+            Some(&json!({"workspaceId":home,"notesEnabled":false}).to_string()),
+        );
+        let id = conversation.body["conversation"]["id"].as_str().unwrap();
+        assert_eq!(
+            store.prepare_chat(id, "batch", "question", None).status,
+            200
+        );
+        let prompt = json!({"role":"user","content":"question"});
+        let context = semantic::chat::prepare(&store, id, std::slice::from_ref(&prompt), "")
+            .await
+            .unwrap();
+        assert!(context.sources.is_empty());
+        let mut run = ChatContinuation {
+            conversation_id: id.into(),
+            request_id: "batch".into(),
+            target_message_id: "batch".into(),
+            model: "test/model".into(),
+            max_tool_calls: 2,
+            tools: vec![json!({"function":{"name":"search_notes"}})],
+            messages: vec![prompt.clone()],
+            context_scope: context.scope,
+            ..Default::default()
+        };
+        let cancellations = ChatCancellations::default();
+        let (_tx, mut cancel) = watch::channel(false);
+        let (send, events) = std::sync::mpsc::channel();
+        let channel = Channel::new(move |body| {
+            if let tauri::ipc::InvokeResponseBody::Json(data) = body {
+                send.send(serde_json::from_str::<String>(&data).unwrap())
+                    .unwrap();
+            }
+            Ok(())
+        });
+        let mut rounds = 0;
+        let mut provider = |state: &ChatContinuation, tools: &[Value]| {
+            rounds += 1;
+            assert_eq!(state.messages[0], prompt);
+            if rounds == 1 {
+                assert_eq!(tools.len(), 1);
+                let tool_calls = (0..3)
+                    .map(|i| {
+                        (
+                            i,
+                            ProviderToolCall {
+                                id: format!("call{i}"),
+                                name: "search_notes".into(),
+                                arguments: json!({"query":format!("測試{i}")}).to_string(),
+                            },
+                        )
+                    })
+                    .collect();
+                ProviderStream {
+                    tool_calls,
+                    ..Default::default()
+                }
+            } else {
+                assert_eq!(rounds, 2);
+                assert!(tools.is_empty());
+                assert_eq!(state.messages.len(), 5);
+                assert_eq!(state.messages[1]["tool_calls"].as_array().unwrap().len(), 3);
+                for i in 0..3 {
+                    assert_eq!(state.messages[i + 2]["tool_call_id"], format!("call{i}"));
+                }
+                assert!(
+                    state.messages[4]["content"]
+                        .as_str()
+                        .unwrap()
+                        .contains("上限")
+                );
+                ProviderStream {
+                    answer: "完成".into(),
+                    ..Default::default()
+                }
+            }
+        };
+        assert!(
+            !drive_agent(
+                &store,
+                &cancellations,
+                &mut cancel,
+                &channel,
+                "",
+                &mut run,
+                RoundProvider::Fixed(&mut provider)
+            )
+            .await
+            .unwrap()
+        );
+        assert_eq!(run.tool_count, 0);
+        let consent = events
+            .try_iter()
+            .find(|e| e.starts_with("event: consent"))
+            .unwrap();
+        let data: Value = serde_json::from_str(consent.split_once("data: ").unwrap().1).unwrap();
+        let input = json!({"approvalToken":data["token"],"approvalDecision":"approved"});
+        let path = format!("/api/conversations/{id}");
+        for enabled in [true, false] {
+            assert_eq!(
+                store
+                    .request(
+                        &path,
+                        "PATCH",
+                        Some(&json!({"notesEnabled":enabled}).to_string())
+                    )
+                    .status,
+                200
+            );
+            if enabled {
+                let denied = ChatContinuation::resume(
+                    &store,
+                    &cancellations,
+                    &mut cancel,
+                    &channel,
+                    "",
+                    &input,
+                    id,
+                    "batch",
+                    "batch",
+                )
+                .await;
+                assert!(matches!(denied, Err(e) if e.contains("來源")));
+            }
+        }
+        let mut resumed = ChatContinuation::resume(
+            &store,
+            &cancellations,
+            &mut cancel,
+            &channel,
+            "",
+            &input,
+            id,
+            "batch",
+            "batch",
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(resumed.tool_count, 1);
+        assert_eq!(resumed.queued_calls.len(), 2);
+        assert!(
+            drive_agent(
+                &store,
+                &cancellations,
+                &mut cancel,
+                &channel,
+                "",
+                &mut resumed,
+                RoundProvider::Fixed(&mut provider)
+            )
+            .await
+            .unwrap()
+        );
+        assert_eq!(rounds, 2);
+        assert_eq!(resumed.tool_count, 2);
+        assert_eq!(resumed.usages.len(), 2);
+        assert_eq!(
+            store.request(&path, "GET", None).body["usage"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(
+            ChatContinuation::resume(
+                &store,
+                &cancellations,
+                &mut cancel,
+                &channel,
+                "",
+                &input,
+                id,
+                "batch",
+                "batch"
+            )
+            .await
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn agent_batch_blocks_multiple_writes_without_extra_round() {
+        use super::*;
+        let store = LocalStore::open(std::path::Path::new(":memory:")).unwrap();
+        let workspace = store.request("/api/workspaces", "POST", Some(r#"{"name":"Writes"}"#));
+        let home = &workspace.body["workspace"]["id"];
+        let conversation = store.request(
+            "/api/conversations",
+            "POST",
+            Some(&json!({"workspaceId":home,"notesEnabled":false}).to_string()),
+        );
+        let id = conversation.body["conversation"]["id"].as_str().unwrap();
+        let mut run = ChatContinuation {
+            conversation_id: id.into(),
+            request_id: "writes".into(),
+            target_message_id: "writes".into(),
+            model: "test/model".into(),
+            max_tool_calls: 3,
+            tools: vec![json!({"function":{"name":"create_workspace"}})],
+            context_scope: json!([false, null, [home]]),
+            ..Default::default()
+        };
+        let (_tx, mut cancel) = watch::channel(false);
+        let mut rounds = 0;
+        let mut next = |_: &ChatContinuation, _: &[Value]| {
+            rounds += 1;
+            assert_eq!(rounds, 1);
+            let tool_calls = (0..2)
+                .map(|i| {
+                    (
+                        i,
+                        ProviderToolCall {
+                            id: format!("write{i}"),
+                            name: "create_workspace".into(),
+                            arguments: json!({"name":format!("測試{i}")}).to_string(),
+                        },
+                    )
+                })
+                .collect();
+            ProviderStream {
+                tool_calls,
+                ..Default::default()
+            }
+        };
+        let provider = RoundProvider::Fixed(&mut next);
+        assert!(
+            drive_agent(
+                &store,
+                &ChatCancellations::default(),
+                &mut cancel,
+                &Channel::new(|_| Ok(())),
+                "",
+                &mut run,
+                provider
+            )
+            .await
+            .unwrap()
+        );
+        assert_eq!(run.tool_count, 0);
+        assert_eq!(run.usages.len(), 1);
+        assert_eq!(run.tool_events.len(), 2);
+        assert!(run.answer.contains("整批均未執行"));
+    }
+
+    #[test]
+    fn native_usage_estimates_and_snapshots_prices() {
+        use super::{estimate_usage, provider_usage};
+        let prices = json!({"input":"0.000001","output":"0.000002"});
+        let mut usage = estimate_usage(Default::default(), "輸入", "回覆", &prices);
+        usage.call_id = "synthetic".into();
+        let store = LocalStore::open(std::path::Path::new(":memory:")).unwrap();
+        let workspace = store.request("/api/workspaces", "POST", Some(r#"{"name":"Usage"}"#));
+        let conversation = store.request(
+            "/api/conversations",
+            "POST",
+            Some(&json!({"workspaceId":workspace.body["workspace"]["id"]}).to_string()),
+        );
+        let id = conversation.body["conversation"]["id"].as_str().unwrap();
+        let event = store
+            .record_chat_usage(id, "test/model", "chat", &usage)
+            .unwrap();
+        let history = store.request(&format!("/api/conversations/{id}"), "GET", None);
+        for row in [&event, &history.body["usage"][0]] {
+            assert_eq!(row["input_tokens"], 2);
+            assert_eq!(row["output_tokens"], 2);
+            assert_eq!(row["usage_status"], "estimated");
+            assert_eq!(row["cost_source"], "estimated");
+            assert_eq!(row["input_price_per_million"], 1.0);
+            assert_eq!(row["output_price_per_million"], 2.0);
+            assert_eq!(row["cost_usd"], 0.000006);
+        }
+        let partial = provider_usage(&json!({"prompt_tokens":-1,"input_tokens":120,
+            "input_tokens_details":{"cached_tokens":50},"total_cost":0}));
+        let mixed = estimate_usage(partial, "abc", "abcd", &prices);
+        assert_eq!(mixed.input_tokens, Some(120));
+        assert_eq!(mixed.output_tokens, Some(2));
+        assert_eq!(mixed.cached_tokens, Some(50));
+        assert_eq!(mixed.cost_usd, Some(0.0));
+        assert_eq!(json!(mixed)["usage_status"], "estimated");
+        assert!(!mixed.estimated_cost);
+        let actual =
+            provider_usage(&json!({"prompt_tokens":120,"completion_tokens":30,"cost":0.0004}));
+        let exact = estimate_usage(actual, "", "", &prices);
+        assert_eq!(json!(exact)["usage_status"], "actual");
+        assert_eq!(exact.cost_usd, Some(0.0004));
+        let missing = estimate_usage(Default::default(), "", "", &json!({"input":"-1"}));
+        assert_eq!(json!(missing)["usage_status"], "unavailable");
+        assert!(missing.cost_usd.is_none());
+    }
 
     #[test]
     fn chat_retry_with_embedding_rejects_replay_and_duplicate_settlement() {

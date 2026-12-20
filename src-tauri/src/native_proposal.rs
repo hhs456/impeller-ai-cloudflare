@@ -256,7 +256,8 @@ pub(crate) async fn request(
         reply.body["conversation"].clone()
     };
     let payload = native_ai::proposal_completion(&key, &prompt).await?;
-    finish(store, &d, conversation, ctx, web, &payload)
+    let usage = native_ai::proposal_usage(&payload, &prompt, &model.unwrap()["pricing"]);
+    finish(store, &d, conversation, ctx, web, &payload, usage)
 }
 
 fn finish(
@@ -266,12 +267,13 @@ fn finish(
     mut ctx: Context,
     web: Vec<Value>,
     payload: &Value,
+    call_usage: ChatUsage,
 ) -> Result<ApiReply, String> {
     let usage = store.record_chat_usage(
         conversation["id"].as_str().ok_or("缺少對話識別碼。")?,
         &d.model,
         "proposal",
-        &native_ai::proposal_usage(payload),
+        &call_usage,
     )?;
     if store
         .connection
@@ -432,6 +434,7 @@ mod tests {
             d.context(&store, &p).await.unwrap(),
             vec![],
             &mock,
+            native_ai::proposal_usage(&mock, &json!({}), &Value::Null),
         )
         .unwrap();
         assert_eq!(result.status, 200);
@@ -459,9 +462,17 @@ mod tests {
         );
         assert!(d.context(&store, &p).await.is_none());
         assert_eq!(
-            finish(&store, &d, conversation, ctx, vec![], &mock)
-                .unwrap()
-                .status,
+            finish(
+                &store,
+                &d,
+                conversation,
+                ctx,
+                vec![],
+                &mock,
+                native_ai::proposal_usage(&mock, &json!({}), &Value::Null)
+            )
+            .unwrap()
+            .status,
             409
         );
         assert!(matches!(Draft::load(&store,&target,input(&talk,"修改")),Err(e) if e.status==409));

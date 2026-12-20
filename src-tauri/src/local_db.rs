@@ -26,6 +26,39 @@ pub struct ChatUsage {
     pub output_tokens: Option<i64>,
     pub cached_tokens: Option<i64>,
     pub cost_usd: Option<f64>,
+    pub input_price_per_million: Option<f64>,
+    pub output_price_per_million: Option<f64>,
+    pub usage_status: Option<UsageStatus>,
+    #[serde(default)]
+    pub estimated_cost: bool,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UsageStatus {
+    Actual,
+    Estimated,
+    Unavailable,
+}
+
+impl ChatUsage {
+    fn sources(&self) -> (&'static str, &'static str) {
+        let tokens = match self.usage_status {
+            Some(UsageStatus::Estimated) => "estimated",
+            Some(UsageStatus::Unavailable) => "unavailable",
+            Some(UsageStatus::Actual) => "actual",
+            None if self.input_tokens.is_some() || self.output_tokens.is_some() => "actual",
+            None => "unavailable",
+        };
+        let cost = if self.estimated_cost {
+            "estimated"
+        } else if self.cost_usd.is_some() {
+            "actual"
+        } else {
+            "unavailable"
+        };
+        (tokens, cost)
+    }
 }
 
 #[derive(Clone)]
@@ -173,21 +206,13 @@ impl LocalStore {
             .connection
             .lock()
             .map_err(|_| "本機資料庫目前無法使用。".to_string())?;
-        let usage_status = if usage.input_tokens.is_some() || usage.output_tokens.is_some() {
-            "actual"
-        } else {
-            "unavailable"
-        };
-        let cost_source = if usage.cost_usd.is_some() {
-            "actual"
-        } else {
-            "unavailable"
-        };
+        let (usage_status, cost_source) = usage.sources();
         connection
             .execute(
                 "INSERT INTO ai_calls(id, conversation_id, message_id, call_type, provider, model,
-                input_tokens, output_tokens, cached_tokens, cost_usd, usage_status, cost_source)
-                 VALUES(?1, ?2, NULL, ?3, 'openrouter', ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                input_tokens, output_tokens, cached_tokens, cost_usd, usage_status, cost_source,
+                input_price_per_million, output_price_per_million)
+                 VALUES(?1, ?2, NULL, ?3, 'openrouter', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
              ON CONFLICT(id) DO NOTHING",
                 params![
                     usage.call_id,
@@ -199,7 +224,9 @@ impl LocalStore {
                     usage.cached_tokens,
                     usage.cost_usd,
                     usage_status,
-                    cost_source
+                    cost_source,
+                    usage.input_price_per_million,
+                    usage.output_price_per_million
                 ],
             )
             .map_err(|_| "無法保存 AI 用量。".to_string())?;
@@ -214,7 +241,8 @@ impl LocalStore {
             "id": usage.call_id, "message_id": Value::Null, "call_type": call_type, "provider": "openrouter",
             "model": model, "input_tokens": usage.input_tokens, "output_tokens": usage.output_tokens,
             "cached_tokens": usage.cached_tokens, "cost_usd": usage.cost_usd,
-            "input_price_per_million": null, "output_price_per_million": null,
+            "input_price_per_million": usage.input_price_per_million,
+            "output_price_per_million": usage.output_price_per_million,
             "usage_status": usage_status, "cost_source": cost_source, "created_at": created_at
         }))
     }
@@ -622,16 +650,7 @@ fn complete_chat(
         .map_err(database_error)?;
     let mut usage_record = Value::Null;
     if let Some(usage) = usage {
-        let usage_status = if usage.input_tokens.is_some() || usage.output_tokens.is_some() {
-            "actual"
-        } else {
-            "unavailable"
-        };
-        let cost_source = if usage.cost_usd.is_some() {
-            "actual"
-        } else {
-            "unavailable"
-        };
+        let (usage_status, cost_source) = usage.sources();
         let call_id = if usage.call_id.is_empty() {
             new_id("call")
         } else {
@@ -640,8 +659,9 @@ fn complete_chat(
         transaction
             .execute(
                 "INSERT INTO ai_calls(id, conversation_id, message_id, call_type, provider, model,
-                input_tokens, output_tokens, cached_tokens, cost_usd, usage_status, cost_source)
-             VALUES(?1, ?2, ?3, 'chat', 'openrouter', ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                input_tokens, output_tokens, cached_tokens, cost_usd, usage_status, cost_source,
+                input_price_per_million, output_price_per_million)
+             VALUES(?1, ?2, ?3, 'chat', 'openrouter', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                 params![
                     call_id,
                     conversation_id,
@@ -652,7 +672,9 @@ fn complete_chat(
                     usage.cached_tokens,
                     usage.cost_usd,
                     usage_status,
-                    cost_source
+                    cost_source,
+                    usage.input_price_per_million,
+                    usage.output_price_per_million
                 ],
             )
             .map_err(database_error)?;
@@ -660,7 +682,8 @@ fn complete_chat(
             "id": call_id, "message_id": assistant_message_id, "call_type": "chat", "provider": "openrouter",
             "model": model, "input_tokens": usage.input_tokens, "output_tokens": usage.output_tokens,
             "cached_tokens": usage.cached_tokens, "cost_usd": usage.cost_usd,
-            "input_price_per_million": null, "output_price_per_million": null,
+            "input_price_per_million": usage.input_price_per_million,
+            "output_price_per_million": usage.output_price_per_million,
             "usage_status": usage_status, "cost_source": cost_source
         });
     }

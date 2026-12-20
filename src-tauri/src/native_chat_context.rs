@@ -37,8 +37,8 @@ fn identity(s: &SearchScope) -> Value {
 }
 
 pub(crate) fn permitted(store: &LocalStore, id: &str, expected: &Value) -> bool {
-    expected.is_null()
-        || store
+    !expected.is_null()
+        && store
             .connection
             .lock()
             .ok()
@@ -406,7 +406,10 @@ async fn retrieve(
         let db = store.connection.lock().ok()?;
         let s = resolve(&db)?;
         if !s.notes_enabled {
-            return Some(Context::default());
+            return Some(Context {
+                scope: identity(&s),
+                ..Default::default()
+            });
         }
         let ctx = local(&db, &s, &q, mode)?;
         let cfg = settings(&db).ok()?;
