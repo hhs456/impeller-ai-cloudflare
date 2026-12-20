@@ -666,7 +666,7 @@ fn complete_chat(
     }
     for call_id in usage_ids {
         let linked = transaction.execute(
-            "UPDATE ai_calls SET message_id = ?1 WHERE id = ?2 AND conversation_id = ?3 AND call_type IN ('chat', 'proposal', 'embedding')",
+            "UPDATE ai_calls SET message_id = ?1 WHERE id = ?2 AND conversation_id = ?3 AND message_id IS NULL AND call_type IN ('chat', 'proposal', 'embedding')",
             params![assistant_message_id, call_id, conversation_id],
         ).map_err(database_error)?;
         if linked != 1 {

@@ -147,7 +147,7 @@ describe("native chat stream transport", () => {
     expect(invokeMock).toHaveBeenCalledOnce();
   });
 
-  it("cancels the native request when the caller aborts", async () => {
+  it.each(["signal", "reader"])("cancels the native request once via %s", async (source) => {
     let finish!: () => void;
     invokeMock.mockImplementation((command: string) => {
       if (command === "native_chat_stream") return new Promise<void>((resolve) => { finish = resolve; });
@@ -160,10 +160,12 @@ describe("native chat stream transport", () => {
       body: JSON.stringify({ requestId: "request-cancel" })
     });
 
+    if (source === "reader") await response.body!.getReader().cancel();
     controller.abort();
-    expect(invokeMock).toHaveBeenCalledWith("cancel_native_chat", { requestId: "request-cancel" });
+    expect(invokeMock.mock.calls.filter(([command]) => command === "cancel_native_chat"))
+      .toEqual([["cancel_native_chat", { requestId: "request-cancel" }]]);
     finish();
-    await response.body?.cancel();
+    if (source === "signal") await response.body?.cancel();
   });
 
   it("keeps native tool RPC events out of the renderer SSE stream", async () => {

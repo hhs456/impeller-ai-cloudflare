@@ -1835,6 +1835,16 @@ fn commit_approved_transfer(
     )
 }
 
+// prepare_chat uses the first model call ID to reject duplicate retries.
+// Embedding usage may already exist before that call.
+fn chat_call_id(request_id: &str, usages: &[ChatUsage]) -> String {
+    if usages.iter().any(|usage| usage.call_id == request_id) {
+        uuid::Uuid::new_v4().to_string()
+    } else {
+        request_id.to_owned()
+    }
+}
+
 async fn continue_agent_run(
     store: &LocalStore,
     cancellations: &ChatCancellations,
@@ -1872,11 +1882,7 @@ async fn continue_agent_run(
         )
         .await?;
         let mut usage = round.usage;
-        usage.call_id = if run.usages.is_empty() {
-            run.request_id.clone()
-        } else {
-            format!("{}-r{}", run.request_id, run.usages.len() + 1)
-        };
+        usage.call_id = chat_call_id(&run.request_id, &run.usages);
         let usage_event =
             store.record_chat_usage(&run.conversation_id, &run.model, "chat", &usage)?;
         let mut usage_event = usage_event;
@@ -2110,6 +2116,49 @@ mod tests {
         tool_arguments_hash,
     };
     use serde_json::json;
+
+    #[test]
+    fn chat_retry_with_embedding_rejects_replay_and_duplicate_settlement() {
+        let store = LocalStore::open(std::path::Path::new(":memory:")).unwrap();
+        let workspace = store.request("/api/workspaces", "POST", Some(r#"{"name":"Retry"}"#));
+        let conversation = store.request(
+            "/api/conversations",
+            "POST",
+            Some(&json!({"workspaceId":workspace.body["workspace"]["id"]}).to_string()),
+        );
+        let id = conversation.body["conversation"]["id"].as_str().unwrap();
+        assert_eq!(store.prepare_chat(id, "parent", "question", None).status, 200);
+        let retry = || store.prepare_chat(id, "retry", "question", Some("parent"));
+        assert_eq!(retry().status, 200);
+        let mut usages = Vec::new();
+        for kind in ["embedding", "chat", "chat"] {
+            let usage = super::ChatUsage {
+                call_id: if kind == "embedding" {
+                    "embedding-id".into()
+                } else {
+                    super::chat_call_id("retry", &usages)
+                },
+                input_tokens: Some(10),
+                ..Default::default()
+            };
+            store.record_chat_usage(id, "test/model", kind, &usage).unwrap();
+            usages.push(usage);
+            if kind == "chat" {
+                assert_eq!(retry().status, 409);
+            }
+        }
+        let ids: Vec<_> = usages.into_iter().map(|usage| usage.call_id).collect();
+        let settle = |answer| {
+            store.complete_chat(id, "parent", answer, "done", "test/model", None, &ids, &json!({}))
+        };
+        assert_eq!(settle("answer").status, 200);
+        assert_eq!(settle("duplicate").status, 409);
+        let history = store.request(&format!("/api/conversations/{id}"), "GET", None);
+        assert_eq!(history.body["messages"].as_array().unwrap().len(), 2);
+        let usage = history.body["usage"].as_array().unwrap();
+        assert_eq!(usage.len(), 3);
+        assert!(usage.iter().all(|item| item["message_id"] == "answer"));
+    }
 
     #[test]
     fn proposal_anchor_reads_sqlite_body_and_version_before_generation() {

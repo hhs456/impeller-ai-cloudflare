@@ -57,13 +57,18 @@ function chatStreamRequest(init?: RequestInit) {
         signal?.removeEventListener("abort", abort);
         controller.close();
       };
-      const abort = () => {
+      // A reader cancellation already closes the stream before calling cancel().
+      abortStream = () => {
         if (closed) return;
         closed = true;
+        signal?.removeEventListener("abort", abort);
         if (requestStarted) void invoke("cancel_native_chat", { requestId });
+      };
+      const abort = () => {
+        if (closed) return;
+        abortStream();
         controller.close();
       };
-      abortStream = abort;
       channel.onmessage = (event) => {
         if (closed) return;
         if (event.startsWith("event: native_tool_call\n")) {
