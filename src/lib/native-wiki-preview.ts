@@ -5,14 +5,14 @@ import type { NativeWikiNote } from "./native-wiki";
 
 type Note = NativeWikiNote & { workspace_id: string; version: number };
 
-export async function previewNativeWikiChange(encodedId: string, payload: string, get: (path: string) => Promise<Response>) {
-  let input;
+export async function handleNativeWikiChange(encodedId: string, payload: string, request: (path: string, init?: RequestInit) => Promise<Response>, save: boolean) {
+  let input: { body: string; version: number; path?: string } | null;
   try { input = JSON.parse(payload); } catch { input = null; }
   if (typeof input?.body !== "string" || !Number.isInteger(input.version)
     || (input.path !== undefined && typeof input.path !== "string")) {
     return Response.json({ error: "筆記內容、版本號或路徑格式錯誤。" }, { status: 400 });
   }
-  const response = await get(`/api/notes/${encodedId}`);
+  const response = await request(`/api/notes/${encodedId}`);
   if (!response.ok) return response;
   const note: Note = await response.json();
   const conflict = (error: string, code: string, details = {}) =>
@@ -28,9 +28,20 @@ export async function previewNativeWikiChange(encodedId: string, payload: string
   if (removed && candidate.metadataError) {
     return conflict("無法從提交的 YAML 讀取原有別名；請先在 Markdown 原始碼中修正檔首 YAML。", "invalid_alias_metadata");
   }
-  if (!added.size && !removed && path === note.path) return Response.json({ ok: true });
+  const body = input.body;
+  const finish = (members?: Note[]) => {
+    if (!save) return Response.json({ ok: true });
+    return request(`/api/notes/${encodedId}`, {
+      method: "PUT",
+      body: JSON.stringify({
+        body, version: note.version, path, workspaceId: note.workspace_id,
+        wikiMembership: members?.map(n => [n.id, n.version])
+      })
+    });
+  };
+  if (!added.size && !removed && path === note.path) return finish();
 
-  const snapshot = await get(`/api/workspaces/${encodeURIComponent(note.workspace_id)}/wiki-snapshot`);
+  const snapshot = await request(`/api/workspaces/${encodeURIComponent(note.workspace_id)}/wiki-snapshot`);
   const limit = () => Response.json({ error: WIKI_SNAPSHOT_ERRORS.limit, code: "wiki_snapshot_limit" }, { status: 503 });
   if (!snapshot.ok) return snapshot.status === 503 ? limit() : snapshot;
   const { notes }: { notes: Note[] } = await snapshot.json();
@@ -53,5 +64,5 @@ export async function previewNativeWikiChange(encodedId: string, payload: string
     return conflict(added.size || removed ? WIKI_ALIAS_LINK_ERROR : WIKI_RENAME_LINK_ERROR, "wiki_link_impact",
       { affectedLinks: impact.affectedLinks, hasMore: impact.hasMore });
   }
-  return Response.json({ ok: true });
+  return finish(notes);
 }

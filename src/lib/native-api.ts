@@ -9,7 +9,7 @@ import {
   nativeImportPreviewResponse,
   nativeWorkspaceImportResponse
 } from "./native-agent";
-import { previewNativeWikiChange } from "./native-wiki-preview";
+import { handleNativeWikiChange } from "./native-wiki-preview";
 import { nativeWikiBacklinks, type NativeWikiNote } from "./native-wiki";
 import { handleNativeTagRewrite, syncNativeTagIndex } from "./native-tags";
 import { nativeConversationExportResponse } from "./native-conversation-export";
@@ -220,6 +220,9 @@ setApiTransport({
   async request(path, init) {
     const normalizedPath = normalizeTagTargetQuery(path);
     const method = (init?.method ?? "GET").toUpperCase();
+    const wiki = method === "PUT" ? normalizedPath.match(/^\/api\/notes\/([^/?]+)(?:\?.*)?$/)
+      : method === "POST" && normalizedPath.match(/^\/api\/notes\/([^/?]+)\/wiki-impact(?:\?.*)?$/);
+    if (wiki) return handleNativeWikiChange(wiki[1]!, typeof init?.body === "string" ? init.body : "", localRequest, method === "PUT");
     if (normalizedPath === "/api/chat" && method === "POST") return chatStreamRequest(init);
     if (method === "POST" && typeof File !== "undefined" && init?.body instanceof File) {
       const preview = await nativeImportPreviewResponse(normalizedPath, init.body);
@@ -232,8 +235,6 @@ setApiTransport({
       if (workspaceExport) return workspaceExport;
     }
     if (method === "POST" && typeof init?.body === "string") {
-      const wiki = normalizedPath.match(/^\/api\/notes\/([^/?]+)\/wiki-impact(?:\?.*)?$/);
-      if (wiki) return previewNativeWikiChange(wiki[1]!, init.body, localRequest);
       const workspaceImport = await nativeWorkspaceImportResponse(normalizedPath, init.body);
       if (workspaceImport) return workspaceImport;
     }

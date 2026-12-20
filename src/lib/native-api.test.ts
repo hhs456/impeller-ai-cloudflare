@@ -63,6 +63,49 @@ it.each([
   invokeMock.mockReset();
 });
 
+describe("offline Wiki saves", () => {
+  const note = { id: "n", workspace_id: "w", path: "A.md", title: "A", version: 1, body: "---\naliases: [Old]\n---\n" };
+  const source = { ...note, id: "s", path: "B.md", title: "B", body: "", version: 3 };
+  const save = (body: string) => apiResponse("/api/notes/n", { method: "PUT", body: JSON.stringify({ body, version: 1 }) });
+  const snapshot = (other = source) => {
+    invokeMock.mockResolvedValueOnce({ status: 200, body: note })
+      .mockResolvedValueOnce({ status: 200, body: { notes: [note, other] } });
+  };
+  beforeEach(() => { invokeMock.mockReset(); });
+
+  it("rechecks links added after a successful preview before issuing PUT", async () => {
+    snapshot();
+    await expect(api("/api/notes/n/wiki-impact", {
+      method: "POST", body: JSON.stringify({ body: "", version: 1 })
+    })).resolves.toEqual({ ok: true });
+    snapshot({ ...source, version: 4, body: "[[Old]]" });
+    const response = await save("");
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ code: "wiki_link_impact" });
+    expect(invokeMock.mock.calls.map(([, request]) => request.method)).toEqual(["GET", "GET", "GET", "GET"]);
+  });
+
+  it("binds the actual save to the checked workspace and versions", async () => {
+    snapshot();
+    invokeMock.mockResolvedValueOnce({ status: 409, body: { code: "wiki_snapshot_changed" } });
+    const response = await save("");
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ code: "wiki_snapshot_changed" });
+    const [, request] = invokeMock.mock.calls[2]!;
+    expect(request).toMatchObject({ path: "/api/notes/n", method: "PUT" });
+    expect(JSON.parse(request.body)).toEqual({
+      workspaceId: "w", path: "A.md", body: "", version: 1, wikiMembership: [["n", 1], ["s", 3]]
+    });
+  });
+
+  it("skips workspace snapshots for ordinary body edits", async () => {
+    invokeMock.mockResolvedValueOnce({ status: 200, body: note })
+      .mockResolvedValueOnce({ status: 200, body: { note } });
+    expect((await save(note.body + "new text")).status).toBe(200);
+    expect(invokeMock.mock.calls.map(([, request]) => request.method)).toEqual(["GET", "PUT"]);
+  });
+});
+
 it.each([false, true])("loads offline backlinks from a flat IPC note (linked: %s)", async (linked) => {
   const target = { id: "target", workspace_id: "w", path: "Target.md", title: "Target", body: "" };
   const source = { id: "source", path: "Source.md", title: "Source" };

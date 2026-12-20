@@ -3988,8 +3988,9 @@ fn update_note(
         .get("version")
         .and_then(Value::as_i64)
         .ok_or_else(|| failure_value(400, "筆記版本格式無效。"))?;
+    let transaction = connection.unchecked_transaction().map_err(database_error)?;
     let existing =
-        note_row(connection, note_id)?.ok_or_else(|| failure_value(404, "找不到筆記。"))?;
+        note_row(&transaction, note_id)?.ok_or_else(|| failure_value(404, "找不到筆記。"))?;
     let path = input
         .get("path")
         .and_then(Value::as_str)
@@ -4007,7 +4008,19 @@ fn update_note(
     let note = json!({ "id": existing.id, "workspace_id": existing.workspace_id, "path": path,
         "title": title_from_path(path), "body": content, "version": next_version,
         "embedding_status": "pending" });
-    let transaction = connection.unchecked_transaction().map_err(database_error)?;
+    // Match the exact ordered membership read by wiki_snapshot before committing the edit.
+    if input
+        .get("workspaceId")
+        .is_some_and(|id| id != existing.workspace_id.as_str())
+        || (input.get("wikiMembership").is_some()
+            && input["wikiMembership"] != wiki_membership(&transaction, &existing.workspace_id)?)
+    {
+        return Err((
+            409,
+            json!({ "error": "工作區筆記在 Wiki 連結檢查期間已變更，請重新載入後再試。",
+                "code": "wiki_snapshot_changed", "current": existing.value }),
+        ));
+    }
     let changed = transaction.execute(
         "UPDATE notes SET path = ?1, title = ?2, body = ?3, version = ?4, embedding_status = 'pending',
          revision_id = ?5, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
@@ -4031,6 +4044,21 @@ fn update_note(
     )?;
     transaction.commit().map_err(database_error)?;
     Ok(json!({ "note": note }))
+}
+
+fn wiki_membership(connection: &Connection, workspace_id: &str) -> Result<Value, (u16, Value)> {
+    let mut statement = connection
+        .prepare("SELECT id, version FROM notes WHERE workspace_id = ?1 ORDER BY path COLLATE NOCASE, path, id LIMIT 501")
+        .map_err(database_error)?;
+    let rows = statement
+        .query_map([workspace_id], |row| {
+            Ok(json!([row.get::<_, String>(0)?, row.get::<_, i64>(1)?]))
+        })
+        .map_err(database_error)?;
+    Ok(Value::Array(
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(database_error)?,
+    ))
 }
 
 fn get_note(connection: &Connection, id: &str) -> Result<Value, (u16, Value)> {
@@ -5468,6 +5496,81 @@ mod tests {
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(path.with_extension("sqlite-wal"));
         let _ = fs::remove_file(path.with_extension("sqlite-shm"));
+    }
+
+    #[test]
+    fn wiki_save_rechecks_membership_inside_transaction() {
+        let store = LocalStore::open(std::path::Path::new(":memory:")).unwrap();
+        let workspace = store.request("/api/workspaces", "POST", Some(r#"{"name":"Wiki"}"#));
+        let id = &workspace.body["workspace"]["id"];
+        let create = |path: &str| {
+            let result = store.request(
+                "/api/notes",
+                "POST",
+                Some(&json!({"workspaceId":id,"path":path,"body":"Original"}).to_string()),
+            );
+            assert_eq!(result.status, 200);
+            result.body["note"].clone()
+        };
+        let target = create("A.md");
+        let url = format!("/api/notes/{}", target["id"].as_str().unwrap());
+        let save =
+            |workspace: &Value, members: Value| {
+                store.request(
+                &url,
+                "PUT",
+                Some(&json!({"workspaceId":workspace,"version":target["version"],"path":"New.md",
+                    "body":"Updated","wikiMembership":members}).to_string()),
+            )
+            };
+        let source = create("B.md");
+        let before = json!([
+            [target["id"], target["version"]],
+            [source["id"], source["version"]]
+        ]);
+        let changed = store.request(
+            &format!("/api/notes/{}", source["id"].as_str().unwrap()),
+            "PUT",
+            Some(&json!({"body":"[[A]]","version":source["version"]}).to_string()),
+        );
+        assert_eq!(changed.status, 200);
+        let pending = || -> i64 {
+            store
+                .connection
+                .lock()
+                .unwrap()
+                .query_row("SELECT count(*) FROM sync_outbox", [], |row| row.get(0))
+                .unwrap()
+        };
+        let count = pending();
+        let current = json!([
+            [target["id"], target["version"]],
+            [source["id"], changed.body["note"]["version"]]
+        ]);
+        let stale = save(id, before);
+        assert_eq!(stale.status, 409);
+        assert_eq!(stale.body["code"], "wiki_snapshot_changed");
+        assert_eq!(
+            save(id, json!([[target["id"], target["version"]]])).status,
+            409
+        );
+        assert_eq!(save(&json!("other"), current.clone()).status, 409);
+        let unchanged = store.request(&url, "GET", None);
+        assert_eq!(unchanged.body["path"], "A.md");
+        assert_eq!(unchanged.body["body"], "Original");
+        assert_eq!(unchanged.body["version"], target["version"]);
+        assert_eq!(pending(), count);
+        let safe = store.request(
+            &url,
+            "PUT",
+            Some(
+                &json!({"workspaceId":id,"version":target["version"],"path":"New.md",
+                "body":"---\naliases: [A]\n---\nUpdated","wikiMembership":current})
+                .to_string(),
+            ),
+        );
+        assert_eq!(safe.status, 200);
+        assert_eq!(pending(), count + 1);
     }
 
     #[test]
