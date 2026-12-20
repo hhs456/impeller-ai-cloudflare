@@ -1,5 +1,5 @@
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
@@ -15,13 +15,30 @@ pub struct LocalStore {
     connection: std::sync::Mutex<Connection>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Deserialize, Default, Serialize)]
 pub struct ChatUsage {
     pub call_id: String,
     pub input_tokens: Option<i64>,
     pub output_tokens: Option<i64>,
     pub cached_tokens: Option<i64>,
     pub cost_usd: Option<f64>,
+}
+
+#[derive(Clone)]
+pub struct SemanticNote {
+    pub id: String,
+    pub workspace_id: String,
+    pub path: String,
+    pub title: String,
+    pub body: String,
+    pub version: i64,
+    pub revision_id: String,
+}
+
+pub struct SemanticChunk {
+    pub index: usize,
+    pub text: String,
+    pub vector: Vec<f32>,
 }
 
 impl LocalStore {
@@ -35,11 +52,38 @@ impl LocalStore {
     }
 
     pub fn request(&self, path: &str, method: &str, body: Option<&str>) -> ApiReply {
+        self.request_with_web(path, method, body, false)
+    }
+
+    pub fn request_with_web(
+        &self,
+        path: &str,
+        method: &str,
+        body: Option<&str>,
+        web_available: bool,
+    ) -> ApiReply {
         let connection = match self.connection.lock() {
             Ok(connection) => connection,
             Err(_) => return failure(500, "本機資料庫目前無法使用。"),
         };
-        match route(&connection, path, method, body) {
+        match route(&connection, path, method, body, web_available) {
+            Ok(body) => ApiReply { status: 200, body },
+            Err((status, body)) => ApiReply { status, body },
+        }
+    }
+
+    pub(crate) fn agent_transfer(&self, args: &Value, approved_plan: Option<&Value>) -> ApiReply {
+        let connection = match self.connection.lock() {
+            Ok(connection) => connection,
+            Err(_) => return failure(500, "本機資料庫目前無法使用。"),
+        };
+        let source_id = args["sourceWorkspaceId"].as_str().unwrap_or_default();
+        let result = match approved_plan {
+            Some(plan) => execute_agent_transfer(&connection, source_id, args, plan),
+            None => agent_transfer_plan(&connection, source_id, args)
+                .map(|plan| json!({ "plan": plan })),
+        };
+        match result {
             Ok(body) => ApiReply { status: 200, body },
             Err((status, body)) => ApiReply { status, body },
         }
@@ -75,7 +119,9 @@ impl LocalStore {
         assistant_message_id: &str,
         content: &str,
         model: &str,
-        usage: &ChatUsage,
+        usage: Option<&ChatUsage>,
+        usage_ids: &[String],
+        metadata: &Value,
     ) -> ApiReply {
         let mut connection = match self.connection.lock() {
             Ok(connection) => connection,
@@ -89,10 +135,317 @@ impl LocalStore {
             content,
             model,
             usage,
+            usage_ids,
+            metadata,
         ) {
             Ok(body) => ApiReply { status: 200, body },
             Err((status, body)) => ApiReply { status, body },
         }
+    }
+
+    pub fn record_chat_usage(
+        &self,
+        conversation_id: &str,
+        model: &str,
+        call_type: &str,
+        usage: &ChatUsage,
+    ) -> Result<Value, String> {
+        if usage.call_id.is_empty()
+            || usage.call_id.len() > 100
+            || model.is_empty()
+            || model.len() > 200
+        {
+            return Err("AI 用量資料格式無效。".to_string());
+        }
+        if !matches!(call_type, "chat" | "proposal" | "embedding") {
+            return Err("AI 用量類型無效。".to_string());
+        }
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| "本機資料庫目前無法使用。".to_string())?;
+        let usage_status = if usage.input_tokens.is_some() || usage.output_tokens.is_some() {
+            "actual"
+        } else {
+            "unavailable"
+        };
+        let cost_source = if usage.cost_usd.is_some() {
+            "actual"
+        } else {
+            "unavailable"
+        };
+        connection
+            .execute(
+                "INSERT INTO ai_calls(id, conversation_id, message_id, call_type, provider, model,
+                input_tokens, output_tokens, cached_tokens, cost_usd, usage_status, cost_source)
+                 VALUES(?1, ?2, NULL, ?3, 'openrouter', ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(id) DO NOTHING",
+                params![
+                    usage.call_id,
+                    conversation_id,
+                    call_type,
+                    model,
+                    usage.input_tokens,
+                    usage.output_tokens,
+                    usage.cached_tokens,
+                    usage.cost_usd,
+                    usage_status,
+                    cost_source
+                ],
+            )
+            .map_err(|_| "無法保存 AI 用量。".to_string())?;
+        let created_at = connection
+            .query_row(
+                "SELECT created_at FROM ai_calls WHERE id = ?1",
+                [&usage.call_id],
+                |row| row.get::<_, String>(0),
+            )
+            .map_err(|_| "無法讀取 AI 用量。".to_string())?;
+        Ok(json!({
+            "id": usage.call_id, "message_id": Value::Null, "call_type": call_type, "provider": "openrouter",
+            "model": model, "input_tokens": usage.input_tokens, "output_tokens": usage.output_tokens,
+            "cached_tokens": usage.cached_tokens, "cost_usd": usage.cost_usd,
+            "input_price_per_million": null, "output_price_per_million": null,
+            "usage_status": usage_status, "cost_source": cost_source, "created_at": created_at
+        }))
+    }
+
+    pub fn load_agent_run(
+        &self,
+        conversation_id: &str,
+        request_id: &str,
+    ) -> Result<Option<Value>, String> {
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| "本機資料庫目前無法使用。".to_string())?;
+        connection
+            .query_row(
+                "SELECT continuation_json FROM native_agent_runs
+                 WHERE conversation_id = ?1 AND request_id = ?2 AND state = 'waiting'",
+                params![conversation_id, request_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|_| "無法載入暫停中的原生 Agent 請求。".to_string())?
+            .map(|value| {
+                serde_json::from_str(&value)
+                    .map_err(|_| "暫停中的 Agent 狀態格式無效。".to_string())
+            })
+            .transpose()
+    }
+
+    pub fn cancel_agent_runs(
+        &self,
+        conversation_id: &str,
+        keep_request_id: &str,
+    ) -> Result<(), String> {
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| "本機資料庫目前無法使用。".to_string())?;
+        connection.execute(
+            "UPDATE native_agent_runs SET state = 'cancelled', continuation_json = '{}',
+                updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+             WHERE conversation_id = ?1 AND request_id != ?2 AND state IN ('processing', 'waiting')",
+            params![conversation_id, keep_request_id],
+        ).map_err(|_| "無法撤銷舊的 Agent 請求。".to_string())?;
+        connection
+            .execute(
+                "UPDATE native_agent_approvals SET status = 'expired'
+             WHERE conversation_id = ?1 AND request_id != ?2 AND status IN ('pending', 'approved')",
+                params![conversation_id, keep_request_id],
+            )
+            .map_err(|_| "無法撤銷舊的 Agent 核准。".to_string())?;
+        Ok(())
+    }
+
+    pub fn pause_agent_run(
+        &self,
+        conversation_id: &str,
+        request_id: &str,
+        message_id: &str,
+        tool_count: i64,
+        continuation: &Value,
+        approval_type: &str,
+        tool_call_id: &str,
+        tool_name: &str,
+        capability: Option<&str>,
+        arguments_hash: &str,
+        payload: &Value,
+        expires_at: i64,
+    ) -> Result<Value, String> {
+        if !matches!(approval_type, "capability" | "action")
+            || !matches!(capability, None | Some("notes") | Some("web"))
+            || tool_call_id.is_empty()
+            || tool_call_id.len() > 100
+            || tool_name.is_empty()
+            || tool_name.len() > 100
+            || arguments_hash.len() != 64
+            || !(0..=10).contains(&tool_count)
+        {
+            return Err("核准狀態欄位無效。".to_string());
+        }
+        let token = new_id("approval");
+        let mut connection = self
+            .connection
+            .lock()
+            .map_err(|_| "本機資料庫目前無法使用。".to_string())?;
+        let transaction = connection
+            .transaction()
+            .map_err(|_| "無法保存 Agent 核准狀態。".to_string())?;
+        transaction
+            .execute(
+                "INSERT INTO native_agent_runs(conversation_id, request_id, message_id, state,
+                    tool_count, continuation_json, updated_at)
+                 VALUES(?1, ?2, ?3, 'waiting', ?4, ?5, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+                 ON CONFLICT(conversation_id, request_id) DO UPDATE SET message_id = excluded.message_id,
+                    state = 'waiting', tool_count = excluded.tool_count,
+                    continuation_json = excluded.continuation_json,
+                    updated_at = excluded.updated_at",
+                params![
+                    conversation_id,
+                    request_id,
+                    message_id,
+                    tool_count,
+                    continuation.to_string()
+                ],
+            )
+            .map_err(|_| "無法保存 Agent 暫停狀態。".to_string())?;
+        transaction
+            .execute(
+                "INSERT INTO native_agent_approvals(token, conversation_id, message_id, request_id,
+                    tool_call_id, approval_type, capability, tool_name, arguments_hash, payload_json, expires_at)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                params![
+                    token,
+                    conversation_id,
+                    message_id,
+                    request_id,
+                    tool_call_id,
+                    approval_type,
+                    capability,
+                    tool_name,
+                    arguments_hash,
+                    payload.to_string(),
+                    expires_at
+                ],
+            )
+            .map_err(|_| "無法建立一次性 Agent 核准。".to_string())?;
+        transaction
+            .commit()
+            .map_err(|_| "無法提交 Agent 核准狀態。".to_string())?;
+        Ok(json!({ "token": token, "expiresAt": expires_at }))
+    }
+
+    pub fn decide_agent_approval(
+        &self,
+        token: &str,
+        conversation_id: &str,
+        request_id: &str,
+        message_id: &str,
+        decision: &str,
+        now: i64,
+    ) -> Result<Option<Value>, String> {
+        if !matches!(decision, "approved" | "denied") || token.len() > 120 {
+            return Ok(None);
+        }
+        let mut connection = self
+            .connection
+            .lock()
+            .map_err(|_| "本機資料庫目前無法使用。".to_string())?;
+        let transaction = connection
+            .transaction()
+            .map_err(|_| "無法驗證 Agent 核准。".to_string())?;
+        let approval = transaction
+            .query_row(
+                "SELECT a.approval_type, a.tool_call_id, a.tool_name, a.capability,
+                    a.arguments_hash, a.payload_json
+                 FROM native_agent_approvals a JOIN native_agent_runs r
+                   ON r.conversation_id = a.conversation_id AND r.request_id = a.request_id
+                 WHERE a.token = ?1 AND a.conversation_id = ?2 AND a.request_id = ?3
+                    AND a.message_id = ?4 AND a.status = 'pending' AND a.expires_at > ?5
+                    AND r.message_id = a.message_id AND r.state = 'waiting'",
+                params![token, conversation_id, request_id, message_id, now],
+                |row| {
+                    Ok(json!({
+                        "approvalType": row.get::<_, String>(0)?,
+                        "toolCallId": row.get::<_, String>(1)?,
+                        "toolName": row.get::<_, String>(2)?,
+                        "capability": row.get::<_, Option<String>>(3)?,
+                        "argumentsHash": row.get::<_, String>(4)?,
+                        "payload": serde_json::from_str::<Value>(&row.get::<_, String>(5)?).unwrap_or(Value::Null)
+                    }))
+                },
+            )
+            .optional()
+            .map_err(|_| "無法驗證 Agent 核准。".to_string())?;
+        let Some(approval) = approval else {
+            transaction
+                .rollback()
+                .map_err(|_| "無法回復失效核准。".to_string())?;
+            return Ok(None);
+        };
+        let changed = transaction
+            .execute(
+                "UPDATE native_agent_approvals SET status = ?1
+                 WHERE token = ?2 AND status = 'pending' AND expires_at > ?3",
+                params![decision, token, now],
+            )
+            .map_err(|_| "無法更新 Agent 核准狀態。".to_string())?;
+        if changed != 1 {
+            transaction
+                .rollback()
+                .map_err(|_| "無法回復競爭核准。".to_string())?;
+            return Ok(None);
+        }
+        transaction
+            .commit()
+            .map_err(|_| "無法提交 Agent 核准決定。".to_string())?;
+        Ok(Some(approval))
+    }
+
+    pub fn consume_agent_approval(
+        &self,
+        token: &str,
+        decision: &str,
+        now: i64,
+    ) -> Result<bool, String> {
+        if !matches!(decision, "approved" | "denied") {
+            return Ok(false);
+        }
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| "本機資料庫目前無法使用。".to_string())?;
+        let changed = connection
+            .execute(
+                "UPDATE native_agent_approvals SET status = 'consumed'
+                 WHERE token = ?1 AND status = ?2 AND expires_at > ?3",
+                params![token, decision, now],
+            )
+            .map_err(|_| "無法消耗一次性 Agent 核准。".to_string())?;
+        Ok(changed == 1)
+    }
+
+    pub fn complete_agent_run(
+        &self,
+        conversation_id: &str,
+        request_id: &str,
+    ) -> Result<(), String> {
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| "本機資料庫目前無法使用。".to_string())?;
+        connection
+            .execute(
+                "UPDATE native_agent_runs SET state = 'complete', continuation_json = '{}',
+                    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                 WHERE conversation_id = ?1 AND request_id = ?2",
+                params![conversation_id, request_id],
+            )
+            .map_err(|_| "無法完成 Agent 狀態。".to_string())?;
+        Ok(())
     }
 }
 
@@ -200,7 +553,9 @@ fn complete_chat(
     assistant_message_id: &str,
     content: &str,
     model: &str,
-    usage: &ChatUsage,
+    usage: Option<&ChatUsage>,
+    usage_ids: &[String],
+    metadata: &Value,
 ) -> Result<Value, (u16, Value)> {
     if assistant_message_id.is_empty()
         || assistant_message_id.len() > 100
@@ -211,6 +566,17 @@ fn complete_chat(
         return Err(failure_value(400, "模型回覆欄位格式無效。"));
     }
     let transaction = connection.transaction().map_err(database_error)?;
+    let sources = metadata["sources"]
+        .as_array()
+        .map(|sources| Value::Array(sources.clone()).to_string())
+        .unwrap_or_else(|| "[]".to_string());
+    let tool_events = metadata["toolEvents"]
+        .as_array()
+        .map(|events| Value::Array(events.clone()).to_string());
+    let timeline = metadata["timeline"]
+        .as_array()
+        .map(|entries| Value::Array(entries.clone()).to_string());
+    let proposal = metadata.get("proposal").map(Value::to_string);
     let valid_parent = transaction
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM messages WHERE id = ?1 AND conversation_id = ?2
@@ -224,13 +590,18 @@ fn complete_chat(
     }
     transaction
         .execute(
-            "INSERT INTO messages(id, conversation_id, role, content, reply_to_message_id)
-             VALUES(?1, ?2, 'assistant', ?3, ?4)",
+            "INSERT INTO messages(id, conversation_id, role, content, reply_to_message_id,
+                sources, proposal_json, tool_events_json, timeline_json)
+             VALUES(?1, ?2, 'assistant', ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 assistant_message_id,
                 conversation_id,
                 content,
-                target_message_id
+                target_message_id,
+                sources,
+                proposal,
+                tool_events,
+                timeline
             ],
         )
         .map_err(database_error)?;
@@ -240,40 +611,59 @@ fn complete_chat(
             params![assistant_message_id, target_message_id, conversation_id],
         )
         .map_err(database_error)?;
-    let usage_status = if usage.input_tokens.is_some() || usage.output_tokens.is_some() {
-        "actual"
-    } else {
-        "unavailable"
-    };
-    let cost_source = if usage.cost_usd.is_some() {
-        "actual"
-    } else {
-        "unavailable"
-    };
-    let call_id = if usage.call_id.is_empty() {
-        new_id("call")
-    } else {
-        usage.call_id.clone()
-    };
-    transaction
-        .execute(
-            "INSERT INTO ai_calls(id, conversation_id, message_id, call_type, provider, model,
+    let mut usage_record = Value::Null;
+    if let Some(usage) = usage {
+        let usage_status = if usage.input_tokens.is_some() || usage.output_tokens.is_some() {
+            "actual"
+        } else {
+            "unavailable"
+        };
+        let cost_source = if usage.cost_usd.is_some() {
+            "actual"
+        } else {
+            "unavailable"
+        };
+        let call_id = if usage.call_id.is_empty() {
+            new_id("call")
+        } else {
+            usage.call_id.clone()
+        };
+        transaction
+            .execute(
+                "INSERT INTO ai_calls(id, conversation_id, message_id, call_type, provider, model,
                 input_tokens, output_tokens, cached_tokens, cost_usd, usage_status, cost_source)
              VALUES(?1, ?2, ?3, 'chat', 'openrouter', ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-            params![
-                call_id,
-                conversation_id,
-                assistant_message_id,
-                model,
-                usage.input_tokens,
-                usage.output_tokens,
-                usage.cached_tokens,
-                usage.cost_usd,
-                usage_status,
-                cost_source
-            ],
-        )
-        .map_err(database_error)?;
+                params![
+                    call_id,
+                    conversation_id,
+                    assistant_message_id,
+                    model,
+                    usage.input_tokens,
+                    usage.output_tokens,
+                    usage.cached_tokens,
+                    usage.cost_usd,
+                    usage_status,
+                    cost_source
+                ],
+            )
+            .map_err(database_error)?;
+        usage_record = json!({
+            "id": call_id, "message_id": assistant_message_id, "call_type": "chat", "provider": "openrouter",
+            "model": model, "input_tokens": usage.input_tokens, "output_tokens": usage.output_tokens,
+            "cached_tokens": usage.cached_tokens, "cost_usd": usage.cost_usd,
+            "input_price_per_million": null, "output_price_per_million": null,
+            "usage_status": usage_status, "cost_source": cost_source
+        });
+    }
+    for call_id in usage_ids {
+        let linked = transaction.execute(
+            "UPDATE ai_calls SET message_id = ?1 WHERE id = ?2 AND conversation_id = ?3 AND call_type IN ('chat', 'proposal', 'embedding')",
+            params![assistant_message_id, call_id, conversation_id],
+        ).map_err(database_error)?;
+        if linked != 1 {
+            return Err(failure_value(409, "AI 用量與聊天回覆的關聯已變更。"));
+        }
+    }
     transaction
         .execute(
             "UPDATE conversations SET updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?1",
@@ -281,31 +671,9 @@ fn complete_chat(
         )
         .map_err(database_error)?;
     transaction.commit().map_err(database_error)?;
-    let call = connection
-        .query_row(
-            "SELECT created_at FROM ai_calls WHERE id = ?1",
-            [&call_id],
-            |row| row.get::<_, String>(0),
-        )
-        .map_err(database_error)?;
     Ok(json!({
         "messageId": assistant_message_id,
-        "usage": {
-            "id": call_id,
-            "message_id": assistant_message_id,
-            "call_type": "chat",
-            "provider": "openrouter",
-            "model": model,
-            "input_tokens": usage.input_tokens,
-            "output_tokens": usage.output_tokens,
-            "cached_tokens": usage.cached_tokens,
-            "cost_usd": usage.cost_usd,
-            "input_price_per_million": null,
-            "output_price_per_million": null,
-            "usage_status": usage_status,
-            "cost_source": cost_source,
-            "created_at": call
-        }
+        "usage": usage_record
     }))
 }
 
@@ -318,11 +686,104 @@ fn configure(connection: &Connection) -> Result<(), rusqlite::Error> {
 
 fn migrate(connection: &Connection) -> Result<(), rusqlite::Error> {
     let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    if version > 6 {
+    if version > 8 {
         return Err(rusqlite::Error::InvalidQuery);
     }
-    if version == 6 {
+    if version == 8 {
         return Ok(());
+    }
+    if version == 7 {
+        let transaction = connection.unchecked_transaction()?;
+        transaction.execute_batch(
+            "ALTER TABLE ai_calls RENAME TO ai_calls_v7;
+            DROP INDEX ai_calls_conversation;
+            CREATE TABLE ai_calls (
+                id TEXT PRIMARY KEY,
+                conversation_id TEXT REFERENCES conversations(id) ON DELETE CASCADE,
+                message_id TEXT REFERENCES messages(id) ON DELETE SET NULL,
+                call_type TEXT NOT NULL CHECK(call_type IN ('chat', 'proposal', 'embedding')),
+                provider TEXT NOT NULL,
+                model TEXT NOT NULL,
+                input_tokens INTEGER,
+                output_tokens INTEGER,
+                cached_tokens INTEGER,
+                cost_usd REAL,
+                input_price_per_million REAL,
+                output_price_per_million REAL,
+                usage_status TEXT NOT NULL CHECK(usage_status IN ('actual', 'estimated', 'unavailable')),
+                cost_source TEXT NOT NULL DEFAULT 'unavailable' CHECK(cost_source IN ('actual', 'estimated', 'unavailable')),
+                created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+            );
+            INSERT INTO ai_calls SELECT * FROM ai_calls_v7;
+            DROP TABLE ai_calls_v7;
+            CREATE INDEX ai_calls_conversation ON ai_calls(conversation_id, created_at, id);
+            CREATE TABLE semantic_preferences (
+                id INTEGER PRIMARY KEY CHECK(id = 1),
+                enabled INTEGER NOT NULL DEFAULT 0 CHECK(enabled IN (0, 1)),
+                provider TEXT NOT NULL DEFAULT 'openrouter' CHECK(provider = 'openrouter'),
+                model_id TEXT NOT NULL DEFAULT 'openai/text-embedding-3-small',
+                dimensions INTEGER NOT NULL DEFAULT 1536 CHECK(dimensions BETWEEN 1 AND 4096),
+                chunker_version INTEGER NOT NULL DEFAULT 1,
+                updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+            );
+            INSERT INTO semantic_preferences(id) VALUES(1);
+            CREATE TABLE note_embedding_chunks (
+                id TEXT PRIMARY KEY,
+                workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+                note_id TEXT NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
+                note_version INTEGER NOT NULL,
+                revision_id TEXT NOT NULL,
+                provider TEXT NOT NULL,
+                model_id TEXT NOT NULL,
+                dimensions INTEGER NOT NULL CHECK(dimensions BETWEEN 1 AND 4096),
+                chunker_version INTEGER NOT NULL,
+                chunk_index INTEGER NOT NULL CHECK(chunk_index >= 0),
+                chunk_text TEXT NOT NULL,
+                vector BLOB NOT NULL,
+                created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+                UNIQUE(note_id, revision_id, provider, model_id, chunk_index)
+            );
+            CREATE INDEX note_embedding_workspace_model ON note_embedding_chunks(workspace_id, model_id, dimensions);
+            PRAGMA user_version = 8;",
+        )?;
+        transaction.commit()?;
+        return migrate(connection);
+    }
+    if version == 6 {
+        let transaction = connection.unchecked_transaction()?;
+        transaction.execute_batch(
+            "CREATE TABLE native_agent_runs (
+                conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+                request_id TEXT NOT NULL,
+                message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+                state TEXT NOT NULL DEFAULT 'processing' CHECK(state IN ('processing', 'waiting', 'complete', 'cancelled')),
+                tool_count INTEGER NOT NULL DEFAULT 0 CHECK(tool_count >= 0 AND tool_count <= 10),
+                continuation_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+                PRIMARY KEY(conversation_id, request_id)
+            );
+            CREATE INDEX native_agent_runs_updated ON native_agent_runs(updated_at);
+            CREATE TABLE native_agent_approvals (
+                token TEXT PRIMARY KEY,
+                conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+                message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+                request_id TEXT NOT NULL,
+                tool_call_id TEXT NOT NULL CHECK(length(tool_call_id) <= 100),
+                approval_type TEXT NOT NULL CHECK(approval_type IN ('capability', 'action')),
+                capability TEXT CHECK(capability IN ('notes', 'web')),
+                tool_name TEXT NOT NULL CHECK(length(tool_name) <= 100),
+                arguments_hash TEXT NOT NULL CHECK(length(arguments_hash) = 64),
+                payload_json TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'approved', 'denied', 'consumed', 'expired')),
+                expires_at INTEGER NOT NULL,
+                created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+                UNIQUE(conversation_id, request_id, tool_call_id, approval_type)
+            );
+            CREATE INDEX native_agent_approvals_expiry ON native_agent_approvals(expires_at);
+            PRAGMA user_version = 7;",
+        )?;
+        transaction.commit()?;
+        return migrate(connection);
     }
     if version == 5 {
         let transaction = connection.unchecked_transaction()?;
@@ -548,6 +1009,7 @@ fn route(
     path: &str,
     method: &str,
     body: Option<&str>,
+    web_available: bool,
 ) -> Result<Value, (u16, Value)> {
     let path_only = path.split('?').next().unwrap_or(path).trim_end_matches('/');
     let segments = path_only
@@ -561,7 +1023,7 @@ fn route(
     if path_only == "/api/settings" {
         return match method {
             "GET" => settings_payload(connection),
-            "PATCH" => update_settings(connection, body),
+            "PATCH" => update_settings(connection, body, web_available),
             _ => Err(unsupported()),
         };
     }
@@ -592,13 +1054,38 @@ fn route(
         return create_note(connection, body);
     }
     if method == "POST" && path_only == "/api/conversations" {
-        return create_conversation(connection, body);
+        return create_conversation(connection, body, web_available);
+    }
+    if segments.len() == 3 && segments[0] == "api" && segments[1] == "workspaces" {
+        match method {
+            "GET" => return get_workspace(connection, segments[2]),
+            "PATCH" => return update_workspace(connection, segments[2], body),
+            _ => {}
+        }
     }
     if segments.len() == 3 && segments[0] == "api" && segments[1] == "conversations" {
         match method {
             "GET" => return get_conversation(connection, segments[2], path),
-            "PATCH" => return update_conversation(connection, segments[2], body),
+            "PATCH" => return update_conversation(connection, segments[2], body, web_available),
             "DELETE" => return delete_conversation(connection, segments[2]),
+            _ => {}
+        }
+    }
+    if segments.len() == 6
+        && segments[0] == "api"
+        && segments[1] == "conversations"
+        && segments[3] == "messages"
+    {
+        match (method, segments[5]) {
+            ("POST", "select") => {
+                return select_answer_variant(connection, segments[2], segments[4], body);
+            }
+            ("POST", "edit") => {
+                return edit_user_message(connection, segments[2], segments[4], body);
+            }
+            ("POST", "rollback") => {
+                return rollback_user_message(connection, segments[2], segments[4]);
+            }
             _ => {}
         }
     }
@@ -609,6 +1096,14 @@ fn route(
         && method == "GET"
     {
         return export_conversation(connection, segments[2], path);
+    }
+    if segments.len() == 4
+        && segments[0] == "api"
+        && segments[1] == "workspaces"
+        && segments[3] == "chats.json"
+        && method == "GET"
+    {
+        return export_workspace_chats(connection, segments[2]);
     }
     if segments.len() == 4 && segments[0] == "api" && segments[1] == "workspaces" {
         let workspace_id = segments[2];
@@ -755,6 +1250,14 @@ fn route(
             _ => Err(unsupported()),
         };
     }
+    if segments.len() == 4
+        && segments[0] == "api"
+        && segments[1] == "notes"
+        && segments[3] == "rename"
+        && method == "POST"
+    {
+        return rename_agent_note(connection, segments[2], body);
+    }
 
     Err(unsupported())
 }
@@ -815,7 +1318,11 @@ fn settings_payload(connection: &Connection) -> Result<Value, (u16, Value)> {
     }))
 }
 
-fn update_settings(connection: &Connection, body: Option<&str>) -> Result<Value, (u16, Value)> {
+fn update_settings(
+    connection: &Connection,
+    body: Option<&str>,
+    web_available: bool,
+) -> Result<Value, (u16, Value)> {
     let input = parse_body(body)?;
     let model = input
         .get("defaultModel")
@@ -836,6 +1343,12 @@ fn update_settings(connection: &Connection, body: Option<&str>) -> Result<Value,
         || system_instructions.is_none_or(|value| value.encode_utf16().count() > 4000)
     {
         return Err(failure_value(400, "AI 偏好設定格式或範圍無效。"));
+    }
+    if web_enabled == Some(true) && !web_available {
+        return Err(failure_value(
+            503,
+            "尚未設定並測試 Tavily Key，無法啟用網路搜尋。",
+        ));
     }
     connection.execute(
         "INSERT INTO ai_preferences(id, default_model, notes_enabled, web_enabled, temperature, max_tokens, max_tool_calls, system_instructions)
@@ -910,7 +1423,11 @@ fn conversation_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
     }))
 }
 
-fn create_conversation(connection: &Connection, body: Option<&str>) -> Result<Value, (u16, Value)> {
+fn create_conversation(
+    connection: &Connection,
+    body: Option<&str>,
+    web_available: bool,
+) -> Result<Value, (u16, Value)> {
     let input = parse_body(body)?;
     let workspace_id = input
         .get("workspaceId")
@@ -939,7 +1456,11 @@ fn create_conversation(connection: &Connection, body: Option<&str>) -> Result<Va
         .get("notesEnabled")
         .and_then(Value::as_bool)
         .unwrap_or(note_id.is_some() || preferences["notesEnabled"].as_bool().unwrap_or(false));
-    if input.get("webEnabled").and_then(Value::as_bool) == Some(true) {
+    let web_enabled = input
+        .get("webEnabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(preferences["webEnabled"].as_bool().unwrap_or(false));
+    if web_enabled && !web_available {
         return Err(failure_value(
             503,
             "尚未設定網路搜尋服務；本機對話仍可使用。",
@@ -972,8 +1493,9 @@ fn create_conversation(connection: &Connection, body: Option<&str>) -> Result<Va
     let transaction = connection.unchecked_transaction().map_err(database_error)?;
     transaction.execute(
         "INSERT INTO conversations(id, workspace_id, note_id, title, model, notes_enabled, web_enabled,
-         source_workspace_ids, revision_id) VALUES(?1, ?2, ?3, ?4, ?5, ?6, 0, '[]', ?7)",
-        params![id, workspace_id, note_id, title, model, if notes_enabled { 1_i64 } else { 0_i64 }, revision],
+         source_workspace_ids, revision_id) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, '[]', ?8)",
+        params![id, workspace_id, note_id, title, model, if notes_enabled { 1_i64 } else { 0_i64 },
+            if web_enabled { 1_i64 } else { 0_i64 }, revision],
     ).map_err(database_error)?;
     let conversation = conversation_by_id(&transaction, &id)?
         .ok_or_else(|| failure_value(500, "建立對話後無法讀回資料。"))?;
@@ -1235,6 +1757,53 @@ fn export_conversation(
     Ok(json!({ "conversations": [conversation], "messages": messages, "aiCalls": ai_calls }))
 }
 
+fn export_workspace_chats(
+    connection: &Connection,
+    workspace_id: &str,
+) -> Result<Value, (u16, Value)> {
+    workspace_exists(connection, workspace_id)?;
+    let conversations = conversation_list(connection)?
+        .into_iter()
+        .filter(|conversation| conversation["workspace_id"].as_str() == Some(workspace_id))
+        .collect::<Vec<_>>();
+    let messages = connection.prepare(
+        "SELECT id, conversation_id, role, content, sources, proposal_json, context_json,
+            tool_events_json, timeline_json, reasoning, reply_to_message_id, selected_reply_id,
+            is_control, created_at FROM messages
+         WHERE conversation_id IN (SELECT id FROM conversations WHERE workspace_id = ?1)
+         ORDER BY created_at, id"
+    ).map_err(database_error)?
+        .query_map([workspace_id], |row| Ok(json!({
+            "id": row.get::<_, String>(0)?, "conversation_id": row.get::<_, String>(1)?,
+            "role": row.get::<_, String>(2)?, "content": row.get::<_, String>(3)?,
+            "sources": row.get::<_, String>(4)?, "proposal_json": row.get::<_, Option<String>>(5)?,
+            "context_json": row.get::<_, Option<String>>(6)?, "tool_events_json": row.get::<_, Option<String>>(7)?,
+            "timeline_json": row.get::<_, Option<String>>(8)?, "reasoning": row.get::<_, Option<String>>(9)?,
+            "reply_to_message_id": row.get::<_, Option<String>>(10)?, "selected_reply_id": row.get::<_, Option<String>>(11)?,
+            "is_control": row.get::<_, i64>(12)?, "created_at": row.get::<_, String>(13)?
+        }))).map_err(database_error)?
+        .collect::<Result<Vec<_>, _>>().map_err(database_error)?;
+    let ai_calls = connection.prepare(
+        "SELECT id, conversation_id, message_id, call_type, provider, model, input_tokens, output_tokens,
+            cached_tokens, cost_usd, input_price_per_million, output_price_per_million, usage_status,
+            cost_source, created_at FROM ai_calls
+         WHERE conversation_id IN (SELECT id FROM conversations WHERE workspace_id = ?1)
+         ORDER BY created_at, id"
+    ).map_err(database_error)?
+        .query_map([workspace_id], |row| Ok(json!({
+            "id": row.get::<_, String>(0)?, "conversation_id": row.get::<_, String>(1)?,
+            "message_id": row.get::<_, Option<String>>(2)?, "call_type": row.get::<_, String>(3)?,
+            "provider": row.get::<_, String>(4)?, "model": row.get::<_, String>(5)?,
+            "input_tokens": row.get::<_, Option<i64>>(6)?, "output_tokens": row.get::<_, Option<i64>>(7)?,
+            "cached_tokens": row.get::<_, Option<i64>>(8)?, "cost_usd": row.get::<_, Option<f64>>(9)?,
+            "input_price_per_million": row.get::<_, Option<f64>>(10)?, "output_price_per_million": row.get::<_, Option<f64>>(11)?,
+            "usage_status": row.get::<_, String>(12)?, "cost_source": row.get::<_, String>(13)?,
+            "created_at": row.get::<_, String>(14)?
+        }))).map_err(database_error)?
+        .collect::<Result<Vec<_>, _>>().map_err(database_error)?;
+    Ok(json!({ "conversations": conversations, "messages": messages, "aiCalls": ai_calls }))
+}
+
 fn get_note_conversation(connection: &Connection, note_id: &str) -> Result<Value, (u16, Value)> {
     get_note(connection, note_id)?;
     Ok(json!({ "conversation": conversation_for_note(connection, note_id)? }))
@@ -1284,6 +1853,7 @@ fn update_conversation(
     connection: &Connection,
     id: &str,
     body: Option<&str>,
+    web_available: bool,
 ) -> Result<Value, (u16, Value)> {
     let input = parse_body(body)?;
     let current =
@@ -1309,7 +1879,7 @@ fn update_conversation(
     {
         return Err(failure_value(400, "對話設定格式無效。"));
     }
-    if input.get("webEnabled").and_then(Value::as_bool) == Some(true) {
+    if input.get("webEnabled").and_then(Value::as_bool) == Some(true) && !web_available {
         return Err(failure_value(
             503,
             "尚未設定網路搜尋服務；本機對話仍可使用。",
@@ -3448,6 +4018,666 @@ struct StoredNote {
     value: Value,
 }
 
+fn get_workspace(connection: &Connection, id: &str) -> Result<Value, (u16, Value)> {
+    let workspace = connection.query_row(
+        "SELECT w.id, w.name, w.description, w.revision_id, w.updated_at,
+            (SELECT count(*) FROM notes n WHERE n.workspace_id = w.id)
+         FROM workspaces w WHERE w.id = ?1",
+        [id],
+        |row| Ok(json!({
+            "id": row.get::<_, String>(0)?, "name": row.get::<_, String>(1)?,
+            "description": row.get::<_, String>(2)?, "revision_id": row.get::<_, String>(3)?,
+            "updated_at": row.get::<_, String>(4)?, "note_count": row.get::<_, i64>(5)?
+        })),
+    ).optional().map_err(database_error)?
+      .ok_or_else(|| failure_value(404, "找不到工作區。"))?;
+    Ok(json!({ "workspace": workspace }))
+}
+
+fn update_workspace(
+    connection: &Connection,
+    id: &str,
+    body: Option<&str>,
+) -> Result<Value, (u16, Value)> {
+    let input = parse_body(body)?;
+    let current = get_workspace(connection, id)?["workspace"].clone();
+    let name = input
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or_else(|| current["name"].as_str().unwrap_or(""));
+    let description = input
+        .get("description")
+        .and_then(Value::as_str)
+        .unwrap_or_else(|| current["description"].as_str().unwrap_or(""));
+    let name = name.trim();
+    let description = description.trim();
+    if !input.get("name").is_some() && !input.get("description").is_some() {
+        return Err(failure_value(400, "未指定要更新的工作區欄位。"));
+    }
+    if name.is_empty() || name.chars().count() > 80 || description.chars().count() > 500 {
+        return Err(failure_value(400, "工作區名稱或說明長度無效。"));
+    }
+    let collision: bool = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM workspaces WHERE lower(name) = lower(?1) AND id != ?2)",
+            params![name, id],
+            |row| row.get(0),
+        )
+        .map_err(database_error)?;
+    if collision {
+        return Err(failure_value(409, "工作區名稱已存在；沒有更新任何欄位。"));
+    }
+    let base_revision = current["revision_id"].as_str().unwrap_or("").to_string();
+    let revision = new_id("rev");
+    let transaction = connection.unchecked_transaction().map_err(database_error)?;
+    transaction
+        .execute(
+            "UPDATE workspaces SET name = ?1, description = ?2, revision_id = ?3,
+            updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?4",
+            params![name, description, revision, id],
+        )
+        .map_err(database_error)?;
+    let workspace = get_workspace(&transaction, id)?["workspace"].clone();
+    record_operation(
+        &transaction,
+        "workspace",
+        id,
+        id,
+        Some(&base_revision),
+        &revision,
+        &workspace,
+    )?;
+    transaction.commit().map_err(database_error)?;
+    Ok(json!({ "workspace": workspace }))
+}
+
+fn select_answer_variant(
+    connection: &Connection,
+    conversation_id: &str,
+    user_message_id: &str,
+    body: Option<&str>,
+) -> Result<Value, (u16, Value)> {
+    let input = parse_body(body)?;
+    let answer_id = input.get("answerId").and_then(Value::as_str).unwrap_or("");
+    let valid: bool = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM messages a JOIN messages u
+            ON u.id = a.reply_to_message_id AND u.role = 'user'
+         WHERE a.id = ?1 AND a.conversation_id = ?2 AND a.role = 'assistant'
+            AND u.id = ?3 AND u.conversation_id = ?2 AND u.is_control = 0)",
+            params![answer_id, conversation_id, user_message_id],
+            |row| row.get(0),
+        )
+        .map_err(database_error)?;
+    if !valid {
+        return Err(failure_value(404, "回答版本不屬於指定訊息。"));
+    }
+    connection.execute(
+        "UPDATE messages SET selected_reply_id = ?1 WHERE id = ?2 AND conversation_id = ?3 AND role = 'user'",
+        params![answer_id, user_message_id, conversation_id],
+    ).map_err(database_error)?;
+    Ok(json!({ "selected": true, "answerId": answer_id }))
+}
+
+fn edit_user_message(
+    connection: &Connection,
+    conversation_id: &str,
+    message_id: &str,
+    body: Option<&str>,
+) -> Result<Value, (u16, Value)> {
+    let input = parse_body(body)?;
+    let content = input.get("content").and_then(Value::as_str).unwrap_or("");
+    if content.trim().is_empty() || content.chars().count() > 20_000 {
+        return Err(failure_value(
+            400,
+            "訊息內容不可空白且不得超過 20,000 字元。",
+        ));
+    }
+    mutate_user_message(connection, conversation_id, message_id, Some(content))
+}
+
+fn rollback_user_message(
+    connection: &Connection,
+    conversation_id: &str,
+    message_id: &str,
+) -> Result<Value, (u16, Value)> {
+    mutate_user_message(connection, conversation_id, message_id, None)
+}
+
+fn mutate_user_message(
+    connection: &Connection,
+    conversation_id: &str,
+    message_id: &str,
+    content: Option<&str>,
+) -> Result<Value, (u16, Value)> {
+    let transaction = connection.unchecked_transaction().map_err(database_error)?;
+    let timestamp = transaction.query_row(
+        "SELECT created_at FROM messages WHERE id = ?1 AND conversation_id = ?2 AND role = 'user' AND is_control = 0",
+        params![message_id, conversation_id], |row| row.get::<_, String>(0),
+    ).optional().map_err(database_error)?.ok_or_else(|| failure_value(404, "找不到可編輯的使用者訊息。"))?;
+    transaction
+        .execute(
+            "DELETE FROM messages WHERE conversation_id = ?1 AND id != ?2 AND
+            (reply_to_message_id = ?2 OR (created_at, id) > (?3, ?2))",
+            params![conversation_id, message_id, timestamp],
+        )
+        .map_err(database_error)?;
+    if let Some(content) = content {
+        transaction.execute(
+            "UPDATE messages SET content = ?1, selected_reply_id = NULL WHERE id = ?2 AND conversation_id = ?3",
+            params![content, message_id, conversation_id],
+        ).map_err(database_error)?;
+    } else {
+        transaction.execute(
+            "UPDATE messages SET selected_reply_id = NULL WHERE id = ?1 AND conversation_id = ?2",
+            params![message_id, conversation_id],
+        ).map_err(database_error)?;
+    }
+    transaction.execute(
+        "UPDATE conversations SET updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?1",
+        [conversation_id],
+    ).map_err(database_error)?;
+    transaction.commit().map_err(database_error)?;
+    Ok(
+        json!({ "updated": true, "messageId": message_id, "requiresRegeneration": content.is_some() }),
+    )
+}
+
+fn rename_agent_note(
+    connection: &Connection,
+    note_id: &str,
+    body: Option<&str>,
+) -> Result<Value, (u16, Value)> {
+    let input = parse_body(body)?;
+    let new_path = input
+        .get("newPath")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let expected_version = input
+        .get("expectedVersion")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let note = note_row(connection, note_id)?.ok_or_else(|| failure_value(404, "找不到筆記。"))?;
+    if note.version != expected_version {
+        return Err(failure_value(409, "筆記版本已變更；未重新命名。"));
+    }
+    validate_path(new_path)?;
+    let snapshot = wiki_snapshot(connection, &note.workspace_id)?;
+    let has_links = snapshot["notes"].as_array().is_some_and(|notes| {
+        notes.iter().any(|other| {
+            other["id"] != note_id
+                && other["body"]
+                    .as_str()
+                    .is_some_and(|body| body.contains("[["))
+        })
+    });
+    if has_links {
+        return Err(failure_value(
+            503,
+            "此工作區含有 Wiki 連結；原生改名無法完整比對所有引用，因此未改名。",
+        ));
+    }
+    let anchored: bool = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM conversations WHERE note_id = ?1)",
+            [note_id],
+            |row| row.get(0),
+        )
+        .map_err(database_error)?;
+    if anchored {
+        return Err(failure_value(
+            409,
+            "錨定筆記不可由 Agent 改名；請在編輯面板操作。",
+        ));
+    }
+    let body = json!({ "body": note.value["body"], "path": new_path, "version": expected_version })
+        .to_string();
+    update_note(connection, note_id, Some(&body))
+}
+
+fn transfer_path_without_extension(value: &str) -> &str {
+    if value
+        .as_bytes()
+        .last_chunk::<3>()
+        .is_some_and(|suffix| suffix.eq_ignore_ascii_case(b".md"))
+    {
+        &value[..value.len() - 3]
+    } else {
+        value
+    }
+}
+
+fn transfer_target_without_extension(value: &str) -> String {
+    transfer_path_without_extension(value).to_lowercase()
+}
+
+fn transfer_note_matches_target(note: &Value, target: &str) -> bool {
+    let path = note["path"].as_str().unwrap_or_default();
+    let target = target.to_lowercase();
+    [
+        note["title"].as_str().unwrap_or_default(),
+        path,
+        transfer_path_without_extension(path),
+    ]
+    .iter()
+    .any(|candidate| candidate.to_lowercase() == target)
+}
+
+fn extract_transfer_wiki_links(markdown: &str) -> Vec<String> {
+    let mut links = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut remaining = markdown;
+    while let Some(start) = remaining.find("[[") {
+        let candidate = &remaining[start + 2..];
+        let Some(end) = candidate.find(']') else {
+            break;
+        };
+        let content = &candidate[..end];
+        let (reference, has_valid_label) = content
+            .split_once('|')
+            .map_or((content, true), |(reference, label)| {
+                (reference, !label.is_empty())
+            });
+        let (target, has_valid_fragment) = reference
+            .split_once('#')
+            .map_or((reference, true), |(target, fragment)| {
+                (target, !fragment.is_empty())
+            });
+        // Match the Worker pattern: optional fragments and labels cannot be empty.
+        if !candidate[end..].starts_with("]]")
+            || target.is_empty()
+            || !has_valid_fragment
+            || !has_valid_label
+        {
+            remaining = &remaining[start + 1..];
+            continue;
+        }
+        let target = target.trim();
+        if !target.is_empty() {
+            let target = transfer_path_without_extension(target).to_string();
+            if seen.insert(target.clone()) {
+                links.push(target);
+            }
+        }
+        remaining = &candidate[end + 2..];
+    }
+    links
+}
+
+fn agent_transfer_plan(
+    connection: &Connection,
+    source_workspace_id: &str,
+    input: &Value,
+) -> Result<Value, (u16, Value)> {
+    let target_workspace_id = input["targetWorkspaceId"].as_str().unwrap_or("");
+    let mode = input["mode"].as_str().unwrap_or("");
+    let note_ids = input["noteIds"]
+        .as_array()
+        .ok_or_else(|| failure_value(400, "移轉筆記清單格式無效。"))?;
+    let note_paths = input["notePaths"]
+        .as_array()
+        .ok_or_else(|| failure_value(400, "移轉路徑清單格式無效。"))?;
+    let versions = input["expectedVersions"]
+        .as_array()
+        .ok_or_else(|| failure_value(400, "移轉版本清單格式無效。"))?;
+    let expected_conflicts = input["expectedConflicts"]
+        .as_array()
+        .ok_or_else(|| failure_value(400, "移轉衝突清單格式無效。"))?;
+    if target_workspace_id.is_empty()
+        || target_workspace_id == source_workspace_id
+        || !matches!(mode, "move" | "copy")
+        || note_ids.is_empty()
+        || note_ids.len() > 20
+        || note_paths.len() != note_ids.len()
+        || versions.len() != note_ids.len()
+        || note_ids.iter().any(|id| id.as_str().is_none())
+        || note_paths.iter().any(|path| path.as_str().is_none())
+        || versions.iter().any(|version| version.as_i64().is_none())
+    {
+        return Err(failure_value(400, "移轉參數無效；沒有移動或複製筆記。"));
+    }
+    let source = get_workspace(connection, source_workspace_id)?["workspace"].clone();
+    let target = get_workspace(connection, target_workspace_id)?["workspace"].clone();
+    let source_notes = list_notes(connection, source_workspace_id)?["notes"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let target_notes = list_notes(connection, target_workspace_id)?["notes"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let mut selected = Vec::new();
+    let mut conflicts = Vec::new();
+    let mut conflict_paths = Vec::new();
+    let mut blocked = Vec::new();
+    for (index, id) in note_ids.iter().enumerate() {
+        let id = id.as_str().unwrap_or_default();
+        if note_ids
+            .iter()
+            .take(index)
+            .any(|previous| previous.as_str() == Some(id))
+        {
+            return Err(failure_value(400, "移轉筆記清單含有重複 ID。"));
+        }
+        let note =
+            note_row(connection, id)?.ok_or_else(|| failure_value(404, "找不到來源筆記。"))?;
+        if note.workspace_id != source_workspace_id
+            || note.path != note_paths[index].as_str().unwrap_or_default()
+            || note.version != versions[index].as_i64().unwrap_or_default()
+        {
+            return Err(failure_value(409, "來源筆記路徑或版本已變更；請重新預覽。"));
+        }
+        if let Some(conflict) = target_notes.iter().find(|target_note| {
+            target_note["path"]
+                .as_str()
+                .is_some_and(|path| path.eq_ignore_ascii_case(&note.path))
+        }) {
+            conflict_paths.push(note.path.clone());
+            conflicts.push(format!(
+                "{}@{}",
+                note.path,
+                conflict["version"].as_i64().unwrap_or_default()
+            ));
+        }
+        let anchor = conversation_for_note(connection, id)?;
+        if let Some(anchor) = anchor.as_ref() {
+            let anchor_workspace = anchor["workspace_id"].as_str().unwrap_or("");
+            if anchor_workspace != source_workspace_id {
+                blocked.push(format!("{}：錨定對話工作區不一致。", note.path));
+            }
+            if mode == "move" {
+                let pending: bool = connection.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM native_agent_runs WHERE conversation_id = ?1 AND state IN ('processing','waiting'))
+                     OR EXISTS(SELECT 1 FROM native_agent_approvals WHERE conversation_id = ?1 AND status IN ('pending','approved'))",
+                    [anchor["id"].as_str().unwrap_or("")], |row| row.get(0),
+                ).map_err(database_error)?;
+                if pending {
+                    blocked.push(format!("{}：錨定對話有等待中的 Agent 核准。", note.path));
+                }
+            }
+        }
+        selected.push(json!({
+            "id": note.id, "path": note.path, "title": note.value["title"], "version": note.version,
+            "anchor": anchor.map(|conversation| json!({ "id": conversation["id"], "title": conversation["title"] }))
+        }));
+    }
+    conflicts.sort();
+    conflict_paths.sort();
+    let expected = expected_conflicts
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    if conflicts != expected {
+        return Err(failure_value(409, "目標路徑衝突已變更；請重新預覽。"));
+    }
+    let movable = selected
+        .iter()
+        .filter(|note| !conflict_paths.iter().any(|path| note["path"] == *path))
+        .collect::<Vec<_>>();
+    let movable_ids = movable
+        .iter()
+        .filter_map(|note| note["id"].as_str())
+        .collect::<std::collections::HashSet<_>>();
+    let mut link_impacts = Vec::new();
+    let mut impact_keys = std::collections::HashSet::new();
+    let mut target_references = std::collections::HashSet::new();
+    for note in target_notes.iter().chain(movable.iter().map(|note| *note)) {
+        target_references.insert(note["title"].as_str().unwrap_or_default().to_lowercase());
+        target_references.insert(transfer_target_without_extension(
+            note["path"].as_str().unwrap_or_default(),
+        ));
+    }
+    for note in &movable {
+        let source_note = source_notes
+            .iter()
+            .find(|source_note| source_note["id"] == note["id"]);
+        let Some(source_note) = source_note else {
+            continue;
+        };
+        for target in extract_transfer_wiki_links(source_note["body"].as_str().unwrap_or_default())
+        {
+            let was_resolved = source_notes
+                .iter()
+                .any(|candidate| transfer_note_matches_target(candidate, &target));
+            if was_resolved
+                && !target_references.contains(&transfer_target_without_extension(&target))
+            {
+                let note_path = note["path"].as_str().unwrap_or_default();
+                let key = format!("{note_path}:outgoing:{target}:");
+                if impact_keys.insert(key) {
+                    link_impacts.push(json!({
+                        "notePath": note_path,
+                        "direction": "outgoing",
+                        "target": target
+                    }));
+                }
+            }
+        }
+    }
+    if mode == "move" {
+        for source_note in &source_notes {
+            if movable_ids.contains(source_note["id"].as_str().unwrap_or_default()) {
+                continue;
+            }
+            for target in
+                extract_transfer_wiki_links(source_note["body"].as_str().unwrap_or_default())
+            {
+                let moved = movable
+                    .iter()
+                    .find(|note| transfer_note_matches_target(note, &target));
+                let Some(moved) = moved else {
+                    continue;
+                };
+                let remains_resolved = source_notes.iter().any(|candidate| {
+                    !movable_ids.contains(candidate["id"].as_str().unwrap_or_default())
+                        && transfer_note_matches_target(candidate, &target)
+                });
+                if !remains_resolved {
+                    let note_path = moved["path"].as_str().unwrap_or_default();
+                    let source_path = source_note["path"].as_str().unwrap_or_default();
+                    let key = format!("{note_path}:incoming:{target}:{source_path}");
+                    if impact_keys.insert(key) {
+                        link_impacts.push(json!({
+                            "notePath": note_path,
+                            "direction": "incoming",
+                            "target": target,
+                            "sourcePath": source_path,
+                            "sourceTitle": source_note["title"]
+                        }));
+                    }
+                }
+            }
+        }
+    }
+    link_impacts.sort_by(|left, right| {
+        (
+            left["notePath"].as_str().unwrap_or_default(),
+            left["direction"].as_str().unwrap_or_default(),
+            left["sourcePath"].as_str().unwrap_or_default(),
+            left["target"].as_str().unwrap_or_default(),
+        )
+            .cmp(&(
+                right["notePath"].as_str().unwrap_or_default(),
+                right["direction"].as_str().unwrap_or_default(),
+                right["sourcePath"].as_str().unwrap_or_default(),
+                right["target"].as_str().unwrap_or_default(),
+            ))
+    });
+    let link_impact_count = link_impacts.len();
+    if link_impact_count > 20 {
+        blocked.push("連結影響超過單次確認上限 20 項，請縮小清單並先用 UI 檢視影響。".into());
+    }
+    link_impacts.truncate(20);
+    Ok(json!({
+        "source": source,
+        "target": target,
+        "mode": mode,
+        "notes": selected,
+        "conflicts": conflict_paths,
+        "conflictVersions": conflicts,
+        "blocked": blocked,
+        "linkImpacts": link_impacts,
+        "linkImpactCount": link_impact_count,
+        "linkImpactsTruncated": link_impact_count > 20
+    }))
+}
+
+fn execute_agent_transfer(
+    connection: &Connection,
+    source_workspace_id: &str,
+    input: &Value,
+    expected_plan: &Value,
+) -> Result<Value, (u16, Value)> {
+    let transaction = connection.unchecked_transaction().map_err(database_error)?;
+    let plan = agent_transfer_plan(&transaction, source_workspace_id, input)?;
+    if &plan != expected_plan {
+        return Err(failure_value(
+            409,
+            "移轉清單、衝突或關聯在核准後已變更；沒有執行。",
+        ));
+    }
+    if plan["blocked"]
+        .as_array()
+        .is_some_and(|blocked| !blocked.is_empty())
+    {
+        return Err(failure_value(
+            409,
+            "移轉有尚未解除的錨定／Wiki 限制；沒有執行。",
+        ));
+    }
+    let mode = plan["mode"].as_str().unwrap_or("");
+    let target_workspace_id = plan["target"]["id"].as_str().unwrap_or("");
+    let conflicts = plan["conflicts"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|value| value.as_str().map(str::to_string))
+        .collect::<std::collections::HashSet<_>>();
+    let notes = plan["notes"].as_array().cloned().unwrap_or_default();
+    let eligible = notes
+        .iter()
+        .filter(|note| !conflicts.contains(note["path"].as_str().unwrap_or("")))
+        .collect::<Vec<_>>();
+    let mut changed = Vec::new();
+    for note in &eligible {
+        let note_id = note["id"].as_str().unwrap_or("");
+        let expected_version = note["version"].as_i64().unwrap_or_default();
+        let base_revision: String = transaction
+            .query_row(
+                "SELECT revision_id FROM notes WHERE id = ?1",
+                [note_id],
+                |row| row.get(0),
+            )
+            .map_err(database_error)?;
+        if mode == "copy" {
+            let current = note_row(&transaction, note_id)?
+                .ok_or_else(|| failure_value(404, "來源筆記已不存在。"))?;
+            let copy_id = new_id("note");
+            let revision = new_id("rev");
+            let copied = json!({ "id": copy_id, "workspace_id": target_workspace_id, "path": current.path,
+                "title": current.value["title"], "body": current.value["body"], "version": 1, "embedding_status": "pending" });
+            transaction.execute(
+                "INSERT INTO notes(id,workspace_id,path,title,body,version,revision_id) VALUES(?1,?2,?3,?4,?5,1,?6)",
+                params![copy_id, target_workspace_id, current.path, current.value["title"].as_str().unwrap_or(""), current.value["body"].as_str().unwrap_or(""), revision],
+            ).map_err(note_insert_error)?;
+            record_operation(
+                &transaction,
+                "note",
+                &copy_id,
+                target_workspace_id,
+                None,
+                &revision,
+                &copied,
+            )?;
+            changed.push(json!({ "id": copy_id, "path": current.path, "mode": "copy" }));
+        } else {
+            let revision = new_id("rev");
+            let next_version = expected_version + 1;
+            transaction
+                .execute(
+                    "DELETE FROM note_tag_names WHERE workspace_id = ?1 AND note_id = ?2",
+                    params![source_workspace_id, note_id],
+                )
+                .map_err(database_error)?;
+            transaction
+                .execute(
+                    "DELETE FROM note_tag_tokens WHERE workspace_id = ?1 AND note_id = ?2",
+                    params![source_workspace_id, note_id],
+                )
+                .map_err(database_error)?;
+            transaction
+                .execute(
+                    "DELETE FROM note_tag_index WHERE workspace_id = ?1 AND note_id = ?2",
+                    params![source_workspace_id, note_id],
+                )
+                .map_err(database_error)?;
+            let rows = transaction.execute(
+                "UPDATE notes SET workspace_id = ?1, version = ?2, revision_id = ?3, embedding_status = 'pending',
+                    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id = ?4 AND workspace_id = ?5 AND version = ?6",
+                params![target_workspace_id, next_version, revision, note_id, source_workspace_id, expected_version],
+            ).map_err(note_update_error)?;
+            if rows != 1 {
+                return Err(failure_value(409, "來源筆記版本已變更；移轉交易回復。"));
+            }
+            let updated = note_row(&transaction, note_id)?
+                .ok_or_else(|| failure_value(404, "移轉後找不到筆記。"))?;
+            record_operation(
+                &transaction,
+                "note",
+                note_id,
+                target_workspace_id,
+                Some(&base_revision),
+                &revision,
+                &updated.value,
+            )?;
+            if let Some(anchor) = note["anchor"].as_object() {
+                let conversation_id = anchor.get("id").and_then(Value::as_str).unwrap_or("");
+                let base: String = transaction
+                    .query_row(
+                        "SELECT revision_id FROM conversations WHERE id = ?1",
+                        [conversation_id],
+                        |row| row.get(0),
+                    )
+                    .map_err(database_error)?;
+                let conversation_revision = new_id("rev");
+                let changed = transaction.execute(
+                    "UPDATE conversations SET workspace_id = ?1, revision_id = ?2, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+                     WHERE id = ?3 AND workspace_id = ?4 AND note_id = ?5",
+                    params![target_workspace_id, conversation_revision, conversation_id, source_workspace_id, note_id],
+                ).map_err(database_error)?;
+                if changed != 1 {
+                    return Err(failure_value(409, "錨定對話已變更；移轉交易回復。"));
+                }
+                let moved_conversation = conversation_by_id(&transaction, conversation_id)?
+                    .ok_or_else(|| failure_value(404, "找不到錨定對話。"))?;
+                record_operation(
+                    &transaction,
+                    "conversation",
+                    conversation_id,
+                    target_workspace_id,
+                    Some(&base),
+                    &conversation_revision,
+                    &moved_conversation,
+                )?;
+            }
+            changed.push(json!({ "id": note_id, "path": note["path"], "mode": "move" }));
+        }
+    }
+    invalidate_tag_page_index(&transaction, source_workspace_id)?;
+    invalidate_tag_page_index(&transaction, target_workspace_id)?;
+    transaction.commit().map_err(database_error)?;
+    Ok(json!({
+        "mode": mode,
+        "moved": if mode == "move" { changed.clone() } else { Vec::new() },
+        "copied": if mode == "copy" { changed } else { Vec::new() },
+        "skippedConflicts": conflicts,
+        "failedPaths": []
+    }))
+}
+
 fn note_row(connection: &Connection, id: &str) -> Result<Option<StoredNote>, (u16, Value)> {
     connection.query_row(
         "SELECT id, workspace_id, path, title, body, version, embedding_status, updated_at, revision_id
@@ -3937,11 +5167,13 @@ mod tests {
             "answer-1",
             "first answer",
             "openai/test-model",
-            &ChatUsage {
+            Some(&ChatUsage {
                 input_tokens: Some(10),
                 output_tokens: Some(4),
                 ..ChatUsage::default()
-            },
+            }),
+            &[],
+            &Value::Null,
         );
         assert_eq!(first.status, 200);
         assert_eq!(first.body["usage"]["input_tokens"], 10);
@@ -3960,10 +5192,12 @@ mod tests {
             "answer-2",
             "second answer",
             "openai/test-model",
-            &ChatUsage {
+            Some(&ChatUsage {
                 call_id: "request-2".into(),
                 ..ChatUsage::default()
-            },
+            }),
+            &[],
+            &Value::Null,
         );
         assert_eq!(second.status, 200);
         let duplicate_retry = store.prepare_chat(
@@ -4004,6 +5238,285 @@ mod tests {
             None,
         );
         assert!(tool_history.body["messages"].as_array().unwrap().is_empty());
+
+        drop(store);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(path.with_extension("sqlite-wal"));
+        let _ = fs::remove_file(path.with_extension("sqlite-shm"));
+    }
+
+    #[test]
+    fn native_agent_approval_is_bound_expiring_and_single_use() {
+        let path =
+            std::env::temp_dir().join(format!("impeller-approval-{}.sqlite", Uuid::new_v4()));
+        let store = LocalStore::open(&path).unwrap();
+        let workspace = store.request("/api/workspaces", "POST", Some(r#"{"name":"Approval"}"#));
+        let workspace_id = workspace.body["workspace"]["id"].as_str().unwrap();
+        let conversation = store.request(
+            "/api/conversations",
+            "POST",
+            Some(&json!({ "workspaceId": workspace_id }).to_string()),
+        );
+        let conversation_id = conversation.body["conversation"]["id"].as_str().unwrap();
+        let prepared =
+            store.prepare_chat(conversation_id, "request-approval", "create a note", None);
+        assert_eq!(prepared.status, 200);
+        let paused = store
+            .pause_agent_run(
+                conversation_id,
+                "request-approval",
+                "request-approval",
+                0,
+                &json!({ "toolCallId": "tool-1", "arguments": "{}" }),
+                "action",
+                "tool-1",
+                "create_note",
+                Some("notes"),
+                &"a".repeat(64),
+                &json!({ "actionId": "notes.create", "label": "建立筆記" }),
+                2000,
+            )
+            .unwrap();
+        let token = paused["token"].as_str().unwrap();
+        assert!(
+            store
+                .decide_agent_approval(
+                    token,
+                    "other-conversation",
+                    "request-approval",
+                    "request-approval",
+                    "approved",
+                    1000
+                )
+                .unwrap()
+                .is_none()
+        );
+        let decision = store
+            .decide_agent_approval(
+                token,
+                conversation_id,
+                "request-approval",
+                "request-approval",
+                "approved",
+                1000,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(decision["payload"]["actionId"], "notes.create");
+        assert!(
+            store
+                .consume_agent_approval(token, "approved", 1500)
+                .unwrap()
+        );
+        assert!(
+            !store
+                .consume_agent_approval(token, "approved", 1500)
+                .unwrap()
+        );
+        assert!(
+            store
+                .decide_agent_approval(
+                    token,
+                    conversation_id,
+                    "request-approval",
+                    "request-approval",
+                    "approved",
+                    1500
+                )
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .decide_agent_approval(
+                    token,
+                    conversation_id,
+                    "request-approval",
+                    "request-approval",
+                    "approved",
+                    3000
+                )
+                .unwrap()
+                .is_none()
+        );
+
+        drop(store);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(path.with_extension("sqlite-wal"));
+        let _ = fs::remove_file(path.with_extension("sqlite-shm"));
+    }
+
+    #[test]
+    fn workspace_transfer_preview_and_commit_revalidate_versions_and_links() {
+        let path =
+            std::env::temp_dir().join(format!("impeller-transfer-{}.sqlite", Uuid::new_v4()));
+        let store = LocalStore::open(&path).unwrap();
+        let source = store.request("/api/workspaces", "POST", Some(r#"{"name":"Source"}"#));
+        let source_id = source.body["workspace"]["id"].as_str().unwrap();
+        let target = store.request("/api/workspaces", "POST", Some(r#"{"name":"Target"}"#));
+        let target_id = target.body["workspace"]["id"].as_str().unwrap();
+        let note = store.request(
+            "/api/notes",
+            "POST",
+            Some(
+                &json!({ "workspaceId": source_id, "path": "Guide/首頁@更新.md", "body": "Plain content" })
+                    .to_string(),
+            ),
+        );
+        let note_id = note.body["note"]["id"].as_str().unwrap();
+        let version = note.body["note"]["version"].as_i64().unwrap();
+        let request = json!({
+            "sourceWorkspaceId": source_id, "targetWorkspaceId": target_id,
+            "noteIds": [note_id], "notePaths": ["Guide/首頁@更新.md"], "expectedVersions": [version],
+            "mode": "copy", "expectedConflicts": []
+        });
+        let preview = store.agent_transfer(&request, None);
+        assert_eq!(preview.status, 200);
+        let mut untrusted = request.clone();
+        untrusted["expectedPlan"] = preview.body["plan"].clone();
+        let denied = store.request(
+            &format!("/api/workspaces/{source_id}/notes/transfer"),
+            "POST",
+            Some(&untrusted.to_string()),
+        );
+        assert_ne!(denied.status, 200);
+        let copied = store.agent_transfer(&request, Some(&preview.body["plan"]));
+        assert_eq!(copied.status, 200);
+        assert_eq!(copied.body["copied"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            store
+                .request(&format!("/api/workspaces/{source_id}/notes"), "GET", None)
+                .body["notes"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            store
+                .request(&format!("/api/workspaces/{target_id}/notes"), "GET", None)
+                .body["notes"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let linked_note = store.request(
+            "/api/notes",
+            "POST",
+            Some(
+                &json!({ "workspaceId": source_id, "path": "Linked.md",
+                    "body": "[[Guide/首頁@更新.MD#setup|設定]] [[未建立]] [[Incoming#]]" })
+                .to_string(),
+            ),
+        );
+        let linked_id = linked_note.body["note"]["id"].as_str().unwrap();
+        let incoming_note = store.request(
+            "/api/notes",
+            "POST",
+            Some(
+                &json!({ "workspaceId": source_id, "path": "Incoming.md", "body": "[[Linked]]" })
+                    .to_string(),
+            ),
+        );
+        let companion = store.request(
+            "/api/notes",
+            "POST",
+            Some(
+                &json!({ "workspaceId": source_id, "path": "Companion.md", "body": "[[Linked]]" })
+                    .to_string(),
+            ),
+        );
+        assert_eq!(companion.status, 200);
+        let companion_id = companion.body["note"]["id"].as_str().unwrap();
+        store.request(
+            "/api/notes",
+            "POST",
+            Some(
+                &json!({ "workspaceId": target_id, "path": "TargetLink.md", "body": "[[Unrelated]]" })
+                    .to_string(),
+            ),
+        );
+        let move_input = json!({
+            "sourceWorkspaceId": source_id, "targetWorkspaceId": target_id,
+            "noteIds": [linked_id, companion_id, note_id], "notePaths": ["Linked.md", "Companion.md", "Guide/首頁@更新.md"],
+            "expectedVersions": [linked_note.body["note"]["version"], companion.body["note"]["version"], version],
+            "mode": "move", "expectedConflicts": ["Guide/首頁@更新.md@1"]
+        });
+        let preview_move = |input: &Value| store.agent_transfer(input, None);
+        let commit_move = |input: &Value, preview: &ApiReply| {
+            store.agent_transfer(input, Some(&preview.body["plan"]))
+        };
+        let list = |workspace_id| {
+            store
+                .request(
+                    &format!("/api/workspaces/{workspace_id}/notes"),
+                    "GET",
+                    None,
+                )
+                .body
+        };
+        let linked_plan = preview_move(&move_input);
+        assert_eq!(linked_plan.status, 200);
+        assert_eq!(linked_plan.body["plan"]["blocked"], json!([]));
+        assert_eq!(linked_plan.body["plan"]["linkImpactCount"], 1);
+        assert_eq!(
+            linked_plan.body["plan"]["linkImpacts"][0],
+            json!({
+                "notePath": "Linked.md",
+                "direction": "incoming",
+                "target": "Linked",
+                "sourcePath": "Incoming.md",
+                "sourceTitle": "Incoming"
+            })
+        );
+        assert_eq!(linked_plan.body["plan"]["linkImpactsTruncated"], false);
+
+        let incoming_id = incoming_note.body["note"]["id"].as_str().unwrap();
+        let changed_reference = store.request(
+            &format!("/api/notes/{incoming_id}"),
+            "PUT",
+            Some(
+                &json!({ "body": "Reference removed", "version": incoming_note.body["note"]["version"] })
+                    .to_string(),
+            ),
+        );
+        assert_eq!(changed_reference.status, 200);
+        let before = (list(source_id), list(target_id));
+        let stale_commit = commit_move(&move_input, &linked_plan);
+        assert_eq!(stale_commit.status, 409);
+        assert_eq!(
+            stale_commit.body["error"],
+            "移轉清單、衝突或關聯在核准後已變更；沒有執行。"
+        );
+        assert_eq!((list(source_id), list(target_id)), before);
+
+        let refreshed_plan = preview_move(&move_input);
+        assert_eq!(refreshed_plan.status, 200);
+        assert_eq!(refreshed_plan.body["plan"]["linkImpacts"], json!([]));
+        let updated_companion = store.request(
+            &format!("/api/notes/{companion_id}"),
+            "PUT",
+            Some(&json!({ "body": "[[Linked]] updated", "version": companion.body["note"]["version"] }).to_string()),
+        );
+        assert_eq!(updated_companion.status, 200);
+        let before = (list(source_id), list(target_id));
+        assert_eq!(commit_move(&move_input, &refreshed_plan).status, 409);
+        assert_eq!((list(source_id), list(target_id)), before);
+
+        let mut refreshed_input = move_input;
+        refreshed_input["expectedVersions"][1] = updated_companion.body["note"]["version"].clone();
+        let final_plan = preview_move(&refreshed_input);
+        assert_eq!(final_plan.status, 200);
+        assert_eq!(final_plan.body["plan"]["linkImpacts"], json!([]));
+        let moved = commit_move(&refreshed_input, &final_plan);
+        assert_eq!(moved.status, 200, "{:#?}", moved.body);
+        assert_eq!(moved.body["moved"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            moved.body["skippedConflicts"],
+            json!(["Guide/首頁@更新.md"])
+        );
 
         drop(store);
         let _ = fs::remove_file(&path);

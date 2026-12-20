@@ -51,4 +51,30 @@ describe("native chat stream transport", () => {
     finish();
     await response.body?.cancel();
   });
+
+  it("keeps native tool RPC events out of the renderer SSE stream", async () => {
+    invokeMock.mockImplementation(async (command: string, args?: { onEvent?: { onmessage: (value: string) => void } }) => {
+      if (command !== "native_chat_stream" || !args?.onEvent) return;
+      args.onEvent.onmessage(`event: native_tool_call\ndata: ${JSON.stringify({
+        requestId: "request-tool",
+        toolCallId: "tool-1",
+        conversationId: "conversation-1",
+        targetMessageId: "request-tool",
+        userContent: "how to create a note",
+        conversation: {},
+        toolCall: { id: "tool-1", name: "get_ui_guide", arguments: JSON.stringify({ query: "how to create a note" }) }
+      })}\n\n`);
+      args.onEvent.onmessage("data: [DONE]\n\n");
+    });
+
+    const response = await apiResponse("/api/chat", {
+      method: "POST",
+      body: JSON.stringify({ requestId: "request-tool" })
+    });
+    const body = await response.text();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(body).not.toContain("native_tool_call");
+    expect(invokeMock.mock.calls.map(([command]) => command)).toContain("native_tool_result");
+  });
 });

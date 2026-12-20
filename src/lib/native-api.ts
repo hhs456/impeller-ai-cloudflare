@@ -1,7 +1,18 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
+import { TOOL_CATALOG } from "../../worker/capabilities";
+import { isAgentWriteTool } from "../../worker/agent-actions";
+import {
+  handleNativeToolCall,
+  clearNativeAgentRequest,
+  nativeAgentImportHandoffResponse,
+  nativeAgentImportMetadata,
+  nativeImportPreviewResponse,
+  nativeWorkspaceImportResponse
+} from "./native-agent";
 import { nativeWikiBacklinks, type NativeWikiNote } from "./native-wiki";
 import { handleNativeTagRewrite, syncNativeTagIndex } from "./native-tags";
 import { nativeConversationExportResponse } from "./native-conversation-export";
+import { nativeWorkspaceExportResponse } from "./native-workspace-export";
 import { noteTagKey } from "../../shared/note-markdown";
 import { setApiTransport } from "./api";
 
@@ -12,10 +23,23 @@ function chatStreamRequest(init?: RequestInit) {
     return Promise.resolve(Response.json({ error: "聊天請求格式無效。" }, { status: 400 }));
   }
   let requestId = "";
+  let nativeInput: Record<string, unknown>;
   try {
-    requestId = (JSON.parse(init.body) as { requestId?: string }).requestId ?? "";
+    nativeInput = JSON.parse(init.body) as Record<string, unknown>;
+    requestId = typeof nativeInput.requestId === "string" ? nativeInput.requestId : "";
   } catch {
     return Promise.resolve(Response.json({ error: "聊天請求格式無效。" }, { status: 400 }));
+  }
+  if (nativeInput.modelSupportsTools === true) {
+    nativeInput.tools = Object.values(TOOL_CATALOG).map(({ capability: _capability, label: _label, ...tool }) => tool);
+    nativeInput.toolPolicies = Object.fromEntries(Object.entries(TOOL_CATALOG).map(([name, tool]) => [name, {
+      capability: tool.capability,
+      label: tool.label,
+      write: isAgentWriteTool(name)
+    }]));
+  }
+  if (typeof nativeInput.agentFileHandoffId === "string") {
+    nativeInput.agentFileHandoff = nativeAgentImportMetadata(nativeInput.agentFileHandoffId);
   }
 
   const encoder = new TextEncoder();
@@ -40,7 +64,23 @@ function chatStreamRequest(init?: RequestInit) {
       };
       abortStream = abort;
       channel.onmessage = (event) => {
-        if (!closed) controller.enqueue(encoder.encode(event));
+        if (closed) return;
+        if (event.startsWith("event: native_tool_call\n")) {
+          const data = event.split("\n").find((line) => line.startsWith("data: "))?.slice(6);
+          try {
+            const toolCall = JSON.parse(data ?? "null");
+            void handleNativeToolCall(toolCall).catch(() => invoke("native_tool_result", {
+              requestId: toolCall?.requestId,
+              toolCallId: toolCall?.toolCallId,
+              result: { content: "本機工具通道失敗；未回報操作成功。" }
+            }).catch(() => {}));
+          } catch {
+            controller.enqueue(encoder.encode("event: error\ndata: {\"error\":\"原生工具請求格式無效。\"}\n\n"));
+          }
+          return;
+        }
+        if (event.startsWith("event: complete\n")) clearNativeAgentRequest(requestId);
+        controller.enqueue(encoder.encode(event));
       };
       if (signal?.aborted) {
         abort();
@@ -48,7 +88,7 @@ function chatStreamRequest(init?: RequestInit) {
       }
       signal?.addEventListener("abort", abort, { once: true });
       requestStarted = true;
-      void invoke("native_chat_stream", { input: init.body, onEvent: channel }).then(close, () => {
+      void invoke("native_chat_stream", { input: JSON.stringify(nativeInput), onEvent: channel }).then(close, () => {
         if (!closed) {
           controller.enqueue(encoder.encode("event: error\ndata: {\"error\":\"原生 AI 串流無法使用。\"}\n\ndata: [DONE]\n\n"));
           close();
@@ -180,6 +220,20 @@ setApiTransport({
     const normalizedPath = normalizeTagTargetQuery(path);
     const method = (init?.method ?? "GET").toUpperCase();
     if (normalizedPath === "/api/chat" && method === "POST") return chatStreamRequest(init);
+    if (method === "POST" && typeof File !== "undefined" && init?.body instanceof File) {
+      const preview = await nativeImportPreviewResponse(normalizedPath, init.body);
+      if (preview) return preview;
+      const handoff = await nativeAgentImportHandoffResponse(normalizedPath, init.body);
+      if (handoff) return handoff;
+    }
+    if (method === "GET") {
+      const workspaceExport = await nativeWorkspaceExportResponse(normalizedPath);
+      if (workspaceExport) return workspaceExport;
+    }
+    if (method === "POST" && typeof init?.body === "string") {
+      const workspaceImport = await nativeWorkspaceImportResponse(normalizedPath, init.body);
+      if (workspaceImport) return workspaceImport;
+    }
     if ((init?.method ?? "GET").toUpperCase() === "GET") {
       const conversationExport = await handleConversationExport(normalizedPath);
       if (conversationExport) return conversationExport;

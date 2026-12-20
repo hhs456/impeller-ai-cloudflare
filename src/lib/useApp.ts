@@ -2689,6 +2689,7 @@ export function useApp(dialogs: DialogActions) {
       return;
     }
     const mayWriteNotes = modelCatalog.find((model) => model.id === targetConversation.model)?.supportsTools !== false;
+    const modelSupportsTools = modelCatalog.find((model) => model.id === targetConversation.model)?.supportsTools === true;
     const controller = chatAbort.current!;
     let streamBatch: ReturnType<typeof createFrameBatcher> | null = null;
     let streamedAnswer = previousAnswer;
@@ -2751,7 +2752,7 @@ export function useApp(dialogs: DialogActions) {
       const response = await apiResponse("/api/chat", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ conversationId: targetConversation.id, content, requestId,
+        body: JSON.stringify({ conversationId: targetConversation.id, content, requestId, modelSupportsTools,
           uiContext,
           ...(replyToMessageId ? { replyToMessageId } : {}),
           ...(options?.approval ? { approvalToken: options.approval.token, approvalDecision: options.approval.decision } : {}),

@@ -22,7 +22,10 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             local_api_request,
             native_chat_stream,
-            cancel_native_chat
+            cancel_native_chat,
+            native_tool_result,
+            native_tavily_search,
+            native_note_proposal
         ])
         .run(tauri::generate_context!())
         .expect("error while building tauri application");
@@ -36,21 +39,25 @@ async fn local_api_request(
     app: tauri::AppHandle,
     store: State<'_, LocalStore>,
     model_cache: State<'_, ModelCatalogCache>,
-) -> ApiReply {
+) -> Result<ApiReply, String> {
     if path == "/api/settings/credentials" || path.starts_with("/api/settings/credentials/") {
-        return native_ai::credential_request(&app, &path, &method, body, &model_cache).await;
+        return Ok(native_ai::credential_request(&app, &path, &method, body, &model_cache).await);
     }
     if path == "/api/settings/models" && method.eq_ignore_ascii_case("GET") {
-        return native_ai::model_catalog_request(&app, &model_cache).await;
+        return Ok(native_ai::model_catalog_request(&app, &model_cache).await);
     }
     if path == "/api/chat" && method.eq_ignore_ascii_case("POST") {
-        return ApiReply {
+        return Ok(ApiReply {
             status: 501,
             body: serde_json::json!({ "error": "請使用原生聊天串流介面。" }),
-        };
+        });
     }
 
-    let mut reply = store.request(&path, &method, body.as_deref());
+    let may_enable_web = path == "/api/settings"
+        || (path.starts_with("/api/conversations") && method.eq_ignore_ascii_case("PATCH"))
+        || (path == "/api/conversations" && method.eq_ignore_ascii_case("POST"));
+    let web_available = may_enable_web && native_ai::credential_configured(&app, "tavily").await;
+    let mut reply = store.request_with_web(&path, &method, body.as_deref(), web_available);
     if reply.status == 200 && method.eq_ignore_ascii_case("GET") {
         if path == "/api/settings" {
             native_ai::decorate_settings(&mut reply.body, &app, false).await;
@@ -58,7 +65,7 @@ async fn local_api_request(
             native_ai::decorate_settings(&mut reply.body, &app, true).await;
         }
     }
-    reply
+    Ok(reply)
 }
 
 #[tauri::command]
@@ -68,11 +75,66 @@ async fn native_chat_stream(
     app: tauri::AppHandle,
     store: State<'_, LocalStore>,
     cancellations: State<'_, native_ai::ChatCancellations>,
-) {
+) -> Result<(), String> {
     native_ai::chat_stream(&app, &store, &cancellations, &input, on_event).await;
+    Ok(())
 }
 
 #[tauri::command]
 fn cancel_native_chat(request_id: String, cancellations: State<'_, native_ai::ChatCancellations>) {
     native_ai::cancel_chat(&cancellations, &request_id);
+}
+
+#[tauri::command]
+fn native_tool_result(
+    request_id: String,
+    tool_call_id: String,
+    result: serde_json::Value,
+    cancellations: State<'_, native_ai::ChatCancellations>,
+) -> Result<(), String> {
+    native_ai::submit_tool_result(&cancellations, &request_id, &tool_call_id, result)
+}
+
+#[tauri::command]
+async fn native_tavily_search(
+    query: String,
+    request_id: String,
+    tool_call_id: String,
+    source_offset: usize,
+    app: tauri::AppHandle,
+    cancellations: State<'_, native_ai::ChatCancellations>,
+) -> Result<serde_json::Value, String> {
+    native_ai::tavily_search(
+        &app,
+        &cancellations,
+        &request_id,
+        &tool_call_id,
+        &query,
+        source_offset,
+    )
+    .await
+}
+
+#[tauri::command]
+async fn native_note_proposal(
+    conversation_id: String,
+    request_id: String,
+    tool_call_id: String,
+    instruction: String,
+    target: String,
+    app: tauri::AppHandle,
+    store: State<'_, LocalStore>,
+    cancellations: State<'_, native_ai::ChatCancellations>,
+) -> Result<serde_json::Value, String> {
+    native_ai::note_proposal(
+        &app,
+        &store,
+        &cancellations,
+        &conversation_id,
+        &request_id,
+        &tool_call_id,
+        &instruction,
+        &target,
+    )
+    .await
 }
