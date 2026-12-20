@@ -46,11 +46,76 @@ fn configure(connection: &Connection) -> Result<(), rusqlite::Error> {
 
 fn migrate(connection: &Connection) -> Result<(), rusqlite::Error> {
     let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    if version > 4 {
+    if version > 6 {
         return Err(rusqlite::Error::InvalidQuery);
     }
-    if version == 4 {
+    if version == 6 {
         return Ok(());
+    }
+    if version == 5 {
+        let transaction = connection.unchecked_transaction()?;
+        transaction.execute_batch(
+            "CREATE TABLE ai_preferences (
+                id INTEGER PRIMARY KEY CHECK(id = 1),
+                default_model TEXT NOT NULL DEFAULT 'openai/gpt-4o-mini',
+                notes_enabled INTEGER NOT NULL DEFAULT 0 CHECK(notes_enabled IN (0, 1)),
+                web_enabled INTEGER NOT NULL DEFAULT 0 CHECK(web_enabled IN (0, 1)),
+                temperature REAL NOT NULL DEFAULT 0.4 CHECK(temperature >= 0 AND temperature <= 2),
+                max_tokens INTEGER NOT NULL DEFAULT 2048 CHECK(max_tokens >= 1 AND max_tokens <= 8192),
+                max_tool_calls INTEGER NOT NULL DEFAULT 7 CHECK(max_tool_calls >= 1 AND max_tool_calls <= 10),
+                system_instructions TEXT NOT NULL DEFAULT '' CHECK(length(system_instructions) <= 4000),
+                updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+            );
+            PRAGMA user_version = 6;",
+        )?;
+        transaction.commit()?;
+        return migrate(connection);
+    }
+    if version == 4 {
+        let transaction = connection.unchecked_transaction()?;
+        transaction.execute_batch(
+            "CREATE TABLE messages (
+                id TEXT PRIMARY KEY,
+                conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+                role TEXT NOT NULL CHECK(role IN ('user', 'assistant')),
+                content TEXT NOT NULL,
+                sources TEXT NOT NULL DEFAULT '[]',
+                proposal_json TEXT,
+                context_json TEXT,
+                tool_events_json TEXT,
+                timeline_json TEXT,
+                reasoning TEXT,
+                reply_to_message_id TEXT REFERENCES messages(id) ON DELETE CASCADE,
+                selected_reply_id TEXT,
+                is_control INTEGER NOT NULL DEFAULT 0 CHECK(is_control IN (0, 1)),
+                created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+            );
+            CREATE INDEX messages_user_cursor ON messages(conversation_id, created_at, id)
+                WHERE role = 'user' AND is_control = 0;
+            CREATE INDEX messages_reply_parent ON messages(conversation_id, reply_to_message_id, created_at, id)
+                WHERE role = 'assistant' AND is_control = 0;
+            CREATE TABLE ai_calls (
+                id TEXT PRIMARY KEY,
+                conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+                message_id TEXT REFERENCES messages(id) ON DELETE SET NULL,
+                call_type TEXT NOT NULL CHECK(call_type IN ('chat', 'proposal')),
+                provider TEXT NOT NULL,
+                model TEXT NOT NULL,
+                input_tokens INTEGER,
+                output_tokens INTEGER,
+                cached_tokens INTEGER,
+                cost_usd REAL,
+                input_price_per_million REAL,
+                output_price_per_million REAL,
+                usage_status TEXT NOT NULL CHECK(usage_status IN ('actual', 'estimated', 'unavailable')),
+                cost_source TEXT NOT NULL DEFAULT 'unavailable' CHECK(cost_source IN ('actual', 'estimated', 'unavailable')),
+                created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+            );
+            CREATE INDEX ai_calls_conversation ON ai_calls(conversation_id, created_at, id);
+            PRAGMA user_version = 5;",
+        )?;
+        transaction.commit()?;
+        return migrate(connection);
     }
     if version == 3 {
         let transaction = connection.unchecked_transaction()?;
@@ -74,7 +139,7 @@ fn migrate(connection: &Connection) -> Result<(), rusqlite::Error> {
             PRAGMA user_version = 4;",
         )?;
         transaction.commit()?;
-        return Ok(());
+        return migrate(connection);
     }
     if version == 2 {
         let transaction = connection.unchecked_transaction()?;
@@ -221,6 +286,33 @@ fn route(
     if method == "GET" && path_only == "/api/bootstrap" {
         return bootstrap(connection);
     }
+    if path_only == "/api/settings" {
+        return match method {
+            "GET" => settings_payload(connection),
+            "PATCH" => update_settings(connection, body),
+            _ => Err(unsupported()),
+        };
+    }
+    if path_only == "/api/settings/credentials" && method == "GET" {
+        let settings = settings_payload(connection)?;
+        return Ok(
+            json!({ "credentials": settings["credentials"], "encryptionConfigured": false }),
+        );
+    }
+    if (path_only.starts_with("/api/settings/credentials/") && matches!(method, "POST" | "DELETE"))
+        || (path_only.ends_with("/test") && path_only.starts_with("/api/settings/credentials/"))
+    {
+        return Err(failure_value(
+            503,
+            "原生安全憑證儲存尚未設定，未接受或保存此 API Key。",
+        ));
+    }
+    if method == "GET" && path_only == "/api/settings/models" {
+        return Err(failure_value(
+            503,
+            "尚未設定原生 OpenRouter 憑證，無法載入模型目錄。",
+        ));
+    }
     if method == "POST" && path_only == "/api/workspaces" {
         return create_workspace(connection, body);
     }
@@ -232,11 +324,19 @@ fn route(
     }
     if segments.len() == 3 && segments[0] == "api" && segments[1] == "conversations" {
         match method {
-            "GET" => return get_conversation(connection, segments[2]),
+            "GET" => return get_conversation(connection, segments[2], path),
             "PATCH" => return update_conversation(connection, segments[2], body),
             "DELETE" => return delete_conversation(connection, segments[2]),
             _ => {}
         }
+    }
+    if segments.len() == 4
+        && segments[0] == "api"
+        && segments[1] == "conversations"
+        && segments[3] == "export"
+        && method == "GET"
+    {
+        return export_conversation(connection, segments[2], path);
     }
     if segments.len() == 4 && segments[0] == "api" && segments[1] == "workspaces" {
         let workspace_id = segments[2];
@@ -401,18 +501,100 @@ fn bootstrap(connection: &Connection) -> Result<Value, (u16, Value)> {
         "identity": { "email": "本機裝置", "datasetId": dataset_id, "cacheScope": "" },
         "workspaces": workspaces,
         "conversations": conversations,
-        "settings": {
-            "preferences": {
-                "defaultModel": "openai/gpt-4o-mini", "notesEnabled": false, "webEnabled": false,
-                "temperature": 0.4, "maxTokens": 2048, "maxToolCalls": 7, "systemInstructions": ""
-            },
-            "credentials": {
-                "openrouter": { "configured": false, "valid": false, "masked": "" },
-                "tavily": { "configured": false, "valid": false, "masked": "" }
-            },
-            "encryptionConfigured": false
-        }
+        "settings": settings_payload(connection)?
     }))
+}
+
+fn preferences_value(connection: &Connection) -> Result<Value, (u16, Value)> {
+    let preferences = connection.query_row(
+        "SELECT default_model, notes_enabled, web_enabled, temperature, max_tokens, max_tool_calls, system_instructions
+         FROM ai_preferences WHERE id = 1",
+        [],
+        |row| Ok(json!({
+            "defaultModel": row.get::<_, String>(0)?,
+            "notesEnabled": row.get::<_, bool>(1)?,
+            "webEnabled": row.get::<_, bool>(2)?,
+            "temperature": row.get::<_, f64>(3)?,
+            "maxTokens": row.get::<_, i64>(4)?,
+            "maxToolCalls": row.get::<_, i64>(5)?,
+            "systemInstructions": row.get::<_, String>(6)?
+        })),
+    ).optional().map_err(database_error)?;
+    Ok(preferences.unwrap_or_else(|| {
+        json!({
+            "defaultModel": "openai/gpt-4o-mini", "notesEnabled": false, "webEnabled": false,
+            "temperature": 0.4, "maxTokens": 2048, "maxToolCalls": 7, "systemInstructions": ""
+        })
+    }))
+}
+
+fn read_preferences(connection: &Connection) -> Result<Value, (u16, Value)> {
+    preferences_value(connection)
+}
+
+fn settings_payload(connection: &Connection) -> Result<Value, (u16, Value)> {
+    Ok(json!({
+        "preferences": preferences_value(connection)?,
+        "credentials": {
+            "openrouter": { "configured": false, "valid": false, "masked": "" },
+            "tavily": { "configured": false, "valid": false, "masked": "" }
+        },
+        "encryptionConfigured": false
+    }))
+}
+
+fn update_settings(connection: &Connection, body: Option<&str>) -> Result<Value, (u16, Value)> {
+    let input = parse_body(body)?;
+    let model = input
+        .get("defaultModel")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let notes_enabled = input.get("notesEnabled").and_then(Value::as_bool);
+    let web_enabled = input.get("webEnabled").and_then(Value::as_bool);
+    let temperature = input.get("temperature").and_then(Value::as_f64);
+    let max_tokens = input.get("maxTokens").and_then(Value::as_i64);
+    let max_tool_calls = input.get("maxToolCalls").and_then(Value::as_i64);
+    let system_instructions = input.get("systemInstructions").and_then(Value::as_str);
+    if !valid_model_id(model)
+        || notes_enabled.is_none()
+        || web_enabled.is_none()
+        || temperature.is_none_or(|value| !(0.0..=2.0).contains(&value))
+        || max_tokens.is_none_or(|value| !(1..=8192).contains(&value))
+        || max_tool_calls.is_none_or(|value| !(1..=10).contains(&value))
+        || system_instructions.is_none_or(|value| value.encode_utf16().count() > 4000)
+    {
+        return Err(failure_value(400, "AI 偏好設定格式或範圍無效。"));
+    }
+    connection.execute(
+        "INSERT INTO ai_preferences(id, default_model, notes_enabled, web_enabled, temperature, max_tokens, max_tool_calls, system_instructions)
+         VALUES(1, ?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT(id) DO UPDATE SET default_model = excluded.default_model,
+             notes_enabled = excluded.notes_enabled, web_enabled = excluded.web_enabled,
+             temperature = excluded.temperature, max_tokens = excluded.max_tokens,
+             max_tool_calls = excluded.max_tool_calls, system_instructions = excluded.system_instructions,
+             updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')",
+        params![model, notes_enabled.unwrap(), web_enabled.unwrap(), temperature.unwrap(),
+            max_tokens.unwrap(), max_tool_calls.unwrap(), system_instructions.unwrap()],
+    ).map_err(database_error)?;
+    settings_payload(connection)
+}
+
+fn valid_model_id(model: &str) -> bool {
+    if model.is_empty() || model.len() > 200 {
+        return false;
+    }
+    let Some((provider, name)) = model.split_once('/') else {
+        return false;
+    };
+    !name.contains('/')
+        && !provider.is_empty()
+        && !name.is_empty()
+        && provider
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'))
+        && name.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b':' | b'+' | b'-')
+        })
 }
 
 fn workspace_list(connection: &Connection) -> Result<Vec<Value>, (u16, Value)> {
@@ -480,10 +662,11 @@ fn create_conversation(connection: &Connection, body: Option<&str>) -> Result<Va
             return Ok(json!({ "conversation": existing }));
         }
     }
+    let preferences = read_preferences(connection)?;
     let notes_enabled = input
         .get("notesEnabled")
         .and_then(Value::as_bool)
-        .unwrap_or(note_id.is_some());
+        .unwrap_or(note_id.is_some() || preferences["notesEnabled"].as_bool().unwrap_or(false));
     if input.get("webEnabled").and_then(Value::as_bool) == Some(true) {
         return Err(failure_value(
             503,
@@ -493,8 +676,12 @@ fn create_conversation(connection: &Connection, body: Option<&str>) -> Result<Va
     let model = input
         .get("model")
         .and_then(Value::as_str)
-        .unwrap_or("openai/gpt-4o-mini");
-    if model.is_empty() || model.len() > 200 {
+        .unwrap_or_else(|| {
+            preferences["defaultModel"]
+                .as_str()
+                .unwrap_or("openai/gpt-4o-mini")
+        });
+    if !valid_model_id(model) {
         return Err(failure_value(400, "模型 ID 格式無效。"));
     }
     let title = input
@@ -531,13 +718,249 @@ fn create_conversation(connection: &Connection, body: Option<&str>) -> Result<Va
     Ok(json!({ "conversation": conversation }))
 }
 
-fn get_conversation(connection: &Connection, id: &str) -> Result<Value, (u16, Value)> {
+fn get_conversation(connection: &Connection, id: &str, path: &str) -> Result<Value, (u16, Value)> {
     let conversation =
         conversation_by_id(connection, id)?.ok_or_else(|| failure_value(404, "找不到對話。"))?;
+    let before_present = path.split_once('?').is_some_and(|(_, query)| {
+        query.split('&').any(|part| {
+            let (name, _) = part.split_once('=').unwrap_or((part, ""));
+            decode_query_component(name).as_deref() == Some("before")
+        })
+    });
+    let cursor = match query_parameter(path, "before") {
+        Some(value) => Some(
+            decode_message_cursor(&value)
+                .ok_or_else(|| failure_value(400, "對話歷史游標格式無效。"))?,
+        ),
+        None if before_present => {
+            return Err(failure_value(400, "對話歷史游標格式無效。"));
+        }
+        None => None,
+    };
+    let mut statement = connection
+        .prepare(
+            "SELECT id, content, created_at, selected_reply_id FROM messages
+         WHERE conversation_id = ?1 AND role = 'user' AND is_control = 0
+           AND (?2 IS NULL OR (created_at, id) < (?2, ?3))
+         ORDER BY created_at DESC, id DESC LIMIT 21",
+        )
+        .map_err(database_error)?;
+    let turns = statement
+        .query_map(
+            params![
+                id,
+                cursor.as_ref().map(|cursor| cursor.0.as_str()),
+                cursor.as_ref().map(|cursor| cursor.1.as_str())
+            ],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                ))
+            },
+        )
+        .map_err(database_error)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(database_error)?;
+    let has_older = turns.len() > 20;
+    let mut turns = turns.into_iter().take(20).collect::<Vec<_>>();
+    turns.reverse();
+
+    let mut variants_by_user: HashMap<String, Vec<Value>> = HashMap::new();
+    for (user_id, _, _, _) in &turns {
+        let mut variants = connection
+            .prepare(
+                "SELECT id, created_at, length(content), substr(content, 1, 180),
+                    reasoning IS NOT NULL, timeline_json IS NOT NULL
+             FROM messages WHERE conversation_id = ?1 AND reply_to_message_id = ?2
+               AND role = 'assistant' AND is_control = 0
+               AND content NOT IN ('筆記範圍授權已逾時；原問題未使用額外筆記脈絡。',
+                 '一次性筆記範圍授權已使用；若未收到回覆，請重新提出問題。',
+                 '已取消擴大筆記檢索；原問題未使用額外筆記脈絡。',
+                 '筆記範圍授權已送出，無法撤回此次請求。')
+             ORDER BY created_at, id",
+            )
+            .map_err(database_error)?;
+        let rows = variants
+            .query_map(params![id, user_id], |row| {
+                Ok(json!({
+                    "id": row.get::<_, String>(0)?, "created_at": row.get::<_, String>(1)?,
+                    "length": row.get::<_, i64>(2)?, "summary": row.get::<_, String>(3)?,
+                    "has_reasoning": row.get::<_, bool>(4)?, "has_timeline": row.get::<_, bool>(5)?
+                }))
+            })
+            .map_err(database_error)?;
+        variants_by_user.insert(
+            user_id.clone(),
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(database_error)?,
+        );
+    }
+
+    let mut messages = Vec::new();
+    for (user_id, content, created_at, selected_id) in &turns {
+        let variants = variants_by_user.get(user_id).cloned().unwrap_or_default();
+        let selected_index = selected_id.as_ref().and_then(|selected| {
+            variants
+                .iter()
+                .position(|item| item["id"].as_str() == Some(selected.as_str()))
+        });
+        let selected = if let (Some(index), Some(reply_id)) = (selected_index, selected_id.as_ref())
+        {
+            connection.query_row(
+                "SELECT id, content, sources, proposal_json, context_json, tool_events_json,
+                        timeline_json, reply_to_message_id, created_at, reasoning IS NOT NULL
+                 FROM messages WHERE id = ?1 AND conversation_id = ?2 AND role = 'assistant' AND is_control = 0",
+                params![reply_id, id],
+                |row| {
+                    let timeline_json: Option<String> = row.get(6)?;
+                    Ok((json!({
+                        "id": row.get::<_, String>(0)?, "role": "assistant", "content": row.get::<_, String>(1)?,
+                        "sources": row.get::<_, String>(2)?, "proposal_json": row.get::<_, Option<String>>(3)?,
+                        "context_json": row.get::<_, Option<String>>(4)?, "tool_events_json": row.get::<_, Option<String>>(5)?,
+                        "reply_to_message_id": row.get::<_, Option<String>>(7)?, "created_at": row.get::<_, String>(8)?,
+                        "has_reasoning": row.get::<_, bool>(9)?,
+                        "timeline": visible_timeline(timeline_json.as_deref())
+                    }), index))
+                },
+            ).optional().map_err(database_error)?.map(|(message, _)| (message, index))
+        } else {
+            None
+        };
+        let selected_reply_id = selected.as_ref().map(|(message, _)| message["id"].clone());
+        messages.push(json!({
+            "id": user_id, "role": "user", "content": content, "created_at": created_at,
+            "selected_reply_id": selected_reply_id
+        }));
+        if let Some((mut answer, index)) = selected {
+            answer["variant_ids"] = json!(
+                variants
+                    .iter()
+                    .filter_map(|item| item["id"].as_str())
+                    .collect::<Vec<_>>()
+            );
+            answer["variant_index"] = json!(index);
+            answer["variants"] = json!(variants);
+            messages.push(answer);
+        }
+    }
+
+    let usage = load_conversation_usage(connection, id)?;
+    let oldest = turns.first();
+    let older_cursor = if has_older {
+        oldest.map(|turn| encode_message_cursor(&turn.2, &turn.0))
+    } else {
+        None
+    };
     Ok(json!({
-        "conversation": conversation, "messages": [], "usage": [],
-        "page": { "hasOlder": false, "olderCursor": null }
+        "conversation": conversation, "messages": messages, "usage": usage,
+        "page": { "hasOlder": has_older, "olderCursor": older_cursor }
     }))
+}
+
+fn visible_timeline(value: Option<&str>) -> Value {
+    let parsed = value.and_then(|value| serde_json::from_str::<Value>(value).ok());
+    let entries = parsed
+        .as_ref()
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|item| {
+            let kind = item.get("type")?.as_str()?;
+            match kind {
+                "reasoning" => {
+                    let start = item.get("start")?.as_u64()?;
+                    let end = item.get("end")?.as_u64()?;
+                    (end > start)
+                        .then(|| json!({ "type": "reasoning", "start": start, "end": end }))
+                }
+                "tool" => {
+                    let tool_id = item.get("toolId")?.as_str()?;
+                    (!tool_id.is_empty() && tool_id.len() <= 100)
+                        .then(|| json!({ "type": "tool", "toolId": tool_id }))
+                }
+                _ => None,
+            }
+        })
+        .collect::<Vec<_>>();
+    json!(entries)
+}
+
+fn load_conversation_usage(connection: &Connection, id: &str) -> Result<Vec<Value>, (u16, Value)> {
+    let mut statement = connection.prepare(
+        "SELECT id, message_id, call_type, provider, model, input_tokens, output_tokens, cached_tokens,
+                cost_usd, input_price_per_million, output_price_per_million, usage_status, cost_source, created_at
+         FROM ai_calls WHERE conversation_id = ?1 ORDER BY created_at, id",
+    ).map_err(database_error)?;
+    let rows = statement.query_map([id], |row| Ok(json!({
+        "id": row.get::<_, String>(0)?, "message_id": row.get::<_, Option<String>>(1)?,
+        "call_type": row.get::<_, String>(2)?, "provider": row.get::<_, String>(3)?, "model": row.get::<_, String>(4)?,
+        "input_tokens": row.get::<_, Option<i64>>(5)?, "output_tokens": row.get::<_, Option<i64>>(6)?,
+        "cached_tokens": row.get::<_, Option<i64>>(7)?, "cost_usd": row.get::<_, Option<f64>>(8)?,
+        "input_price_per_million": row.get::<_, Option<f64>>(9)?, "output_price_per_million": row.get::<_, Option<f64>>(10)?,
+        "usage_status": row.get::<_, String>(11)?, "cost_source": row.get::<_, String>(12)?,
+        "created_at": row.get::<_, String>(13)?
+    }))).map_err(database_error)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(database_error)
+}
+
+fn encode_message_cursor(created_at: &str, id: &str) -> String {
+    fn encode(value: &str) -> String {
+        value
+            .as_bytes()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+    format!("{}.{}", encode(created_at), encode(id))
+}
+
+fn decode_message_cursor(value: &str) -> Option<(String, String)> {
+    fn decode(value: &str) -> Option<String> {
+        if value.len() % 2 != 0 {
+            return None;
+        }
+        let bytes = (0..value.len())
+            .step_by(2)
+            .map(|index| u8::from_str_radix(&value[index..index + 2], 16).ok())
+            .collect::<Option<Vec<_>>>()?;
+        String::from_utf8(bytes).ok()
+    }
+    let (created_at, id) = value.split_once('.')?;
+    let created_at = decode(created_at)?;
+    let id = decode(id)?;
+    (!id.is_empty() && id.len() <= 100).then_some((created_at, id))
+}
+
+fn export_conversation(
+    connection: &Connection,
+    id: &str,
+    path: &str,
+) -> Result<Value, (u16, Value)> {
+    let format = query_parameter(path, "format").unwrap_or_default();
+    if format != "json" {
+        return Err(failure_value(400, "匯出格式無效。"));
+    }
+    let conversation =
+        conversation_by_id(connection, id)?.ok_or_else(|| failure_value(404, "找不到對話。"))?;
+    let mut messages_statement = connection.prepare(
+        "SELECT id, conversation_id, role, content, sources, proposal_json, context_json, tool_events_json,
+                timeline_json, reasoning, reply_to_message_id, selected_reply_id, is_control, created_at
+         FROM messages WHERE conversation_id = ?1 ORDER BY created_at, id",
+    ).map_err(database_error)?;
+    let messages = messages_statement.query_map([id], |row| Ok(json!({
+        "id": row.get::<_, String>(0)?, "conversation_id": row.get::<_, String>(1)?, "role": row.get::<_, String>(2)?,
+        "content": row.get::<_, String>(3)?, "sources": row.get::<_, String>(4)?,
+        "proposal_json": row.get::<_, Option<String>>(5)?, "context_json": row.get::<_, Option<String>>(6)?,
+        "tool_events_json": row.get::<_, Option<String>>(7)?, "timeline_json": row.get::<_, Option<String>>(8)?,
+        "reasoning": row.get::<_, Option<String>>(9)?, "reply_to_message_id": row.get::<_, Option<String>>(10)?,
+        "selected_reply_id": row.get::<_, Option<String>>(11)?, "is_control": row.get::<_, i64>(12)?,
+        "created_at": row.get::<_, String>(13)?
+    }))).map_err(database_error)?.collect::<Result<Vec<_>, _>>().map_err(database_error)?;
+    let ai_calls = load_conversation_usage(connection, id)?;
+    Ok(json!({ "conversations": [conversation], "messages": messages, "aiCalls": ai_calls }))
 }
 
 fn get_note_conversation(connection: &Connection, note_id: &str) -> Result<Value, (u16, Value)> {
@@ -3016,6 +3439,211 @@ mod tests {
     }
 
     #[test]
+    fn conversation_history_pages_selected_variants_and_exports_raw_data() {
+        let path = std::env::temp_dir().join(format!("impeller-chat-{}.sqlite", Uuid::new_v4()));
+        let store = LocalStore::open(&path).unwrap();
+        let workspace = store.request("/api/workspaces", "POST", Some(r#"{"name":"Chats"}"#));
+        let workspace_id = workspace.body["workspace"]["id"].as_str().unwrap();
+        let conversation = store.request(
+            "/api/conversations",
+            "POST",
+            Some(&json!({ "workspaceId": workspace_id }).to_string()),
+        );
+        let conversation_id = conversation.body["conversation"]["id"].as_str().unwrap();
+        {
+            let connection = store.connection.lock().unwrap();
+            for index in 1..=21 {
+                let user_id = format!("user-{index:03}");
+                let answer_id = format!("answer-{index:03}");
+                let created_at = format!("2026-01-01T00:{index:02}:00Z");
+                connection.execute(
+                    "INSERT INTO messages(id, conversation_id, role, content, selected_reply_id, created_at)
+                     VALUES(?1, ?2, 'user', ?3, ?4, ?5)",
+                    params![user_id, conversation_id, format!("question-{index}"), answer_id, created_at],
+                ).unwrap();
+                connection.execute(
+                    "INSERT INTO messages(id, conversation_id, role, content, reasoning, reply_to_message_id, created_at)
+                     VALUES(?1, ?2, 'assistant', ?3, 'hidden reasoning', ?4, ?5)",
+                    params![answer_id, conversation_id, format!("answer-{index}"), user_id, created_at],
+                ).unwrap();
+            }
+            connection.execute(
+                "INSERT INTO messages(id, conversation_id, role, content, reply_to_message_id, created_at)
+                 VALUES('answer-021-alt', ?1, 'assistant', 'alternate answer', 'user-021', '2026-01-01T00:21:01Z')",
+                [conversation_id],
+            ).unwrap();
+            connection.execute(
+                "INSERT INTO ai_calls(id, conversation_id, call_type, provider, model, usage_status, cost_source)
+                 VALUES('call-1', ?1, 'chat', 'openrouter', 'test-model', 'unavailable', 'unavailable')",
+                [conversation_id],
+            ).unwrap();
+        }
+
+        let latest = store.request(
+            &format!("/api/conversations/{conversation_id}"),
+            "GET",
+            None,
+        );
+        assert_eq!(latest.status, 200);
+        assert_eq!(latest.body["messages"].as_array().unwrap().len(), 40);
+        assert_eq!(latest.body["messages"][0]["id"], "user-002");
+        assert_eq!(
+            latest.body["messages"].as_array().unwrap().last().unwrap()["id"],
+            "answer-021"
+        );
+        assert_eq!(
+            latest.body["messages"].as_array().unwrap().last().unwrap()["variants"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(
+            latest.body["messages"]
+                .as_array()
+                .unwrap()
+                .last()
+                .unwrap()
+                .get("reasoning")
+                .is_none()
+        );
+        assert_eq!(latest.body["page"]["hasOlder"], true);
+
+        let cursor = latest.body["page"]["olderCursor"].as_str().unwrap();
+        let older = store.request(
+            &format!("/api/conversations/{conversation_id}?before={cursor}"),
+            "GET",
+            None,
+        );
+        assert_eq!(older.body["messages"].as_array().unwrap().len(), 2);
+        assert_eq!(older.body["messages"][0]["id"], "user-001");
+        assert_eq!(older.body["page"]["hasOlder"], false);
+        assert_eq!(
+            store
+                .request(
+                    &format!("/api/conversations/{conversation_id}?before=invalid"),
+                    "GET",
+                    None
+                )
+                .status,
+            400
+        );
+
+        let exported = store.request(
+            &format!("/api/conversations/{conversation_id}/export?format=json"),
+            "GET",
+            None,
+        );
+        assert_eq!(exported.status, 200);
+        assert_eq!(exported.body["conversations"].as_array().unwrap().len(), 1);
+        assert_eq!(exported.body["messages"].as_array().unwrap().len(), 43);
+        assert_eq!(
+            exported.body["messages"][0]["reasoning"],
+            "hidden reasoning"
+        );
+        assert_eq!(exported.body["aiCalls"][0]["id"], "call-1");
+        assert_eq!(
+            store
+                .request(
+                    &format!("/api/conversations/{conversation_id}/export?format=csv"),
+                    "GET",
+                    None
+                )
+                .status,
+            400
+        );
+
+        drop(store);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(path.with_extension("sqlite-wal"));
+        let _ = fs::remove_file(path.with_extension("sqlite-shm"));
+    }
+
+    #[test]
+    fn ai_preferences_persist_validate_and_seed_new_conversations() {
+        let path =
+            std::env::temp_dir().join(format!("impeller-settings-{}.sqlite", Uuid::new_v4()));
+        let store = LocalStore::open(&path).unwrap();
+        let initial = store.request("/api/settings", "GET", None);
+        assert_eq!(initial.status, 200);
+        assert_eq!(
+            initial.body["preferences"]["defaultModel"],
+            "openai/gpt-4o-mini"
+        );
+        assert_eq!(
+            initial.body["credentials"]["openrouter"]["configured"],
+            false
+        );
+
+        let preferences = json!({
+            "defaultModel": "provider/model:free", "notesEnabled": true, "webEnabled": false,
+            "temperature": 0.8, "maxTokens": 4096, "maxToolCalls": 9,
+            "systemInstructions": "先說明已知與未知。"
+        });
+        let saved = store.request("/api/settings", "PATCH", Some(&preferences.to_string()));
+        assert_eq!(saved.status, 200);
+        assert_eq!(saved.body["preferences"], preferences);
+        assert_eq!(
+            store.request("/api/bootstrap", "GET", None).body["settings"]["preferences"],
+            preferences
+        );
+
+        let mut invalid = preferences.as_object().unwrap().clone();
+        invalid.insert("maxToolCalls".into(), json!(11));
+        assert_eq!(
+            store
+                .request(
+                    "/api/settings",
+                    "PATCH",
+                    Some(&Value::Object(invalid).to_string())
+                )
+                .status,
+            400
+        );
+        assert_eq!(
+            store.request("/api/settings", "GET", None).body["preferences"],
+            preferences
+        );
+        drop(store);
+        let store = LocalStore::open(&path).unwrap();
+        assert_eq!(
+            store.request("/api/settings", "GET", None).body["preferences"],
+            preferences
+        );
+
+        let rejected_secret = store.request(
+            "/api/settings/credentials/openrouter",
+            "POST",
+            Some(r#"{"key":"never-store-this-key"}"#),
+        );
+        assert_eq!(rejected_secret.status, 503);
+        assert!(
+            !rejected_secret
+                .body
+                .to_string()
+                .contains("never-store-this-key")
+        );
+
+        let workspace = store.request("/api/workspaces", "POST", Some(r#"{"name":"Preferences"}"#));
+        let workspace_id = workspace.body["workspace"]["id"].as_str().unwrap();
+        let conversation = store.request(
+            "/api/conversations",
+            "POST",
+            Some(&json!({ "workspaceId": workspace_id }).to_string()),
+        );
+        assert_eq!(
+            conversation.body["conversation"]["model"],
+            "provider/model:free"
+        );
+        assert_eq!(conversation.body["conversation"]["notes_enabled"], 1);
+
+        drop(store);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(path.with_extension("sqlite-wal"));
+        let _ = fs::remove_file(path.with_extension("sqlite-shm"));
+    }
+
+    #[test]
     fn workspace_search_decodes_query_and_stays_in_scope() {
         let path = std::env::temp_dir().join(format!("impeller-search-{}.sqlite", Uuid::new_v4()));
         let store = LocalStore::open(&path).unwrap();
@@ -3292,7 +3920,7 @@ mod tests {
             "SELECT (SELECT user_version FROM pragma_user_version), EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'note_tag_names')",
             [], |row| Ok((row.get(0)?, row.get(1)?)),
         ).unwrap();
-        assert_eq!(version, 4);
+        assert_eq!(version, 6);
         assert!(table_exists);
         drop(store);
         let _ = fs::remove_file(&path);

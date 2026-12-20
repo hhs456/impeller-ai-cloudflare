@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { nativeWikiBacklinks, type NativeWikiNote } from "./native-wiki";
 import { handleNativeTagRewrite, syncNativeTagIndex } from "./native-tags";
+import { nativeConversationExportResponse } from "./native-conversation-export";
 import { noteTagKey } from "../../shared/note-markdown";
 import { setApiTransport } from "./api";
 
@@ -87,9 +88,40 @@ function tagMutationWorkspace(path: string, method: string) {
   try { return decodeURIComponent(match[1]!); } catch { return null; }
 }
 
+async function handleConversationExport(path: string) {
+  const match = path.match(/^\/api\/conversations\/([^/?]+)\/export(?:\?.*)?$/);
+  if (!match) return null;
+  const url = new URL(path, "http://native.local");
+  const format = url.searchParams.get("format");
+  if (format !== "markdown" && format !== "json") return localRequest(path);
+  let conversationId: string;
+  try { conversationId = decodeURIComponent(match[1]!); } catch {
+    return Response.json({ error: "找不到對話。" }, { status: 404 });
+  }
+  const response = await localRequest(`/api/conversations/${encodeURIComponent(conversationId)}/export?format=json`);
+  if (!response.ok) return response;
+  const data = await response.json() as {
+    conversations?: Array<{ note_id?: string | null }>;
+  };
+  const noteId = data.conversations?.[0]?.note_id;
+  let noteTitle: string | undefined;
+  if (noteId) {
+    const noteResponse = await localRequest(`/api/notes/${encodeURIComponent(noteId)}`);
+    if (noteResponse.ok) {
+      const note = await noteResponse.json() as { note?: { title?: string } };
+      noteTitle = note.note?.title;
+    }
+  }
+  return nativeConversationExportResponse(data, format, noteTitle);
+}
+
 setApiTransport({
   async request(path, init) {
     const normalizedPath = normalizeTagTargetQuery(path);
+    if ((init?.method ?? "GET").toUpperCase() === "GET") {
+      const conversationExport = await handleConversationExport(normalizedPath);
+      if (conversationExport) return conversationExport;
+    }
     const tagRewrite = await handleNativeTagRewrite(normalizedPath, init, localRequest);
     if (tagRewrite) return tagRewrite;
     if ((init?.method ?? "GET").toUpperCase() === "GET") {
