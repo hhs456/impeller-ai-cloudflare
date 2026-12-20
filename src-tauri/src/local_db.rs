@@ -3994,6 +3994,35 @@ fn wiki_frontmatter(body: &str) -> Option<&str> {
     None
 }
 
+fn validate_wiki_change(
+    transaction: &Transaction<'_>,
+    workspace_id: &str,
+    candidate: &Value,
+) -> Result<(), (u16, Value)> {
+    use rquickjs::{Context, Function, Runtime};
+    let mut snapshot = wiki_snapshot(transaction, workspace_id)?;
+    snapshot["candidate"] = candidate.clone();
+    let unavailable = || failure_value(503, "無法完整檢查 Wiki 連結，請稍後再試。");
+    // Only bundled code runs here. Note contents are passed as data, never evaluated.
+    let runtime = Runtime::new().map_err(|_| unavailable())?;
+    runtime.set_memory_limit(128 * 1024 * 1024);
+    let start = std::time::Instant::now();
+    runtime.set_interrupt_handler(Some(Box::new(move || start.elapsed().as_secs() >= 5)));
+    let context = Context::full(&runtime).map_err(|_| unavailable())?;
+    let result = context.with(|ctx| -> rquickjs::Result<String> {
+        ctx.eval::<(), _>(include_str!(concat!(env!("OUT_DIR"), "/wiki-check.js")))?;
+        let check: Function = ctx.eval("wiki.validate")?;
+        let bytes = Function::new(ctx.clone(), |text: String| text.len())?;
+        check.call((snapshot.to_string(), bytes))
+    }).map_err(|_| unavailable())?;
+    if result == "clear" {
+        return Ok(());
+    }
+    let error: Value = serde_json::from_str(&result).map_err(|_| unavailable())?;
+    let status = if error["code"] == "wiki_snapshot_limit" { 503 } else { 409 };
+    Err((status, error))
+}
+
 fn update_note(
     connection: &Connection,
     note_id: &str,
@@ -4040,6 +4069,9 @@ fn update_note(
             json!({ "error": "工作區筆記在 Wiki 連結檢查期間已變更，請重新載入後再試。",
                 "code": "wiki_snapshot_changed", "current": existing.value }),
         ));
+    }
+    if needs_snapshot {
+        validate_wiki_change(&transaction, &existing.workspace_id, &note)?;
     }
     let changed = transaction.execute(
         "UPDATE notes SET path = ?1, title = ?2, body = ?3, version = ?4, embedding_status = 'pending',
@@ -5587,6 +5619,17 @@ mod tests {
             409
         );
         assert_eq!(save(&json!("other"), current.clone()).status, 409);
+        let broken = save(id, current.clone());
+        assert_eq!(broken.status, 409, "{}", broken.body);
+        assert_eq!(broken.body["code"], "wiki_link_impact");
+        assert_eq!(broken.body["affectedLinks"][0]["status"], "missing");
+        let duplicate = store.request(
+            &url,
+            "PUT",
+            Some(&json!({"version":target["version"],"body":"---\naliases: [B]\n---\nOriginal",
+                "wikiMembership":current}).to_string()),
+        );
+        assert_eq!(duplicate.body["code"], "alias_name_conflict");
         let unchanged = store.request(&url, "GET", None);
         assert_eq!(unchanged.body["path"], "A.md");
         assert_eq!(unchanged.body["body"], "Original");

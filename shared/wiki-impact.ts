@@ -13,10 +13,11 @@ type WikiNote = NoteVersion & { path: string; title: string; body: string };
 export type LinkImpact = { id: string; path: string; title: string; target: string; status: "invalid" | "missing" | "ambiguous" | "redirected" };
 type NameConflict = { alias: string; path: string; reason: "self_title" | "other_title" | "other_alias" };
 
-export function checkWikiNoteChange(snapshot: { notes: WikiNote[]; bodyBytes: number }, note: WikiNote, path: string, title: string, body: string, addedAliases?: ReadonlySet<string>) {
+export function checkWikiNoteChange(snapshot: { notes: WikiNote[]; bodyBytes: number }, note: WikiNote, path: string, title: string, body: string, addedAliases?: ReadonlySet<string>,
+  byteLength = (value: string) => new TextEncoder().encode(value).byteLength) {
   const changedBody = body !== note.body;
   if (changedBody && (body.length > WIKI_SNAPSHOT_MAX_BYTES
-    || snapshot.bodyBytes - new TextEncoder().encode(note.body).byteLength + new TextEncoder().encode(body).byteLength > WIKI_SNAPSHOT_MAX_BYTES)) {
+    || snapshot.bodyBytes - byteLength(note.body) + byteLength(body) > WIKI_SNAPSHOT_MAX_BYTES)) {
     return { status: "limit" } as const;
   }
 
