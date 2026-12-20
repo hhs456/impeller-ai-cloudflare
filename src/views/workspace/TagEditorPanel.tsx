@@ -34,7 +34,7 @@ export function TagEditorPanel({ app }: { app: AppController }) {
       ? { tone: "warning" as const, icon: <Loader2 size={13} className="spin" aria-hidden="true" />, label: "儲存中" }
       : app.tagDirty
         ? { tone: "warning" as const, icon: <PencilLine size={13} aria-hidden="true" />, label: "未儲存草稿" }
-        : { tone: "success" as const, icon: <Check size={13} aria-hidden="true" />, label: "已同步" };
+        : { tone: "success" as const, icon: <Check size={13} aria-hidden="true" />, label: import.meta.env.MODE === "native" ? "已儲存於本機" : "已同步" };
 
   async function perform(action: string, run: () => void | Promise<void>) {
     if (busyAction) return;

@@ -112,7 +112,7 @@ export function AliasManager({ app, note, onBack }: { app: AppController; note: 
         <div className="alias-save-actions">
           <span role="status">
             <Badge tone={app.dirty || app.saveState === "saving" ? "warning" : "success"}>
-              {app.saveState === "saving" ? "儲存中" : app.dirty ? "未儲存" : "已同步"}
+              {app.saveState === "saving" ? "儲存中" : app.dirty ? "未儲存" : import.meta.env.MODE === "native" ? "已儲存於本機" : "已同步"}
             </Badge>
           </span>
           <Button type="button" size="sm" icon={<Search />} loading={app.wikiImpact?.status === "checking" && app.saveState !== "saving"}

@@ -290,7 +290,7 @@ export function EditorPanel({ app, aliasManageRef, onManageAliases }: {
         ? { tone: "warning" as const, icon: <Loader2 size={13} strokeWidth={2.1} className="spin" aria-hidden="true" />, text: "儲存中" }
         : app.dirty
           ? { tone: "warning" as const, icon: <PencilLine size={13} strokeWidth={2.1} aria-hidden="true" />, text: "未儲存草稿" }
-          : { tone: "success" as const, icon: <Check size={13} strokeWidth={2.4} aria-hidden="true" />, text: "已同步" };
+          : { tone: "success" as const, icon: <Check size={13} strokeWidth={2.4} aria-hidden="true" />, text: import.meta.env.MODE === "native" ? "已儲存於本機" : "已同步" };
 
   return (
     <div className={`panel editor-panel ${note ? "note-editor-panel" : ""} ${keyboardVisible ? "keyboard-open" : ""}`}>
@@ -305,7 +305,7 @@ export function EditorPanel({ app, aliasManageRef, onManageAliases }: {
           {note && <AliasHeader key={note.id} app={app} manageRef={aliasManageRef} onManage={onManageAliases} />}
         </div>
         <div className="editor-tools">
-          <Badge tone={status.tone} className="save-pill">{status.icon}{status.text}</Badge>
+          {note && <Badge tone={status.tone} className="save-pill">{status.icon}{status.text}</Badge>}
           <Segmented ariaLabel="編輯器檢視模式" value={app.editorMode} options={modeOptions} onChange={app.setEditorMode} size="sm" />
           {app.dirty && (
             <Button size="sm" variant="primary" icon={<Save />} disabled={app.saveState === "saving" || app.saveState === "conflict"} onClick={() => void app.saveNote()}>儲存</Button>

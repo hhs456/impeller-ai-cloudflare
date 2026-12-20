@@ -67,7 +67,7 @@ export function SettingsView({ app }: { app: AppController }) {
       {draft && (
         <div className="settings-savebar">
           <span className="savebar-state">
-            {dirty ? <><span className="dot dot-warning" />有未儲存的變更</> : <><span className="dot dot-ok" />{nativeBuild ? "已與本機同步" : "已與伺服器同步"}</>}
+            {dirty ? <><span className="dot dot-warning" />有未儲存的變更</> : <><span className="dot dot-ok" />{nativeBuild ? "已儲存於本機" : "已與伺服器同步"}</>}
           </span>
           <div>
             <Button variant="ghost" onClick={close}>關閉</Button>

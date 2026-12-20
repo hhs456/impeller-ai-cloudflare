@@ -1425,7 +1425,7 @@ export function useApp(dialogs: DialogActions) {
         }
         const response = await api<{ notes: Note[] }>(`/api/workspaces/${encodeURIComponent(targetWorkspace)}/notes`);
         const complete = completeNoteList(response.notes, targetWorkspace);
-        if (!complete) throw new ApiError("伺服器回傳的完整筆記清單格式無效。");
+        if (!complete) throw new ApiError("完整筆記清單格式無效。");
         if (loginGenerationRef.current !== login || activeCacheScopeRef.current !== cacheScope) return null;
         const latestGeneration = cacheScope ? await getNoteCacheGeneration(cacheScope, targetWorkspace).catch(() => null) : null;
         const current = workspaceIdRef.current === targetWorkspace && workspaceEntryRef.current === entry
@@ -1444,7 +1444,7 @@ export function useApp(dialogs: DialogActions) {
       } catch (cause) {
         if (workspaceIdRef.current === targetWorkspace && workspaceEntryRef.current === entry
           && loginGenerationRef.current === login && noteRequestSequenceRef.current.get(targetWorkspace) === sequence) {
-          setNoteSyncError(cause instanceof Error ? cause.message : "同步筆記失敗");
+          setNoteSyncError(cause instanceof Error ? cause.message : "重新載入筆記失敗");
         }
         throw cause;
       } finally {
@@ -1866,7 +1866,7 @@ export function useApp(dialogs: DialogActions) {
     let proceed = await guardDraft();
     if (!proceed?.() || !await guardTagDraft() || !proceed()) return;
     try { await loadCompleteNotes(workspace.id, true); }
-    catch (cause) { void fail(cause, "確認刪除工作區前同步筆記失敗"); return; }
+    catch (cause) { void fail(cause, "確認刪除工作區前重新載入筆記失敗"); return; }
     if (!proceed() || workspaceIdRef.current !== workspace.id) return;
     let currentNoteCount = canonicalNotesRef.current?.length ?? notes.length;
     while (true) {
@@ -1880,7 +1880,7 @@ export function useApp(dialogs: DialogActions) {
       if (!proceed?.() || !await guardTagDraft() || !proceed()) return;
       if (invalidatedNoteWorkspacesRef.current.has(workspace.id)) {
         try { await loadCompleteNotes(workspace.id, true); }
-        catch (cause) { void fail(cause, "確認刪除工作區前同步筆記失敗"); return; }
+        catch (cause) { void fail(cause, "確認刪除工作區前重新載入筆記失敗"); return; }
         if (workspaceIdRef.current !== workspace.id) return;
         proceed = await guardDraft();
         if (!proceed?.() || !await guardTagDraft() || !proceed()) return;
@@ -2383,7 +2383,7 @@ export function useApp(dialogs: DialogActions) {
     const initialGuard = await guardDraft();
     if (!initialGuard?.() || noteIdRef.current !== selected.id) return;
     try { await loadCompleteNotes(selected.workspace_id, true); }
-    catch (cause) { void fail(cause, "確認刪除筆記前同步失敗"); return; }
+    catch (cause) { void fail(cause, "確認刪除筆記前重新載入失敗"); return; }
     if (workspaceIdRef.current !== selected.workspace_id || noteIdRef.current !== selected.id || !initialGuard()) return;
     let current = canonicalNotesRef.current?.find((note) => note.id === selected.id);
     if (!current) {
@@ -2405,7 +2405,7 @@ export function useApp(dialogs: DialogActions) {
       deleteProceed = proceed;
       if (invalidatedNoteWorkspacesRef.current.has(current.workspace_id)) {
         try { await loadCompleteNotes(current.workspace_id, true); }
-        catch (cause) { void fail(cause, "確認刪除筆記前同步失敗"); return; }
+        catch (cause) { void fail(cause, "確認刪除筆記前重新載入失敗"); return; }
         if (!proceed() || workspaceIdRef.current !== current.workspace_id || noteIdRef.current !== current.id) return;
       }
       const updated = canonicalNotesRef.current?.find((note) => note.id === current!.id);
@@ -2542,7 +2542,7 @@ export function useApp(dialogs: DialogActions) {
       }
       let refreshedBootstrap: Bootstrap | undefined;
       try { refreshedBootstrap = await loadBootstrap(); }
-      catch { toast({ tone: "warning", title: "資料已移動", detail: "工作區清單同步失敗，已保留本機移動結果。" }); }
+      catch { toast({ tone: "warning", title: "資料已移動", detail: "工作區清單重新載入失敗，已保留本機移動結果。" }); }
       if (proceed()) {
         if (result.conversation) preferredMoveConversationId.current = result.conversation.id;
         await navigateWorkspace(current.targetWorkspaceId, "push", result.conversation?.id ?? null, refreshedBootstrap);
@@ -3291,8 +3291,8 @@ export function useApp(dialogs: DialogActions) {
       }
       if (workspaceIdRef.current !== requestedWorkspaceId || conversationIdRef.current !== requestedConversationId) return;
       if (data.settings.credentials.openrouter.configured && !modelCatalog.length) void refreshModelCatalog();
-      toast({ tone: "success", title: "已同步最新資料" });
-    } catch (cause) { void fail(cause, "重新整理同步資料失敗"); }
+      toast({ tone: "success", title: import.meta.env.MODE === "native" ? "已重新載入本機資料" : "已同步最新資料" });
+    } catch (cause) { void fail(cause, "重新載入資料失敗"); }
   }, [conversationId, fail, loadBootstrap, loadCompleteNotes, mergeLoadedChatMessages, modelCatalog.length, reconcileNotes, refreshModelCatalog, toast, workspaceId]);
 
   const requestNoteProposal = useCallback(async () => {

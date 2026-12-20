@@ -3,7 +3,7 @@ import type { ReactNode } from "react";
 import { LogoMark } from "../ui/Logo";
 
 const FEATURES = [
-  { icon: NotebookPen, title: "Markdown 正本", body: "筆記以純 Markdown 存在 D1，路徑即資料夾，Wiki 連結與反向連結自動建立。" },
+  { icon: NotebookPen, title: "Markdown 正本", body: "筆記以純 Markdown 儲存，路徑即資料夾，Wiki 連結與反向連結自動建立。" },
   { icon: Sparkles, title: "有脈絡的 AI 對話", body: "寫下、檢索、生成、再寫回：提案先給你看差異，確認後才進入筆記，迴路不斷往前。" },
   { icon: Download, title: "資料帶得走", body: "一鍵匯出筆記 ZIP 與聊天 JSON，不把你困在任何單一服務裡。" }
 ];
@@ -21,7 +21,7 @@ export function WelcomeLanding({ action, workspaceSection }: { action: ReactNode
           </h1>
           <p>
             以 Markdown 保存專案知識，讓筆記與 AI 對話在同一個迴路裡推進。
-            內容私有、跨裝置同步，附件與語意搜尋留給你之後再決定。
+            {import.meta.env.MODE === "native" ? "資料保存在本機，離線也能編輯與搜尋筆記。" : "內容私有、跨裝置同步，附件與語意搜尋留給你之後再決定。"}
           </p>
           {action}
         </div>
@@ -65,7 +65,7 @@ export function WelcomeLanding({ action, workspaceSection }: { action: ReactNode
       </section>
 
       <footer className="welcome-footer">
-        <span>Cloudflare Workers · D1 · OpenRouter</span>
+        <span>{import.meta.env.MODE === "native" ? "本機工作區 · SQLite" : "Cloudflare Workers · D1 · OpenRouter"}</span>
         <span>Markdown first</span>
       </footer>
     </main>

@@ -241,7 +241,7 @@ export function ChatPanel({ app }: { app: AppController }) {
         <span>{app.conversationId
           ? `${app.conversationUsage.length} 次呼叫 · ${totalInput.toLocaleString("zh-TW")} 輸入 / ${totalOutput.toLocaleString("zh-TW")} 輸出 / ${totalCached.toLocaleString("zh-TW")} 快取 tokens · ${costKnown ? `US$${totalCost.toFixed(6)}${costEstimated ? "（含估算）" : ""}` : "費用未提供"}`
           : "AI 檢索範圍由你決定"}</span>
-        <button type="button" onClick={() => void app.refreshWorkspace()} title="同步最新資料" aria-label="同步最新資料">
+        <button type="button" onClick={() => void app.refreshWorkspace()} title={import.meta.env.MODE === "native" ? "重新載入本機資料" : "同步最新資料"} aria-label={import.meta.env.MODE === "native" ? "重新載入本機資料" : "同步最新資料"}>
           <RefreshCw size={13} strokeWidth={2} aria-hidden="true" />
         </button>
       </div>
