@@ -8,8 +8,10 @@
   },
   "scripts": {
     "dev": "vite --host 0.0.0.0",
+    "dev:native": "vite --mode native --port 5173 --strictPort",
     "dev:worker": "wrangler dev --local --ip 127.0.0.1 --port 8787",
     "build": "tsc -b && vite build",
+    "build:native": "tsc -b && vite build --mode native",
     "preview": "vite preview --host 0.0.0.0",
     "test": "vitest run",
     "test:watch": "vitest",
@@ -17,6 +19,7 @@
     "deploy:staging": "npm run build && wrangler deploy --env staging",
     "build:public": "tsc -b && vite build --config vite.public.config.ts",
     "deploy:public": "npm run build:public && wrangler deploy --config wrangler.public.toml",
+    "tauri": "tauri",
     "db:migrate:local": "wrangler d1 migrations apply workspace-notes --local",
     "db:migrate:remote": "wrangler d1 migrations apply workspace-notes --remote",
     "db:migrate:staging": "wrangler d1 migrations apply workspace-notes-staging --remote --env staging",
@@ -25,6 +28,7 @@
   "dependencies": {
     "@fontsource-variable/inter": "^5.3.0",
     "@fontsource-variable/jetbrains-mono": "^5.3.0",
+    "@tauri-apps/api": "^2.13.0",
     "jose": "^6.1.0",
     "jszip": "^3.10.1",
     "lucide-react": "^1.88.0",
@@ -39,6 +43,7 @@
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^5.20261203.1",
+    "@tauri-apps/cli": "^2.13.1",
     "@types/react": "^19.2.0",
     "@types/react-dom": "^19.2.0",
     "@vitejs/plugin-react": "^4.7.0",

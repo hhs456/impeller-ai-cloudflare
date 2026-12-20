@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { api, deleteNoteRequest, downloadFile, restartAccessSession } from "./api";
+import { api, deleteNoteRequest, downloadFile, restartAccessSession, setApiTransport } from "./api";
 
 describe("api Access redirects", () => {
   afterEach(() => {
@@ -28,6 +28,20 @@ describe("api Access redirects", () => {
     await expect(api("/api/bootstrap")).rejects.toMatchObject({
       message: "無法連線到伺服器。請檢查網路連線，以及瀏覽器是否封鎖此網站的請求。"
     });
+  });
+
+  it("routes API requests through the injected transport and restores the previous transport", async () => {
+    const request = vi.fn().mockResolvedValue(Response.json({ ok: true }));
+    const restore = setApiTransport({ request });
+
+    await expect(api<{ ok: boolean }>("/api/bootstrap")).resolves.toEqual({ ok: true });
+    expect(request).toHaveBeenCalledWith("/api/bootstrap", expect.objectContaining({ redirect: "manual" }));
+
+    restore();
+    const fetchMock = vi.fn().mockResolvedValue(Response.json({ ok: true }));
+    vi.stubGlobal("fetch", fetchMock);
+    await api("/api/bootstrap");
+    expect(fetchMock).toHaveBeenCalledOnce();
   });
 
   it("retries a note delete once after an unstructured 503", async () => {

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { ApiError, api, deleteNoteRequest, downloadFile, isAccessFailure, redirectToAccess, saveNoteRequest } from "./api";
+import { ApiError, api, apiResponse, deleteNoteRequest, downloadFile, isAccessFailure, redirectToAccess, saveNoteRequest } from "./api";
 import { createFrameBatcher, loadAndSelectVariant, mergeEmbeddingStatuses, mergeInterruptedAssistant, mergeOlderMessages, mergeToolEvent,
   noteConversationPayload, noteProposalPayload, resolveChatFollowState } from "./chat-state";
 import { applyTheme, readStoredNumber, readTheme, writeStoredNumber } from "./theme";
@@ -2748,7 +2748,7 @@ export function useApp(dialogs: DialogActions) {
           webEnabled: Boolean(targetConversation.web_enabled)
         } : {})
       };
-      const response = await fetch("/api/chat", {
+      const response = await apiResponse("/api/chat", {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ conversationId: targetConversation.id, content, requestId,
@@ -3143,7 +3143,7 @@ export function useApp(dialogs: DialogActions) {
     setImportFile(file); setAgentImportHandoff(null);
     setImportBusy(true); setImportName(file.name); setImportPreview(null); setTagImportPreview([]); setTagImportChoices({});
     try {
-      const response = await fetch(`/api/workspaces/${encodeURIComponent(requestedWorkspaceId)}/import/preview`, {
+      const response = await apiResponse(`/api/workspaces/${encodeURIComponent(requestedWorkspaceId)}/import/preview`, {
         method: "POST", headers: { "content-type": "application/zip" }, body: file
       });
       if (response.status === 401 || response.type === "opaqueredirect" || response.headers.get("content-type")?.includes("text/html")) {

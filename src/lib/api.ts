@@ -7,6 +7,28 @@ export type AliasNameConflict = { alias: string; path: string; reason: "self_tit
 export type NoteWriteErrorCode = "alias_name_conflict" | "wiki_link_impact" | "note_version_conflict" | "wiki_snapshot_changed"
   | "invalid_alias_metadata" | "note_path_conflict" | "wiki_snapshot_limit" | "wiki_snapshot_unavailable";
 
+export interface ApiTransport {
+  request(path: string, init?: RequestInit): Promise<Response>;
+}
+
+const browserApiTransport: ApiTransport = {
+  request: (path, init) => fetch(path, init)
+};
+
+let apiTransport = browserApiTransport;
+
+export function setApiTransport(transport: ApiTransport) {
+  const previous = apiTransport;
+  apiTransport = transport;
+  return () => {
+    if (apiTransport === transport) apiTransport = previous;
+  };
+}
+
+export function apiResponse(path: string, init?: RequestInit) {
+  return apiTransport.request(path, init);
+}
+
 export class ApiError extends Error {
   status?: number;
   current?: Note;
@@ -42,7 +64,7 @@ export function isAccessFailure(message: string) {
 export async function api<T>(path: string, init?: RequestInit): Promise<T> {
   let response: Response;
   try {
-    response = await fetch(path, {
+    response = await apiResponse(path, {
       ...init,
       redirect: "manual",
       headers: { ...(init?.body instanceof FormData ? {} : { "content-type": "application/json" }), ...init?.headers }
@@ -116,7 +138,7 @@ export async function saveNoteRequest(noteId: string, candidate: { body: string;
 }
 
 export async function downloadFile(path: string, fallbackName: string) {
-  const response = await fetch(path);
+  const response = await apiResponse(path);
   if (response.type === "opaqueredirect" || response.status === 401 || response.headers.get("content-type")?.includes("text/html")) {
     await redirectToAccess();
     throw new ApiError("Access 工作階段已過期，正在重新驗證。", response.status || undefined);

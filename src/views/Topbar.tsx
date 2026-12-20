@@ -7,6 +7,7 @@ import { initialsOf, modKeyLabel } from "../lib/utils";
 import type { AppController } from "../lib/useApp";
 
 export function Topbar({ app }: { app: AppController }) {
+  const isNative = import.meta.env.MODE === "native";
   const workspaces = app.bootstrap?.workspaces ?? [];
   const options = workspaces.map((workspace) => ({
     value: workspace.id,
@@ -81,20 +82,20 @@ export function Topbar({ app }: { app: AppController }) {
           width={236}
         >
           {(close) => <>
-            <MenuLabel>已登入</MenuLabel>
+            <MenuLabel>{isNative ? "本機資料集" : "已登入"}</MenuLabel>
             <span className="menu-email">{app.bootstrap?.identity.email}</span>
             <MenuSeparator />
-            <MenuItem
+            {!isNative && <MenuItem
               icon={<LogIn size={15} strokeWidth={1.9} aria-hidden="true" />}
               onClick={() => { close(); restartAccessSession(); }}
             >
               重新登入 Cloudflare Access
-            </MenuItem>
+            </MenuItem>}
             <MenuItem
               icon={<RefreshCw size={15} strokeWidth={1.9} aria-hidden="true" />}
               onClick={() => { close(); void app.refreshWorkspace(); }}
             >
-              同步最新資料
+              {isNative ? "重新載入本機資料" : "同步最新資料"}
             </MenuItem>
             <MenuItem
               icon={<Settings size={15} strokeWidth={1.9} aria-hidden="true" />}
