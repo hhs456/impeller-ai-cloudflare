@@ -2,7 +2,9 @@ import {
   AlertTriangle, ArrowLeft, Check, KeyRound, Loader2, RefreshCw,
   Search, ServerCog, SlidersHorizontal, Trash2, Wand2
 } from "lucide-react";
+import { useEffect, useState } from "react";
 import { Badge, Button, Field, IconButton, Segmented, Toggle } from "../ui/primitives";
+import { api } from "../lib/api";
 import { formatCount, formatPrice } from "../lib/utils";
 import type { AppController } from "../lib/useApp";
 import type { CredentialState, Provider } from "../lib/types";
@@ -91,8 +93,55 @@ function ProvidersTab({ app, nativeBuild }: { app: AppController; nativeBuild: b
           encryptionReady={Boolean(app.bootstrap?.settings.encryptionConfigured)}
         />
       ))}
+      {nativeBuild && app.selectedWorkspace && <SemanticSearchCard key={app.workspaceId}
+        workspaceId={app.workspaceId} workspaceName={app.selectedWorkspace.name} credentialReady={app.openrouterReady} />}
     </div>
   );
+}
+
+function SemanticSearchCard({ workspaceId, workspaceName, credentialReady }: {
+  workspaceId: string; workspaceName: string; credentialReady: boolean;
+}) {
+  type Status = { enabled: boolean; model: string; total: number; indexed: number };
+  const path = `/api/settings/semantic/${encodeURIComponent(workspaceId)}`;
+  const [status, setStatus] = useState<Status | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    let active = true;
+    void api<Status>(path).then((value) => { if (active) setStatus(value); }, (cause: Error) => {
+      if (active) setError(cause.message);
+    });
+    return () => { active = false; };
+  }, [path]);
+
+  const update = async (index: boolean) => {
+    if (!status || busy) return;
+    setBusy(true);
+    setError("");
+    try {
+      setStatus(await api<Status>(index ? `${path}/index` : path, index
+        ? { method: "POST" }
+        : { method: "PUT", body: JSON.stringify({ enabled: !status.enabled }) }));
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "語意搜尋操作失敗。");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return <section className="card">
+    <header className="card-head"><div><span className="card-kicker">原生選配</span><h2>筆記語意搜尋</h2></div></header>
+    <p className="card-desc">啟用後，聊天中的筆記語意查詢會將查詢文字傳送至 OpenRouter（{status?.model ?? "openai/text-embedding-3-small"}）。手動建立索引每次處理一篇筆記，只傳送尚無向量的切塊；可能產生費用，不會在啟動、儲存或重開時自動建立。</p>
+    {status && <p className="card-desc">目前工作區「{workspaceName}」：{status.indexed} / {status.total} 篇已建索引。</p>}
+    {error && <p className="card-desc" role="alert">{error}</p>}
+    <div className="key-row">
+      <Button disabled={busy || !status} onClick={() => void update(false)}>{status?.enabled ? "關閉語意搜尋" : "啟用語意搜尋"}</Button>
+      <Button disabled={busy || !credentialReady || !status?.enabled || status.indexed >= status.total}
+        onClick={() => void update(true)}>建立下一篇索引</Button>
+    </div>
+  </section>;
 }
 
 function ProviderCard({
@@ -122,7 +171,7 @@ function ProviderCard({
       <p className="card-desc">
         {required
           ? nativeBuild
-            ? "原生聊天生成使用此 Key；AI 筆記提案、筆記檢索與核准流程尚未移植。測試會呼叫 /v1/key 驗證有效性。"
+            ? "原生聊天生成與選用的筆記語意搜尋使用此 Key。測試會呼叫 /v1/key 驗證有效性。"
             : "聊天生成與 AI 筆記提案都依賴這個 Key。測試會呼叫 /v1/key 驗證有效性。"
           : nativeBuild
             ? "原生網路搜尋與相關核准流程尚未移植，因此目前不會用於聊天。測試會發送一筆最小搜尋請求，可能消耗 Tavily 額度。"

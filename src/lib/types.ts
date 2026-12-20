@@ -182,7 +182,7 @@ export type ConversationPage = { hasOlder: boolean; olderCursor: string | null }
 export type AiCallUsage = {
   id: string;
   message_id: string | null;
-  call_type: "chat" | "proposal";
+  call_type: "chat" | "proposal" | "embedding";
   provider: string;
   model: string;
   input_tokens: number | null;

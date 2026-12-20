@@ -493,12 +493,13 @@ export function EditorPanel({ app, aliasManageRef, onManageAliases }: {
             </span>
             <span className="foot-meta">
               <Badge tone={note.embedding_status === "ready" ? "success" : note.embedding_status === "pending" ? "warning" : "danger"} dot>
-                {note.embedding_status === "ready" ? "已索引" : note.embedding_status === "pending" ? "索引重建中" : "索引失敗"}
+                {note.embedding_status === "ready" ? "已索引" : note.embedding_status === "pending"
+                  ? (import.meta.env.MODE === "native" ? "尚未建立語意索引" : "索引重建中") : "索引失敗"}
               </Badge>
               <Button size="sm" variant="ghost" className="index-status-refresh" type="button"
                 icon={<RefreshCw className={app.indexStatusRefreshing ? "spin" : undefined} />}
                 loading={app.indexStatusRefreshing} disabled={app.indexStatusRefreshing}
-                title="重新查詢伺服器上的索引狀態，不會重新執行索引"
+                title={import.meta.env.MODE === "native" ? "重新查詢本機索引狀態，不會建立索引" : "重新查詢伺服器上的索引狀態，不會重新執行索引"}
                 onClick={() => void app.refreshNoteIndexStatus()}>
                 更新狀態
               </Button>

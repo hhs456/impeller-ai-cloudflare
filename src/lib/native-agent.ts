@@ -730,26 +730,6 @@ async function dispatchTool(payload: NativeToolCall): Promise<NativeToolResult> 
         const rows = (result.notes ?? []).map(({ body: _body, ...note }) => note);
         return { content: jsonResult({ notes: rows.slice(0, 100), hasMore: rows.length > 100 }), toolEvent: { name: toolCall.name, status: "完成" } };
       }
-      case "search_notes": {
-        const workspaces = permittedWorkspaceIds(conversation).slice(0, 2);
-        const matches: Array<Record<string, unknown>> = [];
-        for (const workspaceId of workspaces) {
-          const result = await localApi<{ results: Array<Record<string, unknown>> }>(
-            `/api/workspaces/${encodeURIComponent(workspaceId)}/search?q=${encodeURIComponent(String(args.query ?? "").slice(0, 100))}`
-          );
-          for (const note of result.results ?? []) {
-            const source = { type: "note", title: String(note.title ?? note.path ?? "筆記"), path: note.path, noteId: note.id, excerpt: note.excerpt };
-            matches.push({ source, citation: `[N${Number(payload.sourceOffset ?? 0) + matches.length + 1}]` });
-            if (matches.length >= 10) break;
-          }
-          if (matches.length >= 10) break;
-        }
-        return {
-          content: jsonResult(matches.map((item) => `${item.citation} ${JSON.stringify(item.source)}`)),
-          sources: matches.map((item) => item.source as Record<string, unknown>),
-          toolEvent: { name: toolCall.name, status: matches.length ? "完成" : "沒有結果", detail: String(args.query ?? "").slice(0, 120) }
-        };
-      }
       case "read_note": {
         const allowed = permittedWorkspaceIds(conversation);
         const target = String(args.note ?? "").trim();

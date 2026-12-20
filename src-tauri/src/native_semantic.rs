@@ -1,0 +1,1014 @@
+use super::{
+    ApiReply, ChatUsage, LocalStore, SemanticNote, conversation_by_id, failure, keyword_notes,
+    workspace_exists,
+};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::{Value, json};
+use std::{collections::HashMap, time::Duration};
+use uuid::Uuid;
+
+const TOP_CHUNKS: usize = 10;
+const CHUNK_SIZE: usize = 1200;
+const MAX_CHUNKS: usize = 32;
+const CURRENT_CHUNKER: i64 = 1;
+
+#[derive(Debug, PartialEq, Eq)]
+struct Settings {
+    enabled: bool,
+    provider: String,
+    model: String,
+    dimensions: usize,
+    chunker: i64,
+}
+
+struct Embeddings {
+    vectors: Vec<Vec<f32>>,
+    usage: ChatUsage,
+}
+
+trait EmbeddingProvider {
+    async fn embed(&self, settings: &Settings, input: &[String]) -> Result<Embeddings, ()>;
+}
+
+struct OpenRouter<'a>(Option<&'a str>);
+
+impl EmbeddingProvider for OpenRouter<'_> {
+    async fn embed(&self, settings: &Settings, input: &[String]) -> Result<Embeddings, ()> {
+        let key = self.0.ok_or(())?;
+        let mut response = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(15))
+            .build()
+            .map_err(|_| ())?
+            .post(format!("{}/embeddings", crate::native_ai::OPENROUTER_URL))
+            .bearer_auth(key)
+            .header("X-OpenRouter-Title", "Impeller AI")
+            .json(&json!({ "model": settings.model, "input": input, "encoding_format": "float" }))
+            .send()
+            .await
+            .map_err(|_| ())?
+            .error_for_status()
+            .map_err(|_| ())?;
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|_| ())? {
+            if body.len() + chunk.len() > 4 * 1024 * 1024 {
+                return Err(());
+            }
+            body.extend_from_slice(&chunk);
+        }
+        parse_embeddings(
+            &serde_json::from_slice(&body).map_err(|_| ())?,
+            settings,
+            input.len(),
+        )
+    }
+}
+
+fn parse_embeddings(payload: &Value, settings: &Settings, count: usize) -> Result<Embeddings, ()> {
+    if payload["model"].as_str() != Some(&settings.model) {
+        return Err(());
+    }
+    let rows = payload["data"]
+        .as_array()
+        .filter(|rows| rows.len() == count)
+        .ok_or(())?;
+    let mut vectors = vec![Vec::new(); count];
+    for row in rows {
+        let index = usize::try_from(row["index"].as_u64().ok_or(())?).map_err(|_| ())?;
+        let slot = vectors
+            .get_mut(index)
+            .filter(|slot| slot.is_empty())
+            .ok_or(())?;
+        let vector = row["embedding"]
+            .as_array()
+            .filter(|v| v.len() == settings.dimensions)
+            .ok_or(())?;
+        *slot = vector
+            .iter()
+            .map(|v| v.as_f64().map(|v| v as f32).ok_or(()))
+            .collect::<Result<_, _>>()?;
+    }
+    if !valid_vectors(&vectors, count, settings.dimensions) {
+        return Err(());
+    }
+    Ok(Embeddings {
+        vectors,
+        usage: ChatUsage {
+            call_id: Uuid::new_v4().to_string(),
+            input_tokens: payload["usage"]["prompt_tokens"]
+                .as_i64()
+                .filter(|v| *v >= 0),
+            cost_usd: payload["usage"]["cost"].as_f64().filter(|v| *v >= 0.0),
+            ..Default::default()
+        },
+    })
+}
+
+fn valid_vectors(vectors: &[Vec<f32>], count: usize, dimensions: usize) -> bool {
+    vectors.len() == count
+        && vectors
+            .iter()
+            .all(|v| v.len() == dimensions && norm(v).is_some())
+}
+
+fn norm(vector: &[f32]) -> Option<f64> {
+    let sum: f64 = vector.iter().map(|v| f64::from(*v).powi(2)).sum();
+    (sum.is_finite() && sum > 0.0).then(|| sum.sqrt())
+}
+
+fn settings(db: &Connection) -> rusqlite::Result<Settings> {
+    db.query_row("SELECT enabled, provider, model_id, dimensions, chunker_version FROM semantic_preferences WHERE id = 1", [], |r| {
+        Ok(Settings { enabled: r.get(0)?, provider: r.get(1)?, model: r.get(2)?, dimensions: r.get(3)?, chunker: r.get(4)? })
+    })
+}
+
+// This join is shared by coverage and ranking so stale or moved chunks cannot make an index appear ready.
+const CURRENT_VECTOR: &str = "c.note_id = n.id AND c.workspace_id = n.workspace_id
+    AND c.revision_id = n.revision_id AND c.note_version = n.version
+    AND c.provider = ?2 AND c.model_id = ?3 AND c.dimensions = ?4 AND c.chunker_version = ?5
+    AND length(c.vector) = ?4 * 4";
+
+fn coverage(db: &Connection, workspace: &str, s: &Settings) -> rusqlite::Result<(i64, i64)> {
+    db.query_row(&format!("SELECT count(*), coalesce(sum(EXISTS(SELECT 1 FROM note_embedding_chunks c WHERE {CURRENT_VECTOR})), 0)
+        FROM notes n WHERE n.workspace_id = ?1"), params![workspace, s.provider, s.model, s.dimensions, s.chunker], |r| Ok((r.get(0)?, r.get(1)?)))
+}
+
+fn status(db: &Connection, workspace: &str, s: &Settings) -> rusqlite::Result<Value> {
+    let (total, indexed) = coverage(db, workspace, s)?;
+    Ok(json!({ "enabled": s.enabled, "model": s.model, "total": total, "indexed": indexed }))
+}
+
+pub(super) fn note_index_status(
+    db: &Connection,
+    workspace: &str,
+    ids: &str,
+) -> rusqlite::Result<Vec<Value>> {
+    let s = settings(db)?;
+    let mut statement = db.prepare(&format!(
+        "SELECT n.id, n.version,
+        EXISTS(SELECT 1 FROM note_embedding_chunks c WHERE {CURRENT_VECTOR})
+        FROM notes n WHERE n.workspace_id = ?1 AND n.id = ?6"
+    ))?;
+    let mut notes = Vec::new();
+    for id in ids.split(',').filter(|id| !id.is_empty()).take(50) {
+        if let Some(note) = statement.query_row(params![workspace, s.provider, s.model, s.dimensions, s.chunker, id], |row| {
+            Ok(json!({ "id": row.get::<_, String>(0)?, "version": row.get::<_, i64>(1)?,
+                "embedding_status": if row.get::<_, bool>(2)? && s.chunker == CURRENT_CHUNKER { "ready" } else { "pending" } }))
+        }).optional()? { notes.push(note); }
+    }
+    Ok(notes)
+}
+
+fn chunk_note(note: &SemanticNote) -> Vec<String> {
+    // Match the existing paragraph-first, UTF-16-sized chunks without splitting a Unicode scalar.
+    let body = format!("{}\n{}\n\n{}", note.title, note.path, note.body);
+    let mut paragraphs = vec![String::new()];
+    for line in body.split('\n') {
+        if line.trim().is_empty() {
+            if !paragraphs.last().unwrap().is_empty() {
+                paragraphs.push(String::new());
+            }
+        } else {
+            let paragraph = paragraphs.last_mut().unwrap();
+            if !paragraph.is_empty() {
+                paragraph.push('\n');
+            }
+            paragraph.push_str(line);
+        }
+    }
+    let mut chunks = Vec::new();
+    let mut current = String::new();
+    let mut size = 0;
+    for paragraph in paragraphs.into_iter().filter(|p| !p.is_empty()) {
+        let mut pieces = Vec::new();
+        let (mut start, mut len) = (0, 0);
+        for (offset, ch) in paragraph.char_indices() {
+            if len + ch.len_utf16() > CHUNK_SIZE {
+                pieces.push((&paragraph[start..offset], len));
+                start = offset;
+                len = 0;
+            }
+            len += ch.len_utf16();
+        }
+        pieces.push((&paragraph[start..], len));
+        for (piece, len) in pieces {
+            if size > 0 && size + 2 + len > CHUNK_SIZE {
+                chunks.push(std::mem::take(&mut current));
+                if chunks.len() == MAX_CHUNKS {
+                    return chunks;
+                }
+                size = 0;
+            }
+            if size > 0 {
+                current.push_str("\n\n");
+                size += 2;
+            }
+            current.push_str(piece);
+            size += len;
+        }
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    chunks
+}
+
+fn decode_vector(bytes: &[u8], dimensions: usize) -> Option<Vec<f32>> {
+    if bytes.len() != 4 * dimensions {
+        return None;
+    }
+    let vector = bytes
+        .chunks_exact(4)
+        .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap()))
+        .collect::<Vec<_>>();
+    norm(&vector)?;
+    Some(vector)
+}
+
+async fn index_next(
+    store: &LocalStore,
+    workspace: &str,
+    provider: &impl EmbeddingProvider,
+) -> Result<Value, &'static str> {
+    let _flight = store
+        .semantic_index
+        .try_lock()
+        .map_err(|_| "已有索引批次正在執行。")?;
+    let db_error = |_| "無法讀寫本機語意索引。";
+    let (s, note, mut previous) = {
+        let db = store
+            .connection
+            .lock()
+            .map_err(|_| "本機資料庫目前無法使用。")?;
+        workspace_exists(&db, workspace).map_err(|_| "找不到指定的工作區。")?;
+        let s = settings(&db).map_err(db_error)?;
+        if !s.enabled || s.chunker != CURRENT_CHUNKER {
+            return Err("語意搜尋尚未啟用或切塊版本不相容。");
+        }
+        let note = db.query_row(&format!("SELECT n.id, n.workspace_id, n.path, n.title, n.body, n.version, n.revision_id
+            FROM notes n WHERE n.workspace_id = ?1 AND NOT EXISTS(SELECT 1 FROM note_embedding_chunks c WHERE {CURRENT_VECTOR})
+            ORDER BY n.id LIMIT 1"), params![workspace, s.provider, s.model, s.dimensions, s.chunker], |r| Ok(SemanticNote {
+                id: r.get(0)?, workspace_id: r.get(1)?, path: r.get(2)?, title: r.get(3)?, body: r.get(4)?, version: r.get(5)?, revision_id: r.get(6)?,
+            })).optional().map_err(db_error)?;
+        let Some(note) = note else {
+            return status(&db, workspace, &s).map_err(db_error);
+        };
+        let mut old = db.prepare("SELECT chunk_text, vector FROM note_embedding_chunks
+            WHERE note_id = ?1 AND workspace_id = ?2 AND provider = ?3 AND model_id = ?4 AND dimensions = ?5 AND chunker_version = ?6").map_err(db_error)?;
+        let mut rows = old
+            .query(params![
+                note.id,
+                workspace,
+                s.provider,
+                s.model,
+                s.dimensions,
+                s.chunker
+            ])
+            .map_err(db_error)?;
+        let mut previous = HashMap::new();
+        while let Some(row) = rows.next().map_err(db_error)? {
+            if let Some(vector) = decode_vector(
+                row.get_ref(1)
+                    .and_then(|v| v.as_blob().map_err(Into::into))
+                    .map_err(db_error)?,
+                s.dimensions,
+            ) {
+                previous.insert(row.get::<_, String>(0).map_err(db_error)?, vector);
+            }
+        }
+        (s, note, previous)
+    };
+    let chunks = chunk_note(&note);
+    let mut missing = Vec::new();
+    for text in &chunks {
+        if !previous.contains_key(text) && !missing.contains(text) {
+            missing.push(text.clone());
+        }
+    }
+    if !missing.is_empty() {
+        let embeddings = provider
+            .embed(&s, &missing)
+            .await
+            .map_err(|_| "無法取得 embedding；索引仍未就緒，可稍後重試。")?;
+        store
+            .record_openrouter_usage(None, &s.model, "embedding", &embeddings.usage)
+            .map_err(|_| "無法保存 embedding 用量。")?;
+        if !valid_vectors(&embeddings.vectors, missing.len(), s.dimensions) {
+            return Err("向量維度或內容不相容。");
+        }
+        previous.extend(missing.into_iter().zip(embeddings.vectors));
+    }
+
+    let mut db = store
+        .connection
+        .lock()
+        .map_err(|_| "本機資料庫目前無法使用。")?;
+    let tx = db.transaction().map_err(db_error)?;
+    let current = tx.query_row("SELECT EXISTS(SELECT 1 FROM notes WHERE id = ?1 AND workspace_id = ?2 AND version = ?3 AND revision_id = ?4)",
+        params![note.id, note.workspace_id, note.version, note.revision_id], |r| r.get::<_, bool>(0)).map_err(db_error)?;
+    if !current || settings(&tx).map_err(db_error)? != s {
+        return Err("筆記版本或語意設定已變更；未寫入過期索引。");
+    }
+    tx.execute(
+        "DELETE FROM note_embedding_chunks WHERE note_id = ?1",
+        [&note.id],
+    )
+    .map_err(db_error)?;
+    for (index, text) in chunks.iter().enumerate() {
+        let bytes = previous[text]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<_>>();
+        tx.execute("INSERT INTO note_embedding_chunks(id, workspace_id, note_id, note_version, revision_id, provider, model_id,
+            dimensions, chunker_version, chunk_index, chunk_text, vector) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+            params![Uuid::new_v4().to_string(), note.workspace_id, note.id, note.version, note.revision_id, s.provider, s.model,
+                s.dimensions, s.chunker, index, text, bytes]).map_err(db_error)?;
+    }
+    tx.execute(
+        "UPDATE notes SET embedding_status = 'ready' WHERE id = ?1",
+        [&note.id],
+    )
+    .map_err(db_error)?;
+    tx.commit().map_err(db_error)?;
+    status(&db, workspace, &s).map_err(db_error)
+}
+
+#[derive(PartialEq, Eq)]
+struct SearchScope {
+    workspaces: Vec<String>,
+    anchor: Option<String>,
+    notes_enabled: bool,
+}
+
+fn search_scope(db: &Connection, conversation_id: &str) -> Option<SearchScope> {
+    let conversation = conversation_by_id(db, conversation_id).ok()??;
+    let anchor = conversation["note_id"].as_str().map(str::to_string);
+    let mut workspaces = vec![conversation["workspace_id"].as_str()?.to_string()];
+    if anchor.is_none() {
+        let selected = serde_json::from_str::<Vec<String>>(
+            conversation["source_workspace_ids"]
+                .as_str()
+                .unwrap_or_default(),
+        )
+        .unwrap_or_default();
+        for workspace in selected {
+            if !workspaces.contains(&workspace) && workspace_exists(db, &workspace).is_ok() {
+                workspaces.push(workspace);
+                break; // Native search_notes previously searched at most two workspaces.
+            }
+        }
+    }
+    Some(SearchScope {
+        workspaces,
+        anchor,
+        notes_enabled: conversation["notes_enabled"].as_i64() == Some(1),
+    })
+}
+
+fn source(id: &str, path: &str, title: &str, text: &str) -> Value {
+    json!({ "type": "note", "noteId": id, "title": title, "path": path, "excerpt": text })
+}
+
+fn contains_note(sources: &[Value], id: &Value) -> bool {
+    sources.iter().any(|item| &item["noteId"] == id)
+}
+
+fn direct_sources(
+    db: &Connection,
+    scope: &SearchScope,
+    query: &str,
+) -> rusqlite::Result<Vec<Value>> {
+    let lower = query.to_lowercase();
+    let mut direct = Vec::new();
+    let mut metadata = db.prepare("SELECT id, path, title FROM notes WHERE workspace_id = ?1")?;
+    for workspace in &scope.workspaces {
+        let mut rows = metadata.query([workspace])?;
+        while let Some(row) = rows.next()? {
+            let (id, path, title): (String, String, String) =
+                (row.get(0)?, row.get(1)?, row.get(2)?);
+            if scope.anchor.as_deref() == Some(&id) {
+                continue;
+            }
+            let path_lower = path.to_lowercase();
+            let title_lower = title.to_lowercase();
+            let length = [
+                title_lower.trim(),
+                path_lower.trim(),
+                path_lower.strip_suffix(".md").unwrap_or(&path_lower).trim(),
+            ]
+            .into_iter()
+            .filter(|n| n.encode_utf16().count() >= 2 && lower.contains(n))
+            .map(|n| n.encode_utf16().count())
+            .max();
+            if let Some(length) = length {
+                direct.push((length, id, path, title));
+            }
+        }
+    }
+    direct.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| a.1.cmp(&b.1))
+    });
+    direct
+        .into_iter()
+        .take(TOP_CHUNKS)
+        .map(|(_, id, path, title)| {
+            let text = db.query_row(
+                "SELECT substr(body, 1, 240) FROM notes WHERE id = ?1",
+                [&id],
+                |r| r.get::<_, String>(0),
+            )?;
+            Ok(source(&id, &path, &title, &text))
+        })
+        .collect()
+}
+
+fn rank(
+    db: &Connection,
+    scope: &SearchScope,
+    s: &Settings,
+    vector: &[f32],
+) -> rusqlite::Result<Vec<Value>> {
+    let query_norm = norm(vector).unwrap_or(1.0);
+    let mut matches = Vec::<(f64, String, Value)>::new();
+    let mut stmt = db.prepare(&format!(
+        "SELECT c.id, n.id, n.path, n.title, c.chunk_text, c.vector
+        FROM note_embedding_chunks c JOIN notes n ON {CURRENT_VECTOR} WHERE c.workspace_id = ?1"
+    ))?;
+    for workspace in &scope.workspaces {
+        let mut rows = stmt.query(params![
+            workspace,
+            s.provider,
+            s.model,
+            s.dimensions,
+            s.chunker
+        ])?;
+        while let Some(row) = rows.next()? {
+            let Some(candidate) = decode_vector(row.get_ref(5)?.as_blob()?, s.dimensions) else {
+                continue;
+            };
+            let dot: f64 = vector
+                .iter()
+                .zip(&candidate)
+                .map(|(a, b)| f64::from(*a) * f64::from(*b))
+                .sum();
+            let score = dot / (query_norm * norm(&candidate).unwrap());
+            let id: String = row.get(0)?;
+            if matches.len() == TOP_CHUNKS
+                && matches
+                    .last()
+                    .is_some_and(|item| score < item.0 || (score == item.0 && id >= item.1))
+            {
+                continue;
+            }
+            let text: String = row.get(4)?;
+            matches.push((
+                score,
+                id,
+                source(
+                    row.get_ref(1)?.as_str()?,
+                    row.get_ref(2)?.as_str()?,
+                    row.get_ref(3)?.as_str()?,
+                    &text,
+                ),
+            ));
+            matches.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            matches.truncate(TOP_CHUNKS);
+        }
+    }
+    let mut unique = Vec::new();
+    for (_, _, item) in matches {
+        if scope.anchor.as_deref() != item["noteId"].as_str()
+            && !contains_note(&unique, &item["noteId"])
+        {
+            unique.push(item);
+        }
+    }
+    Ok(unique)
+}
+
+async fn search(
+    store: &LocalStore,
+    conversation_id: &str,
+    approved_once: bool,
+    query: &str,
+    provider: &impl EmbeddingProvider,
+) -> Option<(&'static str, Vec<Value>, Value)> {
+    let (scope, config, available) = {
+        let db = store.connection.lock().ok()?;
+        let scope = search_scope(&db, conversation_id)?;
+        if !scope.notes_enabled && !approved_once {
+            return Some(("unauthorized", Vec::new(), Value::Null));
+        }
+        let config = settings(&db).ok()?;
+        let available = config.enabled
+            && config.chunker == CURRENT_CHUNKER
+            && scope.workspaces.iter().any(|workspace| {
+                coverage(&db, workspace, &config).is_ok_and(|(_, indexed)| indexed > 0)
+            });
+        if available {
+            let direct = direct_sources(&db, &scope, query).ok()?;
+            if direct.len() == TOP_CHUNKS {
+                return Some(("not-needed", direct, Value::Null));
+            }
+        }
+        (scope, config, available)
+    };
+    let embedded = if available {
+        provider.embed(&config, &[query.to_string()]).await.ok()
+    } else {
+        None
+    };
+    let usage = embedded.as_ref().map_or(Value::Null, |embedded| {
+        let mut usage = json!(embedded.usage);
+        usage["call_type"] = json!("embedding");
+        usage["model"] = json!(config.model);
+        usage
+    });
+    let db = store.connection.lock().ok()?;
+    if search_scope(&db, conversation_id)? != scope {
+        return Some(("scope-changed", Vec::new(), usage));
+    }
+    let mut sources = direct_sources(&db, &scope, query).ok()?;
+    let current = settings(&db).ok()?;
+    let mut state = if !current.enabled {
+        "disabled"
+    } else if !available {
+        "index-not-ready"
+    } else {
+        "unavailable"
+    };
+    if let Some(embedded) =
+        embedded.filter(|v| current == config && valid_vectors(&v.vectors, 1, config.dimensions))
+    {
+        let mut full = true;
+        let mut any = false;
+        for workspace in &scope.workspaces {
+            let (total, indexed) = coverage(&db, workspace, &config).ok()?;
+            full &= total == indexed;
+            any |= indexed > 0;
+        }
+        state = "index-not-ready";
+        if any {
+            let ranked = rank(&db, &scope, &config, &embedded.vectors[0]).ok()?;
+            state = if full { "ready" } else { "partial" };
+            for item in ranked {
+                if sources.len() == TOP_CHUNKS {
+                    break;
+                }
+                if !contains_note(&sources, &item["noteId"]) {
+                    sources.push(item);
+                }
+            }
+        }
+    }
+    if state != "ready" {
+        let term = query.chars().take(100).collect::<String>();
+        for workspace in &scope.workspaces {
+            if sources.len() == TOP_CHUNKS {
+                break;
+            }
+            for hit in keyword_notes(&db, workspace, &term).ok()? {
+                if sources.len() == TOP_CHUNKS {
+                    break;
+                }
+                if scope.anchor.as_deref() == hit["id"].as_str()
+                    || contains_note(&sources, &hit["id"])
+                {
+                    continue;
+                }
+                sources.push(source(
+                    hit["id"].as_str()?,
+                    hit["path"].as_str()?,
+                    hit["title"].as_str()?,
+                    hit["excerpt"].as_str()?,
+                ));
+            }
+        }
+    }
+    Some((state, sources, usage))
+}
+
+pub(crate) async fn search_tool(
+    store: &LocalStore,
+    key: &str,
+    conversation_id: &str,
+    approved_once: bool,
+    query: &str,
+    offset: usize,
+) -> Value {
+    let (state, sources, usage) = search(
+        store,
+        conversation_id,
+        approved_once,
+        query,
+        &OpenRouter(Some(key)),
+    )
+    .await
+    .unwrap_or(("unavailable", Vec::new(), Value::Null));
+    let matches = sources
+        .iter()
+        .enumerate()
+        .map(|(index, item)| format!("[N{}] {item}", offset + index + 1))
+        .collect::<Vec<_>>();
+    let status = match state {
+        "ready" | "not-needed" => {
+            if sources.is_empty() {
+                "沒有結果"
+            } else {
+                "完成"
+            }
+        }
+        "partial" => "語意索引未完整；已合併本機查找",
+        "scope-changed" => "對話來源已變更；未傳回筆記",
+        "unauthorized" => "本輪未授權搜尋筆記",
+        _ => "語意搜尋未就緒；僅使用本機查找",
+    };
+    json!({ "content": json!({ "semanticStatus": state, "matches": matches }).to_string(), "sources": sources, "usage": usage,
+        "toolEvent": { "name": "search_notes", "status": status, "detail": query.chars().take(120).collect::<String>() } })
+}
+
+pub(crate) async fn index_request(
+    store: &LocalStore,
+    workspace: &str,
+    key: Option<&str>,
+) -> ApiReply {
+    match index_next(store, workspace, &OpenRouter(key)).await {
+        Ok(body) => ApiReply { status: 200, body },
+        Err(message) => failure(409, message),
+    }
+}
+
+pub(crate) fn settings_request(
+    store: &LocalStore,
+    workspace: &str,
+    enabled: Option<bool>,
+) -> ApiReply {
+    let Ok(db) = store.connection.lock() else {
+        return failure(500, "本機資料庫目前無法使用。");
+    };
+    if workspace_exists(&db, workspace).is_err() {
+        return failure(404, "找不到指定的工作區。");
+    }
+    let result = (|| -> rusqlite::Result<Value> {
+        if let Some(enabled) = enabled {
+            db.execute("UPDATE semantic_preferences SET enabled = ?1, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = 1", [enabled])?;
+        }
+        status(&db, workspace, &settings(&db)?)
+    })();
+    match result {
+        Ok(body) => ApiReply { status: 200, body },
+        Err(_) => failure(500, "無法讀寫本機語意設定。"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{cell::RefCell, path::Path};
+
+    struct Fixed<'a> {
+        calls: RefCell<Vec<Vec<String>>>,
+        offline: bool,
+        before_return: Option<&'a dyn Fn()>,
+    }
+
+    impl EmbeddingProvider for Fixed<'_> {
+        async fn embed(&self, s: &Settings, input: &[String]) -> Result<Embeddings, ()> {
+            self.calls.borrow_mut().push(input.to_vec());
+            if let Some(change) = self.before_return {
+                change();
+            }
+            if self.offline {
+                return Err(());
+            }
+            let data = input
+                .iter()
+                .enumerate()
+                .map(|(index, text)| {
+                    let mut vector = vec![0.0; s.dimensions];
+                    if text.contains("太陽能")
+                        || (text.contains("再生電力") && !text.contains("原文"))
+                    {
+                        vector[0] = 1.0;
+                    } else {
+                        vector[1] = 1.0;
+                    }
+                    json!({ "index": index, "embedding": vector })
+                })
+                .rev()
+                .collect::<Vec<_>>();
+            parse_embeddings(
+                &json!({ "model": s.model, "data": data, "usage": { "prompt_tokens": 12, "cost": 0.000001 } }),
+                s,
+                input.len(),
+            )
+        }
+    }
+
+    fn fixed() -> Fixed<'static> {
+        Fixed {
+            calls: RefCell::new(Vec::new()),
+            offline: false,
+            before_return: None,
+        }
+    }
+
+    fn create(store: &LocalStore, resource: &str, body: Value) -> String {
+        let reply = store.request(
+            &format!("/api/{resource}s"),
+            "POST",
+            Some(&body.to_string()),
+        );
+        assert_eq!(reply.status, 200, "{}", reply.body);
+        reply.body[resource]["id"].as_str().unwrap().to_string()
+    }
+
+    fn note(store: &LocalStore, workspace: &str, name: &str, body: &str) -> String {
+        create(
+            store,
+            "note",
+            json!({ "workspaceId": workspace, "path": format!("{name}.md"), "body": body }),
+        )
+    }
+
+    fn update(store: &LocalStore, path: &str, method: &str, body: Value) {
+        let reply = store.request(path, method, Some(&body.to_string()));
+        assert_eq!(reply.status, 200, "{}", reply.body);
+    }
+
+    #[tokio::test]
+    async fn traditional_chinese_scope_direct_priority_and_offline_fallback() {
+        let store = LocalStore::open(Path::new(":memory:")).unwrap();
+        let home = create(&store, "workspace", json!({ "name": "研究" }));
+        let private = create(&store, "workspace", json!({ "name": "未選來源" }));
+        let talk = create(
+            &store,
+            "conversation",
+            json!({ "workspaceId": home, "notesEnabled": true }),
+        );
+        let relevant = note(&store, &home, "光電觀測", "住家的太陽能設備和逆變器配置。");
+        let direct = note(&store, &home, "行程備忘", "明天下午安排會議。");
+        let keyword = note(&store, &home, "字詞備查", "電力合約的原文：再生電力。");
+        let secret = note(
+            &store,
+            &private,
+            "私人研究",
+            "太陽能：不可被未授權工作區查到。",
+        );
+        let provider = fixed();
+        let query = "再生電力";
+
+        let (state, sources, _) = search(&store, &talk, false, query, &provider)
+            .await
+            .unwrap();
+        assert_eq!(state, "disabled");
+        assert_eq!(sources[0]["noteId"], keyword);
+        assert!(provider.calls.borrow().is_empty());
+        assert_eq!(settings_request(&store, &home, Some(true)).status, 200);
+        let (state, _, _) = search(&store, &talk, false, query, &provider)
+            .await
+            .unwrap();
+        assert_eq!(state, "index-not-ready");
+        assert!(provider.calls.borrow().is_empty());
+        for workspace in [&home, &home, &home, &private] {
+            index_next(&store, workspace, &provider).await.unwrap();
+        }
+        provider.calls.borrow_mut().clear();
+        let query = "請讀取 [[行程備忘]]，並搜尋再生電力";
+        let (state, sources, usage) = search(&store, &talk, false, query, &provider)
+            .await
+            .unwrap();
+        assert_eq!(state, "ready");
+        assert_eq!(sources[0]["noteId"], direct);
+        let relevant_source = &sources[1];
+        assert_eq!(relevant_source["noteId"], relevant);
+        assert!(
+            relevant_source["excerpt"]
+                .as_str()
+                .unwrap()
+                .contains("太陽能")
+        );
+        assert!(
+            !relevant_source["excerpt"]
+                .as_str()
+                .unwrap()
+                .contains("再生電力")
+        );
+        assert!(!sources.iter().any(|source| source["noteId"] == secret));
+        assert_eq!(*provider.calls.borrow(), vec![vec![query.to_string()]]);
+        assert_eq!(usage["call_type"], "embedding");
+        assert_eq!(usage["input_tokens"], 12);
+
+        let source_settings = json!({ "sourceWorkspaceIds": [&private] });
+        update(
+            &store,
+            &format!("/api/conversations/{talk}"),
+            "PATCH",
+            source_settings.clone(),
+        );
+        let (_, sources, _) = search(&store, &talk, false, "再生電力", &provider)
+            .await
+            .unwrap();
+        assert!(sources.iter().any(|source| source["noteId"] == secret));
+        let anchored = create(
+            &store,
+            "conversation",
+            json!({ "workspaceId": home, "noteId": direct, "notesEnabled": true }),
+        );
+        let db = store.connection.lock().unwrap();
+        db.execute(
+            "UPDATE conversations SET source_workspace_ids = ?1 WHERE id = ?2",
+            params![source_settings["sourceWorkspaceIds"].to_string(), anchored],
+        )
+        .unwrap();
+        drop(db);
+        let (_, sources, _) = search(&store, &anchored, false, "再生電力", &provider)
+            .await
+            .unwrap();
+        assert!(
+            !sources
+                .iter()
+                .any(|source| source["noteId"] == secret || source["noteId"] == direct)
+        );
+
+        let offline = Fixed {
+            offline: true,
+            ..fixed()
+        };
+        let (state, sources, usage) = search(&store, &talk, false, "再生電力", &offline)
+            .await
+            .unwrap();
+        assert_eq!(state, "unavailable");
+        assert_eq!(
+            sources
+                .iter()
+                .map(|source| &source["noteId"])
+                .collect::<Vec<_>>(),
+            vec![&json!(keyword)]
+        );
+        assert!(usage.is_null());
+        assert_eq!(offline.calls.borrow().len(), 1);
+        let (state, sources, _) = search(&store, &anchored, false, "太陽能", &offline)
+            .await
+            .unwrap();
+        assert_eq!(state, "unavailable");
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0]["noteId"], relevant);
+
+        update(
+            &store,
+            &format!("/api/conversations/{talk}"),
+            "PATCH",
+            json!({ "notesEnabled": false }),
+        );
+        let (state, sources, _) = search(&store, &talk, false, "再生電力", &offline)
+            .await
+            .unwrap();
+        assert_eq!(state, "unauthorized");
+        assert!(sources.is_empty());
+        assert_eq!(offline.calls.borrow().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn excludes_revision_model_dimension_and_workspace_mismatches() {
+        let store = LocalStore::open(Path::new(":memory:")).unwrap();
+        let home = create(&store, "workspace", json!({ "name": "研究" }));
+        let private = create(&store, "workspace", json!({ "name": "未選來源" }));
+        let talk = create(
+            &store,
+            "conversation",
+            json!({ "workspaceId": home, "notesEnabled": true }),
+        );
+        let stale = note(&store, &home, "舊版本", "太陽能");
+        let wrong_model = note(&store, &home, "不相容模型", "太陽能");
+        let wrong_dim = note(&store, &home, "不相容維度", "太陽能");
+        let wrong_scope = note(&store, &private, "別的工作區", "太陽能");
+        let current = note(&store, &home, "觀測資料", "太陽能");
+        let provider = fixed();
+        settings_request(&store, &home, Some(true));
+        for workspace in [&home, &home, &home, &home, &private] {
+            index_next(&store, workspace, &provider).await.unwrap();
+        }
+        {
+            let db = store.connection.lock().unwrap();
+            db.execute(
+                "UPDATE note_embedding_chunks SET revision_id = 'old' WHERE note_id = ?1",
+                [&stale],
+            )
+            .unwrap();
+            db.execute(
+                "UPDATE note_embedding_chunks SET model_id = 'other' WHERE note_id = ?1",
+                [&wrong_model],
+            )
+            .unwrap();
+            db.execute(
+                "UPDATE note_embedding_chunks SET dimensions = 2 WHERE note_id = ?1",
+                [&wrong_dim],
+            )
+            .unwrap();
+            db.execute(
+                "UPDATE note_embedding_chunks SET workspace_id = ?1 WHERE note_id = ?2",
+                params![home, wrong_scope],
+            )
+            .unwrap();
+        }
+        let (state, results, _) = search(&store, &talk, false, "再生電力", &provider)
+            .await
+            .unwrap();
+        assert_eq!(state, "partial");
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0]["noteId"], current);
+        let withdrawal = || {
+            update(
+                &store,
+                &format!("/api/conversations/{talk}"),
+                "PATCH",
+                json!({ "sourceWorkspaceIds": [&private] }),
+            )
+        };
+        let changing = Fixed {
+            before_return: Some(&withdrawal),
+            ..fixed()
+        };
+        let (state, results, _) = search(&store, &talk, false, "再生電力", &changing)
+            .await
+            .unwrap();
+        assert_eq!(state, "scope-changed");
+        assert!(results.is_empty());
+    }
+
+    #[tokio::test]
+    async fn reuses_unchanged_chunks_and_rejects_index_write_after_edit() {
+        let store = LocalStore::open(Path::new(":memory:")).unwrap();
+        let workspace = create(&store, "workspace", json!({ "name": "研究" }));
+        let first = "光".repeat(CHUNK_SIZE);
+        let note = note(&store, &workspace, "觀測", &format!("{first}\n\n太陽能"));
+        let path = format!("/api/notes/{note}");
+        let provider = fixed();
+        settings_request(&store, &workspace, Some(true));
+        assert_eq!(
+            index_next(&store, &workspace, &provider).await.unwrap()["indexed"],
+            1
+        );
+        assert_eq!(provider.calls.borrow()[0].len(), 3);
+        update(
+            &store,
+            &path,
+            "PUT",
+            json!({ "body": format!("{first}\n\n新正文"), "version": 1 }),
+        );
+        let another_edit = || {
+            update(
+                &store,
+                &path,
+                "PUT",
+                json!({ "body": format!("{first}\n\n更新正文"), "version": 2 }),
+            )
+        };
+        let racing = Fixed {
+            before_return: Some(&another_edit),
+            ..fixed()
+        };
+        assert!(index_next(&store, &workspace, &racing).await.is_err());
+        assert_eq!(*racing.calls.borrow(), vec![vec!["新正文"]]);
+        assert_eq!(
+            settings_request(&store, &workspace, None).body["indexed"],
+            0
+        );
+        assert_eq!(
+            index_next(&store, &workspace, &provider).await.unwrap()["indexed"],
+            1
+        );
+        assert_eq!(&provider.calls.borrow()[1], &["更新正文"]);
+        assert_eq!(
+            index_next(&store, &workspace, &provider).await.unwrap()["indexed"],
+            1
+        );
+        assert_eq!(provider.calls.borrow().len(), 2);
+    }
+
+    #[test]
+    fn adapter_rejects_wrong_model_dimensions_and_duplicate_indices() {
+        let store = LocalStore::open(Path::new(":memory:")).unwrap();
+        let mut s = settings(&store.connection.lock().unwrap()).unwrap();
+        assert_eq!(s.model, "openai/text-embedding-3-small");
+        assert_eq!(s.dimensions, 1536);
+        s.dimensions = 2;
+        let result = |model: &str, data: Value| {
+            parse_embeddings(&json!({ "model": model, "data": data }), &s, 2)
+        };
+        let mut data =
+            json!([{ "index": 1, "embedding": [0, 1] }, { "index": 0, "embedding": [1, 0] }]);
+        assert_eq!(
+            result(&s.model, data.clone()).unwrap().vectors,
+            vec![vec![1.0, 0.0], vec![0.0, 1.0]]
+        );
+        assert!(result("other/model", data.clone()).is_err());
+        data[1]["embedding"] = json!([1]);
+        assert!(result(&s.model, data.clone()).is_err());
+        data[1] = json!({ "index": 1, "embedding": [1, 0] });
+        assert!(result(&s.model, data).is_err());
+    }
+}

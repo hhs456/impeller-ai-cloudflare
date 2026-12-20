@@ -1041,7 +1041,7 @@ export function useApp(dialogs: DialogActions) {
   }, [applyIndexStatuses, fail]);
 
   useEffect(() => {
-    if (!workspaceId || !hasPendingEmbeddings || document.visibilityState !== "visible") return;
+    if (import.meta.env.MODE === "native" || !workspaceId || !hasPendingEmbeddings || document.visibilityState !== "visible") return;
     const targetWorkspaceId = workspaceId;
     let active = true;
     let timer = 0;

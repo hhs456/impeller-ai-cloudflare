@@ -46,6 +46,31 @@ async fn local_api_request(
     if path == "/api/settings/models" && method.eq_ignore_ascii_case("GET") {
         return Ok(native_ai::model_catalog_request(&app, &model_cache).await);
     }
+    if let Some(workspace) = path.strip_prefix("/api/settings/semantic/") {
+        if let Some(id) = workspace.strip_suffix("/index") {
+            if method.eq_ignore_ascii_case("POST") {
+                let key = native_ai::read_credential(app.clone(), "openrouter.active".to_string())
+                    .await?;
+                return Ok(local_db::semantic::index_request(&store, id, key.as_deref()).await);
+            }
+        } else if method.eq_ignore_ascii_case("GET") {
+            return Ok(local_db::semantic::settings_request(
+                &store, workspace, None,
+            ));
+        } else if method.eq_ignore_ascii_case("PUT") {
+            let input: serde_json::Value =
+                serde_json::from_str(body.as_deref().unwrap_or_default())
+                    .map_err(|_| "語意搜尋設定格式無效。".to_string())?;
+            let enabled = input["enabled"]
+                .as_bool()
+                .ok_or_else(|| "語意搜尋設定格式無效。".to_string())?;
+            return Ok(local_db::semantic::settings_request(
+                &store,
+                workspace,
+                Some(enabled),
+            ));
+        }
+    }
     if path == "/api/chat" && method.eq_ignore_ascii_case("POST") {
         return Ok(ApiReply {
             status: 501,

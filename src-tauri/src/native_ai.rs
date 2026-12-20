@@ -1,5 +1,5 @@
 use crate::local_db::ApiReply;
-use crate::local_db::{ChatUsage, LocalStore};
+use crate::local_db::{ChatUsage, LocalStore, semantic};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::Digest;
@@ -10,7 +10,7 @@ use tauri::{AppHandle, ipc::Channel};
 use tauri_plugin_keyring_store::KeyringExt;
 use tokio::sync::{oneshot, watch};
 
-const OPENROUTER_URL: &str = "https://openrouter.ai/api/v1";
+pub(crate) const OPENROUTER_URL: &str = "https://openrouter.ai/api/v1";
 const PROVIDERS: [&str; 2] = ["openrouter", "tavily"];
 
 #[derive(Default)]
@@ -415,7 +415,7 @@ async fn credential_statuses(app: &AppHandle) -> Value {
     Value::Object(values)
 }
 
-async fn read_credential(app: AppHandle, account: String) -> Result<Option<String>, String> {
+pub(crate) async fn read_credential(app: AppHandle, account: String) -> Result<Option<String>, String> {
     tauri::async_runtime::spawn_blocking(move || app.keyring().store.get_password(&account))
         .await
         .map_err(|_| "作業系統安全憑證儲存區無法使用。".to_string())?
@@ -810,6 +810,7 @@ async fn run_chat_stream(
                 cancellation,
                 channel,
                 store,
+                &key,
             )
             .await?
         };
@@ -1296,7 +1297,7 @@ fn apply_tool_result(
         .unwrap_or("工具未回傳結果。")
         .to_string();
     if content.len() > 60_000 {
-        content.truncate(59_900);
+        content.truncate(content.floor_char_boundary(59_900));
         content.push_str("\n[本機安全限制：工具結果已截斷]");
     }
     let tool_event = event_tool(run, call, result);
@@ -1315,18 +1316,23 @@ fn apply_tool_result(
     run.messages
         .push(json!({ "role": "tool", "tool_call_id": call.id, "content": content }));
 
-    if let Some(usage_value) = result.get("usage") {
+    if let Some(usage_value) = result.get("usage").filter(|value| value.is_object()) {
         let usage: ChatUsage = serde_json::from_value(usage_value.clone())
-            .map_err(|_| "原生提案用量格式無效。".to_string())?;
+            .map_err(|_| "原生工具用量格式無效。".to_string())?;
         if !usage.call_id.is_empty()
             && !run
                 .usages
                 .iter()
                 .any(|current| current.call_id == usage.call_id)
         {
+            let model = if call.name == "search_notes" {
+                result["usage"]["model"].as_str().unwrap_or(&run.model)
+            } else {
+                &run.model
+            };
             let mut usage_event = store.record_chat_usage(
                 &run.conversation_id,
-                &run.model,
+                model,
                 result["usage"]["call_type"].as_str().unwrap_or("chat"),
                 &usage,
             )?;
@@ -1505,6 +1511,7 @@ async fn dispatch_tool_call(
     cancellation: &mut watch::Receiver<bool>,
     channel: &Channel<String>,
     store: &LocalStore,
+    key: &str,
 ) -> Result<Value, String> {
     if !NATIVE_TOOL_NAMES.contains(&call.name.as_str())
         || call.id.is_empty()
@@ -1514,6 +1521,25 @@ async fn dispatch_tool_call(
         return Ok(
             json!({ "content": "工具名稱或參數不受支援；未執行。", "toolEvent": { "name": call.name, "status": "工具格式無效" } }),
         );
+    }
+    if call.name == "search_notes" {
+        if !capability_approved {
+            return Ok(json!({ "content": "本輪未授權搜尋筆記。", "toolEvent": { "status": "未授權" } }));
+        }
+        let arguments = serde_json::from_str::<Value>(&call.arguments).unwrap_or_default();
+        let query = arguments["query"].as_str().unwrap_or_default().trim();
+        if query.is_empty() || query.encode_utf16().count() > 500 || query.contains('\0') {
+            return Ok(json!({ "content": "筆記搜尋字詞無效。", "toolEvent": { "status": "工具格式無效" } }));
+        }
+        if *cancellation.borrow() {
+            return Err("聊天請求已取消。".to_string());
+        }
+        let approved_once = run.approved_capabilities.iter().any(|item| item == "notes");
+        return tokio::select! {
+            biased;
+            _ = cancellation.changed() => Err("聊天請求已取消。".to_string()),
+            result = semantic::search_tool(store, key, &run.conversation_id, approved_once, query, run.sources.len()) => Ok(result),
+        };
     }
     let waiter = cancellations.register_tool_waiter(
         &run.request_id,
@@ -1841,6 +1867,7 @@ async fn continue_agent_run(
                 cancellation,
                 channel,
                 store,
+                key,
             )
             .await?;
             if result.get("pause").is_some() {
@@ -1874,6 +1901,7 @@ async fn continue_agent_run(
             cancellation,
             channel,
             store,
+            key,
         )
         .await?;
         if result.get("pause").is_some() {

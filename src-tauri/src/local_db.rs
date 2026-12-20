@@ -5,6 +5,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use uuid::Uuid;
 
+#[path = "native_semantic.rs"]
+pub(crate) mod semantic;
+
 #[derive(Serialize)]
 pub struct ApiReply {
     pub status: u16,
@@ -13,6 +16,7 @@ pub struct ApiReply {
 
 pub struct LocalStore {
     connection: std::sync::Mutex<Connection>,
+    semantic_index: tokio::sync::Mutex<()>,
 }
 
 #[derive(Clone, Deserialize, Default, Serialize)]
@@ -35,12 +39,6 @@ pub struct SemanticNote {
     pub revision_id: String,
 }
 
-pub struct SemanticChunk {
-    pub index: usize,
-    pub text: String,
-    pub vector: Vec<f32>,
-}
-
 impl LocalStore {
     pub fn open(path: &Path) -> Result<Self, rusqlite::Error> {
         let connection = Connection::open(path)?;
@@ -48,6 +46,7 @@ impl LocalStore {
         migrate(&connection)?;
         Ok(Self {
             connection: std::sync::Mutex::new(connection),
+            semantic_index: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -146,6 +145,16 @@ impl LocalStore {
     pub fn record_chat_usage(
         &self,
         conversation_id: &str,
+        model: &str,
+        call_type: &str,
+        usage: &ChatUsage,
+    ) -> Result<Value, String> {
+        self.record_openrouter_usage(Some(conversation_id), model, call_type, usage)
+    }
+
+    fn record_openrouter_usage(
+        &self,
+        conversation_id: Option<&str>,
         model: &str,
         call_type: &str,
         usage: &ChatUsage,
@@ -1183,16 +1192,8 @@ fn route(
             .unwrap_or("")
             .replace("%2C", ",")
             .replace("%2c", ",");
-        let mut notes = Vec::new();
-        for id in ids.split(',').filter(|id| !id.is_empty()) {
-            if let Some(note) = note_row(connection, id)? {
-                if note.workspace_id == segments[2] {
-                    notes.push(json!({
-                        "id": note.id, "version": note.version, "embedding_status": "pending"
-                    }));
-                }
-            }
-        }
+        let notes = semantic::note_index_status(connection, segments[2], &ids)
+            .map_err(database_error)?;
         return Ok(json!({ "notes": notes }));
     }
     if segments.len() == 3 && segments[0] == "api" && segments[1] == "notes" && method == "PUT" {
@@ -2064,8 +2065,16 @@ fn search_notes(
     workspace_exists(connection, workspace_id)?;
     let term = query_parameter(path, "q").unwrap_or_default();
     let term = term.trim().chars().take(100).collect::<String>();
+    Ok(json!({ "results": keyword_notes(connection, workspace_id, &term)? }))
+}
+
+fn keyword_notes(
+    connection: &Connection,
+    workspace_id: &str,
+    term: &str,
+) -> Result<Vec<Value>, (u16, Value)> {
     if term.is_empty() {
-        return Ok(json!({ "results": [] }));
+        return Ok(Vec::new());
     }
 
     let pattern = format!("%{term}%");
@@ -2088,10 +2097,7 @@ fn search_notes(
             }))
         })
         .map_err(database_error)?;
-    let results = rows
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(database_error)?;
-    Ok(json!({ "results": results }))
+    rows.collect::<Result<Vec<_>, _>>().map_err(database_error)
 }
 
 fn commit_tag_rewrite(
