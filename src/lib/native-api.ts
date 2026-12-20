@@ -1,5 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { nativeWikiBacklinks, type NativeWikiNote } from "./native-wiki";
+import { handleNativeTagRewrite, syncNativeTagIndex } from "./native-tags";
+import { noteTagKey } from "../../shared/note-markdown";
 import { setApiTransport } from "./api";
 
 type NativeReply = { status: number; body: unknown };
@@ -45,12 +47,61 @@ async function loadBacklinks(path: string) {
   return Response.json({ backlinks: result.backlinks });
 }
 
+async function loadWorkspaceTags(path: string) {
+  const match = path.match(/^\/api\/workspaces\/([^/?]+)\/(?:tags(?:\/[^?]*)?(?:\?.*)?|tag-targets(?:\/[^?]*)?(?:\?.*)?)$/);
+  if (!match) return null;
+  let workspaceId: string;
+  try {
+    workspaceId = decodeURIComponent(match[1]!);
+  } catch {
+    return Response.json({ error: "找不到工作區。" }, { status: 404 });
+  }
+  const indexed = await syncNativeTagIndex(workspaceId, localRequest);
+  if (!indexed.ok) return indexed;
+  return null;
+}
+
+function normalizeTagNameKey(path: string, init?: RequestInit) {
+  if (!/^\/api\/workspaces\/[^/]+\/tags(?:\/|$)/.test(path) || typeof init?.body !== "string") return init;
+  try {
+    const input = JSON.parse(init.body) as Record<string, unknown>;
+    if (typeof input.name === "string") input.key = noteTagKey(input.name.trim());
+    return { ...init, body: JSON.stringify(input) };
+  } catch {
+    return init;
+  }
+}
+
+function normalizeTagTargetQuery(path: string) {
+  if (!path.includes("/tag-targets/resolve")) return path;
+  const url = new URL(path, "http://native.local");
+  const key = url.searchParams.get("key");
+  if (key !== null) url.searchParams.set("key", noteTagKey(key) ?? key);
+  return `${url.pathname}${url.search}`;
+}
+
+function tagMutationWorkspace(path: string, method: string) {
+  if (method === "GET") return null;
+  const match = path.match(/^\/api\/workspaces\/([^/?]+)\/tags(?:\/[^/]+(?:\/(?:aliases|alias-remove|rename|merge|delete))?)?$/);
+  if (!match) return null;
+  try { return decodeURIComponent(match[1]!); } catch { return null; }
+}
+
 setApiTransport({
   async request(path, init) {
+    const normalizedPath = normalizeTagTargetQuery(path);
+    const tagRewrite = await handleNativeTagRewrite(normalizedPath, init, localRequest);
+    if (tagRewrite) return tagRewrite;
     if ((init?.method ?? "GET").toUpperCase() === "GET") {
-      const backlinks = await loadBacklinks(path);
+      const backlinks = await loadBacklinks(normalizedPath);
       if (backlinks) return backlinks;
+      const tags = await loadWorkspaceTags(normalizedPath);
+      if (tags) return tags;
     }
-    return localRequest(path, init);
+    const method = (init?.method ?? "GET").toUpperCase();
+    const response = await localRequest(normalizedPath, normalizeTagNameKey(normalizedPath, init));
+    const workspaceId = tagMutationWorkspace(normalizedPath, method);
+    if (response.ok && workspaceId) await syncNativeTagIndex(workspaceId, localRequest);
+    return response;
   }
 });

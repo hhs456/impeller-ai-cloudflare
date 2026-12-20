@@ -1,6 +1,7 @@
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::Serialize;
 use serde_json::{Value, json};
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use uuid::Uuid;
 
@@ -45,15 +46,53 @@ fn configure(connection: &Connection) -> Result<(), rusqlite::Error> {
 
 fn migrate(connection: &Connection) -> Result<(), rusqlite::Error> {
     let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    if version > 1 {
+    if version > 4 {
         return Err(rusqlite::Error::InvalidQuery);
     }
-    if version == 1 {
+    if version == 4 {
         return Ok(());
     }
+    if version == 3 {
+        let transaction = connection.unchecked_transaction()?;
+        transaction.execute_batch(
+            "CREATE TABLE tag_page_tag_index (
+                workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+                source_tag_id TEXT NOT NULL REFERENCES tag_pages(id) ON DELETE CASCADE,
+                indexed_version INTEGER NOT NULL,
+                PRIMARY KEY(workspace_id, source_tag_id)
+            );
+            CREATE TABLE tag_page_tag_tokens (
+                workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+                source_tag_id TEXT NOT NULL REFERENCES tag_pages(id) ON DELETE CASCADE,
+                target_tag_id TEXT NOT NULL REFERENCES tag_pages(id) ON DELETE CASCADE,
+                key TEXT NOT NULL,
+                label TEXT NOT NULL,
+                occurrences INTEGER NOT NULL CHECK(occurrences > 0),
+                PRIMARY KEY(workspace_id, source_tag_id, target_tag_id, key)
+            );
+            CREATE INDEX tag_page_tag_tokens_target ON tag_page_tag_tokens(workspace_id, target_tag_id, source_tag_id);
+            PRAGMA user_version = 4;",
+        )?;
+        transaction.commit()?;
+        return Ok(());
+    }
+    if version == 2 {
+        let transaction = connection.unchecked_transaction()?;
+        transaction.execute_batch(
+            "CREATE TABLE note_tag_names (
+            workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+            note_id TEXT NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
+            key TEXT NOT NULL, label TEXT NOT NULL, PRIMARY KEY(workspace_id, note_id, key)
+        ); CREATE INDEX note_tag_names_key ON note_tag_names(workspace_id, key, note_id);
+        PRAGMA user_version = 3;",
+        )?;
+        transaction.commit()?;
+        return migrate(connection);
+    }
 
-    let transaction = connection.unchecked_transaction()?;
-    transaction.execute_batch(
+    if version == 0 {
+        let transaction = connection.unchecked_transaction()?;
+        transaction.execute_batch(
         "CREATE TABLE local_meta (
             key TEXT PRIMARY KEY,
             value TEXT NOT NULL
@@ -105,16 +144,66 @@ fn migrate(connection: &Connection) -> Result<(), rusqlite::Error> {
         CREATE INDEX conversations_workspace_updated ON conversations(workspace_id, updated_at DESC);
         CREATE UNIQUE INDEX conversations_note ON conversations(note_id) WHERE note_id IS NOT NULL;
         PRAGMA user_version = 1;",
+        )?;
+        transaction.execute(
+            "INSERT INTO local_meta(key, value) VALUES('dataset_id', ?1)",
+            [new_id("ds")],
+        )?;
+        transaction.execute(
+            "INSERT INTO local_meta(key, value) VALUES('device_id', ?1)",
+            [new_id("device")],
+        )?;
+        transaction.commit()?;
+    }
+
+    let transaction = connection.unchecked_transaction()?;
+    transaction.execute_batch(
+        "CREATE TABLE tag_pages (
+            id TEXT PRIMARY KEY,
+            workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+            name TEXT NOT NULL,
+            description_md TEXT NOT NULL DEFAULT '',
+            version INTEGER NOT NULL DEFAULT 1 CHECK(version > 0),
+            status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'merged', 'deleted')),
+            merged_into TEXT,
+            updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+        );
+        CREATE TABLE tag_names (
+            workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+            key TEXT NOT NULL,
+            tag_id TEXT NOT NULL REFERENCES tag_pages(id) ON DELETE CASCADE,
+            label TEXT NOT NULL,
+            is_primary INTEGER NOT NULL CHECK(is_primary IN (0, 1)),
+            PRIMARY KEY(workspace_id, key),
+            UNIQUE(workspace_id, tag_id, key)
+        );
+        CREATE TABLE note_tag_index (
+            workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+            note_id TEXT NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
+            indexed_version INTEGER NOT NULL,
+            PRIMARY KEY(workspace_id, note_id)
+        );
+        CREATE TABLE note_tag_names (
+            workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+            note_id TEXT NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
+            key TEXT NOT NULL,
+            label TEXT NOT NULL,
+            PRIMARY KEY(workspace_id, note_id, key)
+        );
+        CREATE INDEX note_tag_names_key ON note_tag_names(workspace_id, key, note_id);
+        CREATE TABLE note_tag_tokens (
+            workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+            note_id TEXT NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
+            key TEXT NOT NULL,
+            label TEXT NOT NULL,
+            occurrences INTEGER NOT NULL CHECK(occurrences > 0),
+            PRIMARY KEY(workspace_id, note_id, key)
+        );
+        CREATE INDEX note_tag_tokens_key ON note_tag_tokens(workspace_id, key, note_id);
+        PRAGMA user_version = 3;",
     )?;
-    transaction.execute(
-        "INSERT INTO local_meta(key, value) VALUES('dataset_id', ?1)",
-        [new_id("ds")],
-    )?;
-    transaction.execute(
-        "INSERT INTO local_meta(key, value) VALUES('device_id', ?1)",
-        [new_id("device")],
-    )?;
-    transaction.commit()
+    transaction.commit()?;
+    migrate(connection)
 }
 
 fn route(
@@ -157,24 +246,60 @@ fn route(
         if method == "GET" && segments[3] == "wiki-snapshot" {
             return wiki_snapshot(connection, workspace_id);
         }
+        if method == "GET" && segments[3] == "tag-pages-snapshot" {
+            return tag_pages_snapshot(connection, workspace_id);
+        }
         if method == "GET" && segments[3] == "search" {
             return search_notes(connection, workspace_id, path);
         }
         if method == "GET" && segments[3] == "tags" {
-            return workspace_exists(connection, workspace_id).and_then(|_| {
-                Ok(json!({
-                    "tags": [], "index": { "status": "ready", "indexed": 0, "total": 0 }
-                }))
-            });
+            return list_workspace_tags(connection, workspace_id, path);
+        }
+        if segments[3] == "tags" && method == "POST" {
+            return create_workspace_tag(connection, workspace_id, body);
+        }
+        if segments[3] == "tag-index" && method == "POST" {
+            return update_tag_index(connection, workspace_id, body);
+        }
+        if segments[3] == "tag-index-status" && method == "GET" {
+            workspace_exists(connection, workspace_id)?;
+            return tag_index_state(connection, workspace_id);
+        }
+        if segments[3] == "tag-rewrite" && method == "POST" {
+            return commit_tag_rewrite(connection, workspace_id, body);
         }
         if method == "GET" && segments[3] == "tag-targets" {
-            return workspace_exists(connection, workspace_id).and_then(|_| {
-                Ok(json!({
-                    "enabled": false, "status": "ready", "indexed": 0, "total": 0,
-                    "targets": [], "next_cursor": null
-                }))
-            });
+            return list_hashtag_targets(connection, workspace_id, path);
         }
+    }
+    if segments.len() == 5
+        && segments[0] == "api"
+        && segments[1] == "workspaces"
+        && segments[3] == "tag-targets"
+        && segments[4] == "resolve"
+        && method == "GET"
+    {
+        return resolve_hashtag_target(connection, segments[2], path);
+    }
+    if segments.len() == 7
+        && segments[0] == "api"
+        && segments[1] == "workspaces"
+        && segments[3] == "tag-targets"
+        && segments[4] == "note"
+        && segments[6] == "notes"
+        && method == "GET"
+    {
+        return list_hashtag_sources(connection, segments[2], segments[5], path, false);
+    }
+    if segments.len() == 7
+        && segments[0] == "api"
+        && segments[1] == "workspaces"
+        && segments[3] == "tag-targets"
+        && segments[4] == "tag"
+        && segments[6] == "notes"
+        && method == "GET"
+    {
+        return list_hashtag_sources(connection, segments[2], segments[5], path, true);
     }
     if segments.len() == 5
         && segments[0] == "api"
@@ -205,6 +330,49 @@ fn route(
     }
     if segments.len() == 3 && segments[0] == "api" && segments[1] == "notes" && method == "PUT" {
         return update_note(connection, segments[2], body);
+    }
+    if segments.len() == 5
+        && segments[0] == "api"
+        && segments[1] == "workspaces"
+        && segments[3] == "tags"
+    {
+        return match method {
+            "GET" => get_workspace_tag(connection, segments[2], segments[4]),
+            "PATCH" => update_workspace_tag(connection, segments[2], segments[4], body),
+            _ => Err(unsupported()),
+        };
+    }
+    if segments.len() == 6
+        && segments[0] == "api"
+        && segments[1] == "workspaces"
+        && segments[3] == "tags"
+        && method == "POST"
+    {
+        return match segments[5] {
+            "aliases" => add_workspace_tag_alias(connection, segments[2], segments[4], body),
+            "alias-remove-preview" => {
+                preview_tag_alias_removal(connection, segments[2], segments[4], body)
+            }
+            "alias-remove" => remove_tag_alias(connection, segments[2], segments[4], body),
+            "rename-preview" => {
+                preview_workspace_tag_rename(connection, segments[2], segments[4], body)
+            }
+            "rename" => rename_workspace_tag(connection, segments[2], segments[4], body),
+            "merge-preview" => preview_tag_merge(connection, segments[2], segments[4], body),
+            "merge" => merge_tags(connection, segments[2], segments[4], body),
+            "delete-preview" => preview_tag_delete(connection, segments[2], segments[4]),
+            "delete" => delete_tag(connection, segments[2], segments[4], body),
+            _ => Err(unsupported()),
+        };
+    }
+    if segments.len() == 6
+        && segments[0] == "api"
+        && segments[1] == "workspaces"
+        && segments[3] == "tags"
+        && segments[5] == "notes"
+        && method == "GET"
+    {
+        return list_workspace_tag_notes(connection, segments[2], segments[4], path);
     }
     if segments.len() == 3 && segments[0] == "api" && segments[1] == "notes" && method == "GET" {
         return get_note(connection, segments[2]);
@@ -604,6 +772,25 @@ fn wiki_snapshot(connection: &Connection, workspace_id: &str) -> Result<Value, (
     list_notes(connection, workspace_id)
 }
 
+fn tag_pages_snapshot(connection: &Connection, workspace_id: &str) -> Result<Value, (u16, Value)> {
+    workspace_exists(connection, workspace_id)?;
+    let (count, bytes): (i64, i64) = connection.query_row(
+        "SELECT count(*), coalesce(sum(length(CAST(description_md AS BLOB))), 0) FROM tag_pages WHERE workspace_id = ?1 AND status = 'active'",
+        [workspace_id], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).map_err(database_error)?;
+    if count > 500 || bytes > 1024 * 1024 {
+        return Err(failure_value(
+            503,
+            "標籤頁超出關聯索引檢查上限（500 頁或說明合計 1 MiB）。",
+        ));
+    }
+    let mut statement = connection.prepare("SELECT id, version, description_md FROM tag_pages WHERE workspace_id = ?1 AND status = 'active' ORDER BY id").map_err(database_error)?;
+    let rows = statement.query_map([workspace_id], |row| Ok(json!({
+        "id": row.get::<_, String>(0)?, "version": row.get::<_, i64>(1)?, "description_md": row.get::<_, String>(2)?
+    }))).map_err(database_error)?;
+    Ok(json!({ "tagPages": rows.collect::<Result<Vec<_>, _>>().map_err(database_error)? }))
+}
+
 fn search_notes(
     connection: &Connection,
     workspace_id: &str,
@@ -640,6 +827,1779 @@ fn search_notes(
         .collect::<Result<Vec<_>, _>>()
         .map_err(database_error)?;
     Ok(json!({ "results": results }))
+}
+
+fn commit_tag_rewrite(
+    connection: &Connection,
+    workspace_id: &str,
+    body: Option<&str>,
+) -> Result<Value, (u16, Value)> {
+    let input = parse_body(body)?;
+    let tag_id = input.get("tagId").and_then(Value::as_str).unwrap_or("");
+    let tag_version = input
+        .get("version")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| failure_value(400, "標籤批次改寫提交格式錯誤。"))?;
+    let snapshot = input
+        .get("snapshot")
+        .and_then(Value::as_array)
+        .ok_or_else(|| failure_value(400, "標籤批次改寫提交格式錯誤。"))?;
+    let changes = input
+        .get("changes")
+        .and_then(Value::as_array)
+        .ok_or_else(|| failure_value(400, "標籤批次改寫提交格式錯誤。"))?;
+    if snapshot.len() > 500 || changes.len() > 20 || tag_id.is_empty() {
+        return Err(failure_value(409, "標籤索引或安全限制已變更，請重新預覽。"));
+    }
+    let active_tag: bool = connection.query_row("SELECT EXISTS(SELECT 1 FROM tag_pages WHERE workspace_id = ?1 AND id = ?2 AND version = ?3 AND status = 'active')",
+        params![workspace_id, tag_id, tag_version], |row| row.get(0)).map_err(database_error)?;
+    if !active_tag {
+        return Err(failure_value(409, "標籤版本或索引狀態已變更，請重新預覽。"));
+    }
+    let total: i64 = connection
+        .query_row(
+            "SELECT count(*) FROM notes WHERE workspace_id = ?1",
+            [workspace_id],
+            |row| row.get(0),
+        )
+        .map_err(database_error)?;
+    if total != snapshot.len() as i64 {
+        return Err(failure_value(409, "工作區筆記已變更，請重新預覽。"));
+    }
+    let mut seen = std::collections::HashSet::new();
+    for row in snapshot {
+        let id = row.get("id").and_then(Value::as_str).unwrap_or("");
+        let version = row.get("version").and_then(Value::as_i64).unwrap_or(0);
+        if id.is_empty() || version < 1 || !seen.insert(id.to_owned()) {
+            return Err(failure_value(400, "標籤批次改寫提交格式錯誤。"));
+        }
+        let current: Option<i64> = connection
+            .query_row(
+                "SELECT version FROM notes WHERE workspace_id = ?1 AND id = ?2",
+                params![workspace_id, id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(database_error)?;
+        if current != Some(version) {
+            return Err(failure_value(409, "工作區筆記已變更，請重新預覽。"));
+        }
+    }
+    let mut changed = std::collections::HashSet::new();
+    let mut payload_bytes = 0usize;
+    for row in changes {
+        let id = row.get("id").and_then(Value::as_str).unwrap_or("");
+        let version = row.get("version").and_then(Value::as_i64).unwrap_or(0);
+        let before = row.get("before").and_then(Value::as_str).unwrap_or("");
+        let after = row
+            .get("after")
+            .and_then(Value::as_str)
+            .ok_or_else(|| failure_value(400, "標籤批次改寫提交格式錯誤。"))?;
+        payload_bytes = payload_bytes
+            .saturating_add(before.len())
+            .saturating_add(after.len());
+        let in_snapshot = snapshot
+            .iter()
+            .any(|item| item["id"] == id && item["version"].as_i64() == Some(version));
+        let current: Option<String> = connection
+            .query_row(
+                "SELECT body FROM notes WHERE workspace_id = ?1 AND id = ?2 AND version = ?3",
+                params![workspace_id, id, version],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(database_error)?;
+        if id.is_empty()
+            || !changed.insert(id.to_owned())
+            || !in_snapshot
+            || current.as_deref() != Some(before)
+        {
+            return Err(failure_value(409, "工作區筆記在預覽後已變更，請重新預覽。"));
+        }
+    }
+    if payload_bytes > 2 * 1024 * 1024 {
+        return Err(failure_value(409, "改寫內容超出安全上限。"));
+    }
+    let transaction = connection.unchecked_transaction().map_err(database_error)?;
+    let mut updated_notes = Vec::new();
+    for change in changes {
+        let id = change["id"].as_str().unwrap_or_default();
+        let version = change["version"].as_i64().unwrap_or_default();
+        let after = change["after"].as_str().unwrap_or_default();
+        let revision = new_id("rev");
+        transaction
+            .execute(
+                "UPDATE notes SET body = ?1, version = version + 1, embedding_status = 'pending',
+            revision_id = ?2, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+            WHERE workspace_id = ?3 AND id = ?4 AND version = ?5 AND body = ?6",
+                params![
+                    after,
+                    revision,
+                    workspace_id,
+                    id,
+                    version,
+                    change["before"].as_str().unwrap_or_default()
+                ],
+            )
+            .map_err(database_error)?;
+        let updated = note_row(&transaction, id)?
+            .ok_or_else(|| failure_value(409, "工作區筆記在改寫期間已變更。"))?;
+        record_operation(
+            &transaction,
+            "note",
+            id,
+            workspace_id,
+            None,
+            &revision,
+            &updated.value,
+        )?;
+        updated_notes.push(json!({ "id": updated.id, "version": updated.version }));
+    }
+    transaction.commit().map_err(database_error)?;
+    Ok(json!({ "ok": true, "rewritten": updated_notes.len(), "notes": updated_notes }))
+}
+
+fn update_tag_index(
+    connection: &Connection,
+    workspace_id: &str,
+    body: Option<&str>,
+) -> Result<Value, (u16, Value)> {
+    workspace_exists(connection, workspace_id)?;
+    let input = parse_body(body)?;
+    let incoming = input
+        .get("notes")
+        .and_then(Value::as_array)
+        .ok_or_else(|| failure_value(400, "標籤索引格式無效。"))?;
+    let incoming_pages = input
+        .get("tagPages")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if incoming.len() > 500 {
+        return Err(failure_value(503, "工作區筆記超出標籤檢查上限（500 篇）。"));
+    }
+    let (total, body_bytes): (i64, i64) = connection
+        .query_row(
+            "SELECT count(*), coalesce(sum(length(CAST(body AS BLOB))), 0) FROM notes WHERE workspace_id = ?1",
+            [workspace_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(database_error)?;
+    if total > 500 || body_bytes > 1024 * 1024 {
+        return Err(failure_value(
+            503,
+            "工作區筆記超出標籤檢查上限（500 篇或正文合計 1 MiB）。",
+        ));
+    }
+    if incoming.len() != total as usize {
+        return Err(failure_value(
+            409,
+            "工作區筆記在標籤檢查期間已變更，請重新載入後再試。",
+        ));
+    }
+    let (page_total, page_bytes): (i64, i64) = connection.query_row(
+        "SELECT count(*), coalesce(sum(length(CAST(description_md AS BLOB))), 0) FROM tag_pages WHERE workspace_id = ?1 AND status = 'active'",
+        [workspace_id], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).map_err(database_error)?;
+    if page_total > 500 || page_bytes > 1024 * 1024 || incoming_pages.len() != page_total as usize {
+        return Err(failure_value(
+            503,
+            "標籤頁在索引期間已變更，或超出檢查上限。",
+        ));
+    }
+
+    let mut parsed = Vec::with_capacity(incoming.len());
+    let mut seen = std::collections::HashSet::new();
+    for item in incoming {
+        let id = item.get("id").and_then(Value::as_str).unwrap_or("");
+        let version = item.get("version").and_then(Value::as_i64).unwrap_or(0);
+        let tags = item
+            .get("tags")
+            .and_then(Value::as_array)
+            .ok_or_else(|| failure_value(400, "標籤索引格式無效。"))?;
+        let names = item
+            .get("names")
+            .and_then(Value::as_array)
+            .ok_or_else(|| failure_value(400, "標籤索引格式無效。"))?;
+        if id.is_empty() || version < 1 || !seen.insert(id.to_owned()) {
+            return Err(failure_value(400, "標籤索引格式無效。"));
+        }
+        let current_version: Option<i64> = connection
+            .query_row(
+                "SELECT version FROM notes WHERE workspace_id = ?1 AND id = ?2",
+                params![workspace_id, id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(database_error)?;
+        if current_version != Some(version) {
+            return Err(failure_value(
+                409,
+                "工作區筆記在標籤檢查期間已變更，請重新載入後再試。",
+            ));
+        }
+        let mut grouped = Vec::with_capacity(tags.len());
+        let mut tag_keys = std::collections::HashSet::new();
+        for tag in tags {
+            let key = tag.get("key").and_then(Value::as_str).unwrap_or("");
+            let label = tag.get("label").and_then(Value::as_str).unwrap_or("");
+            let occurrences = tag.get("occurrences").and_then(Value::as_i64).unwrap_or(0);
+            if label.is_empty()
+                || !valid_tag_key(key)
+                || occurrences < 1
+                || !tag_keys.insert(key.to_owned())
+            {
+                return Err(failure_value(400, "標籤索引格式無效。"));
+            }
+            grouped.push((key.to_owned(), label.to_owned(), occurrences));
+        }
+        let mut candidates = Vec::with_capacity(names.len());
+        let mut name_keys = std::collections::HashSet::new();
+        for name in names {
+            let key = name.get("key").and_then(Value::as_str).unwrap_or("");
+            let label = name.get("label").and_then(Value::as_str).unwrap_or("");
+            if !valid_tag_key(key) || label.is_empty() || !name_keys.insert(key.to_owned()) {
+                return Err(failure_value(400, "標籤索引格式無效。"));
+            }
+            candidates.push((key.to_owned(), label.to_owned()));
+        }
+        parsed.push((id.to_owned(), version, grouped, candidates));
+    }
+
+    let mut parsed_pages = Vec::with_capacity(incoming_pages.len());
+    let mut seen_pages = std::collections::HashSet::new();
+    for item in &incoming_pages {
+        let id = item.get("id").and_then(Value::as_str).unwrap_or("");
+        let version = item.get("version").and_then(Value::as_i64).unwrap_or(0);
+        let tags = item
+            .get("tags")
+            .and_then(Value::as_array)
+            .ok_or_else(|| failure_value(400, "標籤頁索引格式無效。"))?;
+        if id.is_empty() || version < 1 || !seen_pages.insert(id.to_owned()) {
+            return Err(failure_value(400, "標籤頁索引格式無效。"));
+        }
+        let current: Option<i64> = connection.query_row("SELECT version FROM tag_pages WHERE workspace_id = ?1 AND id = ?2 AND status = 'active'",
+            params![workspace_id, id], |row| row.get(0)).optional().map_err(database_error)?;
+        if current != Some(version) {
+            return Err(failure_value(409, "標籤頁在索引期間已變更。"));
+        }
+        let mut groups = Vec::with_capacity(tags.len());
+        let mut keys = std::collections::HashSet::new();
+        for tag in tags {
+            let key = tag.get("key").and_then(Value::as_str).unwrap_or("");
+            let label = tag.get("label").and_then(Value::as_str).unwrap_or("");
+            let count = tag.get("occurrences").and_then(Value::as_i64).unwrap_or(0);
+            if !valid_tag_key(key) || label.is_empty() || count < 1 || !keys.insert(key.to_owned())
+            {
+                return Err(failure_value(400, "標籤頁索引格式無效。"));
+            }
+            groups.push((key.to_owned(), label.to_owned(), count));
+        }
+        parsed_pages.push((id.to_owned(), version, groups));
+    }
+
+    let transaction = connection.unchecked_transaction().map_err(database_error)?;
+    let mut definitions_changed = false;
+    let mut new_empty_pages = Vec::new();
+    for (note_id, version, tags, names) in parsed {
+        let previous: Option<i64> = transaction
+            .query_row(
+                "SELECT indexed_version FROM note_tag_index WHERE workspace_id = ?1 AND note_id = ?2",
+                params![workspace_id, note_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(database_error)?;
+        if previous == Some(version) {
+            continue;
+        }
+        transaction
+            .execute(
+                "DELETE FROM note_tag_tokens WHERE workspace_id = ?1 AND note_id = ?2",
+                params![workspace_id, note_id],
+            )
+            .map_err(database_error)?;
+        transaction
+            .execute(
+                "DELETE FROM note_tag_names WHERE workspace_id = ?1 AND note_id = ?2",
+                params![workspace_id, note_id],
+            )
+            .map_err(database_error)?;
+        for (key, label) in names {
+            transaction.execute("INSERT INTO note_tag_names(workspace_id, note_id, key, label) VALUES(?1, ?2, ?3, ?4)",
+                params![workspace_id, note_id, key, label]).map_err(database_error)?;
+        }
+        for (key, label, occurrences) in tags {
+            let existing: Option<String> = transaction
+                .query_row(
+                    "SELECT n.tag_id FROM tag_names n JOIN tag_pages p ON p.id = n.tag_id
+                     WHERE n.workspace_id = ?1 AND n.key = ?2 AND p.status = 'active'",
+                    params![workspace_id, key],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(database_error)?;
+            if existing.is_none() {
+                let tag_id = Uuid::new_v4().to_string();
+                transaction
+                    .execute(
+                        "INSERT INTO tag_pages(id, workspace_id, name) VALUES(?1, ?2, ?3)",
+                        params![tag_id, workspace_id, label],
+                    )
+                    .map_err(database_error)?;
+                transaction.execute(
+                    "INSERT INTO tag_names(workspace_id, key, tag_id, label, is_primary) VALUES(?1, ?2, ?3, ?4, 1)",
+                    params![workspace_id, key, tag_id, label],
+                ).map_err(database_error)?;
+                transaction.execute("INSERT INTO tag_page_tag_index(workspace_id, source_tag_id, indexed_version) VALUES(?1, ?2, 1)",
+                    params![workspace_id, tag_id]).map_err(database_error)?;
+                definitions_changed = true;
+                new_empty_pages.push(tag_id);
+            }
+            transaction
+                .execute(
+                    "INSERT INTO note_tag_tokens(workspace_id, note_id, key, label, occurrences)
+                     VALUES(?1, ?2, ?3, ?4, ?5)",
+                    params![workspace_id, note_id, key, label, occurrences],
+                )
+                .map_err(database_error)?;
+        }
+        transaction
+            .execute(
+                "INSERT INTO note_tag_index(workspace_id, note_id, indexed_version) VALUES(?1, ?2, ?3)
+                 ON CONFLICT(workspace_id, note_id) DO UPDATE SET indexed_version = excluded.indexed_version",
+                params![workspace_id, note_id, version],
+            )
+            .map_err(database_error)?;
+    }
+    for (_, _, tags) in &parsed_pages {
+        for (key, label, _) in tags {
+            let exists: bool = transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM tag_names n JOIN tag_pages p ON p.workspace_id = n.workspace_id AND p.id = n.tag_id AND p.status = 'active' WHERE n.workspace_id = ?1 AND n.key = ?2)",
+                params![workspace_id, key], |row| row.get(0)
+            ).map_err(database_error)?;
+            if !exists {
+                let id = Uuid::new_v4().to_string();
+                transaction
+                    .execute(
+                        "INSERT INTO tag_pages(id, workspace_id, name) VALUES(?1, ?2, ?3)",
+                        params![id, workspace_id, label],
+                    )
+                    .map_err(database_error)?;
+                transaction.execute("INSERT INTO tag_names(workspace_id, key, tag_id, label, is_primary) VALUES(?1, ?2, ?3, ?4, 1)",
+                    params![workspace_id, key, id, label]).map_err(database_error)?;
+                new_empty_pages.push(id);
+                definitions_changed = true;
+            }
+        }
+    }
+    if definitions_changed {
+        invalidate_tag_page_index(&transaction, workspace_id)?;
+        for id in &new_empty_pages {
+            transaction.execute("INSERT INTO tag_page_tag_index(workspace_id, source_tag_id, indexed_version) VALUES(?1, ?2, 1)",
+                params![workspace_id, id]).map_err(database_error)?;
+        }
+    }
+    for (source_id, version, tags) in parsed_pages {
+        let indexed_version: Option<i64> = transaction.query_row(
+            "SELECT indexed_version FROM tag_page_tag_index WHERE workspace_id = ?1 AND source_tag_id = ?2",
+            params![workspace_id, source_id], |row| row.get(0)
+        ).optional().map_err(database_error)?;
+        if indexed_version == Some(version) {
+            continue;
+        }
+        transaction
+            .execute(
+                "DELETE FROM tag_page_tag_tokens WHERE workspace_id = ?1 AND source_tag_id = ?2",
+                params![workspace_id, source_id],
+            )
+            .map_err(database_error)?;
+        for (key, label, occurrences) in tags {
+            let target_id: String = transaction.query_row(
+                "SELECT names.tag_id FROM tag_names names JOIN tag_pages p ON p.workspace_id = names.workspace_id AND p.id = names.tag_id AND p.status = 'active'
+                 WHERE names.workspace_id = ?1 AND names.key = ?2",
+                params![workspace_id, key], |row| row.get(0)
+            ).map_err(database_error)?;
+            transaction.execute("INSERT INTO tag_page_tag_tokens(workspace_id, source_tag_id, target_tag_id, key, label, occurrences)
+                VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+                params![workspace_id, source_id, target_id, key, label, occurrences]).map_err(database_error)?;
+        }
+        transaction.execute("INSERT INTO tag_page_tag_index(workspace_id, source_tag_id, indexed_version) VALUES(?1, ?2, ?3)
+            ON CONFLICT(workspace_id, source_tag_id) DO UPDATE SET indexed_version = excluded.indexed_version",
+            params![workspace_id, source_id, version]).map_err(database_error)?;
+    }
+    transaction.commit().map_err(database_error)?;
+    tag_index_state(connection, workspace_id)
+}
+
+fn tag_index_state(connection: &Connection, workspace_id: &str) -> Result<Value, (u16, Value)> {
+    let (note_total, note_indexed): (i64, i64) = connection
+        .query_row(
+            "SELECT count(*), sum(CASE WHEN i.indexed_version = n.version THEN 1 ELSE 0 END)
+             FROM notes n LEFT JOIN note_tag_index i ON i.workspace_id = n.workspace_id AND i.note_id = n.id
+             WHERE n.workspace_id = ?1",
+            [workspace_id],
+            |row| Ok((row.get(0)?, row.get::<_, Option<i64>>(1)?.unwrap_or(0))),
+        )
+        .map_err(database_error)?;
+    let (page_total, page_indexed): (i64, i64) = connection.query_row(
+        "SELECT count(*), coalesce(sum(CASE WHEN i.indexed_version = p.version THEN 1 ELSE 0 END), 0)
+         FROM tag_pages p LEFT JOIN tag_page_tag_index i ON i.workspace_id = p.workspace_id AND i.source_tag_id = p.id
+         WHERE p.workspace_id = ?1 AND p.status = 'active'",
+        [workspace_id], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).map_err(database_error)?;
+    let total = note_total + page_total;
+    let indexed = note_indexed + page_indexed;
+    Ok(
+        json!({ "status": if indexed == total { "ready" } else { "pending" }, "indexed": indexed, "total": total }),
+    )
+}
+
+fn list_workspace_tags(
+    connection: &Connection,
+    workspace_id: &str,
+    path: &str,
+) -> Result<Value, (u16, Value)> {
+    workspace_exists(connection, workspace_id)?;
+    let state = tag_index_state(connection, workspace_id)?;
+    let query = query_parameter(path, "q")
+        .unwrap_or_default()
+        .trim()
+        .to_lowercase();
+    let mut statement = connection.prepare(
+        "SELECT p.id, p.name, p.description_md, p.version,
+          (SELECT count(DISTINCT t.note_id) FROM note_tag_tokens t JOIN note_tag_index i
+            ON i.workspace_id = t.workspace_id AND i.note_id = t.note_id
+            JOIN notes n ON n.id = t.note_id AND n.workspace_id = t.workspace_id AND n.version = i.indexed_version
+            WHERE t.workspace_id = p.workspace_id AND t.key IN
+              (SELECT key FROM tag_names WHERE workspace_id = p.workspace_id AND tag_id = p.id))
+         FROM tag_pages p WHERE p.workspace_id = ?1 AND p.status = 'active'
+           AND (?2 = '' OR lower(p.name) LIKE ?3 OR EXISTS (SELECT 1 FROM tag_names n
+             WHERE n.workspace_id = p.workspace_id AND n.tag_id = p.id AND lower(n.label) LIKE ?3))
+         ORDER BY p.name COLLATE NOCASE, p.id"
+    ).map_err(database_error)?;
+    let rows = statement
+        .query_map(params![workspace_id, query, format!("%{query}%")], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, i64>(4)?,
+            ))
+        })
+        .map_err(database_error)?;
+    let mut tags = Vec::new();
+    for row in rows {
+        let (id, name, description, version, use_count) = row.map_err(database_error)?;
+        tags.push(tag_value(
+            connection,
+            workspace_id,
+            &id,
+            name,
+            description,
+            version,
+            if state["status"] == "ready" {
+                Some(use_count)
+            } else {
+                None
+            },
+        )?);
+    }
+    Ok(json!({ "tags": tags, "index": state }))
+}
+
+fn get_workspace_tag(
+    connection: &Connection,
+    workspace_id: &str,
+    tag_id: &str,
+) -> Result<Value, (u16, Value)> {
+    workspace_exists(connection, workspace_id)?;
+    let tag = load_tag_value(connection, workspace_id, tag_id)?
+        .ok_or_else(|| failure_value(404, "找不到標籤。"))?;
+    let index = tag_index_state(connection, workspace_id)?;
+    let tagged_tags = if index["status"] == "ready" {
+        Value::Array(tagged_tag_rows(connection, workspace_id, tag_id)?)
+    } else {
+        Value::Null
+    };
+    Ok(json!({ "tag": tag, "index": index, "taggedTags": tagged_tags }))
+}
+
+fn tagged_tag_rows(
+    connection: &Connection,
+    workspace_id: &str,
+    source_id: &str,
+) -> Result<Vec<Value>, (u16, Value)> {
+    let mut statement = connection.prepare("SELECT target.id, primary_name.label, sum(tokens.occurrences)
+        FROM tag_page_tag_tokens tokens JOIN tag_pages target ON target.workspace_id = tokens.workspace_id AND target.id = tokens.target_tag_id AND target.status = 'active'
+        JOIN tag_names primary_name ON primary_name.workspace_id = target.workspace_id AND primary_name.tag_id = target.id AND primary_name.is_primary = 1
+        WHERE tokens.workspace_id = ?1 AND tokens.source_tag_id = ?2 GROUP BY target.id ORDER BY lower(primary_name.label), target.id").map_err(database_error)?;
+    let rows = statement.query_map(params![workspace_id, source_id], |row| Ok(json!({
+        "id": row.get::<_, String>(0)?, "name": row.get::<_, String>(1)?, "occurrences": row.get::<_, i64>(2)?
+    }))).map_err(database_error)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(database_error)
+}
+
+fn tag_page_reference_rows(
+    connection: &Connection,
+    workspace_id: &str,
+    target_id: &str,
+    key: Option<&str>,
+) -> Result<Vec<Value>, (u16, Value)> {
+    let mut statement = connection.prepare("SELECT source.id,
+        (SELECT n.label FROM tag_names n WHERE n.workspace_id = source.workspace_id AND n.tag_id = source.id AND n.is_primary = 1 LIMIT 1),
+        source.version, sum(tokens.occurrences)
+        FROM tag_page_tag_tokens tokens JOIN tag_pages source ON source.workspace_id = tokens.workspace_id
+          AND source.id = tokens.source_tag_id AND source.status = 'active'
+        JOIN tag_page_tag_index page_index ON page_index.workspace_id = source.workspace_id
+          AND page_index.source_tag_id = source.id AND page_index.indexed_version = source.version
+        WHERE tokens.workspace_id = ?1 AND tokens.target_tag_id = ?2 AND (?3 IS NULL OR tokens.key = ?3)
+        GROUP BY source.id ORDER BY lower(source.name), source.id").map_err(database_error)?;
+    let rows = statement
+        .query_map(params![workspace_id, target_id, key], |row| {
+            Ok(json!({
+                "id": row.get::<_, String>(0)?, "name": row.get::<_, String>(1)?,
+                "version": row.get::<_, i64>(2)?, "occurrences": row.get::<_, i64>(3)?
+            }))
+        })
+        .map_err(database_error)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(database_error)
+}
+
+fn load_tag_value(
+    connection: &Connection,
+    workspace_id: &str,
+    tag_id: &str,
+) -> Result<Option<Value>, (u16, Value)> {
+    let row = connection.query_row(
+        "SELECT name, description_md, version FROM tag_pages WHERE workspace_id = ?1 AND id = ?2 AND status = 'active'",
+        params![workspace_id, tag_id],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, i64>(2)?)),
+    ).optional().map_err(database_error)?;
+    let Some((name, description, version)) = row else {
+        return Ok(None);
+    };
+    let state = tag_index_state(connection, workspace_id)?;
+    let use_count: i64 = connection.query_row(
+        "SELECT count(DISTINCT t.note_id) FROM note_tag_tokens t JOIN tag_names names
+           ON names.workspace_id = t.workspace_id AND names.key = t.key AND names.tag_id = ?3
+         JOIN note_tag_index i ON i.workspace_id = t.workspace_id AND i.note_id = t.note_id
+         JOIN notes n ON n.workspace_id = t.workspace_id AND n.id = t.note_id AND n.version = i.indexed_version
+         WHERE t.workspace_id = ?1",
+        params![workspace_id, tag_id, tag_id], |row| row.get(0)
+    ).map_err(database_error)?;
+    tag_value(
+        connection,
+        workspace_id,
+        tag_id,
+        name,
+        description,
+        version,
+        if state["status"] == "ready" {
+            Some(use_count)
+        } else {
+            None
+        },
+    )
+    .map(Some)
+}
+
+fn tag_value(
+    connection: &Connection,
+    workspace_id: &str,
+    tag_id: &str,
+    name: String,
+    description: String,
+    version: i64,
+    use_count: Option<i64>,
+) -> Result<Value, (u16, Value)> {
+    let mut statement = connection.prepare(
+        "SELECT label FROM tag_names WHERE workspace_id = ?1 AND tag_id = ?2 AND is_primary = 0 ORDER BY label COLLATE NOCASE"
+    ).map_err(database_error)?;
+    let rows = statement
+        .query_map(params![workspace_id, tag_id], |row| row.get::<_, String>(0))
+        .map_err(database_error)?;
+    let aliases = rows
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(database_error)?;
+    Ok(
+        json!({ "id": tag_id, "name": name, "description_md": description,
+        "version": version, "aliases": aliases, "use_count": use_count }),
+    )
+}
+
+fn create_workspace_tag(
+    connection: &Connection,
+    workspace_id: &str,
+    body: Option<&str>,
+) -> Result<Value, (u16, Value)> {
+    workspace_exists(connection, workspace_id)?;
+    let input = parse_body(body)?;
+    let name = input
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let description = input
+        .get("description")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let key = supplied_tag_key(&input, name).ok_or_else(|| {
+        failure_value(
+            400,
+            "標籤名稱或說明格式錯誤；名稱最多 80 個字元，說明最多 128 KiB。",
+        )
+    })?;
+    if name.chars().count() > 80 || description.len() > 128 * 1024 {
+        return Err(failure_value(
+            400,
+            "標籤名稱或說明格式錯誤；名稱最多 80 個字元，說明最多 128 KiB。",
+        ));
+    }
+    let existing: Option<String> = connection.query_row(
+        "SELECT n.tag_id FROM tag_names n JOIN tag_pages p ON p.id = n.tag_id AND p.workspace_id = n.workspace_id
+         WHERE n.workspace_id = ?1 AND n.key = ?2 AND p.status = 'active'",
+        params![workspace_id, key], |row| row.get(0)
+    ).optional().map_err(database_error)?;
+    if let Some(id) = existing {
+        let tag = load_tag_value(connection, workspace_id, &id)?.unwrap();
+        return Ok(json!({ "tag": tag, "existing": true }));
+    }
+    let id = Uuid::new_v4().to_string();
+    let revision = new_id("rev");
+    let transaction = connection.unchecked_transaction().map_err(database_error)?;
+    transaction
+        .execute(
+            "INSERT INTO tag_pages(id, workspace_id, name, description_md) VALUES(?1, ?2, ?3, ?4)",
+            params![id, workspace_id, name, description],
+        )
+        .map_err(database_error)?;
+    transaction.execute(
+        "INSERT INTO tag_names(workspace_id, key, tag_id, label, is_primary) VALUES(?1, ?2, ?3, ?4, 1)",
+        params![workspace_id, key, id, name]
+    ).map_err(database_error)?;
+    invalidate_tag_page_index(&transaction, workspace_id)?;
+    if description.is_empty() {
+        transaction.execute("INSERT INTO tag_page_tag_index(workspace_id, source_tag_id, indexed_version) VALUES(?1, ?2, 1)",
+            params![workspace_id, id]).map_err(database_error)?;
+    }
+    let value = json!({ "id": id, "name": name, "description_md": description,
+        "version": 1, "aliases": [], "use_count": 0 });
+    record_operation(
+        &transaction,
+        "tag",
+        &id,
+        workspace_id,
+        None,
+        &revision,
+        &value,
+    )?;
+    transaction.commit().map_err(database_error)?;
+    Ok(json!({ "tag": value, "existing": false }))
+}
+
+fn update_workspace_tag(
+    connection: &Connection,
+    workspace_id: &str,
+    tag_id: &str,
+    body: Option<&str>,
+) -> Result<Value, (u16, Value)> {
+    let input = parse_body(body)?;
+    let version = input
+        .get("version")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| failure_value(400, "標籤版本格式無效。"))?;
+    let description = input
+        .get("description")
+        .and_then(Value::as_str)
+        .ok_or_else(|| failure_value(400, "標籤說明格式錯誤。"))?;
+    if description.len() > 128 * 1024 {
+        return Err(failure_value(400, "標籤說明格式錯誤或超過 128 KiB。"));
+    }
+    let current = load_tag_value(connection, workspace_id, tag_id)?
+        .ok_or_else(|| failure_value(404, "找不到標籤。"))?;
+    if current["version"].as_i64() != Some(version) {
+        return Err(failure_value(409, "標籤版本或索引狀態已變更，請重新載入。"));
+    }
+    let revision = new_id("rev");
+    let next_version = version + 1;
+    let transaction = connection.unchecked_transaction().map_err(database_error)?;
+    transaction
+        .execute(
+            "UPDATE tag_pages SET description_md = ?1, version = ?2,
+         updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+         WHERE workspace_id = ?3 AND id = ?4 AND version = ?5 AND status = 'active'",
+            params![description, next_version, workspace_id, tag_id, version],
+        )
+        .map_err(database_error)?;
+    let updated = json!({ "id": tag_id, "name": current["name"], "description_md": description,
+        "version": next_version, "aliases": current["aliases"], "use_count": current["use_count"] });
+    record_operation(
+        &transaction,
+        "tag",
+        tag_id,
+        workspace_id,
+        None,
+        &revision,
+        &updated,
+    )?;
+    transaction.commit().map_err(database_error)?;
+    let index = tag_index_state(connection, workspace_id)?;
+    let tagged_tags = if index["status"] == "ready" {
+        Value::Array(tagged_tag_rows(connection, workspace_id, tag_id)?)
+    } else {
+        Value::Null
+    };
+    Ok(json!({ "tag": updated, "index": index, "taggedTags": tagged_tags }))
+}
+
+fn tag_reference_rows(
+    connection: &Connection,
+    workspace_id: &str,
+    tag_id: &str,
+) -> Result<Vec<Value>, (u16, Value)> {
+    let mut statement = connection.prepare(
+        "SELECT n.id, n.path, n.title, n.version, group_concat(DISTINCT t.label), sum(t.occurrences)
+         FROM note_tag_tokens t JOIN tag_names names ON names.workspace_id = t.workspace_id AND names.key = t.key AND names.tag_id = ?2
+         JOIN note_tag_index i ON i.workspace_id = t.workspace_id AND i.note_id = t.note_id
+         JOIN notes n ON n.workspace_id = t.workspace_id AND n.id = t.note_id AND n.version = i.indexed_version
+         WHERE t.workspace_id = ?1 GROUP BY n.id ORDER BY n.id"
+    ).map_err(database_error)?;
+    let rows = statement
+        .query_map(params![workspace_id, tag_id], |row| {
+            Ok(
+                json!({ "id": row.get::<_, String>(0)?, "path": row.get::<_, String>(1)?,
+            "title": row.get::<_, String>(2)?, "version": row.get::<_, i64>(3)?,
+            "matched_labels": row.get::<_, Option<String>>(4)?.unwrap_or_default(),
+            "occurrences": row.get::<_, i64>(5)? }),
+            )
+        })
+        .map_err(database_error)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(database_error)
+}
+
+fn add_workspace_tag_alias(
+    connection: &Connection,
+    workspace_id: &str,
+    tag_id: &str,
+    body: Option<&str>,
+) -> Result<Value, (u16, Value)> {
+    let input = parse_body(body)?;
+    let version = input
+        .get("version")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| failure_value(400, "標籤版本格式無效。"))?;
+    let name = input
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let key = supplied_tag_key(&input, name)
+        .ok_or_else(|| failure_value(400, "別名格式錯誤；名稱最多 80 個字元。"))?;
+    if name.chars().count() > 80 {
+        return Err(failure_value(400, "別名格式錯誤；名稱最多 80 個字元。"));
+    }
+    let current = load_tag_value(connection, workspace_id, tag_id)?
+        .ok_or_else(|| failure_value(404, "找不到標籤。"))?;
+    if current["version"].as_i64() != Some(version) {
+        return Err(failure_value(409, "標籤版本或索引狀態已變更，請重新載入。"));
+    }
+    let aliases = current["aliases"].as_array().cloned().unwrap_or_default();
+    if aliases.len() >= 64 {
+        return Err(failure_value(409, "每個標籤頁最多有 64 個別名。"));
+    }
+    let occupied: Option<String> = connection
+        .query_row(
+            "SELECT tag_id FROM tag_names WHERE workspace_id = ?1 AND key = ?2",
+            params![workspace_id, key],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(database_error)?;
+    if occupied.is_some() {
+        return Err(failure_value(409, "此名稱已屬於其他標籤頁。"));
+    }
+    let next_version = version + 1;
+    let revision = new_id("rev");
+    let transaction = connection.unchecked_transaction().map_err(database_error)?;
+    transaction.execute(
+        "INSERT INTO tag_names(workspace_id, key, tag_id, label, is_primary) VALUES(?1, ?2, ?3, ?4, 0)",
+        params![workspace_id, key, tag_id, name]
+    ).map_err(database_error)?;
+    transaction.execute("UPDATE tag_pages SET version = ?1 WHERE workspace_id = ?2 AND id = ?3 AND version = ?4",
+        params![next_version, workspace_id, tag_id, version]).map_err(database_error)?;
+    invalidate_tag_page_index(&transaction, workspace_id)?;
+    let mut aliases = aliases;
+    aliases.push(json!(name));
+    let updated = json!({ "id": tag_id, "name": current["name"], "description_md": current["description_md"],
+        "version": next_version, "aliases": aliases, "use_count": current["use_count"] });
+    record_operation(
+        &transaction,
+        "tag",
+        tag_id,
+        workspace_id,
+        None,
+        &revision,
+        &updated,
+    )?;
+    transaction.commit().map_err(database_error)?;
+    Ok(updated)
+}
+
+fn preview_workspace_tag_rename(
+    connection: &Connection,
+    workspace_id: &str,
+    tag_id: &str,
+    body: Option<&str>,
+) -> Result<Value, (u16, Value)> {
+    let index = tag_index_state(connection, workspace_id)?;
+    if index["status"] != "ready" {
+        return Err(failure_value(503, "標籤索引整理中，完成後才能預覽改名。"));
+    }
+    let input = parse_body(body)?;
+    let label = input
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let key =
+        supplied_tag_key(&input, label).ok_or_else(|| failure_value(400, "標籤名稱格式錯誤。"))?;
+    if label.chars().count() > 80 {
+        return Err(failure_value(400, "標籤名稱格式錯誤。"));
+    }
+    let tag = load_tag_value(connection, workspace_id, tag_id)?
+        .ok_or_else(|| failure_value(404, "找不到標籤。"))?;
+    let occupied: Option<(String, String)> = connection.query_row(
+        "SELECT p.id, p.name FROM tag_names n JOIN tag_pages p ON p.id = n.tag_id AND p.workspace_id = n.workspace_id
+         WHERE n.workspace_id = ?1 AND n.key = ?2 AND p.status = 'active'",
+        params![workspace_id, key], |row| Ok((row.get(0)?, row.get(1)?))
+    ).optional().map_err(database_error)?;
+    if let Some((occupied_id, occupied_name)) = occupied {
+        if occupied_id != tag_id {
+            return Err((
+                409,
+                json!({ "error": format!("此名稱已屬於「{occupied_name}」標籤頁。"),
+                "occupied": { "id": occupied_id, "primary_name": occupied_name } }),
+            ));
+        }
+    }
+    let references = tag_reference_rows(connection, workspace_id, tag_id)?;
+    let use_count = references.len();
+    let total_occurrences = references
+        .iter()
+        .map(|row| row["occurrences"].as_i64().unwrap_or(0))
+        .sum::<i64>();
+    Ok(
+        json!({ "tag": tag, "name": { "key": key, "label": label }, "references": references,
+        "useCount": use_count, "totalOccurrences": total_occurrences }),
+    )
+}
+
+fn rename_workspace_tag(
+    connection: &Connection,
+    workspace_id: &str,
+    tag_id: &str,
+    body: Option<&str>,
+) -> Result<Value, (u16, Value)> {
+    let index = tag_index_state(connection, workspace_id)?;
+    if index["status"] != "ready" {
+        return Err(failure_value(503, "標籤索引整理中，完成後才能改名。"));
+    }
+    let input = parse_body(body)?;
+    let version = input
+        .get("version")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| failure_value(400, "標籤改名提交格式錯誤。"))?;
+    let label = input
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let expected = input
+        .get("expectedReferences")
+        .and_then(Value::as_array)
+        .ok_or_else(|| failure_value(400, "標籤改名提交格式錯誤。"))?;
+    let new_key = supplied_tag_key(&input, label)
+        .ok_or_else(|| failure_value(400, "標籤改名提交格式錯誤。"))?;
+    if label.chars().count() > 80 || expected.len() > 500 {
+        return Err(failure_value(400, "標籤改名提交格式錯誤。"));
+    }
+    let current = load_tag_value(connection, workspace_id, tag_id)?
+        .ok_or_else(|| failure_value(404, "找不到標籤。"))?;
+    if current["version"].as_i64() != Some(version) {
+        return Err(failure_value(409, "標籤、名稱或引用已變更，請重新預覽。"));
+    }
+    let references = tag_reference_rows(connection, workspace_id, tag_id)?;
+    let mut current_versions = references
+        .iter()
+        .filter_map(|row| Some((row["id"].as_str()?.to_owned(), row["version"].as_i64()?)))
+        .collect::<Vec<_>>();
+    let mut expected_versions = expected
+        .iter()
+        .filter_map(|row| Some((row["id"].as_str()?.to_owned(), row["version"].as_i64()?)))
+        .collect::<Vec<_>>();
+    current_versions.sort();
+    expected_versions.sort();
+    if current_versions != expected_versions {
+        return Err(failure_value(409, "標籤、名稱或引用已變更，請重新預覽。"));
+    }
+    let occupied: Option<String> = connection
+        .query_row(
+            "SELECT tag_id FROM tag_names WHERE workspace_id = ?1 AND key = ?2",
+            params![workspace_id, new_key],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(database_error)?;
+    if occupied.as_deref().is_some_and(|id| id != tag_id) {
+        return Err(failure_value(409, "此名稱已屬於其他標籤頁。"));
+    }
+    let previous_key: String = connection
+        .query_row(
+            "SELECT key FROM tag_names WHERE workspace_id = ?1 AND tag_id = ?2 AND is_primary = 1",
+            params![workspace_id, tag_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(database_error)?
+        .ok_or_else(|| failure_value(409, "標籤正名索引無效，請重新載入。"))?;
+    let next_version = version + 1;
+    let revision = new_id("rev");
+    let transaction = connection.unchecked_transaction().map_err(database_error)?;
+    if new_key != previous_key {
+        transaction.execute("UPDATE tag_names SET is_primary = 0 WHERE workspace_id = ?1 AND tag_id = ?2 AND key = ?3",
+            params![workspace_id, tag_id, previous_key]).map_err(database_error)?;
+        if occupied.as_deref() == Some(tag_id) {
+            transaction.execute("UPDATE tag_names SET label = ?1, is_primary = 1 WHERE workspace_id = ?2 AND tag_id = ?3 AND key = ?4",
+                params![label, workspace_id, tag_id, new_key]).map_err(database_error)?;
+        } else {
+            transaction.execute("INSERT INTO tag_names(workspace_id, key, tag_id, label, is_primary) VALUES(?1, ?2, ?3, ?4, 1)",
+                params![workspace_id, new_key, tag_id, label]).map_err(database_error)?;
+        }
+    } else {
+        transaction.execute("UPDATE tag_names SET label = ?1 WHERE workspace_id = ?2 AND tag_id = ?3 AND key = ?4",
+            params![label, workspace_id, tag_id, new_key]).map_err(database_error)?;
+    }
+    transaction.execute("UPDATE tag_pages SET name = ?1, version = ?2,
+        updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE workspace_id = ?3 AND id = ?4 AND version = ?5",
+        params![label, next_version, workspace_id, tag_id, version]).map_err(database_error)?;
+    invalidate_tag_page_index(&transaction, workspace_id)?;
+    let updated = load_tag_value(&transaction, workspace_id, tag_id)?
+        .ok_or_else(|| failure_value(404, "找不到標籤。"))?;
+    record_operation(
+        &transaction,
+        "tag",
+        tag_id,
+        workspace_id,
+        None,
+        &revision,
+        &updated,
+    )?;
+    transaction.commit().map_err(database_error)?;
+    Ok(json!({ "ok": true, "tag": updated }))
+}
+
+fn preview_tag_alias_removal(
+    connection: &Connection,
+    workspace_id: &str,
+    tag_id: &str,
+    body: Option<&str>,
+) -> Result<Value, (u16, Value)> {
+    require_ready_tag_index(connection, workspace_id)?;
+    let input = parse_body(body)?;
+    let name = input
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let key =
+        supplied_tag_key(&input, name).ok_or_else(|| failure_value(400, "標籤名稱格式錯誤。"))?;
+    let row: Option<(String, i64)> = connection.query_row(
+        "SELECT label, is_primary FROM tag_names WHERE workspace_id = ?1 AND tag_id = ?2 AND key = ?3",
+        params![workspace_id, tag_id, key], |row| Ok((row.get(0)?, row.get(1)?))
+    ).optional().map_err(database_error)?;
+    let Some((label, is_primary)) = row else {
+        return Err(failure_value(404, "找不到此別名。"));
+    };
+    if is_primary == 1 {
+        return Err(failure_value(409, "正名不可當作別名移除；請使用改名操作。"));
+    }
+    let references = tag_references_for_key(connection, workspace_id, tag_id, &key)?;
+    let page_references = tag_page_reference_rows(connection, workspace_id, tag_id, Some(&key))?;
+    Ok(json!({ "name": label, "references": references, "tagPageReferences": page_references }))
+}
+
+fn remove_tag_alias(
+    connection: &Connection,
+    workspace_id: &str,
+    tag_id: &str,
+    body: Option<&str>,
+) -> Result<Value, (u16, Value)> {
+    require_ready_tag_index(connection, workspace_id)?;
+    let input = parse_body(body)?;
+    let version = input
+        .get("version")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| failure_value(400, "標籤版本格式錯誤。"))?;
+    let name = input
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let key =
+        supplied_tag_key(&input, name).ok_or_else(|| failure_value(400, "標籤名稱格式錯誤。"))?;
+    let current = load_tag_value(connection, workspace_id, tag_id)?
+        .ok_or_else(|| failure_value(404, "找不到標籤。"))?;
+    if current["version"].as_i64() != Some(version) {
+        return Err(failure_value(
+            409,
+            "別名仍有引用，或標籤版本／索引已變更；請重新預覽。",
+        ));
+    }
+    let existing: Option<i64> = connection
+        .query_row(
+            "SELECT is_primary FROM tag_names WHERE workspace_id = ?1 AND tag_id = ?2 AND key = ?3",
+            params![workspace_id, tag_id, key],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(database_error)?;
+    if existing != Some(0)
+        || !tag_references_for_key(connection, workspace_id, tag_id, &key)?.is_empty()
+        || !tag_page_reference_rows(connection, workspace_id, tag_id, Some(&key))?.is_empty()
+    {
+        return Err(failure_value(
+            409,
+            "別名仍有引用，或標籤版本／索引已變更；請重新預覽。",
+        ));
+    }
+    let transaction = connection.unchecked_transaction().map_err(database_error)?;
+    transaction.execute("DELETE FROM tag_names WHERE workspace_id = ?1 AND tag_id = ?2 AND key = ?3 AND is_primary = 0",
+        params![workspace_id, tag_id, key]).map_err(database_error)?;
+    transaction.execute("UPDATE tag_pages SET version = version + 1 WHERE workspace_id = ?1 AND id = ?2 AND version = ?3",
+        params![workspace_id, tag_id, version]).map_err(database_error)?;
+    invalidate_tag_page_index(&transaction, workspace_id)?;
+    let updated = load_tag_value(&transaction, workspace_id, tag_id)?
+        .ok_or_else(|| failure_value(404, "找不到標籤。"))?;
+    record_operation(
+        &transaction,
+        "tag",
+        tag_id,
+        workspace_id,
+        None,
+        &new_id("rev"),
+        &updated,
+    )?;
+    transaction.commit().map_err(database_error)?;
+    Ok(updated)
+}
+
+fn preview_tag_delete(
+    connection: &Connection,
+    workspace_id: &str,
+    tag_id: &str,
+) -> Result<Value, (u16, Value)> {
+    require_ready_tag_index(connection, workspace_id)?;
+    let tag = load_tag_value(connection, workspace_id, tag_id)?
+        .ok_or_else(|| failure_value(404, "找不到標籤。"))?;
+    let references = tag_reference_rows(connection, workspace_id, tag_id)?;
+    let page_references = tag_page_reference_rows(connection, workspace_id, tag_id, None)?;
+    let total_occurrences = references
+        .iter()
+        .map(|row| row["occurrences"].as_i64().unwrap_or(0))
+        .sum::<i64>();
+    Ok(
+        json!({ "status": "ready", "tag": tag, "references": references, "tagPageReferences": page_references,
+        "useCount": references.len(), "totalOccurrences": total_occurrences,
+        "deletable": references.is_empty() && page_references.is_empty() }),
+    )
+}
+
+fn delete_tag(
+    connection: &Connection,
+    workspace_id: &str,
+    tag_id: &str,
+    body: Option<&str>,
+) -> Result<Value, (u16, Value)> {
+    require_ready_tag_index(connection, workspace_id)?;
+    let input = parse_body(body)?;
+    let version = input
+        .get("version")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| failure_value(400, "標籤版本格式錯誤。"))?;
+    let current = load_tag_value(connection, workspace_id, tag_id)?
+        .ok_or_else(|| failure_value(404, "找不到標籤。"))?;
+    if current["version"].as_i64() != Some(version)
+        || !tag_reference_rows(connection, workspace_id, tag_id)?.is_empty()
+        || !tag_page_reference_rows(connection, workspace_id, tag_id, None)?.is_empty()
+    {
+        return Err(failure_value(
+            409,
+            "標籤仍有引用，或版本／索引已變更；請重新預覽。",
+        ));
+    }
+    let transaction = connection.unchecked_transaction().map_err(database_error)?;
+    transaction
+        .execute(
+            "DELETE FROM tag_names WHERE workspace_id = ?1 AND tag_id = ?2",
+            params![workspace_id, tag_id],
+        )
+        .map_err(database_error)?;
+    transaction.execute("UPDATE tag_pages SET status = 'deleted', version = version + 1,
+        updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE workspace_id = ?1 AND id = ?2 AND version = ?3 AND status = 'active'",
+        params![workspace_id, tag_id, version]).map_err(database_error)?;
+    invalidate_tag_page_index(&transaction, workspace_id)?;
+    let tombstone = json!({ "id": tag_id, "name": current["name"], "status": "deleted", "version": version + 1 });
+    record_operation(
+        &transaction,
+        "tag",
+        tag_id,
+        workspace_id,
+        None,
+        &new_id("rev"),
+        &tombstone,
+    )?;
+    transaction.commit().map_err(database_error)?;
+    Ok(json!({ "ok": true }))
+}
+
+fn preview_tag_merge(
+    connection: &Connection,
+    workspace_id: &str,
+    source_id: &str,
+    body: Option<&str>,
+) -> Result<Value, (u16, Value)> {
+    require_ready_tag_index(connection, workspace_id)?;
+    let input = parse_body(body)?;
+    let target_id = input.get("targetId").and_then(Value::as_str).unwrap_or("");
+    if target_id.is_empty() || target_id == source_id {
+        return Err(failure_value(400, "合併目標無效。"));
+    }
+    let source = load_tag_value(connection, workspace_id, source_id)?
+        .ok_or_else(|| failure_value(404, "找不到來源標籤。"))?;
+    let target = load_tag_value(connection, workspace_id, target_id)?
+        .ok_or_else(|| failure_value(404, "找不到目標標籤。"))?;
+    let source_names = tag_names(connection, workspace_id, source_id)?;
+    let target_names = tag_names(connection, workspace_id, target_id)?;
+    let alias_count = source_names.len() + target_names.len();
+    if alias_count > 65 {
+        return Err(failure_value(409, "合併後別名數超過 64 個。"));
+    }
+    let source_refs = tag_reference_rows(connection, workspace_id, source_id)?;
+    let target_refs = tag_reference_rows(connection, workspace_id, target_id)?;
+    let source_page_refs = tag_page_reference_rows(connection, workspace_id, source_id, None)?;
+    let target_page_refs = tag_page_reference_rows(connection, workspace_id, target_id, None)?;
+    let resulting_use_count = source_refs
+        .iter()
+        .chain(&target_refs)
+        .filter_map(|row| row["id"].as_str())
+        .collect::<std::collections::HashSet<_>>()
+        .len();
+    let append = input
+        .get("appendSourceDescription")
+        .and_then(Value::as_bool)
+        == Some(true);
+    let description = if append {
+        [
+            target["description_md"].as_str().unwrap_or(""),
+            source["description_md"].as_str().unwrap_or(""),
+        ]
+        .into_iter()
+        .filter(|value| !value.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n")
+    } else {
+        target["description_md"].as_str().unwrap_or("").to_owned()
+    };
+    Ok(
+        json!({ "source": source, "target": target, "sourceNames": source_names, "targetNames": target_names,
+        "sourceReferences": source_refs, "targetReferences": target_refs, "sourceTagPageReferences": source_page_refs,
+        "targetTagPageReferences": target_page_refs, "resultingUseCount": resulting_use_count,
+        "appendSourceDescription": append, "description": description }),
+    )
+}
+
+fn merge_tags(
+    connection: &Connection,
+    workspace_id: &str,
+    source_id: &str,
+    body: Option<&str>,
+) -> Result<Value, (u16, Value)> {
+    require_ready_tag_index(connection, workspace_id)?;
+    let input = parse_body(body)?;
+    let target_id = input.get("targetId").and_then(Value::as_str).unwrap_or("");
+    let source_version = input
+        .get("sourceVersion")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| failure_value(400, "標籤合併提交格式錯誤。"))?;
+    let target_version = input
+        .get("targetVersion")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| failure_value(400, "標籤合併提交格式錯誤。"))?;
+    if target_id.is_empty() || target_id == source_id {
+        return Err(failure_value(400, "不能將標籤合併至自身。"));
+    }
+    let source = load_tag_value(connection, workspace_id, source_id)?
+        .ok_or_else(|| failure_value(404, "找不到來源標籤。"))?;
+    let target = load_tag_value(connection, workspace_id, target_id)?
+        .ok_or_else(|| failure_value(404, "找不到目標標籤。"))?;
+    if source["version"].as_i64() != Some(source_version)
+        || target["version"].as_i64() != Some(target_version)
+        || !expected_tag_refs_match(
+            input.get("sourceReferences"),
+            &tag_reference_rows(connection, workspace_id, source_id)?,
+        )
+        || !expected_tag_refs_match(
+            input.get("targetReferences"),
+            &tag_reference_rows(connection, workspace_id, target_id)?,
+        )
+        || !expected_tag_refs_match(
+            input.get("sourceTagPageReferences"),
+            &tag_page_reference_rows(connection, workspace_id, source_id, None)?,
+        )
+        || !expected_tag_refs_match(
+            input.get("targetTagPageReferences"),
+            &tag_page_reference_rows(connection, workspace_id, target_id, None)?,
+        )
+    {
+        return Err(failure_value(
+            409,
+            "標籤、筆記引用或版本已變更，請重新預覽。",
+        ));
+    }
+    let source_names = tag_names(connection, workspace_id, source_id)?;
+    let target_names = tag_names(connection, workspace_id, target_id)?;
+    if source_names.len() + target_names.len() > 65 {
+        return Err(failure_value(409, "合併後別名數超出限制。"));
+    }
+    let description = if input
+        .get("appendSourceDescription")
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        [
+            target["description_md"].as_str().unwrap_or(""),
+            source["description_md"].as_str().unwrap_or(""),
+        ]
+        .into_iter()
+        .filter(|value| !value.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n")
+    } else {
+        target["description_md"].as_str().unwrap_or("").to_owned()
+    };
+    if description.len() > 128 * 1024 {
+        return Err(failure_value(409, "合併後說明超出限制。"));
+    }
+    let transaction = connection.unchecked_transaction().map_err(database_error)?;
+    for name in &source_names {
+        let target_has_key: bool = transaction.query_row("SELECT EXISTS(SELECT 1 FROM tag_names WHERE workspace_id = ?1 AND tag_id = ?2 AND key = ?3)",
+            params![workspace_id, target_id, name["key"].as_str().unwrap_or_default()], |row| row.get(0)).map_err(database_error)?;
+        if target_has_key {
+            transaction
+                .execute(
+                    "DELETE FROM tag_names WHERE workspace_id = ?1 AND tag_id = ?2 AND key = ?3",
+                    params![
+                        workspace_id,
+                        source_id,
+                        name["key"].as_str().unwrap_or_default()
+                    ],
+                )
+                .map_err(database_error)?;
+        } else {
+            transaction.execute("UPDATE tag_names SET tag_id = ?1, is_primary = 0 WHERE workspace_id = ?2 AND tag_id = ?3 AND key = ?4",
+                params![target_id, workspace_id, source_id, name["key"].as_str().unwrap_or_default()]).map_err(database_error)?;
+        }
+    }
+    transaction.execute("UPDATE tag_pages SET description_md = ?1, version = version + 1,
+        updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE workspace_id = ?2 AND id = ?3 AND version = ?4",
+        params![description, workspace_id, target_id, target_version]).map_err(database_error)?;
+    transaction.execute("UPDATE tag_pages SET status = 'merged', merged_into = ?1, version = version + 1,
+        updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE workspace_id = ?2 AND id = ?3 AND version = ?4",
+        params![target_id, workspace_id, source_id, source_version]).map_err(database_error)?;
+    invalidate_tag_page_index(&transaction, workspace_id)?;
+    let target_updated = load_tag_value(&transaction, workspace_id, target_id)?
+        .ok_or_else(|| failure_value(404, "找不到目標標籤。"))?;
+    let source_tombstone = json!({ "id": source_id, "status": "merged", "merged_into": target_id, "version": source_version + 1 });
+    record_operation(
+        &transaction,
+        "tag",
+        target_id,
+        workspace_id,
+        None,
+        &new_id("rev"),
+        &target_updated,
+    )?;
+    record_operation(
+        &transaction,
+        "tag",
+        source_id,
+        workspace_id,
+        None,
+        &new_id("rev"),
+        &source_tombstone,
+    )?;
+    transaction.commit().map_err(database_error)?;
+    let source = load_tag_value(connection, workspace_id, source_id)?;
+    Ok(
+        json!({ "ok": true, "source": source.unwrap_or(source_tombstone), "target": target_updated }),
+    )
+}
+
+fn tag_names(
+    connection: &Connection,
+    workspace_id: &str,
+    tag_id: &str,
+) -> Result<Vec<Value>, (u16, Value)> {
+    let mut statement = connection.prepare("SELECT key, label, is_primary FROM tag_names WHERE workspace_id = ?1 AND tag_id = ?2 ORDER BY is_primary DESC, key").map_err(database_error)?;
+    let rows = statement.query_map(params![workspace_id, tag_id], |row| Ok(json!({
+        "key": row.get::<_, String>(0)?, "label": row.get::<_, String>(1)?, "is_primary": row.get::<_, i64>(2)?
+    }))).map_err(database_error)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(database_error)
+}
+
+fn tag_references_for_key(
+    connection: &Connection,
+    workspace_id: &str,
+    tag_id: &str,
+    key: &str,
+) -> Result<Vec<Value>, (u16, Value)> {
+    let mut statement = connection.prepare("SELECT n.id, n.path, n.title, n.version, t.label, t.occurrences
+        FROM note_tag_tokens t JOIN notes n ON n.id = t.note_id AND n.workspace_id = t.workspace_id
+        JOIN note_tag_index i ON i.workspace_id = n.workspace_id AND i.note_id = n.id AND i.indexed_version = n.version
+        JOIN tag_names names ON names.workspace_id = t.workspace_id AND names.key = t.key AND names.tag_id = ?3
+        WHERE t.workspace_id = ?1 AND t.key = ?2 ORDER BY n.path").map_err(database_error)?;
+    let rows = statement.query_map(params![workspace_id, key, tag_id], |row| Ok(json!({
+        "id": row.get::<_, String>(0)?, "path": row.get::<_, String>(1)?, "title": row.get::<_, String>(2)?,
+        "version": row.get::<_, i64>(3)?, "matched_labels": row.get::<_, String>(4)?, "occurrences": row.get::<_, i64>(5)?
+    }))).map_err(database_error)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(database_error)
+}
+
+fn expected_tag_refs_match(expected: Option<&Value>, actual: &[Value]) -> bool {
+    let Some(expected) = expected.and_then(Value::as_array) else {
+        return false;
+    };
+    if expected.len() != actual.len() {
+        return false;
+    }
+    let mut left = expected
+        .iter()
+        .filter_map(|row| Some((row["id"].as_str()?.to_owned(), row["version"].as_i64()?)))
+        .collect::<Vec<_>>();
+    let mut right = actual
+        .iter()
+        .filter_map(|row| Some((row["id"].as_str()?.to_owned(), row["version"].as_i64()?)))
+        .collect::<Vec<_>>();
+    left.sort();
+    right.sort();
+    left == right
+}
+
+fn require_ready_tag_index(
+    connection: &Connection,
+    workspace_id: &str,
+) -> Result<(), (u16, Value)> {
+    let index = tag_index_state(connection, workspace_id)?;
+    if index["status"] == "ready" {
+        Ok(())
+    } else {
+        Err(failure_value(503, "標籤索引整理中，完成後才能檢查此操作。"))
+    }
+}
+
+fn resolve_hashtag_target(
+    connection: &Connection,
+    workspace_id: &str,
+    path: &str,
+) -> Result<Value, (u16, Value)> {
+    workspace_exists(connection, workspace_id)?;
+    let index = tag_index_state(connection, workspace_id)?;
+    if index["status"] != "ready" {
+        return Ok(
+            json!({ "status": index["status"], "enabled": true, "indexed": index["indexed"], "total": index["total"] }),
+        );
+    }
+    let key = query_parameter(path, "key").unwrap_or_default();
+    let target = resolve_hashtag_key(connection, workspace_id, &key)?;
+    let mut response = json!({ "status": "ready", "enabled": true, "key": key });
+    match target["type"].as_str().unwrap_or("missing") {
+        "note" => {
+            response["resolution"] = json!("note");
+            response["note"] =
+                json!({ "id": target["id"], "title": target["name"], "path": target["path"] });
+        }
+        "tag" => {
+            response["resolution"] = json!("tag");
+            response["tag"] = json!({ "id": target["id"], "name": target["name"] });
+        }
+        "ambiguous" => {
+            response["resolution"] = json!("ambiguous");
+            response["candidates"] = target["candidates"].clone();
+        }
+        _ => response["resolution"] = json!("missing"),
+    }
+    Ok(response)
+}
+
+fn resolve_hashtag_key(
+    connection: &Connection,
+    workspace_id: &str,
+    key: &str,
+) -> Result<Value, (u16, Value)> {
+    if !valid_tag_key(key) {
+        return Ok(json!({ "type": "missing", "key": key }));
+    }
+    let mut statement = connection.prepare("SELECT DISTINCT n.id, n.title, n.path FROM note_tag_names names
+        JOIN notes n ON n.workspace_id = names.workspace_id AND n.id = names.note_id
+        JOIN note_tag_index i ON i.workspace_id = n.workspace_id AND i.note_id = n.id AND i.indexed_version = n.version
+        WHERE names.workspace_id = ?1 AND names.key = ?2 ORDER BY n.id").map_err(database_error)?;
+    let rows = statement.query_map(params![workspace_id, key], |row| Ok(json!({ "id": row.get::<_, String>(0)?, "title": row.get::<_, String>(1)?, "path": row.get::<_, String>(2)? }))).map_err(database_error)?;
+    let candidates = rows
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(database_error)?;
+    if candidates.len() == 1 {
+        let item = &candidates[0];
+        return Ok(
+            json!({ "type": "note", "id": item["id"], "name": item["title"], "path": item["path"], "key": key }),
+        );
+    }
+    if candidates.len() > 1 {
+        return Ok(
+            json!({ "type": "ambiguous", "key": key, "candidates": candidates.iter().map(|row| json!({ "id": row["id"], "title": row["title"], "path": row["path"] })).collect::<Vec<_>>() }),
+        );
+    }
+    let tag: Option<(String, String)> = connection.query_row("SELECT p.id, primary_name.label FROM tag_names names
+        JOIN tag_pages p ON p.workspace_id = names.workspace_id AND p.id = names.tag_id AND p.status = 'active'
+        JOIN tag_names primary_name ON primary_name.workspace_id = p.workspace_id AND primary_name.tag_id = p.id AND primary_name.is_primary = 1
+        WHERE names.workspace_id = ?1 AND names.key = ?2", params![workspace_id, key], |row| Ok((row.get(0)?, row.get(1)?))).optional().map_err(database_error)?;
+    Ok(match tag {
+        Some((id, name)) => json!({ "type": "tag", "id": id, "name": name, "key": key }),
+        None => json!({ "type": "missing", "key": key }),
+    })
+}
+
+fn list_hashtag_targets(
+    connection: &Connection,
+    workspace_id: &str,
+    path: &str,
+) -> Result<Value, (u16, Value)> {
+    workspace_exists(connection, workspace_id)?;
+    let index = tag_index_state(connection, workspace_id)?;
+    if index["status"] != "ready" {
+        return Ok(
+            json!({ "status": index["status"], "enabled": true, "indexed": index["indexed"], "total": index["total"], "targets": [], "next_cursor": null }),
+        );
+    }
+    let raw = {
+        let mut statement = connection.prepare("SELECT t.key, t.note_id FROM note_tag_tokens t
+            JOIN note_tag_index i ON i.workspace_id = t.workspace_id AND i.note_id = t.note_id
+            JOIN notes n ON n.workspace_id = t.workspace_id AND n.id = t.note_id AND n.version = i.indexed_version
+            WHERE t.workspace_id = ?1 ORDER BY t.key, t.note_id").map_err(database_error)?;
+        let rows = statement
+            .query_map([workspace_id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(database_error)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(database_error)?
+    };
+    let mut groups: BTreeMap<String, Value> = BTreeMap::new();
+    let mut source_ids: HashMap<String, std::collections::HashSet<String>> = HashMap::new();
+    let mut key_sets: HashMap<String, std::collections::BTreeSet<String>> = HashMap::new();
+    for (key, source_id) in raw {
+        let target = resolve_hashtag_key(connection, workspace_id, &key)?;
+        let kind = target["type"].as_str().unwrap_or("missing");
+        let identity = match kind {
+            "note" => format!("note:{}", target["id"].as_str().unwrap_or_default()),
+            "tag" => format!("tag:{}", target["id"].as_str().unwrap_or_default()),
+            "ambiguous" => {
+                let id: Option<String> = connection
+                    .query_row(
+                        "SELECT tag_id FROM tag_names WHERE workspace_id = ?1 AND key = ?2",
+                        params![workspace_id, key],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(database_error)?;
+                id.map(|id| format!("tag:{id}"))
+                    .unwrap_or_else(|| format!("missing:{key}"))
+            }
+            _ => format!("missing:{key}"),
+        };
+        if !groups.contains_key(&identity) {
+            let value = if identity.starts_with("note:") {
+                json!({ "kind": "note", "id": target["id"], "name": target["name"], "note": { "id": target["id"], "title": target["name"], "path": target["path"] } })
+            } else if identity.starts_with("tag:") {
+                if kind == "tag" {
+                    json!({ "kind": "tag", "id": target["id"], "name": target["name"] })
+                } else {
+                    let id = identity.strip_prefix("tag:").unwrap_or_default();
+                    let name: String = connection.query_row("SELECT label FROM tag_names WHERE workspace_id = ?1 AND tag_id = ?2 AND is_primary = 1", params![workspace_id, id], |row| row.get(0)).optional().map_err(database_error)?.unwrap_or_default();
+                    json!({ "kind": "tag", "id": id, "name": name })
+                }
+            } else {
+                let key = identity.strip_prefix("missing:").unwrap_or_default();
+                json!({ "kind": "tag", "id": key, "name": key })
+            };
+            groups.insert(identity.clone(), value);
+        }
+        source_ids
+            .entry(identity.clone())
+            .or_default()
+            .insert(source_id);
+        key_sets.entry(identity).or_default().insert(key);
+    }
+    let query = query_parameter(path, "q")
+        .unwrap_or_default()
+        .trim()
+        .trim_start_matches('#')
+        .to_lowercase();
+    let mut targets = groups
+        .into_iter()
+        .filter_map(|(id, mut row)| {
+            let aliases = key_sets
+                .remove(&id)
+                .unwrap_or_default()
+                .into_iter()
+                .collect::<Vec<_>>();
+            if !query.is_empty()
+                && !row["name"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_lowercase()
+                    .contains(&query)
+                && !aliases
+                    .iter()
+                    .any(|key| key.to_lowercase().contains(&query))
+            {
+                return None;
+            }
+            row["aliases"] = json!(aliases);
+            row["use_count"] = json!(
+                source_ids
+                    .get(&id)
+                    .map_or(0, std::collections::HashSet::len)
+            );
+            Some(row)
+        })
+        .collect::<Vec<_>>();
+    targets.sort_by(|a, b| {
+        a["name"]
+            .as_str()
+            .unwrap_or_default()
+            .to_lowercase()
+            .cmp(&b["name"].as_str().unwrap_or_default().to_lowercase())
+    });
+    let total = targets.len();
+    let limit = query_parameter(path, "limit")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(50)
+        .clamp(1, 100);
+    let offset = query_parameter(path, "cursor")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(0);
+    let page = targets
+        .drain(offset.min(total)..)
+        .take(limit)
+        .collect::<Vec<_>>();
+    let next_cursor = (offset + page.len() < total).then(|| (offset + page.len()).to_string());
+    Ok(
+        json!({ "status": "ready", "enabled": true, "indexed": index["indexed"], "total": total, "targets": page, "next_cursor": next_cursor }),
+    )
+}
+
+fn list_hashtag_sources(
+    connection: &Connection,
+    workspace_id: &str,
+    target_id: &str,
+    path: &str,
+    target_is_tag: bool,
+) -> Result<Value, (u16, Value)> {
+    workspace_exists(connection, workspace_id)?;
+    let index = tag_index_state(connection, workspace_id)?;
+    if index["status"] != "ready" {
+        return Ok(
+            json!({ "status": index["status"], "enabled": true, "indexed": index["indexed"], "total": index["total"], "notes": [], "next_cursor": null }),
+        );
+    }
+    let keys = if target_is_tag {
+        let mut stmt = connection
+            .prepare("SELECT key FROM tag_names WHERE workspace_id = ?1 AND tag_id = ?2")
+            .map_err(database_error)?;
+        let rows = stmt
+            .query_map(params![workspace_id, target_id], |row| {
+                row.get::<_, String>(0)
+            })
+            .map_err(database_error)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(database_error)?
+    } else {
+        let exists: bool = connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM notes WHERE workspace_id = ?1 AND id = ?2)",
+                params![workspace_id, target_id],
+                |row| row.get(0),
+            )
+            .map_err(database_error)?;
+        if !exists {
+            return Err(failure_value(404, "找不到筆記。"));
+        }
+        let mut stmt = connection
+            .prepare("SELECT key FROM note_tag_names WHERE workspace_id = ?1 AND note_id = ?2")
+            .map_err(database_error)?;
+        let rows = stmt
+            .query_map(params![workspace_id, target_id], |row| {
+                row.get::<_, String>(0)
+            })
+            .map_err(database_error)?;
+        let candidates = rows
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(database_error)?;
+        candidates.into_iter().filter_map(|key| {
+            let count = connection.query_row("SELECT count(DISTINCT note_id) FROM note_tag_names WHERE workspace_id = ?1 AND key = ?2", params![workspace_id, key], |row| row.get::<_, i64>(0)).ok()?;
+            (count == 1).then_some(key)
+        }).collect()
+    };
+    let mut map: BTreeMap<String, Value> = BTreeMap::new();
+    for key in keys {
+        if target_is_tag {
+            let count: i64 = connection.query_row("SELECT count(DISTINCT note_id) FROM note_tag_names WHERE workspace_id = ?1 AND key = ?2", params![workspace_id, key], |row| row.get(0)).map_err(database_error)?;
+            if count == 1 {
+                continue;
+            }
+        }
+        let mut stmt = connection.prepare("SELECT n.id, n.title, n.path, n.version, t.label, t.occurrences FROM note_tag_tokens t
+            JOIN note_tag_index i ON i.workspace_id = t.workspace_id AND i.note_id = t.note_id
+            JOIN notes n ON n.workspace_id = t.workspace_id AND n.id = t.note_id AND n.version = i.indexed_version
+            WHERE t.workspace_id = ?1 AND t.key = ?2 ORDER BY n.title COLLATE NOCASE, n.id").map_err(database_error)?;
+        let rows = stmt
+            .query_map(params![workspace_id, key], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, i64>(5)?,
+                ))
+            })
+            .map_err(database_error)?;
+        for row in rows {
+            let (id, title, note_path, version, label, occurrences) =
+                row.map_err(database_error)?;
+            let entry = map.entry(id.clone()).or_insert_with(|| json!({ "id": id, "title": title, "path": note_path, "version": version, "matched_labels": [], "occurrences": 0 }));
+            let labels = entry["matched_labels"].as_array_mut().unwrap();
+            if !labels.iter().any(|v| v == &label) {
+                labels.push(json!(label));
+            }
+            entry["occurrences"] = json!(entry["occurrences"].as_i64().unwrap_or(0) + occurrences);
+        }
+    }
+    let mut notes = map.into_values().collect::<Vec<_>>();
+    for note in &mut notes {
+        note["matched_labels"] = json!(
+            note["matched_labels"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+    let total = notes.len();
+    let offset = query_parameter(path, "cursor")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(0);
+    let limit = query_parameter(path, "limit")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(50)
+        .clamp(1, 100);
+    let page = notes
+        .drain(offset.min(total)..)
+        .take(limit)
+        .collect::<Vec<_>>();
+    let next_cursor = (offset + page.len() < total).then(|| (offset + page.len()).to_string());
+    Ok(
+        json!({ "status": "ready", "enabled": true, "notes": page, "total": total, "next_cursor": next_cursor }),
+    )
+}
+
+fn list_workspace_tag_notes(
+    connection: &Connection,
+    workspace_id: &str,
+    tag_id: &str,
+    path: &str,
+) -> Result<Value, (u16, Value)> {
+    if load_tag_value(connection, workspace_id, tag_id)?.is_none() {
+        return Err(failure_value(404, "找不到標籤。"));
+    }
+    let cursor = query_parameter(path, "cursor").unwrap_or_default();
+    let limit = query_parameter(path, "limit")
+        .and_then(|value| value.parse::<i64>().ok())
+        .unwrap_or(40)
+        .clamp(1, 100);
+    let index = tag_index_state(connection, workspace_id)?;
+    if index["status"] != "ready" {
+        return Ok(json!({ "index": index, "notes": [], "hasMore": false, "nextCursor": null }));
+    }
+    let mut statement = connection.prepare(
+        "SELECT n.id, n.path, n.title, n.version, group_concat(DISTINCT t.label), sum(t.occurrences)
+         FROM note_tag_tokens t JOIN tag_names names ON names.workspace_id = t.workspace_id AND names.key = t.key AND names.tag_id = ?2
+         JOIN note_tag_index i ON i.workspace_id = t.workspace_id AND i.note_id = t.note_id
+         JOIN notes n ON n.workspace_id = t.workspace_id AND n.id = t.note_id AND n.version = i.indexed_version
+         WHERE t.workspace_id = ?1 AND n.id > ?3
+         GROUP BY n.id ORDER BY n.id LIMIT ?4"
+    ).map_err(database_error)?;
+    let rows = statement
+        .query_map(params![workspace_id, tag_id, cursor, limit + 1], |row| {
+            Ok(
+                json!({ "id": row.get::<_, String>(0)?, "path": row.get::<_, String>(1)?,
+            "title": row.get::<_, String>(2)?, "version": row.get::<_, i64>(3)?,
+            "matched_labels": row.get::<_, Option<String>>(4)?.unwrap_or_default(),
+            "occurrences": row.get::<_, i64>(5)? }),
+            )
+        })
+        .map_err(database_error)?;
+    let mut notes = rows
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(database_error)?;
+    let has_more = notes.len() as i64 > limit;
+    if has_more {
+        notes.pop();
+    }
+    let next_cursor = if has_more {
+        notes
+            .last()
+            .and_then(|note| note["id"].as_str())
+            .map(str::to_owned)
+    } else {
+        None
+    };
+    Ok(json!({ "index": index, "notes": notes, "hasMore": has_more, "nextCursor": next_cursor }))
+}
+
+fn supplied_tag_key(input: &Value, label: &str) -> Option<String> {
+    let key = input
+        .get("key")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .unwrap_or_else(|| tag_key(label));
+    valid_tag_key(&key).then_some(key)
+}
+
+fn valid_tag_key(key: &str) -> bool {
+    !key.is_empty()
+        && key
+            .chars()
+            .all(|ch| ch.is_alphanumeric() || ch == '_' || ch == '-')
+        && tag_key(key) == key
+}
+
+fn tag_key(label: &str) -> String {
+    label.chars().flat_map(char::to_lowercase).collect()
 }
 
 fn query_parameter(path: &str, key: &str) -> Option<String> {
@@ -813,6 +2773,35 @@ fn note_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
         "body": row.get::<_, String>(4)?, "version": row.get::<_, i64>(5)?,
         "embedding_status": row.get::<_, String>(6)?, "updated_at": row.get::<_, String>(7)? }),
     )
+}
+
+fn invalidate_tag_page_index(
+    transaction: &Transaction<'_>,
+    workspace_id: &str,
+) -> Result<(), (u16, Value)> {
+    let descriptions_present: bool = transaction.query_row(
+        "SELECT EXISTS(SELECT 1 FROM tag_pages WHERE workspace_id = ?1 AND status = 'active' AND description_md <> '')",
+        [workspace_id], |row| row.get(0)
+    ).map_err(database_error)?;
+    if !descriptions_present {
+        transaction.execute("UPDATE tag_page_tag_index SET indexed_version = (SELECT p.version FROM tag_pages p
+            WHERE p.workspace_id = tag_page_tag_index.workspace_id AND p.id = tag_page_tag_index.source_tag_id)
+            WHERE workspace_id = ?1", [workspace_id]).map_err(database_error)?;
+        return Ok(());
+    }
+    transaction
+        .execute(
+            "DELETE FROM tag_page_tag_tokens WHERE workspace_id = ?1",
+            [workspace_id],
+        )
+        .map_err(database_error)?;
+    transaction
+        .execute(
+            "DELETE FROM tag_page_tag_index WHERE workspace_id = ?1",
+            [workspace_id],
+        )
+        .map_err(database_error)?;
+    Ok(())
 }
 
 fn record_operation(
@@ -1069,6 +3058,316 @@ mod tests {
             None,
         );
         assert!(empty.body["results"].as_array().unwrap().is_empty());
+
+        drop(store);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(path.with_extension("sqlite-wal"));
+        let _ = fs::remove_file(path.with_extension("sqlite-shm"));
+    }
+
+    #[test]
+    fn native_tag_index_tracks_versions_and_keeps_tag_pages() {
+        let path = std::env::temp_dir().join(format!("impeller-tags-{}.sqlite", Uuid::new_v4()));
+        let store = LocalStore::open(&path).unwrap();
+        let workspace = store.request("/api/workspaces", "POST", Some(r#"{"name":"Research"}"#));
+        let workspace_id = workspace.body["workspace"]["id"].as_str().unwrap();
+        let note = store.request(
+            "/api/notes",
+            "POST",
+            Some(
+                &json!({
+                    "workspaceId": workspace_id, "path": "notes/rust.md", "body": "#Rust #Rust"
+                })
+                .to_string(),
+            ),
+        );
+        let note_id = note.body["note"]["id"].as_str().unwrap();
+        let user_tag = store.request(
+            &format!("/api/workspaces/{workspace_id}/tags"),
+            "POST",
+            Some(r#"{"name":"Rust"}"#),
+        );
+        assert_eq!(user_tag.status, 200);
+
+        let index = store.request(
+            &format!("/api/workspaces/{workspace_id}/tag-index"),
+            "POST",
+            Some(
+                &json!({ "notes": [{ "id": note_id, "version": 1, "tags": [
+                { "key": "rust", "label": "Rust", "occurrences": 2 }
+            ], "names": [{ "key": "rust", "label": "rust" }] }], "tagPages": [
+                { "id": user_tag.body["tag"]["id"], "version": 1, "tags": [] }
+            ] })
+                .to_string(),
+            ),
+        );
+        assert_eq!(index.status, 200);
+        assert_eq!(index.body["status"], "ready");
+        assert_eq!(index.body["indexed"], 2);
+
+        let tags = store.request(&format!("/api/workspaces/{workspace_id}/tags"), "GET", None);
+        assert_eq!(tags.status, 200);
+        assert_eq!(tags.body["tags"][0]["name"], "Rust");
+        assert_eq!(tags.body["tags"][0]["use_count"], 1);
+        let tag_id = tags.body["tags"][0]["id"].as_str().unwrap();
+        let references = store.request(
+            &format!("/api/workspaces/{workspace_id}/tags/{tag_id}/notes?limit=10"),
+            "GET",
+            None,
+        );
+        assert_eq!(references.body["notes"].as_array().unwrap().len(), 1);
+        assert_eq!(references.body["notes"][0]["occurrences"], 2);
+
+        let preview = store.request(
+            &format!("/api/workspaces/{workspace_id}/tags/{tag_id}/rename-preview"),
+            "POST",
+            Some(r#"{"name":"Systems"}"#),
+        );
+        assert_eq!(preview.status, 200);
+        assert_eq!(preview.body["useCount"], 1);
+        let rename = store.request(
+            &format!("/api/workspaces/{workspace_id}/tags/{tag_id}/rename"),
+            "POST",
+            Some(
+                &json!({ "version": 1, "name": "Systems", "expectedReferences": [
+                { "id": note_id, "version": 1 }
+            ] })
+                .to_string(),
+            ),
+        );
+        assert_eq!(rename.status, 200);
+        assert_eq!(rename.body["tag"]["name"], "Systems");
+        assert_eq!(rename.body["tag"]["aliases"][0], "Rust");
+
+        let alias = store.request(
+            &format!("/api/workspaces/{workspace_id}/tags/{tag_id}/aliases"),
+            "POST",
+            Some(r#"{"version":2,"name":"OtherName","key":"othername"}"#),
+        );
+        assert_eq!(alias.status, 200);
+        let alias_preview = store.request(
+            &format!("/api/workspaces/{workspace_id}/tags/{tag_id}/alias-remove-preview"),
+            "POST",
+            Some(r#"{"name":"OtherName","key":"othername"}"#),
+        );
+        let current_index = store.request(
+            &format!("/api/workspaces/{workspace_id}/tag-index-status"),
+            "GET",
+            None,
+        );
+        let page_states = {
+            let connection = store.connection.lock().unwrap();
+            let mut statement = connection.prepare("SELECT p.name, p.version, i.indexed_version FROM tag_pages p LEFT JOIN tag_page_tag_index i
+                ON i.workspace_id = p.workspace_id AND i.source_tag_id = p.id WHERE p.workspace_id = ?1 AND p.status = 'active'").unwrap();
+            statement
+                .query_map([workspace_id], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, Option<i64>>(2)?,
+                    ))
+                })
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
+        assert_eq!(
+            current_index.body["status"], "ready",
+            "{:#?} {page_states:?}",
+            current_index.body
+        );
+        assert_eq!(alias_preview.status, 200, "{:#?}", alias_preview.body);
+        assert!(
+            alias_preview.body["references"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        let alias_remove = store.request(
+            &format!("/api/workspaces/{workspace_id}/tags/{tag_id}/alias-remove"),
+            "POST",
+            Some(r#"{"version":3,"name":"OtherName","key":"othername"}"#),
+        );
+        assert_eq!(alias_remove.status, 200);
+
+        let target = store.request(
+            &format!("/api/workspaces/{workspace_id}/tags"),
+            "POST",
+            Some(r#"{"name":"Other"}"#),
+        );
+        let target_id = target.body["tag"]["id"].as_str().unwrap();
+        let merge_preview = store.request(
+            &format!("/api/workspaces/{workspace_id}/tags/{tag_id}/merge-preview"),
+            "POST",
+            Some(&json!({ "targetId": target_id }).to_string()),
+        );
+        assert_eq!(merge_preview.status, 200);
+        let merge = store.request(
+            &format!("/api/workspaces/{workspace_id}/tags/{tag_id}/merge"),
+            "POST",
+            Some(
+                &json!({ "targetId": target_id, "sourceVersion": 4, "targetVersion": 1,
+                "sourceReferences": [{ "id": note_id, "version": 1 }], "targetReferences": [],
+                "sourceTagPageReferences": [], "targetTagPageReferences": [] })
+                .to_string(),
+            ),
+        );
+        assert_eq!(merge.status, 200);
+        assert_eq!(merge.body["target"]["use_count"], 1);
+
+        let delete_target = store.request(
+            &format!("/api/workspaces/{workspace_id}/tags/{target_id}/delete-preview"),
+            "POST",
+            None,
+        );
+        assert_eq!(delete_target.status, 200);
+        assert_eq!(delete_target.body["deletable"], false);
+
+        let resolution = store.request(
+            &format!("/api/workspaces/{workspace_id}/tag-targets/resolve?key=rust"),
+            "GET",
+            None,
+        );
+        assert_eq!(resolution.body["resolution"], "note");
+        assert_eq!(resolution.body["note"]["id"], note_id);
+        let targets = store.request(
+            &format!("/api/workspaces/{workspace_id}/tag-targets"),
+            "GET",
+            None,
+        );
+        assert_eq!(targets.body["status"], "ready");
+        assert_eq!(targets.body["targets"][0]["kind"], "note");
+        let sources = store.request(
+            &format!("/api/workspaces/{workspace_id}/tag-targets/note/{note_id}/notes"),
+            "GET",
+            None,
+        );
+        assert_eq!(sources.body["notes"].as_array().unwrap().len(), 1);
+        assert_eq!(sources.body["notes"][0]["occurrences"], 2);
+
+        let rewrite = store.request(
+            &format!("/api/workspaces/{workspace_id}/tag-rewrite"),
+            "POST",
+            Some(
+                &json!({ "tagId": target_id, "version": merge.body["target"]["version"],
+                "snapshot": [{ "id": note_id, "version": 1 }], "changes": [{
+                    "id": note_id, "version": 1, "before": "#Rust #Rust", "after": "#Other #Other"
+                }] })
+                .to_string(),
+            ),
+        );
+        assert_eq!(rewrite.status, 200);
+        assert_eq!(rewrite.body["rewritten"], 1);
+        let stale = store.request(&format!("/api/workspaces/{workspace_id}/tags"), "GET", None);
+        assert_eq!(stale.body["index"]["status"], "pending");
+        assert_eq!(stale.body["tags"][0]["use_count"], Value::Null);
+
+        drop(store);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(path.with_extension("sqlite-wal"));
+        let _ = fs::remove_file(path.with_extension("sqlite-shm"));
+    }
+
+    #[test]
+    fn upgrades_existing_v2_tag_database_to_note_name_index() {
+        let path = std::env::temp_dir().join(format!("impeller-tags-v2-{}.sqlite", Uuid::new_v4()));
+        {
+            let connection = Connection::open(&path).unwrap();
+            connection.execute_batch(
+                "CREATE TABLE workspaces(id TEXT PRIMARY KEY);
+                 CREATE TABLE notes(id TEXT PRIMARY KEY, workspace_id TEXT REFERENCES workspaces(id));
+                 CREATE TABLE tag_pages(id TEXT PRIMARY KEY, workspace_id TEXT REFERENCES workspaces(id), name TEXT NOT NULL,
+                   description_md TEXT NOT NULL DEFAULT '', version INTEGER NOT NULL DEFAULT 1, status TEXT NOT NULL DEFAULT 'active', merged_into TEXT);
+                 CREATE TABLE tag_names(workspace_id TEXT NOT NULL, key TEXT NOT NULL, tag_id TEXT NOT NULL,
+                   label TEXT NOT NULL, is_primary INTEGER NOT NULL, PRIMARY KEY(workspace_id,key));
+                 CREATE TABLE note_tag_index(workspace_id TEXT NOT NULL, note_id TEXT NOT NULL, indexed_version INTEGER NOT NULL,
+                   PRIMARY KEY(workspace_id,note_id));
+                 CREATE TABLE note_tag_tokens(workspace_id TEXT NOT NULL, note_id TEXT NOT NULL, key TEXT NOT NULL,
+                   label TEXT NOT NULL, occurrences INTEGER NOT NULL, PRIMARY KEY(workspace_id,note_id,key));
+                 PRAGMA user_version = 2;",
+            ).unwrap();
+        }
+        let store = LocalStore::open(&path).unwrap();
+        let (version, table_exists): (i64, bool) = store.connection.lock().unwrap().query_row(
+            "SELECT (SELECT user_version FROM pragma_user_version), EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'note_tag_names')",
+            [], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap();
+        assert_eq!(version, 4);
+        assert!(table_exists);
+        drop(store);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(path.with_extension("sqlite-wal"));
+        let _ = fs::remove_file(path.with_extension("sqlite-shm"));
+    }
+
+    #[test]
+    fn tag_page_description_links_are_indexed_and_protect_target_deletion() {
+        let path =
+            std::env::temp_dir().join(format!("impeller-tag-links-{}.sqlite", Uuid::new_v4()));
+        let store = LocalStore::open(&path).unwrap();
+        let workspace = store.request("/api/workspaces", "POST", Some(r#"{"name":"Links"}"#));
+        let workspace_id = workspace.body["workspace"]["id"].as_str().unwrap();
+        let target = store.request(
+            &format!("/api/workspaces/{workspace_id}/tags"),
+            "POST",
+            Some(r#"{"name":"Target"}"#),
+        );
+        let source = store.request(
+            &format!("/api/workspaces/{workspace_id}/tags"),
+            "POST",
+            Some(r##"{"name":"Source","description":"#Target #target"}"##),
+        );
+        let target_id = target.body["tag"]["id"].as_str().unwrap();
+        let source_id = source.body["tag"]["id"].as_str().unwrap();
+        let indexed = store.request(&format!("/api/workspaces/{workspace_id}/tag-index"), "POST", Some(&json!({
+            "notes": [], "tagPages": [
+                { "id": target_id, "version": 1, "tags": [] },
+                { "id": source_id, "version": 1, "tags": [{ "key": "target", "label": "Target", "occurrences": 2 }] }
+            ]
+        }).to_string()));
+        assert_eq!(indexed.status, 200);
+        assert_eq!(indexed.body["status"], "ready");
+        let token_count: i64 = store
+            .connection
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM tag_page_tag_tokens WHERE workspace_id = ?1",
+                [workspace_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(token_count, 1, "{:#?}", indexed.body);
+
+        let detail = store.request(
+            &format!("/api/workspaces/{workspace_id}/tags/{source_id}"),
+            "GET",
+            None,
+        );
+        assert_eq!(
+            detail.body["taggedTags"][0]["id"], target_id,
+            "{:#?}",
+            detail.body
+        );
+        assert_eq!(detail.body["taggedTags"][0]["occurrences"], 2);
+        let preview = store.request(
+            &format!("/api/workspaces/{workspace_id}/tags/{target_id}/delete-preview"),
+            "POST",
+            None,
+        );
+        assert_eq!(preview.status, 200, "{:#?}", preview.body);
+        assert_eq!(preview.body["deletable"], false);
+        assert_eq!(preview.body["tagPageReferences"][0]["id"], source_id);
+        let merge_preview = store.request(
+            &format!("/api/workspaces/{workspace_id}/tags/{source_id}/merge-preview"),
+            "POST",
+            Some(&json!({ "targetId": target_id }).to_string()),
+        );
+        assert_eq!(merge_preview.status, 200);
+        assert_eq!(
+            merge_preview.body["targetTagPageReferences"][0]["id"],
+            source_id
+        );
 
         drop(store);
         let _ = fs::remove_file(&path);
