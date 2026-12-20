@@ -7,6 +7,9 @@ use serde_json::{Value, json};
 use std::{collections::HashMap, time::Duration};
 use uuid::Uuid;
 
+#[path = "native_chat_context.rs"]
+pub(crate) mod chat;
+
 const TOP_CHUNKS: usize = 10;
 const CHUNK_SIZE: usize = 1200;
 const MAX_CHUNKS: usize = 32;
@@ -378,6 +381,15 @@ fn direct_sources(
     scope: &SearchScope,
     query: &str,
 ) -> rusqlite::Result<Vec<Value>> {
+    direct_candidates(db, scope, query, TOP_CHUNKS)
+}
+
+fn direct_candidates(
+    db: &Connection,
+    scope: &SearchScope,
+    query: &str,
+    limit: usize,
+) -> rusqlite::Result<Vec<Value>> {
     let lower = query.to_lowercase();
     let mut direct = Vec::new();
     let mut metadata = db.prepare("SELECT id, path, title FROM notes WHERE workspace_id = ?1")?;
@@ -412,7 +424,7 @@ fn direct_sources(
     });
     direct
         .into_iter()
-        .take(TOP_CHUNKS)
+        .take(limit)
         .map(|(_, id, path, title)| {
             let text = db.query_row(
                 "SELECT substr(body, 1, 240) FROM notes WHERE id = ?1",
@@ -1010,5 +1022,127 @@ mod tests {
         assert!(result(&s.model, data.clone()).is_err());
         data[1] = json!({ "index": 1, "embedding": [1, 0] });
         assert!(result(&s.model, data).is_err());
+    }
+
+    #[tokio::test]
+    async fn automatic_context_priority_scope_and_cost() {
+        let store = LocalStore::open(Path::new(":memory:")).unwrap();
+        let home = create(&store, "workspace", json!({"name":"研究"}));
+        let other = create(&store, "workspace", json!({"name":"來源"}));
+        let secret = create(&store, "workspace", json!({"name":"私人"}));
+        let a = note(&store, &home, "主題", "[[去程]]");
+        let out = note(&store, &home, "去程", "[[次層]]");
+        note(&store, &home, "次層", "不帶入正文");
+        let back = note(&store, &home, "回程", "[[主題]]");
+        let direct = note(&store, &other, "日誌", "明天會議");
+        let solar = note(&store, &other, "光電", "太陽能");
+        note(&store, &secret, "私人日誌", "不可讀");
+        let talk = create(
+            &store,
+            "conversation",
+            json!({"workspaceId":home,"noteId":a,"notesEnabled":true}),
+        );
+        let path = format!("/api/conversations/{talk}");
+        update(
+            &store,
+            &path,
+            "PATCH",
+            json!({"sourceWorkspaceIds":[other]}),
+        );
+        let prepared = store.prepare_chat(&talk, "automatic-question", "私人日誌 再生電力", None);
+        assert_eq!(prepared.status, 200, "{}", prepared.body);
+        let h = prepared.body["messages"].as_array().unwrap().clone();
+        let p = fixed();
+        settings_request(&store, &home, Some(true));
+        let mut first = chat::assemble(&store, &talk, &h, &p).await.unwrap();
+        first.fit(&[], &h, 32000, 2048).unwrap();
+        assert!(first.reference.contains("未完成"));
+        assert!(p.calls.borrow().is_empty());
+        for w in [&other, &other, &secret] {
+            index_next(&store, w, &p).await.unwrap();
+        }
+        p.calls.borrow_mut().clear();
+        let mut ctx = chat::assemble(&store, &talk, &h, &p).await.unwrap();
+        ctx.fit(&[], &h, 32000, 2048).unwrap();
+        assert_eq!(p.calls.borrow().len(), 1);
+        assert!(ctx.usage["call_id"].is_string());
+        let usage: ChatUsage = serde_json::from_value(ctx.usage.clone()).unwrap();
+        let event = store
+            .record_chat_usage(
+                &talk,
+                ctx.usage["model"].as_str().unwrap(),
+                "embedding",
+                &usage,
+            )
+            .unwrap();
+        assert_eq!(event["call_type"], "embedding");
+        assert_eq!(usage.input_tokens, Some(12));
+        assert_eq!(usage.cost_usd, Some(0.000001));
+        assert_eq!(
+            ctx.sources
+                .iter()
+                .map(|v| v["noteId"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            vec![direct, out, back, solar]
+        );
+        assert!(ctx.reference.contains("第二層：次層"));
+        assert!(ctx.reference.contains("[N4] 光電.md"));
+        assert!(!ctx.reference.contains("不可讀") && !ctx.reference.contains("不帶入正文"));
+        let mut offline = fixed();
+        offline.offline = true;
+        let mut degraded = chat::assemble(&store, &talk, &h, &offline).await.unwrap();
+        degraded.fit(&[], &h, 32000, 2048).unwrap();
+        assert_eq!(degraded.sources.len(), 3);
+        assert!(degraded.reference.contains("未完成"));
+        update(&store, &path, "PATCH", json!({"notesEnabled":false}));
+        assert!(!chat::permitted(&store, &talk, &ctx.scope));
+        assert!(
+            chat::assemble(&store, &talk, &h, &p)
+                .await
+                .unwrap()
+                .reference
+                .is_empty()
+        );
+        assert_eq!(p.calls.borrow().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn automatic_context_unanchored_caps_and_rechecks_scope() {
+        let store = LocalStore::open(Path::new(":memory:")).unwrap();
+        let home = create(&store, "workspace", json!({"name":"研究"}));
+        let talk = create(
+            &store,
+            "conversation",
+            json!({"workspaceId":home,"notesEnabled":true}),
+        );
+        let p = fixed();
+        let names = (0..12).map(|i| format!("行程{i:02}")).collect::<Vec<_>>();
+        for n in &names {
+            note(&store, &home, n, "太陽能");
+        }
+        settings_request(&store, &home, Some(true));
+        index_next(&store, &home, &p).await.unwrap();
+        p.calls.borrow_mut().clear();
+        let h = [json!({"role":"user","content":names.join(" ")})];
+        let mut ctx = chat::assemble(&store, &talk, &h, &p).await.unwrap();
+        ctx.fit(&[], &h, 32000, 2048).unwrap();
+        assert_eq!(ctx.sources.len(), 10);
+        assert!(ctx.reference.contains("[N10]") && !ctx.reference.contains("[N11]"));
+        assert!(p.calls.borrow().is_empty());
+        let revoke = || {
+            update(
+                &store,
+                &format!("/api/conversations/{talk}"),
+                "PATCH",
+                json!({"notesEnabled":false}),
+            )
+        };
+        let changing = Fixed {
+            before_return: Some(&revoke),
+            ..fixed()
+        };
+        let h = [json!({"role":"user","content":"再生電力"})];
+        assert!(chat::assemble(&store, &talk, &h, &changing).await.is_none());
+        assert_eq!(changing.calls.borrow().len(), 1);
     }
 }

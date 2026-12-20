@@ -475,10 +475,10 @@ fn prepare_chat(
     }
     let conversation = conversation_by_id(connection, conversation_id)?
         .ok_or_else(|| failure_value(404, "找不到對話。"))?;
-    if conversation["notes_enabled"] == 1 || conversation["web_enabled"] == 1 {
+    if conversation["web_enabled"] == 1 {
         return Err(failure_value(
             503,
-            "此對話已啟用筆記或網路工具；原生工具／核准流程尚未移植，未送出模型請求。",
+            "此對話已啟用網路工具；自動網路上下文尚未移植，未送出模型請求。",
         ));
     }
 
@@ -5287,10 +5287,11 @@ mod tests {
         assert_eq!(history.body["messages"][0]["selected_reply_id"], "answer-2");
         assert_eq!(history.body["usage"].as_array().unwrap().len(), 2);
 
-        let tool_conversation = store.request(
+        let tool_conversation = store.request_with_web(
             "/api/conversations",
             "POST",
-            Some(&json!({ "workspaceId": workspace_id, "notesEnabled": true }).to_string()),
+            Some(&json!({ "workspaceId": workspace_id, "webEnabled": true }).to_string()),
+            true,
         );
         let tool_conversation_id = tool_conversation.body["conversation"]["id"]
             .as_str()
@@ -5302,7 +5303,7 @@ mod tests {
             None,
         );
         assert_eq!(blocked.status, 503);
-        assert!(blocked.body["error"].as_str().unwrap().contains("未移植"));
+        assert!(blocked.body["error"].as_str().unwrap().contains("尚未移植"));
         let tool_history = store.request(
             &format!("/api/conversations/{tool_conversation_id}"),
             "GET",

@@ -905,6 +905,58 @@ async fn run_chat_stream(
         {
             messages.push(json!({ "role": "system", "content": instructions }));
         }
+        if *cancellation.borrow() {
+            return Err("聊天請求已取消。".into());
+        }
+        let mut context = tokio::select! {
+            biased;
+            _=cancellation.changed()=>return Err("聊天請求已取消。".into()),
+            ctx=semantic::chat::prepare(store,conversation_id,&bounded_prompt,&key)=>ctx.ok_or_else(||"無法確認本輪筆記來源，請重新提出問題。".to_string())?,
+        };
+        let mut usages = Vec::new();
+        if context.usage.is_object() {
+            let usage: ChatUsage = serde_json::from_value(context.usage.clone())
+                .map_err(|_| "語意查詢用量格式無效。".to_string())?;
+            let mut event = store.record_chat_usage(
+                conversation_id,
+                context.usage["model"].as_str().ok_or("缺少語意模型。")?,
+                "embedding",
+                &usage,
+            )?;
+            event["message_id"] = json!(target_message_id);
+            send_event(channel, &format!("event: usage\ndata: {event}\n\n"))?;
+            usages.push(usage);
+        }
+        let max_tokens = prepared.body["preferences"]["maxTokens"]
+            .as_u64()
+            .unwrap_or(2048)
+            .clamp(1, 8192);
+        if !context.scope.is_null() {
+            use tauri::Manager;
+            let cache = app.state::<ModelCatalogCache>();
+            let limit = cache
+                .0
+                .lock()
+                .ok()
+                .and_then(|guard| {
+                    let (_, models) = guard.as_ref()?;
+                    models.iter().find(|m| m["id"] == model)?["contextLength"].as_u64()
+                })
+                .unwrap_or(32_000);
+            context.fit(
+                &messages,
+                &bounded_prompt,
+                limit as usize,
+                max_tokens as usize,
+            )?;
+        }
+        if !context.reference.is_empty() {
+            messages.push(json!({"role":"system","content":context.reference}));
+            send_event(
+                channel,
+                &format!("event: sources\ndata: {}\n\n", json!(context.sources)),
+            )?;
+        }
         messages.extend(bounded_prompt);
         ChatContinuation {
             conversation_id: conversation_id.to_string(),
@@ -912,10 +964,7 @@ async fn run_chat_stream(
             target_message_id: target_message_id.to_string(),
             user_content: content.to_string(),
             model: model.to_string(),
-            max_tokens: prepared.body["preferences"]["maxTokens"]
-                .as_u64()
-                .unwrap_or(2048)
-                .clamp(1, 8192),
+            max_tokens,
             temperature: prepared.body["preferences"]["temperature"]
                 .as_f64()
                 .unwrap_or(0.4)
@@ -931,10 +980,11 @@ async fn run_chat_stream(
                 .clamp(1, 10),
             agent_file_handoff_id: input["agentFileHandoffId"].as_str().map(str::to_string),
             agent_file_handoff: file_handoff,
-            usages: Vec::new(),
+            usages,
             tool_events: Vec::new(),
             timeline: Vec::new(),
-            sources: Vec::new(),
+            sources: context.sources,
+            context_scope: context.scope,
             approved_capabilities: Vec::new(),
             denied_capabilities: Vec::new(),
             denied_actions: Vec::new(),
@@ -1032,6 +1082,8 @@ struct ChatContinuation {
     tool_events: Vec<Value>,
     timeline: Vec<Value>,
     sources: Vec<Value>,
+    #[serde(default)]
+    context_scope: Value,
     approved_capabilities: Vec<String>,
     denied_capabilities: Vec<String>,
     denied_actions: Vec<String>,
@@ -1731,6 +1783,9 @@ async fn continue_agent_run(
         } else {
             Vec::new()
         };
+        if !semantic::chat::permitted(store, &run.conversation_id, &run.context_scope) {
+            return Err("筆記來源權限已變更，請重新提出問題。".into());
+        }
         let round = stream_provider_round(
             &client,
             key,
