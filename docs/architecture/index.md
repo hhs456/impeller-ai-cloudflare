@@ -15,7 +15,8 @@
 | SQLite 升級 | [migration.rs](../../src-tauri/src/local_db/migration.rs) → [sync_history.sql](../../src-tauri/src/sync_history.sql) → [sync_store.sql](../../src-tauri/src/sync_store.sql) | [資料](local-data.md) |
 | 對話顯示、分支、用量與匯出 | [chat-messages.ts](../../src/lib/chat-messages.ts) → [chat-state.ts](../../src/lib/chat-state.ts) → [useApp.ts](../../src/lib/useApp.ts) → [native-conversation-export.ts](../../src/lib/native-conversation-export.ts) | [前端](frontend.md) |
 | 串流、取消、工具核准 | [native-api.ts](../../src/lib/native-api.ts) → [lib.rs](../../src-tauri/src/lib.rs) → [native_ai.rs](../../src-tauri/src/native_ai.rs) → [local_db.rs](../../src-tauri/src/local_db.rs) | [AI](ai.md) |
-| 價格與用量 | [native_ai.rs](../../src-tauri/src/native_ai.rs) → [local_db.rs](../../src-tauri/src/local_db.rs) → [sync_outbox.rs](../../src-tauri/src/sync_outbox.rs) | [AI](ai.md) |
+| AI 憑證 | [credentials.rs](../../src-tauri/src/native_ai/credentials.rs) → [native_ai.rs](../../src-tauri/src/native_ai.rs) | [AI](ai.md) |
+| 價格與用量 | [usage.rs](../../src-tauri/src/native_ai/usage.rs) → [local_db.rs](../../src-tauri/src/local_db.rs) → [sync_outbox.rs](../../src-tauri/src/sync_outbox.rs) | [AI](ai.md) |
 | 偏好設定、工作區管理 | [settings.rs](../../src-tauri/src/local_db/settings.rs) 或 [workspace.rs](../../src-tauri/src/local_db/workspace.rs) | [資料](local-data.md) |
 | 搜尋及 embedding | [note-search.ts](../../src/lib/note-search.ts) → [search.rs](../../src-tauri/src/local_db/search.rs) → [native_semantic.rs](../../src-tauri/src/native_semantic.rs) | [AI](ai.md) |
 | 變更包、重試與端點 | [sync_bundle.rs](../../src-tauri/src/sync_bundle.rs) → [sync_store.rs](../../src-tauri/src/sync_store.rs) → [sync_provider.rs](../../src-tauri/src/sync_provider.rs) | [同步與備份](sync-backup.md) |

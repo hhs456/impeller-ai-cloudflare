@@ -2,7 +2,7 @@
 
 ## 交接摘要
 
-- **下一步 R5A** 分離 native_ai 測試、憑證及用量。先讀[架構索引](../architecture/index.md)及[AI 導引](../architecture/ai.md)，核對秘密邊界、估算、價格快照與結算。原 M5 5B 改為 S1，尚未開始。
+- **下一步 B1** 使用 SQLite Online Backup API 建立一致快照。先讀[架構索引](../architecture/index.md)及[同步與備份導引](../architecture/sync-backup.md)，驗證 WAL、並行寫入及回滾。原 M5 5B 改為 S1，尚未開始。
 - M1～M4 正式放行，不重新驗收。M5 4C、4D、R1 及 5A 已完成。R1 提交 `9e75c8d`，5A 提交 `04c217a`，SQLite schema v12。
 - P0 已核對 5A 六檔。提交時的 Roadmap 完整保留於 [v1.0 封存](local-first-roadmap-v1.md)。
 - 本文件為主要進度依據。舊版封存含 4C～5A 驗證證據，舊順序與下一步已失效。[產品原案](../../.kilo/plans/1797739480875-local-first-product.md)及[救援計畫](../../.kilo/plans/1797761617917-recover-local-first-m4-m6.md)保留作歷史參照。未調整的產品能力及安全門檻繼續有效。舊行為基準為 `a5bfda1dec016a1909100bf71b6570e0cd16bafa`。
@@ -54,7 +54,7 @@
 | R3D-2 已完成 | 分離 Wiki 與連結驗證。核對 QuickJS 交易內重驗、別名衝突、引用及移轉。 |
 | R3D-3 已完成 | 分離筆記 CRUD 與版本管理。保留路徑 fixture、唯一性、級聯、回滾與 outbox 同交易。 |
 | R4A 已完成 | 分離 useApp 純轉換與測試。核對對話顯示、分支與用量。 |
-| R5A | 分離 native_ai 測試、憑證及用量。核對秘密邊界、估算、價格快照與結算。 |
+| R5A 已完成 | 分離 native_ai 測試、憑證及用量。核對秘密邊界、估算、價格快照與結算。 |
 
 一般模組 200～500 行供參考，超過 800 行評估，超過 1,500 行優先審視。避免機械切割、巨型工具模組或多份狀態。目標讓一般修改先讀 2～5 個檔案。同步更新領域索引，按需整理 native-agent、native_semantic、樣式與舊 Worker。
 
@@ -130,4 +130,5 @@
 - R3D-1｜標籤讀取與共用驗證集中於 tags.rs，索引、編輯與別名、刪除與合併、反向查詢各自拆分。35 個函式本體一致。離線 Rust 8 項通過、55 項未選取，涵蓋標籤身分、索引、跨工作區衝突、回滾、引用、合併與移轉。已提交 7b3294b。
 - R3D-2｜Wiki 快照、QuickJS 驗證與移轉連結解析移至 local_db/wiki.rs。8 個函式本體及測試用負載設定一致，保留交易邊界及資源限制。離線 Rust 4 項通過、59 項未選取，涵蓋重開、交易內重驗、刪除保護與移轉。已提交 c44c45d。
 - R3D-3｜筆記 CRUD、版本、路徑與 Agent 改名移至 local_db/notes.rs。14 個函式本體一致，保留原交易及 schema v12。離線 Rust 7 項通過、57 項未選取，涵蓋重開、路徑、重複新增、指定 revision 不回送、刪除解除錨定、Wiki 重驗與移轉。已提交 fb0bae0。
-- R4A｜useApp 的筆記清單與快取世代驗證移至 note-snapshot.ts，暫態訊息、回答分支、用量合併與顯示資料轉換移至 chat-messages.ts。保留 AppController 契約。tsconfig.app.json 型別檢查通過，note-snapshot、chat-messages、chat-state、useApp 四檔 Vitest 共 77 項通過，含 5 項新增純函式測試。
+- R4A｜useApp 的筆記清單與快取世代驗證移至 note-snapshot.ts，暫態訊息、回答分支、用量合併與顯示資料轉換移至 chat-messages.ts。保留 AppController 契約。tsconfig.app.json 型別檢查通過，note-snapshot、chat-messages、chat-state、useApp 四檔 Vitest 共 77 項通過，含 5 項新增純函式測試。已提交 5415078。
+- R5A｜native_ai 的測試、憑證與用量分至 tests.rs、credentials.rs、usage.rs，保留原呼叫路徑及結算流程。離線 Rust 5 項通過、60 項未選取，涵蓋合成憑證遮罩、模型目錄、用量估算及費率快照、重試去重結算與 Agent 續跑。未操作實際金鑰庫或外部服務。
