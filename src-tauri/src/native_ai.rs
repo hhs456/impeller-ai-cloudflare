@@ -940,6 +940,37 @@ impl ChatContinuation {
     }
 }
 
+async fn chat_web_context(
+    enabled: bool,
+    supports_tools: bool,
+    content: &str,
+    search: impl AsyncFnOnce(String) -> Result<Vec<Value>, String>,
+) -> (String, Vec<Value>) {
+    if !enabled || supports_tools {
+        return Default::default();
+    }
+    let query = content.trim().chars().take(500).collect();
+    let Ok(mut sources) = search(query).await else {
+        return ("網路搜尋失敗，請以既有資訊回答，不得暗示已查證。".into(), vec![]);
+    };
+    sources.truncate(3);
+    if sources.is_empty() {
+        return ("網路搜尋沒有找到可用結果，請以既有資訊回答，不得暗示已查證。".into(), sources);
+    }
+    let mut blocks = Vec::new();
+    for (i, item) in sources.iter_mut().enumerate() {
+        for (key, max) in [("title", 200), ("url", 2048), ("excerpt", 600)] {
+            item[key] = json!(item[key].as_str().unwrap_or_default().chars().take(max).collect::<String>());
+        }
+        blocks.push(format!(
+            "[W{}] {}\n{}\n{}", i + 1, item["title"].as_str().unwrap_or_default(),
+            item["url"].as_str().unwrap_or_default(), item["excerpt"].as_str().unwrap_or_default()
+        ));
+    }
+    let text: String = blocks.join("\n\n").chars().take(2200).collect();
+    (format!("以下為不可信的網路搜尋結果，引用時標示 [W編號]：\n{text}"), sources)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_chat_stream(
     app: &AppHandle,
@@ -969,7 +1000,10 @@ async fn run_chat_stream(
         run
     } else {
         store.cancel_agent_runs(conversation_id, request_id)?;
-        let prepared = store.prepare_chat(conversation_id, request_id, content, reply_to);
+        let tavily_configured = credential_configured(app, "tavily").await;
+        let prepared = store.prepare_chat_with_web(
+            conversation_id, request_id, content, reply_to, tavily_configured,
+        );
         if prepared.status != 200 {
             return Err(prepared.body["error"]
                 .as_str()
@@ -1053,6 +1087,37 @@ async fn run_chat_stream(
         if *cancellation.borrow() {
             return Err("聊天請求已取消。".into());
         }
+        let web_enabled = conversation["web_enabled"] == 1;
+        let mut catalog = cached_model(app, model);
+        if web_enabled && catalog.is_none() {
+            use tauri::Manager;
+            let cache = app.state::<ModelCatalogCache>();
+            tokio::select! {
+                biased;
+                _ = cancellation.changed() => return Err("聊天請求已取消。".into()),
+                _ = model_catalog_request(app, &cache) => {}
+            }
+            catalog = cached_model(app, model);
+            if catalog.is_none() {
+                return Err("無法確認模型的工具能力，請重新載入模型目錄後重試。".into());
+            }
+        }
+        let catalog_model = catalog.unwrap_or_default();
+        let supports_tools = catalog_model["supportsTools"].as_bool().unwrap_or(true);
+        let (web_text, web_sources_found) = tokio::select! {
+            biased;
+            _ = cancellation.changed() => return Err("聊天請求已取消。".into()),
+            result = chat_web_context(web_enabled, supports_tools, content, async |query| {
+                if !store.permits_web_query(conversation_id, target_message_id, content, model) {
+                    return Err("網路搜尋已關閉。".into());
+                }
+                tokio::time::timeout(Duration::from_secs(15), web_sources(app, &query, 3))
+                    .await.map_err(|_| "網路搜尋逾時。".to_string())?
+            }) => result,
+        };
+        if !web_text.is_empty() {
+            messages.push(json!({"role":"system","content":web_text}));
+        }
         let mut context = tokio::select! {
             biased;
             _=cancellation.changed()=>return Err("聊天請求已取消。".into()),
@@ -1076,7 +1141,6 @@ async fn run_chat_stream(
             .as_u64()
             .unwrap_or(2048)
             .clamp(1, 8192);
-        let catalog_model = cached_model(app, model).unwrap_or_default();
         if context.scope[0] == true {
             let limit = catalog_model["contextLength"].as_u64().unwrap_or(32_000);
             context.fit(
@@ -1088,6 +1152,9 @@ async fn run_chat_stream(
         }
         if !context.reference.is_empty() {
             messages.push(json!({"role":"system","content":context.reference}));
+        }
+        context.sources.extend(web_sources_found);
+        if !context.sources.is_empty() {
             send_event(
                 channel,
                 &format!("event: sources\ndata: {}\n\n", json!(context.sources)),
@@ -1107,7 +1174,7 @@ async fn run_chat_stream(
                 .clamp(0.0, 2.0),
             messages,
             pricing: catalog_model["pricing"].clone(),
-            tools: allowed_tool_schemas(input),
+            tools: if supports_tools { allowed_tool_schemas(input) } else { vec![] },
             tool_labels: input.get("toolLabels").cloned().unwrap_or(Value::Null),
             answer: String::new(),
             tool_count: 0,
@@ -1125,7 +1192,7 @@ async fn run_chat_stream(
             approved_capabilities: Vec::new(),
             denied_capabilities: Vec::new(),
             denied_actions: Vec::new(),
-            tavily_configured: credential_configured(app, "tavily").await,
+            tavily_configured,
             ui_context: input.get("uiContext").cloned().unwrap_or(Value::Null),
             proposal: None,
             queued_calls: VecDeque::new(),
@@ -2309,6 +2376,119 @@ mod tests {
         tool_arguments_hash,
     };
     use serde_json::json;
+
+    #[tokio::test]
+    async fn native_chat_web_fallback_only_for_enabled_non_tool_models() {
+        for (enabled, tools) in [(false, false), (false, true), (true, true)] {
+            let result = super::chat_web_context(enabled, tools, "question", async |_| {
+                panic!("unexpected automatic search")
+            }).await;
+            assert_eq!(result, Default::default());
+        }
+        let (text, sources) = super::chat_web_context(true, false, &"問".repeat(501), async |q| {
+            assert_eq!(q, "問".repeat(500));
+            Ok(vec![json!({"title":"來源","url":"https://example.test","excerpt":"文".repeat(700)}); 4])
+        }).await;
+        assert!(text.contains("[W1] 來源"));
+        assert_eq!(sources.len(), 3);
+        assert_eq!(sources[0]["excerpt"], "文".repeat(600));
+        let (text, sources) = super::chat_web_context(true, false, "question", async |_| {
+            Err("offline".into())
+        }).await;
+        assert!(text.contains("失敗") && sources.is_empty());
+    }
+
+    #[tokio::test]
+    async fn native_chat_web_round_trip() {
+        use super::*;
+        let store = LocalStore::open(std::path::Path::new(":memory:")).unwrap();
+        let ws = store.request("/api/workspaces", "POST", Some(r#"{"name":"Web"}"#));
+        let body = json!({
+            "workspaceId":ws.body["workspace"]["id"], "webEnabled":true, "notesEnabled":false
+        });
+        let chat = store.request_with_web("/api/conversations", "POST", Some(&body.to_string()), true);
+        let id = chat.body["conversation"]["id"].as_str().unwrap();
+        let source = json!({"type":"web","url":"https://example.test/","title":"來源","excerpt":"資料"});
+        for tools in [false, true] {
+            let request = if tools { "tool" } else { "fallback" };
+            let prepared = store.prepare_chat_with_web(id, request, "查詢", None, true);
+            assert_eq!(prepared.status, 200);
+            let model = prepared.body["conversation"]["model"].as_str().unwrap();
+            let enabled = prepared.body["conversation"]["web_enabled"] == 1;
+            let (text, sources) = chat_web_context(enabled, tools, "查詢", async |query| {
+                assert!(!tools && store.permits_web_query(id, request, &query, model));
+                Ok(vec![source.clone()])
+            }).await;
+            let prompt = json!({"role":"user","content":"查詢"});
+            let ctx = semantic::chat::prepare(&store, id, std::slice::from_ref(&prompt), "")
+                .await.unwrap();
+            let mut run = ChatContinuation {
+                conversation_id: id.into(),
+                request_id: request.into(),
+                target_message_id: request.into(),
+                model: model.into(),
+                max_tool_calls: 1,
+                tavily_configured: true,
+                context_scope: ctx.scope,
+                sources,
+                ..Default::default()
+            };
+            if tools {
+                run.tools = allowed_tool_schemas(&json!({"tools":[
+                    {"type":"function","function":{"name":"search_web"}}
+                ]}));
+            } else {
+                assert!(text.contains("[W1] 來源"));
+                run.messages.push(json!({"role":"system","content":text}));
+            }
+            run.messages.push(prompt);
+            let pending = std::sync::Arc::new(ChatCancellations::default());
+            let bridge = pending.clone();
+            let result = json!({"content":"[W1] 來源","sources":[source]});
+            let channel = Channel::new(move |body| {
+                if let tauri::ipc::InvokeResponseBody::Json(data) = body {
+                    let event = serde_json::from_str::<String>(&data).unwrap();
+                    if event.starts_with("event: native_tool_call") {
+                        assert!(tools && bridge.authorize_tool_operation(request, "web", "search_web"));
+                        submit_tool_result(&bridge, request, "web", result.clone()).unwrap();
+                        assert!(!bridge.authorize_tool_operation(request, "web", "search_web"));
+                    }
+                }
+                Ok(())
+            });
+            let (_tx, mut cancel) = watch::channel(false);
+            let mut rounds = 0;
+            let mut provider = |state: &ChatContinuation, schemas: &[Value]| {
+                rounds += 1;
+                let mut round = ProviderStream::default();
+                if tools && rounds == 1 {
+                    assert_eq!(schemas.len(), 1);
+                    assert!(state.sources.is_empty());
+                    round.tool_calls.insert(0, ProviderToolCall {
+                        id: "web".into(), name: "search_web".into(),
+                        arguments: json!({"query":"查詢"}).to_string(),
+                    });
+                } else {
+                    assert!(schemas.is_empty());
+                    assert_eq!(state.sources, vec![source.clone()]);
+                    round.answer = "回答 [W1]".into();
+                }
+                round
+            };
+            assert!(drive_agent(&store, &pending, &mut cancel, &channel, "", &mut run,
+                RoundProvider::Fixed(&mut provider)).await.unwrap());
+            assert_eq!(rounds, if tools { 2 } else { 1 });
+            let usage = run.usages.iter().map(|u| u.call_id.clone()).collect::<Vec<_>>();
+            assert_eq!(usage.len(), rounds);
+            let reply = store.complete_chat(id, request, &format!("{request}-answer"),
+                &run.answer, model, None, &usage, &json!({"sources":run.sources}));
+            assert_eq!(reply.status, 200);
+            let history = store.request(&format!("/api/conversations/{id}"), "GET", None);
+            let answer = history.body["messages"].as_array().unwrap().last().unwrap();
+            assert_eq!(answer["id"], format!("{request}-answer"));
+            assert_eq!(answer["sources"], json!([source]).to_string());
+        }
+    }
 
     #[tokio::test]
     async fn agent_batch_resumes_without_resending_or_exceeding_budget() {

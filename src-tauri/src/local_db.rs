@@ -121,12 +121,36 @@ impl LocalStore {
         }
     }
 
+    #[cfg(test)]
     pub fn prepare_chat(
         &self,
         conversation_id: &str,
         request_id: &str,
         content: &str,
         reply_to_message_id: Option<&str>,
+    ) -> ApiReply {
+        self.prepare_chat_with_web(conversation_id, request_id, content, reply_to_message_id, false)
+    }
+
+    pub fn permits_web_query(&self, conversation: &str, message: &str, content: &str, model: &str) -> bool {
+        self.connection.lock().ok().and_then(|db| {
+            db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM conversations c JOIN messages m ON m.conversation_id = c.id
+                 WHERE c.id = ?1 AND c.web_enabled = 1 AND c.model = ?2 AND m.id = ?3
+                 AND m.role = 'user' AND m.is_control = 0 AND m.content = ?4)",
+                params![conversation, model, message, content],
+                |row| row.get::<_, bool>(0),
+            ).ok()
+        }).unwrap_or(false)
+    }
+
+    pub fn prepare_chat_with_web(
+        &self,
+        conversation_id: &str,
+        request_id: &str,
+        content: &str,
+        reply_to_message_id: Option<&str>,
+        web_available: bool,
     ) -> ApiReply {
         let mut connection = match self.connection.lock() {
             Ok(connection) => connection,
@@ -138,6 +162,7 @@ impl LocalStore {
             request_id,
             content,
             reply_to_message_id,
+            web_available,
         ) {
             Ok(body) => ApiReply { status: 200, body },
             Err((status, body)) => ApiReply { status, body },
@@ -492,6 +517,7 @@ fn prepare_chat(
     request_id: &str,
     content: &str,
     reply_to_message_id: Option<&str>,
+    web_available: bool,
 ) -> Result<Value, (u16, Value)> {
     if request_id.is_empty()
         || request_id.len() > 100
@@ -503,10 +529,10 @@ fn prepare_chat(
     }
     let conversation = conversation_by_id(connection, conversation_id)?
         .ok_or_else(|| failure_value(404, "找不到對話。"))?;
-    if conversation["web_enabled"] == 1 {
+    if conversation["web_enabled"] == 1 && !web_available {
         return Err(failure_value(
             503,
-            "此對話已啟用網路工具；自動網路上下文尚未移植，未送出模型請求。",
+            "此對話已開啟網路搜尋，請先設定 Tavily Key。",
         ));
     }
 
@@ -5385,7 +5411,7 @@ mod tests {
     }
 
     #[test]
-    fn native_chat_persists_selected_answers_and_blocks_unported_tools() {
+    fn native_chat_persists_selected_answers_and_checks_web_credentials() {
         let path = std::env::temp_dir().join(format!("impeller-chat-{}.sqlite", Uuid::new_v4()));
         let store = LocalStore::open(&path).unwrap();
         let workspace = store.request("/api/workspaces", "POST", Some(r#"{"name":"Chat"}"#));
@@ -5471,13 +5497,21 @@ mod tests {
             None,
         );
         assert_eq!(blocked.status, 503);
-        assert!(blocked.body["error"].as_str().unwrap().contains("尚未移植"));
+        assert!(blocked.body["error"].as_str().unwrap().contains("Tavily"));
         let tool_history = store.request(
             &format!("/api/conversations/{tool_conversation_id}"),
             "GET",
             None,
         );
         assert!(tool_history.body["messages"].as_array().unwrap().is_empty());
+        let ready = store.prepare_chat_with_web(
+            tool_conversation_id, "request-tool", "search the web", None, true,
+        );
+        assert_eq!(ready.status, 200);
+        assert_eq!(ready.body["conversation"]["web_enabled"], 1);
+        let model = ready.body["conversation"]["model"].as_str().unwrap();
+        assert!(store.permits_web_query(tool_conversation_id, "request-tool", "search the web", model));
+        assert!(!store.permits_web_query(tool_conversation_id, "request-tool", "other", model));
 
         drop(store);
         let _ = fs::remove_file(&path);
