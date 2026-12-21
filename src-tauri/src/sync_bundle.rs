@@ -94,7 +94,7 @@ struct Operation {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-enum Change {
+pub(super) enum Change {
     Tombstone,
     TagTombstone { version: i64 },
     Upsert(Value),
@@ -104,7 +104,7 @@ enum Change {
 // replacement ID if the outbox, serializer, identity or cursor has changed.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Pending {
+pub(super) struct Pending {
     version: u32,
     id: String,
     count: usize,
@@ -320,7 +320,7 @@ fn validate_history(ops: &[Operation], initial: bool) -> Result<(), Error> {
     Ok(())
 }
 
-fn project(kind: &str, id: &str, scope: &str, raw: &str) -> Result<Change, Error> {
+pub(super) fn project(kind: &str, id: &str, scope: &str, raw: &str) -> Result<Change, Error> {
     match kind {
         "workspace" if id != scope => return Err(Error::Invalid),
         "ai_preferences" if id != "default" || scope != "global" => return Err(Error::Invalid),

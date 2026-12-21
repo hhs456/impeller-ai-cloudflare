@@ -1,10 +1,11 @@
+pub(super) mod archive;
+
 use rusqlite::backup::{Backup, StepResult};
 use rusqlite::{ffi, Connection, Error, OpenFlags, Result};
 use std::path::Path;
 
 // Internal staging only. The raw snapshot still contains device-local state.
-#[allow(dead_code)]
-pub(super) fn snapshot(path: &Path) -> Result<Connection> {
+fn snapshot(path: &Path) -> Result<Connection> {
     copy_snapshot(path, || {})
 }
 

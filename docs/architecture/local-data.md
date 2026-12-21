@@ -4,6 +4,8 @@
 
 [一致快照](sync-backup.md)由原生端提供正本路徑，另開唯讀連線，不占用 LocalStore 的寫入連線或執行遷移。
 
+調整 schema 或訊息欄位時，核對 [備份白名單](../../src-tauri/src/local_db/backup/archive.rs) 與 `portable_metadata`。原始快照僅供原生端讀取。備份只保存可攜資料，索引與 embedding 狀態須重建。
+
 ## 寫入邊界
 
 - 先查下表指定模組，其餘符號查 [local_db.rs](../../src-tauri/src/local_db.rs)。沿既有連線追到交易提交位置，同時核對 [sync_outbox.rs](../../src-tauri/src/sync_outbox.rs) 的異動紀錄。跨領域寫入須一起成功或回滾。
