@@ -6,7 +6,19 @@ use std::path::Path;
 use uuid::Uuid;
 
 mod migration;
+mod search;
+mod settings;
+mod workspace;
+
 use migration::migrate;
+use search::{keyword_notes, list_notes, search_notes};
+use settings::{
+    preferences_value, read_preferences, settings_payload, update_settings, valid_model_id,
+};
+use workspace::{
+    create_workspace, delete_workspace, get_workspace, update_workspace, workspace_exists,
+    workspace_list,
+};
 
 #[path = "native_semantic.rs"]
 pub(crate) mod semantic;
@@ -1039,127 +1051,6 @@ fn bootstrap(connection: &Connection) -> Result<Value, (u16, Value)> {
     }))
 }
 
-fn preferences_value(connection: &Connection) -> Result<Value, (u16, Value)> {
-    let preferences = connection.query_row(
-        "SELECT default_model, notes_enabled, web_enabled, temperature, max_tokens, max_tool_calls, system_instructions
-         FROM ai_preferences WHERE id = 1",
-        [],
-        |row| Ok(json!({
-            "defaultModel": row.get::<_, String>(0)?,
-            "notesEnabled": row.get::<_, bool>(1)?,
-            "webEnabled": row.get::<_, bool>(2)?,
-            "temperature": row.get::<_, f64>(3)?,
-            "maxTokens": row.get::<_, i64>(4)?,
-            "maxToolCalls": row.get::<_, i64>(5)?,
-            "systemInstructions": row.get::<_, String>(6)?
-        })),
-    ).optional().map_err(database_error)?;
-    Ok(preferences.unwrap_or_else(|| {
-        json!({
-            "defaultModel": "openai/gpt-4o-mini", "notesEnabled": false, "webEnabled": false,
-            "temperature": 0.4, "maxTokens": 2048, "maxToolCalls": 7, "systemInstructions": ""
-        })
-    }))
-}
-
-fn read_preferences(connection: &Connection) -> Result<Value, (u16, Value)> {
-    preferences_value(connection)
-}
-
-fn settings_payload(connection: &Connection) -> Result<Value, (u16, Value)> {
-    Ok(json!({
-        "preferences": preferences_value(connection)?,
-        "credentials": {
-            "openrouter": { "configured": false, "valid": false, "masked": "" },
-            "tavily": { "configured": false, "valid": false, "masked": "" }
-        },
-        "encryptionConfigured": false
-    }))
-}
-
-fn update_settings(
-    connection: &Connection,
-    body: Option<&str>,
-    web_available: bool,
-) -> Result<Value, (u16, Value)> {
-    let input = parse_body(body)?;
-    let model = input
-        .get("defaultModel")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let notes_enabled = input.get("notesEnabled").and_then(Value::as_bool);
-    let web_enabled = input.get("webEnabled").and_then(Value::as_bool);
-    let temperature = input.get("temperature").and_then(Value::as_f64);
-    let max_tokens = input.get("maxTokens").and_then(Value::as_i64);
-    let max_tool_calls = input.get("maxToolCalls").and_then(Value::as_i64);
-    let system_instructions = input.get("systemInstructions").and_then(Value::as_str);
-    if !valid_model_id(model)
-        || notes_enabled.is_none()
-        || web_enabled.is_none()
-        || temperature.is_none_or(|value| !(0.0..=2.0).contains(&value))
-        || max_tokens.is_none_or(|value| !(1..=8192).contains(&value))
-        || max_tool_calls.is_none_or(|value| !(1..=10).contains(&value))
-        || system_instructions.is_none_or(|value| value.encode_utf16().count() > 4000)
-    {
-        return Err(failure_value(400, "AI 偏好設定格式或範圍無效。"));
-    }
-    if web_enabled == Some(true) && !web_available {
-        return Err(failure_value(
-            503,
-            "尚未設定並測試 Tavily Key，無法啟用網路搜尋。",
-        ));
-    }
-    let tx = connection.unchecked_transaction().map_err(database_error)?;
-    tx.execute(
-        "INSERT INTO ai_preferences(id, default_model, notes_enabled, web_enabled, temperature, max_tokens, max_tool_calls, system_instructions)
-         VALUES(1, ?1, ?2, ?3, ?4, ?5, ?6, ?7)
-         ON CONFLICT(id) DO UPDATE SET default_model = excluded.default_model,
-             notes_enabled = excluded.notes_enabled, web_enabled = excluded.web_enabled,
-             temperature = excluded.temperature, max_tokens = excluded.max_tokens,
-             max_tool_calls = excluded.max_tool_calls, system_instructions = excluded.system_instructions,
-             updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')",
-        params![model, notes_enabled.unwrap(), web_enabled.unwrap(), temperature.unwrap(),
-            max_tokens.unwrap(), max_tool_calls.unwrap(), system_instructions.unwrap()],
-    ).map_err(database_error)?;
-    sync_outbox::record_preferences(&tx)?;
-    tx.commit().map_err(database_error)?;
-    settings_payload(connection)
-}
-
-fn valid_model_id(model: &str) -> bool {
-    if model.is_empty() || model.len() > 200 {
-        return false;
-    }
-    let Some((provider, name)) = model.split_once('/') else {
-        return false;
-    };
-    !name.contains('/')
-        && !provider.is_empty()
-        && !name.is_empty()
-        && provider
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'))
-        && name.bytes().all(|byte| {
-            byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b':' | b'+' | b'-')
-        })
-}
-
-fn workspace_list(connection: &Connection) -> Result<Vec<Value>, (u16, Value)> {
-    let mut statement = connection.prepare(
-        "SELECT w.id, w.name, w.description, count(n.id) FROM workspaces w
-         LEFT JOIN notes n ON n.workspace_id = w.id GROUP BY w.id ORDER BY w.name COLLATE NOCASE, w.id"
-    ).map_err(database_error)?;
-    let rows = statement
-        .query_map([], |row| {
-            Ok(json!({
-                "id": row.get::<_, String>(0)?, "name": row.get::<_, String>(1)?,
-                "description": row.get::<_, String>(2)?, "note_count": row.get::<_, i64>(3)?
-            }))
-        })
-        .map_err(database_error)?;
-    rows.collect::<Result<Vec<_>, _>>().map_err(database_error)
-}
-
 fn conversation_list(connection: &Connection) -> Result<Vec<Value>, (u16, Value)> {
     let mut statement = connection
         .prepare(
@@ -1724,19 +1615,6 @@ fn delete_conversation(connection: &Connection, id: &str) -> Result<Value, (u16,
     Ok(json!({ "ok": true }))
 }
 
-fn delete_workspace(connection: &Connection, id: &str) -> Result<Value, (u16, Value)> {
-    let tx = connection.unchecked_transaction().map_err(database_error)?;
-    workspace_exists(&tx, id)?;
-    let group = new_id("group");
-    sync_outbox::record_workspace_cascade(&tx, id, &group)?;
-    let base: String = tx.query_row("DELETE FROM workspaces WHERE id=?1 RETURNING revision_id",
-        [id], |row| row.get(0)).map_err(database_error)?;
-    record_operation(&tx, "workspace", id, id, Some(&base), &new_id("rev"),
-        &json!({"deleted":true}), Some(&group))?;
-    tx.commit().map_err(database_error)?;
-    Ok(json!({"ok":true}))
-}
-
 fn delete_note(connection: &Connection, id: &str) -> Result<Value, (u16, Value)> {
     let tx = connection.unchecked_transaction().map_err(database_error)?;
     let note = note_row(&tx, id)?.ok_or_else(|| failure_value(404, "找不到筆記。"))?;
@@ -1763,61 +1641,6 @@ fn delete_note(connection: &Connection, id: &str) -> Result<Value, (u16, Value)>
         &new_id("rev"), &json!({"deleted":true}), Some(&group))?;
     tx.commit().map_err(database_error)?;
     Ok(json!({"ok":true}))
-}
-
-fn create_workspace(connection: &Connection, body: Option<&str>) -> Result<Value, (u16, Value)> {
-    let input = parse_body(body)?;
-    let name = input
-        .get("name")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim();
-    if name.is_empty() || name.chars().count() > 80 {
-        return Err(failure_value(400, "工作區名稱需為 1 到 80 個字元。"));
-    }
-    let description = input
-        .get("description")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let id = new_id("ws");
-    let revision = new_id("rev");
-    let workspace = json!({ "id": id, "name": name, "description": description, "note_count": 0 });
-    let transaction = connection.unchecked_transaction().map_err(database_error)?;
-    transaction
-        .execute(
-            "INSERT INTO workspaces(id, name, description, revision_id) VALUES(?1, ?2, ?3, ?4)",
-            params![id, name, description, revision],
-        )
-        .map_err(database_error)?;
-    record_operation(
-        &transaction,
-        "workspace",
-        &id,
-        &id,
-        None,
-        &revision,
-        &workspace,
-        None,
-    )?;
-    transaction.commit().map_err(database_error)?;
-    Ok(json!({ "workspace": workspace }))
-}
-
-fn list_notes(connection: &Connection, workspace_id: &str) -> Result<Value, (u16, Value)> {
-    workspace_exists(connection, workspace_id)?;
-    let mut statement = connection
-        .prepare(
-            "SELECT id, workspace_id, path, title, body, version, embedding_status, updated_at
-         FROM notes WHERE workspace_id = ?1 ORDER BY path COLLATE NOCASE, path, id",
-        )
-        .map_err(database_error)?;
-    let rows = statement
-        .query_map([workspace_id], note_from_row)
-        .map_err(database_error)?;
-    let notes = rows
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(database_error)?;
-    Ok(json!({ "notes": notes }))
 }
 
 fn wiki_snapshot(connection: &Connection, workspace_id: &str) -> Result<Value, (u16, Value)> {
@@ -1856,49 +1679,6 @@ fn tag_pages_snapshot(connection: &Connection, workspace_id: &str) -> Result<Val
         "id": row.get::<_, String>(0)?, "version": row.get::<_, i64>(1)?, "description_md": row.get::<_, String>(2)?
     }))).map_err(database_error)?;
     Ok(json!({ "tagPages": rows.collect::<Result<Vec<_>, _>>().map_err(database_error)? }))
-}
-
-fn search_notes(
-    connection: &Connection,
-    workspace_id: &str,
-    path: &str,
-) -> Result<Value, (u16, Value)> {
-    workspace_exists(connection, workspace_id)?;
-    let term = query_parameter(path, "q").unwrap_or_default();
-    let term = term.trim().chars().take(100).collect::<String>();
-    Ok(json!({ "results": keyword_notes(connection, workspace_id, &term)? }))
-}
-
-fn keyword_notes(
-    connection: &Connection,
-    workspace_id: &str,
-    term: &str,
-) -> Result<Vec<Value>, (u16, Value)> {
-    if term.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let pattern = format!("%{term}%");
-    let mut statement = connection
-        .prepare(
-            "SELECT id, path, title,
-             substr(body, max(1, instr(lower(body), lower(?1)) - 100), 240) AS excerpt
-             FROM notes WHERE workspace_id = ?2
-             AND (title LIKE ?3 OR path LIKE ?3 OR body LIKE ?3)
-             ORDER BY updated_at DESC, id ASC LIMIT 30",
-        )
-        .map_err(database_error)?;
-    let rows = statement
-        .query_map(params![term, workspace_id, pattern], |row| {
-            Ok(json!({
-                "id": row.get::<_, String>(0)?,
-                "path": row.get::<_, String>(1)?,
-                "title": row.get::<_, String>(2)?,
-                "excerpt": row.get::<_, String>(3)?
-            }))
-        })
-        .map_err(database_error)?;
-    rows.collect::<Result<Vec<_>, _>>().map_err(database_error)
 }
 
 fn commit_tag_rewrite(
@@ -3914,19 +3694,6 @@ fn get_note(connection: &Connection, id: &str) -> Result<Value, (u16, Value)> {
         .ok_or_else(|| failure_value(404, "找不到筆記。"))
 }
 
-fn workspace_exists(connection: &Connection, id: &str) -> Result<(), (u16, Value)> {
-    let found = connection
-        .query_row("SELECT 1 FROM workspaces WHERE id = ?1", [id], |_| Ok(()))
-        .optional()
-        .map_err(database_error)?
-        .is_some();
-    if found {
-        Ok(())
-    } else {
-        Err(failure_value(404, "找不到工作區。"))
-    }
-}
-
 struct StoredNote {
     id: String,
     workspace_id: String,
@@ -3934,80 +3701,6 @@ struct StoredNote {
     version: i64,
     revision_id: String,
     value: Value,
-}
-
-fn get_workspace(connection: &Connection, id: &str) -> Result<Value, (u16, Value)> {
-    let workspace = connection.query_row(
-        "SELECT w.id, w.name, w.description, w.revision_id, w.updated_at,
-            (SELECT count(*) FROM notes n WHERE n.workspace_id = w.id)
-         FROM workspaces w WHERE w.id = ?1",
-        [id],
-        |row| Ok(json!({
-            "id": row.get::<_, String>(0)?, "name": row.get::<_, String>(1)?,
-            "description": row.get::<_, String>(2)?, "revision_id": row.get::<_, String>(3)?,
-            "updated_at": row.get::<_, String>(4)?, "note_count": row.get::<_, i64>(5)?
-        })),
-    ).optional().map_err(database_error)?
-      .ok_or_else(|| failure_value(404, "找不到工作區。"))?;
-    Ok(json!({ "workspace": workspace }))
-}
-
-fn update_workspace(
-    connection: &Connection,
-    id: &str,
-    body: Option<&str>,
-) -> Result<Value, (u16, Value)> {
-    let input = parse_body(body)?;
-    let transaction = connection.unchecked_transaction().map_err(database_error)?;
-    let current = get_workspace(&transaction, id)?["workspace"].clone();
-    let name = input
-        .get("name")
-        .and_then(Value::as_str)
-        .unwrap_or_else(|| current["name"].as_str().unwrap_or(""));
-    let description = input
-        .get("description")
-        .and_then(Value::as_str)
-        .unwrap_or_else(|| current["description"].as_str().unwrap_or(""));
-    let name = name.trim();
-    let description = description.trim();
-    if !input.get("name").is_some() && !input.get("description").is_some() {
-        return Err(failure_value(400, "未指定要更新的工作區欄位。"));
-    }
-    if name.is_empty() || name.chars().count() > 80 || description.chars().count() > 500 {
-        return Err(failure_value(400, "工作區名稱或說明長度無效。"));
-    }
-    let collision: bool = transaction
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM workspaces WHERE lower(name) = lower(?1) AND id != ?2)",
-            params![name, id],
-            |row| row.get(0),
-        )
-        .map_err(database_error)?;
-    if collision {
-        return Err(failure_value(409, "工作區名稱已存在；沒有更新任何欄位。"));
-    }
-    let base_revision = current["revision_id"].as_str().unwrap_or("").to_string();
-    let revision = new_id("rev");
-    transaction
-        .execute(
-            "UPDATE workspaces SET name = ?1, description = ?2, revision_id = ?3,
-            updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?4",
-            params![name, description, revision, id],
-        )
-        .map_err(database_error)?;
-    let workspace = get_workspace(&transaction, id)?["workspace"].clone();
-    record_operation(
-        &transaction,
-        "workspace",
-        id,
-        id,
-        Some(&base_revision),
-        &revision,
-        &workspace,
-        None,
-    )?;
-    transaction.commit().map_err(database_error)?;
-    Ok(json!({ "workspace": workspace }))
 }
 
 // Message scope follows the conversation even when its workspace changes.

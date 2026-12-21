@@ -2,7 +2,7 @@
 
 ## 交接摘要
 
-- **下一步 R3C** 抽離設定、工作區與查詢，保留 CRUD 與作用域檢查。先讀[架構索引](../architecture/index.md)及[本機資料導引](../architecture/local-data.md)。原 M5 5B 改為 S1，尚未開始。
+- **下一步 R3D** 分離筆記、Wiki 與標籤，保留原生重驗與交易邊界。先讀[架構索引](../architecture/index.md)及[本機資料導引](../architecture/local-data.md)。原 M5 5B 改為 S1，尚未開始。
 - M1～M4 正式放行，不重新驗收。M5 4C、4D、R1 及 5A 已完成。R1 提交 `9e75c8d`，5A 提交 `04c217a`，SQLite schema v12。
 - P0 已核對 5A 六檔。提交時的 Roadmap 完整保留於 [v1.0 封存](local-first-roadmap-v1.md)。
 - 本文件為主要進度依據。舊版封存含 4C～5A 驗證證據，舊順序與下一步已失效。[產品原案](../../.kilo/plans/1797739480875-local-first-product.md)及[救援計畫](../../.kilo/plans/1797761617917-recover-local-first-m4-m6.md)保留作歷史參照。未調整的產品能力及安全門檻繼續有效。舊行為基準為 `a5bfda1dec016a1909100bf71b6570e0cd16bafa`。
@@ -49,7 +49,7 @@
 |---|---|
 | R3A 已完成 | 分離 local_db.rs 主要 tests 模組，保留測試路徑、可發現性與 fixture，確認編譯及代表案例。 |
 | R3B 已完成 | 抽離 migration 與 schema。驗證新庫及既有版本升級至 v12。 |
-| R3C | 抽離設定、工作區與查詢。核對 CRUD 及 scope。 |
+| R3C 已完成 | 抽離設定、工作區與查詢。核對 CRUD 及 scope。 |
 | R3D | 分離筆記、Wiki、標籤。保留 QuickJS 重驗、路徑 fixture、唯一性、級聯、回滾與 outbox 同交易。 |
 | R4A | 分離 useApp 純轉換與測試。核對對話顯示、分支與用量。 |
 | R5A | 分離 native_ai 測試、憑證及用量。核對秘密邊界、估算、價格快照與結算。 |
@@ -123,4 +123,5 @@
 - P1｜正式採用 v2.0，保留 v1.0 原文與 5A 紀錄。只變更文件，未實作後續功能。
 - P2｜已建立架構索引與四份領域導引，核對檔案連結及程式符號。未變更程式碼。
 - R3A｜主要測試移至 src-tauri/src/local_db/tests.rs。逐行比對 1,656 行僅調整外層縮排，21 個測試名稱與模組路徑保留。離線編譯及清單核對通過，重開持久化、訊息群組回滾及獨立路徑 fixture 共 3 項通過，59 項未選取。未變更正式邏輯或 schema。已提交 667ff30。
-- R3B｜抽出 local_db/migration.rs，沿用連線設定、原升級順序、交易及 v12 schema。離線 Rust 4 項通過（新庫重開、v2 標籤、v9 訊息回滾重試、v11 待確認批次），58 項未選取。下一步 R3C。
+- R3B｜抽出 local_db/migration.rs，沿用連線設定、原升級順序、交易及 v12 schema。離線 Rust 4 項通過（新庫重開、v2 標籤、v9 訊息回滾重試、v11 待確認批次），58 項未選取。已提交 df8f0c0。
+- R3C｜設定、工作區與筆記查詢分至 settings.rs、workspace.rs、search.rs。14 個函式本體與原版一致，維持 v12。新增工作區改名衝突測試。離線 Rust 6 項通過，57 項未選取，涵蓋偏好與用量交易、重開、改名、級聯回滾及搜尋隔離。下一步 R3D。

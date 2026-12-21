@@ -449,6 +449,32 @@ fn sync_delete_note_checks_redirect_and_detaches_atomically() {
 }
 
 #[test]
+fn workspace_patch_preserves_revision_on_name_collision() {
+    let db = Connection::open_in_memory().unwrap();
+    migrate(&db).unwrap();
+    let create = |name| {
+        let body = json!({ "name": name }).to_string();
+        route(&db, "/api/workspaces", "POST", Some(&body), false).unwrap()
+    };
+    let first = create("Alpha");
+    create("Beta");
+    let id = first["workspace"]["id"].as_str().unwrap();
+    let path = format!("/api/workspaces/{id}");
+    let read = || route(&db, &path, "GET", None, false).unwrap();
+    let patch = |body| route(&db, &path, "PATCH", Some(body), false);
+    let before = read();
+    let updated = patch(r#"{"name":"Gamma","description":"local"}"#).unwrap();
+    assert_eq!(updated["workspace"]["name"], "Gamma");
+    assert_ne!(updated["workspace"]["revision_id"], before["workspace"]["revision_id"]);
+    assert_eq!(patch(r#"{"name":"beta","description":"lost"}"#).unwrap_err().0, 409);
+    assert_eq!(read(), updated);
+    let changes: i64 = db
+        .query_row("SELECT count(*) FROM sync_outbox WHERE resource_id=?1", [id], |row| row.get(0))
+        .unwrap();
+    assert_eq!(changes, 2);
+}
+
+#[test]
 fn sync_delete_workspace_rolls_back_cascade_and_groups_revisions() {
     let db = deletion_fixture();
     let delete = || route(&db, "/api/workspaces/w", "DELETE", None, false);
