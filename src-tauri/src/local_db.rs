@@ -232,7 +232,8 @@ impl LocalStore {
             .lock()
             .map_err(|_| "本機資料庫目前無法使用。".to_string())?;
         let (usage_status, cost_source) = usage.sources();
-        connection
+        let tx = connection.unchecked_transaction().map_err(|_| "無法開始用量交易。")?;
+        let inserted = tx
             .execute(
                 "INSERT INTO ai_calls(id, conversation_id, message_id, call_type, provider, model,
                 input_tokens, output_tokens, cached_tokens, cost_usd, usage_status, cost_source,
@@ -255,21 +256,19 @@ impl LocalStore {
                 ],
             )
             .map_err(|_| "無法保存 AI 用量。".to_string())?;
-        let created_at = connection
-            .query_row(
-                "SELECT created_at FROM ai_calls WHERE id = ?1",
-                [&usage.call_id],
-                |row| row.get::<_, String>(0),
-            )
-            .map_err(|_| "無法讀取 AI 用量。".to_string())?;
-        Ok(json!({
-            "id": usage.call_id, "message_id": Value::Null, "call_type": call_type, "provider": "openrouter",
-            "model": model, "input_tokens": usage.input_tokens, "output_tokens": usage.output_tokens,
-            "cached_tokens": usage.cached_tokens, "cost_usd": usage.cost_usd,
-            "input_price_per_million": usage.input_price_per_million,
-            "output_price_per_million": usage.output_price_per_million,
-            "usage_status": usage_status, "cost_source": cost_source, "created_at": created_at
-        }))
+        if inserted == 1 {
+            record_usage(&tx, &usage.call_id, &new_id("group")).map_err(|_| "無法記錄用量異動。")?;
+        }
+        // Replays return the settled snapshot, including any later message link.
+        let snapshot: String = tx.query_row(
+            "SELECT s.payload FROM sync_usage s JOIN ai_calls a USING(id)
+             WHERE id=?1 AND a.conversation_id IS ?2 AND a.call_type=?3 AND a.model=?4",
+            params![usage.call_id, conversation_id, call_type, model], |row| row.get(0),
+        ).map_err(|_| "無法讀取 AI 用量。")?;
+        let mut value: Value = serde_json::from_str(&snapshot).map_err(|_| "用量格式無效。")?;
+        value.as_object_mut().unwrap().remove("conversation_id");
+        tx.commit().map_err(|_| "無法提交用量交易。")?;
+        Ok(value)
     }
 
     pub fn load_agent_run(
@@ -708,6 +707,7 @@ fn complete_chat(
                 ],
             )
             .map_err(database_error)?;
+        record_usage(&transaction, &call_id, &group)?;
         usage_record = json!({
             "id": call_id, "message_id": assistant_message_id, "call_type": "chat", "provider": "openrouter",
             "model": model, "input_tokens": usage.input_tokens, "output_tokens": usage.output_tokens,
@@ -725,6 +725,7 @@ fn complete_chat(
         if linked != 1 {
             return Err(failure_value(409, "AI 用量與聊天回覆的關聯已變更。"));
         }
+        record_usage(&transaction, call_id, &group)?;
     }
     transaction
         .execute(
@@ -748,11 +749,35 @@ fn configure(connection: &Connection) -> Result<(), rusqlite::Error> {
 
 fn migrate(connection: &Connection) -> Result<(), rusqlite::Error> {
     let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    if version > 10 {
+    if version > 11 {
         return Err(rusqlite::Error::InvalidQuery);
     }
-    if version == 10 {
+    if version == 11 {
         return Ok(());
+    }
+    if version == 10 {
+        let tx = connection.unchecked_transaction()?;
+        tx.execute_batch(include_str!("sync_history.sql"))?;
+        // Never silently skip a settlement with a dangling or cross-conversation link.
+        if tx.query_row("SELECT count(*) != (SELECT count(*) FROM sync_usage) FROM ai_calls",
+            [], |row| row.get::<_, bool>(0))? {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        // Preserve each historical body and revision. Finish each read before updating its row.
+        {
+            let mut next = tx.prepare("SELECT rowid,resource_id,payload_json FROM sync_outbox
+                WHERE rowid>?1 AND resource_type='message'
+                AND json_extract(payload_json,'$.deleted') IS NULL ORDER BY rowid LIMIT 1")?;
+            let mut last = 0_i64;
+            while let Some((seq, id, raw)) = next.query_row([last], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+            }).optional()? {
+                let payload = portable_message(&tx, &id, raw)?;
+                tx.execute("UPDATE sync_outbox SET payload_json=?1 WHERE rowid=?2", params![payload, seq])?;
+                last = seq;
+            }
+        }
+        return tx.commit();
     }
     if version == 9 {
         let tx = connection.unchecked_transaction()?;
@@ -772,7 +797,7 @@ fn migrate(connection: &Connection) -> Result<(), rusqlite::Error> {
              PRAGMA user_version = 10;",
         )?;
         tx.commit()?;
-        return Ok(());
+        return migrate(connection);
     }
     if version == 8 {
         let tx = connection.unchecked_transaction()?;
@@ -1461,7 +1486,8 @@ fn update_settings(
             "尚未設定並測試 Tavily Key，無法啟用網路搜尋。",
         ));
     }
-    connection.execute(
+    let tx = connection.unchecked_transaction().map_err(database_error)?;
+    tx.execute(
         "INSERT INTO ai_preferences(id, default_model, notes_enabled, web_enabled, temperature, max_tokens, max_tool_calls, system_instructions)
          VALUES(1, ?1, ?2, ?3, ?4, ?5, ?6, ?7)
          ON CONFLICT(id) DO UPDATE SET default_model = excluded.default_model,
@@ -1472,6 +1498,13 @@ fn update_settings(
         params![model, notes_enabled.unwrap(), web_enabled.unwrap(), temperature.unwrap(),
             max_tokens.unwrap(), max_tool_calls.unwrap(), system_instructions.unwrap()],
     ).map_err(database_error)?;
+    let revision = new_id("rev");
+    tx.execute("INSERT INTO sync_outbox(op_id,resource_type,resource_id,scope_id,
+            base_revision_id,new_revision_id,payload_json)
+        SELECT ?1,'ai_preferences','default','global',revision_id,?2,payload FROM sync_preferences",
+        params![new_id("op"), revision]).map_err(database_error)?;
+    tx.execute("UPDATE ai_preferences SET revision_id=?1", [revision]).map_err(database_error)?;
+    tx.commit().map_err(database_error)?;
     settings_payload(connection)
 }
 
@@ -2061,6 +2094,11 @@ fn delete_conversation(connection: &Connection, id: &str) -> Result<Value, (u16,
     let workspace_id = current["workspace_id"].as_str().unwrap_or("");
     let base = conversation_revision(&tx, id)?;
     let group = new_id("group");
+    tx.execute("INSERT INTO sync_outbox(op_id,resource_type,resource_id,scope_id,base_revision_id,
+            new_revision_id,payload_json,group_id)
+        SELECT 'op_'||lower(hex(randomblob(16))), 'ai_call',id,conversation_id,revision_id,
+            'rev_'||lower(hex(randomblob(16))),?2,?3 FROM ai_calls WHERE conversation_id=?1",
+        params![id, json!({"deleted":true}).to_string(), group]).map_err(database_error)?;
     record_message_deletions(&tx, id, None, &group)?;
     tx.execute("DELETE FROM conversations WHERE id = ?1", [id]).map_err(database_error)?;
     tx.execute(
@@ -2083,6 +2121,8 @@ fn delete_workspace(connection: &Connection, id: &str) -> Result<Value, (u16, Va
             SELECT 'message', m.id, m.conversation_id, m.revision_id
             FROM messages m JOIN conversations c ON c.id=m.conversation_id
             WHERE c.workspace_id=?1 AND m.is_control=0
+            UNION ALL SELECT 'ai_call', a.id, a.conversation_id, a.revision_id
+            FROM ai_calls a JOIN conversations c ON c.id=a.conversation_id WHERE c.workspace_id=?1
             UNION ALL SELECT 'conversation', id, workspace_id, revision_id FROM conversations WHERE workspace_id=?1
             UNION ALL SELECT 'note', id, workspace_id, revision_id FROM notes WHERE workspace_id=?1
             UNION ALL SELECT 'tag', id, workspace_id, revision_id FROM tag_pages WHERE workspace_id=?1
@@ -4340,14 +4380,84 @@ fn update_workspace(
 }
 
 // Message scope follows the conversation even when its workspace changes.
-fn record_message(tx: &Transaction<'_>, id: &str, group: &str) -> Result<(), (u16, Value)> {
+// Only display fields cross devices. Never serialize the continuation or approval objects.
+fn portable_message(db: &Connection, id: &str, raw: String) -> rusqlite::Result<String> {
+    fn fields(value: &Value, keys: &[&str]) -> Value {
+        let mut out = json!({});
+        for key in keys {
+            let v = &value[*key];
+            if v.is_string() || v.is_number() {
+                out[*key] = v.clone();
+            }
+        }
+        out
+    }
+    fn sources(value: &Value) -> Value {
+        Value::Array(value.as_array().into_iter().flatten().map(|v| fields(v,
+            &["type", "title", "path", "noteId", "workspaceId", "excerpt", "url", "relation"])).collect())
+    }
+    let mut payload: Value = serde_json::from_str(&raw).map_err(|_| rusqlite::Error::InvalidQuery)?;
+    payload["sources"] = sources(&payload["sources"]);
+    db.query_row("SELECT reasoning,tool_events_json,timeline_json,proposal_json FROM messages
+        WHERE id=?1 AND is_control=0", [id], |row| {
+        let parse = |i: usize| -> rusqlite::Result<Value> {
+            Ok(row.get::<_, Option<String>>(i)?.and_then(|v| serde_json::from_str(&v).ok())
+                .unwrap_or(Value::Null))
+        };
+        let tools: Vec<_> = parse(1)?.as_array().into_iter().flatten()
+            .filter(|v| matches!(v["status"].as_str(), Some(
+                "筆記已變更" | "已讀取全文" | "讀取部分" | "沒有結果" |
+                "完成" | "失敗" | "未授權" | "參數無效" | "工具格式無效" | "已建立" | "已更新" |
+                "已重新命名" | "已套用提案" | "已切換回答版本" | "已編輯訊息" | "已回退訊息" |
+                "已建立提案" | "匯入完成" | "沒有找到" | "不支援" | "未建立" | "需要指定筆記" |
+                "缺少明確指令，未執行" | "未要求錨定" | "提案或版本無效，未套用" | "沒有相關指引" |
+                "目標不唯一，未執行" | "已提供瀏覽器下載" | "已預覽 ZIP 路徑與衝突")))
+            .map(|v| fields(v, &["id", "order", "name", "label", "status", "detail"])).collect();
+        let mut timeline = visible_timeline(row.get::<_, Option<String>>(2)?.as_deref());
+        if let Some(entries) = timeline.as_array_mut() {
+            entries.retain(|e| e["type"] == "reasoning" || tools.iter().any(|t| t["id"] == e["toolId"]));
+        }
+        payload["reasoning"] = json!(row.get::<_, Option<String>>(0)?);
+        payload["tool_events"] = Value::Array(tools);
+        payload["timeline"] = timeline;
+        let proposal = parse(3)?;
+        if proposal.is_object() {
+            payload["proposal"] = fields(&proposal, &["proposalId", "noteId", "version", "base",
+                "body", "instruction", "summary"]);
+            payload["proposal"]["sources"] = sources(&proposal["sources"]);
+        }
+        Ok(())
+    }).optional()?;
+    Ok(payload.to_string())
+}
+
+fn record_usage(tx: &Transaction<'_>, id: &str, group: &str) -> Result<(), (u16, Value)> {
     let revision = new_id("rev");
     let count = tx.execute(
         "INSERT INTO sync_outbox(op_id,resource_type,resource_id,scope_id,base_revision_id,
              new_revision_id,payload_json,group_id)
-         SELECT ?1,'message',id,conversation_id,revision_id,?2,payload,?3
-         FROM sync_message_values WHERE id=?4",
+         SELECT ?1,'ai_call',id,scope,revision_id,?2,payload,?3 FROM sync_usage WHERE id=?4",
         params![new_id("op"), revision, group, id],
+    ).map_err(database_error)?;
+    if count != 1 {
+        return Err(failure_value(409, "用量事件或訊息關聯無效。"));
+    }
+    tx.execute("UPDATE ai_calls SET revision_id=?1 WHERE id=?2", params![revision, id])
+        .map_err(database_error)?;
+    Ok(())
+}
+
+fn record_message(tx: &Transaction<'_>, id: &str, group: &str) -> Result<(), (u16, Value)> {
+    let revision = new_id("rev");
+    let raw = tx.query_row("SELECT payload FROM sync_message_values WHERE id=?1", [id],
+        |row| row.get(0)).map_err(database_error)?;
+    let payload = portable_message(tx, id, raw).map_err(database_error)?;
+    let count = tx.execute(
+        "INSERT INTO sync_outbox(op_id,resource_type,resource_id,scope_id,base_revision_id,
+             new_revision_id,payload_json,group_id)
+         SELECT ?1,'message',id,conversation_id,revision_id,?2,?5,?3
+         FROM messages WHERE id=?4 AND is_control=0",
+        params![new_id("op"), revision, group, id, payload],
     ).map_err(database_error)?;
     if count != 1 {
         return Err(failure_value(409, "訊息已變更或不存在。"));
@@ -4451,6 +4561,11 @@ fn mutate_user_message(
     ).optional().map_err(database_error)?.ok_or_else(|| failure_value(404, "找不到可編輯的使用者訊息。"))?;
     let group = new_id("group");
     record_message_deletions(&transaction, conversation_id, Some((message_id, &timestamp)), &group)?;
+    // Capture the links before ON DELETE SET NULL loses the affected event IDs.
+    let unlinked = transaction.prepare("SELECT id FROM ai_calls WHERE conversation_id=?1
+        AND message_id IN (SELECT resource_id FROM sync_outbox WHERE group_id=?2 AND resource_type='message')")
+        .map_err(database_error)?.query_map(params![conversation_id, group], |r| r.get::<_, String>(0))
+        .map_err(database_error)?.collect::<Result<Vec<_>, _>>().map_err(database_error)?;
     transaction
         .execute(
             "DELETE FROM messages WHERE conversation_id = ?1 AND id != ?2 AND
@@ -4458,6 +4573,9 @@ fn mutate_user_message(
             params![conversation_id, message_id, timestamp],
         )
         .map_err(database_error)?;
+    for id in unlinked {
+        record_usage(&transaction, &id, &group)?;
+    }
     if let Some(content) = content {
         transaction.execute(
             "UPDATE messages SET content = ?1, selected_reply_id = NULL WHERE id = ?2 AND conversation_id = ?3",
@@ -5632,8 +5750,23 @@ mod tests {
                 ('u','c','user','question','1','[]',NULL,'a',0),
                 ('a','c','assistant','answer','2','[1]','u',NULL,0),
                 ('x','c','user','internal','3','[]',NULL,NULL,1);
+             ALTER TABLE messages ADD COLUMN reasoning;
+             ALTER TABLE messages ADD COLUMN tool_events_json;
+             ALTER TABLE messages ADD COLUMN timeline_json;
+             ALTER TABLE messages ADD COLUMN proposal_json;
+             CREATE TABLE ai_preferences(id,default_model,notes_enabled,web_enabled,temperature,
+                max_tokens,max_tool_calls,system_instructions);
+             CREATE TABLE ai_calls(id,conversation_id,message_id,call_type,provider,model,input_tokens,
+                output_tokens,cached_tokens,cost_usd,input_price_per_million,output_price_per_million,
+                usage_status,cost_source,created_at);
+             INSERT INTO ai_preferences(id,default_model) VALUES(1,'test/model');
+             INSERT INTO ai_calls(id,conversation_id,message_id,cost_usd) VALUES('event','c','a',0.123);
              PRAGMA user_version=9;",
         ).unwrap();
+        db.execute("UPDATE ai_calls SET conversation_id='wrong'", []).unwrap();
+        assert!(migrate(&db).is_err());
+        db.query_row("SELECT 1 FROM pragma_user_version WHERE user_version=10", [], |_| Ok(())).unwrap();
+        db.execute("UPDATE ai_calls SET conversation_id='c'", []).unwrap();
         migrate(&db).unwrap();
         migrate(&db).unwrap();
         let counts: (i64,i64,i64) = db.query_row(
@@ -5647,6 +5780,87 @@ mod tests {
             [], |r| r.get(0),
         ).unwrap();
         assert_eq!(selected, "a");
+        db.query_row("SELECT 1 FROM sync_outbox o JOIN ai_calls a ON o.new_revision_id=a.revision_id
+            WHERE o.resource_id='event' AND json_extract(payload_json,'$.cost_usd')=0.123
+            AND (SELECT count(*) FROM sync_outbox)=4", [], |_| Ok(())).unwrap();
+    }
+
+    #[test]
+    fn sync_history_preferences_and_usage_are_atomic() {
+        let store = LocalStore::open(Path::new(":memory:")).unwrap();
+        let usage = ChatUsage { call_id: "event".into(), input_tokens: Some(12), ..Default::default() };
+        let mut prefs = store.request("/api/settings", "GET", None).body["preferences"].clone();
+        prefs["apiKey"] = json!("SENSITIVE");
+        store.connection.lock().unwrap().execute_batch(
+            "CREATE TEMP TRIGGER reject_history BEFORE INSERT ON sync_outbox
+                BEGIN SELECT RAISE(ABORT,'reject'); END;").unwrap();
+        assert_ne!(store.request("/api/settings", "PATCH", Some(&prefs.to_string())).status, 200);
+        assert!(store.record_openrouter_usage(None, "test/model", "embedding", &usage).is_err());
+        {
+            let db = store.connection.lock().unwrap();
+            db.query_row("SELECT 1 WHERE NOT EXISTS(SELECT 1 FROM ai_preferences)
+                AND NOT EXISTS(SELECT 1 FROM ai_calls)", [], |_| Ok(())).unwrap();
+            db.execute_batch("DROP TRIGGER reject_history").unwrap();
+        }
+        for n in [100, 200] {
+            prefs["maxTokens"] = json!(n);
+            assert_eq!(store.request("/api/settings", "PATCH", Some(&prefs.to_string())).status, 200);
+        }
+        for _ in 0..2 {
+            store.record_openrouter_usage(None, "test/model", "embedding", &usage).unwrap();
+        }
+        let db = store.connection.lock().unwrap();
+        db.query_row("SELECT 1 FROM sync_outbox a JOIN sync_outbox b ON a.new_revision_id=b.base_revision_id
+            JOIN ai_preferences p ON p.revision_id=b.new_revision_id
+            WHERE json_extract(b.payload_json,'$.max_tokens')=200
+            AND NOT EXISTS(SELECT 1 FROM sync_outbox WHERE payload_json LIKE '%SENSITIVE%')
+            AND (SELECT count(*) FROM sync_outbox WHERE resource_type='ai_call')=1",
+            [], |_| Ok(())).unwrap();
+    }
+
+    #[test]
+    fn sync_history_links_unlinks_and_deletes() {
+        for workspace in [true, false] {
+            let store = LocalStore::open(Path::new(":memory:")).unwrap();
+            let w = store.request("/api/workspaces", "POST", Some(r#"{"name":"Chat"}"#));
+            let wid = w.body["workspace"]["id"].as_str().unwrap();
+            let c = store.request("/api/conversations", "POST",
+                Some(&json!({"workspaceId":wid}).to_string()));
+            let cid = c.body["conversation"]["id"].as_str().unwrap();
+            assert_eq!(store.prepare_chat(cid, "u", "question", None).status, 200);
+            let usage = ChatUsage { call_id: "event".into(), ..Default::default() };
+            store.record_chat_usage(cid, "test/model", "chat", &usage).unwrap();
+            let metadata = json!({
+                "sources":[{"noteId":"note","token":"SENSITIVE"}],
+                "toolEvents":[{"id":"ok","status":"完成","approval":"SENSITIVE"},
+                    {"id":"wait","status":"等待操作確認","detail":"SENSITIVE"}],
+                "timeline":[{"type":"tool","toolId":"ok"},{"type":"tool","toolId":"wait"}],
+                "proposal":{"body":"draft","apiKey":"SENSITIVE"}
+            });
+            assert_eq!(store.complete_chat(cid, "u", "a", "answer", "test/model", None,
+                &["event".into()], &metadata).status, 200);
+            let db = store.connection.lock().unwrap();
+            db.query_row("SELECT 1 FROM sync_outbox a JOIN sync_outbox m USING(group_id)
+                WHERE a.resource_id='event' AND json_extract(a.payload_json,'$.message_id')='a'
+                AND m.resource_id='a' AND m.payload_json NOT LIKE '%SENSITIVE%'
+                AND json_array_length(m.payload_json,'$.timeline')=1
+                AND json_extract(m.payload_json,'$.proposal.body')='draft'
+                AND json_extract(m.payload_json,'$.sources[0].noteId')='note'", [], |_| Ok(())).unwrap();
+            rollback_user_message(&db, cid, "u").unwrap();
+            db.query_row("SELECT 1 FROM ai_calls a JOIN sync_outbox o ON a.revision_id=o.new_revision_id
+                WHERE a.message_id IS NULL AND json_type(o.payload_json,'$.message_id')='null'
+                AND o.base_revision_id IS NOT NULL", [], |_| Ok(())).unwrap();
+            if workspace {
+                delete_workspace(&db, wid).unwrap();
+            } else {
+                delete_conversation(&db, cid).unwrap();
+            }
+            db.query_row("SELECT 1 FROM sync_outbox a JOIN sync_outbox c USING(group_id)
+                WHERE a.resource_id='event' AND c.resource_type='conversation'
+                AND json_extract(a.payload_json,'$.deleted')=1
+                AND (SELECT count(*) FROM sync_outbox WHERE resource_id='event')=4
+                AND NOT EXISTS(SELECT 1 FROM ai_calls)", [], |_| Ok(())).unwrap();
+        }
     }
 
     #[test]
@@ -6618,7 +6832,7 @@ mod tests {
             "SELECT (SELECT user_version FROM pragma_user_version), EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'note_tag_names')",
             [], |row| Ok((row.get(0)?, row.get(1)?)),
         ).unwrap();
-        assert_eq!(version, 10);
+        assert_eq!(version, 11);
         assert!(table_exists);
         let valid: i64 = store.connection.lock().unwrap().query_row(
             "SELECT count(*) FROM tag_pages p JOIN sync_outbox o ON p.id=o.resource_id
