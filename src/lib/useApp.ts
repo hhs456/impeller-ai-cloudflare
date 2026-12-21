@@ -2,6 +2,9 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { ApiError, api, apiResponse, deleteNoteRequest, downloadFile, isAccessFailure, redirectToAccess, saveNoteRequest } from "./api";
 import { createFrameBatcher, loadAndSelectVariant, mergeEmbeddingStatuses, mergeInterruptedAssistant, mergeOlderMessages, mergeToolEvent,
   noteConversationPayload, noteProposalPayload, resolveChatFollowState } from "./chat-state";
+import { attachMessageUsage, isVariantCarrier, mergeChatTransientMessage, mergeConversationUsage, normalizeVariants,
+  showCompletedVariant, showPendingVariant } from "./chat-messages";
+import { completeNoteList, sameNoteCacheGeneration } from "./note-snapshot";
 import { applyTheme, readStoredNumber, readTheme, writeStoredNumber } from "./theme";
 import { searchCompleteNotes } from "./note-search";
 import { EditorHistory } from "./editor-history";
@@ -11,7 +14,7 @@ import type { Theme } from "./theme";
 import { decodeWikiTarget, filterNotes, parseSourceIds, titleFromPath } from "./utils";
 import { buildNoteIndex, noteTagKey, parseNoteMarkdown, readNoteAliasKeys } from "../../shared/note-markdown";
 import type {
-  AiCallUsage, AgentActionApproval, AgentImportHandoff, Bootstrap, BrowserDownloadAction, ChatTimelineEntry, Conversation, ConversationPage, EditorMode, ImportItem, ImportTagItem, ManualMoveKind, ManualMovePreview, ManualMoveState, Message, MessageVariant, MobilePanel, ModelInfo,
+  AiCallUsage, AgentActionApproval, AgentImportHandoff, Bootstrap, BrowserDownloadAction, ChatTimelineEntry, Conversation, ConversationPage, EditorMode, ImportItem, ImportTagItem, ManualMoveKind, ManualMovePreview, ManualMoveState, Message, MobilePanel, ModelInfo,
   Note, Preferences, Provider, SaveState, SearchHit, SettingsPayload, Source, TagIndexStatus, TagRenamePreview,
   TagTarget, TagTargetNote, TagTargetNotesPage, TagTargetResolution, TagTargetsPage, ToolConsent, ToolEvent, WorkspaceTag, WorkspaceTagNote
 } from "./types";
@@ -33,67 +36,6 @@ type NoteCandidate = { body: string; version: number; path?: string };
 const SIDEBAR_KEY = "impeller.sidebarWidth";
 const CHAT_KEY = "impeller.chatWidth";
 const INDEX_RETRY_MS = [2_000, 4_000, 8_000, 16_000, 30_000, 60_000];
-
-function completeNoteList(value: unknown, workspaceId: string): Note[] | null {
-  if (!Array.isArray(value)) return null;
-  const ids = new Set<string>();
-  for (const note of value as Note[]) {
-    if (!note || typeof note.id !== "string" || !note.id || ids.has(note.id)
-      || note.workspace_id !== workspaceId || typeof note.path !== "string" || typeof note.title !== "string"
-      || typeof note.body !== "string" || !Number.isSafeInteger(note.version) || note.version < 0
-      || typeof note.embedding_status !== "string") return null;
-    ids.add(note.id);
-  }
-  return value as Note[];
-}
-
-function sameNoteCacheGeneration(left: NoteCacheGeneration | null, right: NoteCacheGeneration | null) {
-  return Boolean(left && right && left.scope === right.scope && left.workspace === right.workspace);
-}
-
-function isVariantCarrier(message: Message, anchor: string) {
-  return message.role === "assistant" && !message.is_control && !message.id.startsWith("pending-")
-    && message.reply_to_message_id === anchor;
-}
-
-function summarizeVariant(message: Message): MessageVariant {
-  return { id: message.id, created_at: message.created_at, summary: message.content.slice(0, 180),
-    length: message.content.length, has_reasoning: Boolean(message.has_reasoning || message.reasoning),
-    has_timeline: Boolean(message.timeline?.length) };
-}
-
-function normalizeVariants(carrier: Message): MessageVariant[] {
-  if (carrier.variants?.length) return carrier.variants;
-  return [summarizeVariant(carrier)];
-}
-
-function attachMessageUsage(messages: Message[], calls: AiCallUsage[]) {
-  const callsByMessage = new Map<string, AiCallUsage[]>();
-  for (const call of calls) if (call.message_id) {
-    callsByMessage.set(call.message_id, [...(callsByMessage.get(call.message_id) ?? []), call]);
-  }
-  const attach = (message: Message): Message => {
-    let context_summary = message.context_summary;
-    if (!context_summary && typeof message.context_json === "string") {
-      try { context_summary = JSON.parse(message.context_json) as Message["context_summary"]; } catch { /* malformed metadata */ }
-    }
-    let tools = message.tools;
-    if (!tools?.length && typeof message.tool_events_json === "string") {
-      try { tools = JSON.parse(message.tool_events_json) as ToolEvent[]; } catch { /* malformed metadata */ }
-    }
-    return { ...message, context_summary, tools, usage: callsByMessage.get(message.id) ?? [] };
-  };
-  return messages.map(attach);
-}
-
-function mergeChatTransientMessage(messages: Message[], transient: Message) {
-  const existingIndex = messages.findIndex((message) => message.id === transient.id);
-  if (existingIndex >= 0) return messages.map((message, index) => index === existingIndex ? transient : message);
-  const anchorIndex = messages.findIndex((message) => message.id === transient.reply_to_message_id);
-  const next = messages.slice();
-  next.splice(anchorIndex >= 0 ? anchorIndex + 1 : next.length, 0, transient);
-  return next;
-}
 
 type ActiveChatContext = {
   requestId: string;
@@ -2711,15 +2653,11 @@ export function useApp(dialogs: DialogActions) {
       context.message = { ...context.message, ...(priorVariants.length ? { variants: priorVariants,
         variant_ids: priorVariants.map((item) => item.id), variant_index: priorVariants.length - 1 } : {}) };
       if (conversationIdRef.current === targetConversation.id) setMessages((current) => {
-        const carrierIndex = current.findIndex((message) => isVariantCarrier(message, anchor));
         const pending: Message = { id: optimisticAssistantId, role: "assistant", content: "", activity: "正在準備請求",
           reply_to_message_id: anchor, created_at: nowIso,
           ...(priorVariants.length ? { variants: priorVariants, variant_ids: priorVariants.map((item) => item.id),
             variant_index: priorVariants.length - 1 } : {}) };
-        const cleaned = carrierIndex >= 0 ? current.filter((_, index) => index !== carrierIndex) : current.slice();
-        const idx = cleaned.findIndex((message) => message.id === anchor);
-        if (idx >= 0) cleaned.splice(idx + 1, 0, pending); else cleaned.push(pending);
-        return cleaned;
+        return showPendingVariant(current, anchor, pending);
       });
     } else if (!isApprovalResume && conversationIdRef.current === targetConversation.id) {
       setMessages((current) => [...current.filter((message) => message.id !== optimisticAssistantId),
@@ -2830,7 +2768,7 @@ export function useApp(dialogs: DialogActions) {
           try {
             callUsage.push(JSON.parse(data) as AiCallUsage);
             if (conversationIdRef.current === targetConversation.id && workspaceIdRef.current === context.workspaceId) {
-              setConversationUsage((current) => [...new Map([...current, ...callUsage].map((item) => [item.id, item])).values()]);
+              setConversationUsage((current) => mergeConversationUsage(current, callUsage));
             }
           } catch { /* Ignore malformed usage metadata. */ }
           eventName = "message"; return;
@@ -2942,7 +2880,7 @@ export function useApp(dialogs: DialogActions) {
           }, tools: toolsBuf.length ? [...toolsBuf] : undefined, timeline: timelineBuf.length ? [...timelineBuf] : undefined,
             has_reasoning: reasoningChunks.length > 0, pending_request_id: requestId });
         if (conversationIdRef.current === targetConversation.id && workspaceIdRef.current === context.workspaceId) {
-          setConversationUsage((current) => [...new Map([...current, ...callUsage].map((item) => [item.id, item])).values()]);
+          setConversationUsage((current) => mergeConversationUsage(current, callUsage));
         }
         return;
       }
@@ -2951,7 +2889,7 @@ export function useApp(dialogs: DialogActions) {
             tools: toolsBuf.length ? [...toolsBuf] : undefined, timeline: timelineBuf.length ? [...timelineBuf] : undefined,
             has_reasoning: reasoningChunks.length > 0, pending_request_id: requestId });
         if (conversationIdRef.current === targetConversation.id && workspaceIdRef.current === context.workspaceId) {
-          setConversationUsage((current) => [...new Map([...current, ...callUsage].map((item) => [item.id, item])).values()]);
+          setConversationUsage((current) => mergeConversationUsage(current, callUsage));
         }
         return;
       }
@@ -2970,15 +2908,8 @@ export function useApp(dialogs: DialogActions) {
       chatTransientMessages.current.set(targetConversation.id, { message: entry, previousSelectedReplyId: context.previousSelectedReplyId });
       if (workspaceIdRef.current === context.workspaceId && loginGenerationRef.current === context.loginGeneration
         && activeCacheScopeRef.current === context.cacheScope && conversationIdRef.current === targetConversation.id) {
-        setMessages((current) => {
-          const cleaned = current.filter((message) => message.id !== optimisticAssistantId && !isVariantCarrier(message, anchor));
-          const idx = cleaned.findIndex((message) => message.id === anchor);
-          const insert = (message: Message) => { const copy = [...cleaned]; if (idx >= 0) copy.splice(idx + 1, 0, message); else copy.push(message); return copy; };
-          const variants = [...priorVariants, summarizeVariant(entry)];
-          return insert({ ...entry, variant_ids: [...priorVariants.map((item) => item.id), assistantId],
-            variant_index: priorVariants.length, variants });
-        });
-        setConversationUsage((current) => [...new Map([...current, ...callUsage].map((item) => [item.id, item])).values()]);
+        setMessages((current) => showCompletedVariant(current, anchor, optimisticAssistantId, entry, priorVariants));
+        setConversationUsage((current) => mergeConversationUsage(current, callUsage));
       }
       pendingPreviousAnswers.current.delete(optimisticAssistantId);
       if (workspaceIdRef.current === context.workspaceId && loginGenerationRef.current === context.loginGeneration
