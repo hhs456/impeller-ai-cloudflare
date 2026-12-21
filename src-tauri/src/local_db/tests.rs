@@ -392,6 +392,30 @@ fn ai_preferences_persist_validate_and_seed_new_conversations() {
 }
 
 #[test]
+fn duplicate_note_path_preserves_original_and_outbox() {
+    let db = Connection::open_in_memory().unwrap();
+    migrate(&db).unwrap();
+    let ws = create_workspace(&db, Some(r#"{"name":"Test"}"#)).unwrap();
+    let create = |body: &str| {
+        let input = json!({"workspaceId": ws["workspace"]["id"], "path": "A.md", "body": body});
+        create_note(&db, Some(&input.to_string()))
+    };
+    let first = create("original").unwrap();
+    let id = first["note"]["id"].as_str().unwrap();
+    let before = note_row(&db, id).unwrap().unwrap();
+    let (status, error) = create("replacement").unwrap_err();
+    assert_eq!(status, 409);
+    assert_eq!(error["code"], "note_path_conflict");
+    let after = note_row(&db, id).unwrap().unwrap();
+    assert_eq!(after.value, before.value);
+    assert_eq!(after.revision_id, before.revision_id);
+    let count: i64 = db
+        .query_row("SELECT count(*) FROM sync_outbox WHERE resource_type='note'", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(count, 1);
+}
+
+#[test]
 fn sync_explicit_note_revision_does_not_enqueue() {
     let db = deletion_fixture();
     let tx = db.unchecked_transaction().unwrap();

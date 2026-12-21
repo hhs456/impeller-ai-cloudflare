@@ -2,7 +2,7 @@
 
 ## 交接摘要
 
-- **下一步 R3D-3** 分離筆記 CRUD 與版本管理，保留 Wiki 重驗及 outbox 同交易。先讀[架構索引](../architecture/index.md)及[本機資料導引](../architecture/local-data.md)。原 M5 5B 改為 S1，尚未開始。
+- **下一步 R4A** 分離 useApp 純資料轉換及對應測試，保留 AppController 契約。先讀[架構索引](../architecture/index.md)及[前端導引](../architecture/frontend.md)，核對對話顯示、分支與用量。原 M5 5B 改為 S1，尚未開始。
 - M1～M4 正式放行，不重新驗收。M5 4C、4D、R1 及 5A 已完成。R1 提交 `9e75c8d`，5A 提交 `04c217a`，SQLite schema v12。
 - P0 已核對 5A 六檔。提交時的 Roadmap 完整保留於 [v1.0 封存](local-first-roadmap-v1.md)。
 - 本文件為主要進度依據。舊版封存含 4C～5A 驗證證據，舊順序與下一步已失效。[產品原案](../../.kilo/plans/1797739480875-local-first-product.md)及[救援計畫](../../.kilo/plans/1797761617917-recover-local-first-m4-m6.md)保留作歷史參照。未調整的產品能力及安全門檻繼續有效。舊行為基準為 `a5bfda1dec016a1909100bf71b6570e0cd16bafa`。
@@ -52,7 +52,7 @@
 | R3C 已完成 | 抽離設定、工作區與查詢。核對 CRUD 及 scope。 |
 | R3D-1 已完成 | 分離標籤、索引、別名、合併及反向查詢。核對身分、範圍、級聯及 outbox 回滾。 |
 | R3D-2 已完成 | 分離 Wiki 與連結驗證。核對 QuickJS 交易內重驗、別名衝突、引用及移轉。 |
-| R3D-3 | 分離筆記 CRUD 與版本管理。保留路徑 fixture、唯一性、級聯、回滾與 outbox 同交易。 |
+| R3D-3 已完成 | 分離筆記 CRUD 與版本管理。保留路徑 fixture、唯一性、級聯、回滾與 outbox 同交易。 |
 | R4A | 分離 useApp 純轉換與測試。核對對話顯示、分支與用量。 |
 | R5A | 分離 native_ai 測試、憑證及用量。核對秘密邊界、估算、價格快照與結算。 |
 
@@ -128,4 +128,5 @@
 - R3B｜抽出 local_db/migration.rs，沿用連線設定、原升級順序、交易及 v12 schema。離線 Rust 4 項通過（新庫重開、v2 標籤、v9 訊息回滾重試、v11 待確認批次），58 項未選取。已提交 df8f0c0。
 - R3C｜設定、工作區與筆記查詢分至 settings.rs、workspace.rs、search.rs。14 個函式本體與原版一致，維持 v12。新增工作區改名衝突測試。離線 Rust 6 項通過，57 項未選取，涵蓋偏好與用量交易、重開、改名、級聯回滾及搜尋隔離。已提交 45f8623。
 - R3D-1｜標籤讀取與共用驗證集中於 tags.rs，索引、編輯與別名、刪除與合併、反向查詢各自拆分。35 個函式本體一致。離線 Rust 8 項通過、55 項未選取，涵蓋標籤身分、索引、跨工作區衝突、回滾、引用、合併與移轉。已提交 7b3294b。
-- R3D-2｜Wiki 快照、QuickJS 驗證與移轉連結解析移至 local_db/wiki.rs。8 個函式本體及測試用負載設定一致，保留交易邊界及資源限制。離線 Rust 4 項通過、59 項未選取，涵蓋重開、交易內重驗、刪除保護與移轉。下一步 R3D-3。
+- R3D-2｜Wiki 快照、QuickJS 驗證與移轉連結解析移至 local_db/wiki.rs。8 個函式本體及測試用負載設定一致，保留交易邊界及資源限制。離線 Rust 4 項通過、59 項未選取，涵蓋重開、交易內重驗、刪除保護與移轉。已提交 c44c45d。
+- R3D-3｜筆記 CRUD、版本、路徑與 Agent 改名移至 local_db/notes.rs。14 個函式本體一致，保留原交易及 schema v12。離線 Rust 7 項通過、57 項未選取，涵蓋重開、路徑、重複新增、指定 revision 不回送、刪除解除錨定、Wiki 重驗與移轉。下一步 R4A。

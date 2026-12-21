@@ -10,7 +10,8 @@
 
 | 情境 | 符號 | Rust 測試篩選 |
 |---|---|---|
-| 路徑、筆記儲存 | `normalize_note_path`、`update_note` → [wiki.rs](../../src-tauri/src/local_db/wiki.rs) 的 `validate_wiki_change` | `sync_note_paths`、`wiki_save_rechecks_membership_inside_transaction` |
+| 筆記新增與刪除 | [notes.rs](../../src-tauri/src/local_db/notes.rs) 的 `insert_note` 分配 revision 並記錄 outbox，`insert_note_row` 接受指定版本且不回送。刪除時 `delete_note` 同交易解除對話錨定。 | `duplicate_note_path_preserves_original_and_outbox`、`sync_explicit_note_revision_does_not_enqueue`、`sync_delete_note_checks_redirect_and_detaches_atomically` |
+| 路徑、筆記儲存 | [notes.rs](../../src-tauri/src/local_db/notes.rs) 的 `normalize_note_path`、`update_note` → [wiki.rs](../../src-tauri/src/local_db/wiki.rs) 的 `validate_wiki_change` | `sync_note_paths`、`wiki_save_rechecks_membership_inside_transaction` |
 | 偏好設定 | [settings.rs](../../src-tauri/src/local_db/settings.rs) 的 `update_settings` | `ai_preferences_persist_validate_and_seed_new_conversations` |
 | 工作區 CRUD | [workspace.rs](../../src-tauri/src/local_db/workspace.rs) 的 `workspace_exists`、`update_workspace` | `workspace_patch_preserves_revision_on_name_collision` |
 | 查詢與工作區隔離 | [search.rs](../../src-tauri/src/local_db/search.rs) 的 `list_notes`、`search_notes`、`keyword_notes` | `workspace_search_decodes_query_and_stays_in_scope` |
