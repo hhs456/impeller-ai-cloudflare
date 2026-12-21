@@ -91,11 +91,207 @@ impl From<rusqlite::Error> for Error {
     }
 }
 
+fn optional_id(value: Option<&Value>) -> Result<Option<&str>, Error> {
+    match value {
+        Some(Value::Null) => Ok(None),
+        Some(Value::String(id)) if !id.trim().is_empty() => Ok(Some(id)),
+        _ => Err(Error::Invalid),
+    }
+}
+
+fn project_history(kind: &str, id: &str, scope: &str, p: &Value) -> Result<Value, Error> {
+    let conversation = optional_id(p.get("conversation_id"))?;
+    let created = p["created_at"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or(Error::Invalid)?;
+    if conversation.unwrap_or("global") != scope || conversation == Some("global") {
+        return Err(Error::Invalid);
+    }
+    if kind == "message" {
+        let parent = optional_id(p.get("reply_to_message_id"))?;
+        let selected = optional_id(p.get("selected_reply_id"))?;
+        if conversation.is_none()
+            || parent == Some(id)
+            || selected == Some(id)
+            || !matches!(
+                (p["role"].as_str(), parent, selected),
+                (Some("user"), None, _) | (Some("assistant"), Some(_), None)
+            )
+            || p.get("is_control").is_some_and(|v| v != false && v != 0)
+            || !p["content"].is_string()
+            || !p["sources"].is_array()
+            || !(p["reasoning"].is_null() || p["reasoning"].is_string())
+            || !(p["proposal"].is_null() || p["proposal"].is_object())
+            || ["tool_events", "timeline"]
+                .iter()
+                .any(|k| !p[*k].is_null() && !p[*k].is_array())
+        {
+            return Err(Error::Invalid);
+        }
+        let metadata = super::portable_metadata(
+            &p["sources"],
+            &p["tool_events"],
+            &p["timeline"],
+            &p["proposal"],
+        );
+        return Ok(
+            json!({"conversationId":conversation,"role":p["role"],"content":p["content"],
+            "createdAt":created,"replyToMessageId":parent,"selectedReplyId":selected,
+            "reasoning":p["reasoning"],"sources":metadata["sources"],"toolEvents":metadata["tool_events"],
+            "timeline":metadata["timeline"],"proposal":metadata["proposal"]}),
+        );
+    }
+    let message = optional_id(p.get("message_id"))?;
+    if (message.is_some() && conversation.is_none())
+        || !matches!(
+            p["call_type"].as_str(),
+            Some("chat" | "proposal" | "embedding")
+        )
+        || ["model", "provider"]
+            .iter()
+            .any(|k| p[*k].as_str().is_none_or(|v| v.trim().is_empty()))
+        || ["usage_status", "cost_source"]
+            .iter()
+            .any(|k| !matches!(p[*k].as_str(), Some("actual" | "estimated" | "unavailable")))
+        || ["input_tokens", "output_tokens", "cached_tokens"]
+            .iter()
+            .any(|k| {
+                !matches!(p.get(*k), Some(Value::Null)) && p[*k].as_i64().is_none_or(|n| n < 0)
+            })
+        || [
+            "cost_usd",
+            "input_price_per_million",
+            "output_price_per_million",
+        ]
+        .iter()
+        .any(|k| {
+            !matches!(p.get(*k), Some(Value::Null))
+                && p[*k].as_f64().is_none_or(|n| !n.is_finite() || n < 0.0)
+        })
+    {
+        return Err(Error::Invalid);
+    }
+    Ok(
+        json!({"conversationId":conversation,"messageId":message,"createdAt":created,
+        "callType":p["call_type"],"provider":p["provider"],"model":p["model"],
+        "inputTokens":p["input_tokens"],"outputTokens":p["output_tokens"],"cachedTokens":p["cached_tokens"],
+        "costUsd":p["cost_usd"],"inputPricePerMillion":p["input_price_per_million"],
+        "outputPricePerMillion":p["output_price_per_million"],"usageStatus":p["usage_status"],"costSource":p["cost_source"]}),
+    )
+}
+
+// Validate each historical link at its operation, including forward references
+// within the same migration group. Unknown earlier bundles require a receiver check.
+fn validate_history(ops: &[Operation], initial: bool) -> Result<(), Error> {
+    let mut seen = HashMap::new();
+    let mut first = HashMap::new();
+    for op in ops {
+        first
+            .entry((op.resource_type.as_str(), op.resource_id.as_str()))
+            .or_insert(op);
+    }
+    for op in ops {
+        let kind = op.resource_type.as_str();
+        let key = (kind, op.resource_id.as_str());
+        let prior: Option<&Operation> = seen.insert(key, op);
+        if !matches!(kind, "message" | "ai_call") {
+            continue;
+        }
+        let Change::Upsert(data) = &op.change else {
+            continue;
+        };
+        if let Some(Operation {
+            change: Change::Upsert(old),
+            ..
+        }) = prior
+        {
+            if kind == "message"
+                && (old["role"] != data["role"]
+                    || old["replyToMessageId"] != data["replyToMessageId"])
+            {
+                return Err(Error::Invalid);
+            }
+        }
+        let lookup = |key| {
+            if let Some(target) = seen.get(&key) {
+                return Ok(Some(*target));
+            }
+            match first.get(&key) {
+                Some(target) if op.group_id.is_some() && target.group_id == op.group_id => {
+                    Ok(Some(*target))
+                }
+                // A later update or deletion can refer to a resource in a prior bundle.
+                target if !initial && target.is_none_or(|t| t.base_revision_id.is_some()) => {
+                    Ok(None)
+                }
+                _ => Err(Error::Invalid),
+            }
+        };
+        let scope = op.scope_id.as_str();
+        if scope != "global" {
+            match lookup(("conversation", scope))? {
+                Some(target) if !matches!(target.change, Change::Upsert(_)) => {
+                    return Err(Error::Invalid);
+                }
+                _ => (),
+            }
+        }
+        for (field, role) in [
+            ("replyToMessageId", "user"),
+            ("selectedReplyId", "assistant"),
+            ("messageId", "assistant"),
+        ] {
+            let Some(id) = data[field].as_str() else {
+                continue;
+            };
+            let Some(target) = lookup(("message", id))? else {
+                continue;
+            };
+            let Change::Upsert(m) = &target.change else {
+                return Err(Error::Invalid);
+            };
+            if target.scope_id != scope
+                || m["role"] != role
+                || (field == "selectedReplyId" && m["replyToMessageId"] != op.resource_id)
+            {
+                return Err(Error::Invalid);
+            }
+        }
+    }
+    // A tombstone must not strand a surviving link after rollback or cascade.
+    for (&(kind, _), op) in &seen {
+        if !matches!(kind, "message" | "ai_call") {
+            continue;
+        }
+        let Change::Upsert(data) = &op.change else {
+            continue;
+        };
+        for (field, target) in [
+            ("conversationId", "conversation"),
+            ("replyToMessageId", "message"),
+            ("selectedReplyId", "message"),
+            ("messageId", "message"),
+        ] {
+            if let Some(id) = data[field].as_str() {
+                if seen
+                    .get(&(target, id))
+                    .is_some_and(|t| !matches!(t.change, Change::Upsert(_)))
+                {
+                    return Err(Error::Invalid);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn project(kind: &str, id: &str, scope: &str, raw: &str) -> Result<Change, Error> {
     match kind {
         "workspace" if id != scope => return Err(Error::Invalid),
         "ai_preferences" if id != "default" || scope != "global" => return Err(Error::Invalid),
-        "workspace" | "note" | "tag" | "conversation" | "ai_preferences" => (),
+        "workspace" | "note" | "tag" | "conversation" | "ai_preferences" | "message"
+        | "ai_call" => (),
         _ => return Err(Error::Unsupported),
     }
     let p: Value = serde_json::from_str(raw).map_err(|_| Error::Invalid)?;
@@ -144,6 +340,7 @@ fn project(kind: &str, id: &str, scope: &str, raw: &str) -> Result<Change, Error
             .ok_or(Error::Invalid)
     };
     let data = match kind {
+        "message" | "ai_call" => project_history(kind, id, scope, &p)?,
         "tag" => {
             let version = version()?;
             match p.get("status").map(Value::as_str) {
@@ -258,7 +455,7 @@ fn validate_references(ops: &[Operation], initial: bool) -> Result<(), Error> {
             return Err(Error::Invalid);
         }
     }
-    Ok(())
+    validate_history(ops, initial)
 }
 
 pub(crate) fn prepare(
@@ -396,7 +593,10 @@ pub(crate) fn prepare(
                             && group.is_some()
                             && matches!(change, Change::Tombstone)))
                         || Some(&prior) != base.as_ref()
-                        || (prior_scope != scope && (deleted || kind == "tag" || group.is_none()))
+                        || (prior_scope != scope
+                            && (deleted
+                                || matches!(kind.as_str(), "tag" | "message" | "ai_call")
+                                || group.is_none()))
                 })
                 || (deleted && base.is_none())
             {
@@ -487,6 +687,214 @@ mod tests {
             Ok((r.get(0)?, r.get(1)?))
         })
         .unwrap()
+    }
+
+    fn history_fixture() -> (Connection, String) {
+        use super::super::{ChatUsage, LocalStore, create_conversation, select_answer_variant};
+        let store = LocalStore::open(std::path::Path::new(":memory:")).unwrap();
+        let c = {
+            let db = store.connection.lock().unwrap();
+            let ws = create_workspace(&db, Some(r#"{"name":"test"}"#)).unwrap();
+            let w = &ws["workspace"]["id"];
+            create_note(
+                &db,
+                Some(&json!({"workspaceId":w,"path":"test.md","body":"abc"}).to_string()),
+            )
+            .unwrap();
+            super::super::create_workspace_tag(
+                &db,
+                w.as_str().unwrap(),
+                Some(r#"{"name":"Topic"}"#),
+            )
+            .unwrap();
+            super::super::update_settings(&db,Some(r#"{"defaultModel":"openai/test","notesEnabled":true,"webEnabled":false,"temperature":0.5,"maxTokens":400,"maxToolCalls":3,"systemInstructions":"test"}"#),false).unwrap();
+            create_conversation(&db, Some(&json!({"workspaceId":w}).to_string()),false).unwrap()["conversation"]["id"].as_str().unwrap().to_owned()
+        };
+        let usage = ChatUsage {
+            call_id: "evt".into(),
+            input_tokens: Some(20),
+            output_tokens: Some(10),
+            cached_tokens: Some(3),
+            cost_usd: Some(0.01),
+            input_price_per_million: Some(2.5),
+            output_price_per_million: Some(5.0),
+            estimated_cost: true,
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            store
+                .record_openrouter_usage(
+                    None,
+                    "test/model",
+                    "embedding",
+                    &ChatUsage {
+                        call_id: "global-event".into(),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+        }
+        assert_eq!(store.prepare_chat(&c, "u", "question", None).status, 200);
+        store
+            .record_chat_usage(&c, "test/model", "chat", &usage)
+            .unwrap();
+        let metadata = json!({"sources":[{"noteId":"n","token":"SECRET"}],
+            "toolEvents":[{"id":"t","status":"完成","approval":"SECRET"}],
+            "timeline":[{"type":"tool","toolId":"t"}],"proposal":{"body":"draft","key":"SECRET"}});
+        assert_eq!(
+            store
+                .complete_chat(
+                    &c,
+                    "u",
+                    "a",
+                    "answer",
+                    "test/model",
+                    None,
+                    &["evt".into()],
+                    &metadata
+                )
+                .status,
+            200
+        );
+        assert_eq!(
+            store
+                .complete_chat(
+                    &c,
+                    "u",
+                    "b",
+                    "alternative",
+                    "test/model",
+                    None,
+                    &[],
+                    &json!({})
+                )
+                .status,
+            200
+        );
+        let db = store.connection.into_inner().unwrap();
+        select_answer_variant(&db, &c, "u", Some(r#"{"answerId":"a"}"#)).unwrap();
+        (db, c)
+    }
+
+    #[test]
+    fn four_c_frozen_history_and_retry() {
+        let (db, c) = history_fixture();
+        db.execute_batch("UPDATE sync_outbox SET payload_json=json_set(payload_json,'$.reasoning','saved',
+            '$.tool_events[0].approval','SECRET','$.tool_events[#]',json('{\"id\":\"pending\",\"status\":\"等待操作確認\",\"detail\":\"SECRET\"}'),
+            '$.sources[0].token','SECRET','$.proposal.key','SECRET') WHERE resource_id='a';
+            UPDATE sync_outbox SET payload_json=json_set(payload_json,'$.credential','SECRET') WHERE resource_type='ai_call'").unwrap();
+        let bytes = prepare(&db, "local", None).unwrap().unwrap();
+        assert!(!std::str::from_utf8(&bytes).unwrap().contains("SECRET"));
+        let b: Value = serde_json::from_slice(&bytes).unwrap();
+        let ops = b["operations"].as_array().unwrap();
+        assert_eq!(
+            ops.iter()
+                .map(|o| o["resourceType"].as_str().unwrap())
+                .collect::<HashSet<_>>()
+                .len(),
+            7
+        );
+        let last = |id: &str| ops.iter().rev().find(|o| o["resourceId"] == id).unwrap();
+        assert_eq!(
+            ops.iter()
+                .filter(|o| o["resourceId"] == "global-event")
+                .count(),
+            1
+        );
+        assert_eq!(last("global-event")["scopeId"], "global");
+        assert_eq!(last("u")["change"]["upsert"]["selectedReplyId"], "a");
+        let a = &last("a")["change"]["upsert"];
+        assert_eq!(a["replyToMessageId"], "u");
+        assert_eq!(a["reasoning"], "saved");
+        assert_eq!(a["proposal"]["body"], "draft");
+        assert_eq!(a["toolEvents"].as_array().unwrap().len(), 1);
+        assert_eq!(a["timeline"][0]["toolId"], "t");
+        assert_eq!(a["sources"][0]["noteId"], "n");
+        let evt = &last("evt")["change"]["upsert"];
+        assert_eq!(evt["messageId"], "a");
+        assert_eq!(evt["costSource"], "estimated");
+        assert_eq!(evt["cachedTokens"], 3);
+        assert_eq!(evt["inputPricePerMillion"], 2.5);
+        assert_eq!(last("evt")["groupId"], last("a")["groupId"]);
+        super::super::rollback_user_message(&db, &c, "u").unwrap();
+        assert_eq!(prepare(&db, "local", None).unwrap().unwrap(), bytes);
+        let rollback: Value =
+            serde_json::from_slice(&prepare(&db, "rollback", None).unwrap().unwrap()).unwrap();
+        assert!(
+            rollback["operations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .rev()
+                .find(|o| o["resourceId"] == "evt")
+                .unwrap()["change"]["upsert"]["messageId"]
+                .is_null()
+        );
+        super::super::delete_conversation(&db, &c).unwrap();
+        let deleted: Value =
+            serde_json::from_slice(&prepare(&db, "deleted", None).unwrap().unwrap()).unwrap();
+        for id in ["evt", "a", "b", "u"] {
+            assert!(
+                deleted["operations"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|o| o["resourceId"] == id && o["change"] == "tombstone")
+            );
+        }
+    }
+
+    #[test]
+    fn four_c_group_forward_reference_and_previous_bundle() {
+        let (db, _) = history_fixture();
+        // Initial migration can emit the selected question before its answer.
+        db.execute_batch("UPDATE sync_outbox SET group_id='migration' WHERE resource_type IN ('message','ai_call');
+            UPDATE sync_outbox SET payload_json=json_set(payload_json,'$.selected_reply_id','a')
+            WHERE resource_id='u' AND base_revision_id IS NULL").unwrap();
+        assert!(prepare(&db, "migration", None).unwrap().is_some());
+
+        // Keep only the latest selection, as after acknowledgement of the prefix.
+        db.execute_batch(
+            "DELETE FROM sync_outbox WHERE rowid < (SELECT max(rowid) FROM sync_outbox)",
+        )
+        .unwrap();
+        assert!(matches!(prepare(&db, "empty", None), Err(Error::Invalid)));
+        let bytes = prepare(&db, "later", Some("prior")).unwrap().unwrap();
+        let b: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            b["operations"][0]["change"]["upsert"]["selectedReplyId"],
+            "a"
+        );
+    }
+
+    #[test]
+    fn four_c_invalid_history_leaves_no_manifest() {
+        for (id, path, value) in [
+            ("a", "$.reply_to_message_id", "missing"),
+            ("u", "$.selected_reply_id", "u"),
+            ("a", "$.is_control", "1"),
+            ("evt", "$.message_id", "u"),
+            ("evt", "$.conversation_id", "wrong"),
+            ("evt", "$.input_tokens", "-1"),
+            ("evt", "$.cost_source", "unknown"),
+            ("global-event", "$.message_id", "a"),
+        ] {
+            let (db, _) = history_fixture();
+            db.execute("UPDATE sync_outbox SET payload_json=json_set(payload_json,?2,?3) WHERE resource_id=?1",params![id,path,value]).unwrap();
+            assert!(
+                matches!(prepare(&db, "local", None), Err(Error::Invalid)),
+                "{id} {path}"
+            );
+            assert_eq!(
+                db.query_row(
+                    "SELECT count(*) FROM local_meta WHERE key LIKE 'pending_upload:%'",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )
+                .unwrap(),
+                0
+            );
+        }
     }
 
     #[test]

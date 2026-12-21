@@ -1806,9 +1806,12 @@ fn get_conversation(connection: &Connection, id: &str, path: &str) -> Result<Val
 
 fn visible_timeline(value: Option<&str>) -> Value {
     let parsed = value.and_then(|value| serde_json::from_str::<Value>(value).ok());
-    let entries = parsed
-        .as_ref()
-        .and_then(Value::as_array)
+    timeline_entries(parsed.as_ref().unwrap_or(&Value::Null))
+}
+
+fn timeline_entries(value: &Value) -> Value {
+    let entries = value
+        .as_array()
         .into_iter()
         .flatten()
         .filter_map(|item| {
@@ -4387,7 +4390,13 @@ fn update_workspace(
 
 // Message scope follows the conversation even when its workspace changes.
 // Only display fields cross devices. Never serialize the continuation or approval objects.
-fn portable_message(db: &Connection, id: &str, raw: String) -> rusqlite::Result<String> {
+// Apply the same allowlist to live history and to frozen outbox snapshots.
+fn portable_metadata(
+    sources_raw: &Value,
+    events: &Value,
+    timeline: &Value,
+    proposal: &Value,
+) -> Value {
     fn fields(value: &Value, keys: &[&str]) -> Value {
         let mut out = json!({});
         for key in keys {
@@ -4402,38 +4411,47 @@ fn portable_message(db: &Connection, id: &str, raw: String) -> rusqlite::Result<
         Value::Array(value.as_array().into_iter().flatten().map(|v| fields(v,
             &["type", "title", "path", "noteId", "workspaceId", "excerpt", "url", "relation"])).collect())
     }
+    let mut payload = json!({"sources":sources(sources_raw)});
+    let tools: Vec<_> = events.as_array().into_iter().flatten()
+        .filter(|v| matches!(v["status"].as_str(), Some(
+            "筆記已變更" | "已讀取全文" | "讀取部分" | "沒有結果" |
+            "完成" | "失敗" | "未授權" | "參數無效" | "工具格式無效" | "已建立" | "已更新" |
+            "已重新命名" | "已套用提案" | "已切換回答版本" | "已編輯訊息" | "已回退訊息" |
+            "已建立提案" | "匯入完成" | "沒有找到" | "不支援" | "未建立" | "需要指定筆記" |
+            "缺少明確指令，未執行" | "未要求錨定" | "提案或版本無效，未套用" | "沒有相關指引" |
+            "目標不唯一，未執行" | "已提供瀏覽器下載" | "已預覽 ZIP 路徑與衝突")))
+        .map(|v| fields(v, &["id", "order", "name", "label", "status", "detail"])).collect();
+    let mut timeline = timeline_entries(timeline);
+    if let Some(entries) = timeline.as_array_mut() {
+        entries.retain(|e| e["type"] == "reasoning" || tools.iter().any(|t| t["id"] == e["toolId"]));
+    }
+    payload["tool_events"] = Value::Array(tools);
+    payload["timeline"] = timeline;
+    if proposal.is_object() {
+        payload["proposal"] = fields(proposal, &["proposalId", "noteId", "version", "base",
+            "body", "instruction", "summary"]);
+        payload["proposal"]["sources"] = sources(&proposal["sources"]);
+    }
+    payload
+}
+
+fn portable_message(db: &Connection, id: &str, raw: String) -> rusqlite::Result<String> {
     let mut payload: Value = serde_json::from_str(&raw).map_err(|_| rusqlite::Error::InvalidQuery)?;
-    payload["sources"] = sources(&payload["sources"]);
-    db.query_row("SELECT reasoning,tool_events_json,timeline_json,proposal_json FROM messages
+
+    let detail = db.query_row("SELECT reasoning,tool_events_json,timeline_json,proposal_json FROM messages
         WHERE id=?1 AND is_control=0", [id], |row| {
         let parse = |i: usize| -> rusqlite::Result<Value> {
             Ok(row.get::<_, Option<String>>(i)?.and_then(|v| serde_json::from_str(&v).ok())
                 .unwrap_or(Value::Null))
         };
-        let tools: Vec<_> = parse(1)?.as_array().into_iter().flatten()
-            .filter(|v| matches!(v["status"].as_str(), Some(
-                "筆記已變更" | "已讀取全文" | "讀取部分" | "沒有結果" |
-                "完成" | "失敗" | "未授權" | "參數無效" | "工具格式無效" | "已建立" | "已更新" |
-                "已重新命名" | "已套用提案" | "已切換回答版本" | "已編輯訊息" | "已回退訊息" |
-                "已建立提案" | "匯入完成" | "沒有找到" | "不支援" | "未建立" | "需要指定筆記" |
-                "缺少明確指令，未執行" | "未要求錨定" | "提案或版本無效，未套用" | "沒有相關指引" |
-                "目標不唯一，未執行" | "已提供瀏覽器下載" | "已預覽 ZIP 路徑與衝突")))
-            .map(|v| fields(v, &["id", "order", "name", "label", "status", "detail"])).collect();
-        let mut timeline = visible_timeline(row.get::<_, Option<String>>(2)?.as_deref());
-        if let Some(entries) = timeline.as_array_mut() {
-            entries.retain(|e| e["type"] == "reasoning" || tools.iter().any(|t| t["id"] == e["toolId"]));
-        }
         payload["reasoning"] = json!(row.get::<_, Option<String>>(0)?);
-        payload["tool_events"] = Value::Array(tools);
-        payload["timeline"] = timeline;
-        let proposal = parse(3)?;
-        if proposal.is_object() {
-            payload["proposal"] = fields(&proposal, &["proposalId", "noteId", "version", "base",
-                "body", "instruction", "summary"]);
-            payload["proposal"]["sources"] = sources(&proposal["sources"]);
-        }
-        Ok(())
+        Ok((parse(1)?, parse(2)?, parse(3)?))
     }).optional()?;
+    let (events, timeline, proposal) = detail.unwrap_or_default();
+    let metadata = portable_metadata(&payload["sources"], &events, &timeline, &proposal);
+    if let Value::Object(fields) = metadata {
+        payload.as_object_mut().ok_or(rusqlite::Error::InvalidQuery)?.extend(fields);
+    }
     Ok(payload.to_string())
 }
 
