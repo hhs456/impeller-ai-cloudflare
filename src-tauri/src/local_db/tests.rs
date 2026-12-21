@@ -1302,7 +1302,7 @@ fn tag_revision_chain_and_delete_rollback() {
             BEGIN SELECT RAISE(ABORT,'test failure'); END;").unwrap();
     let delete = || delete_tag(&db, workspace, id, Some(r#"{"version":2}"#));
     assert!(delete().is_err());
-    assert_eq!(load_tag_value(&db, workspace, id).unwrap().unwrap()["version"], 2);
+    assert_eq!(tags::load_tag_value(&db, workspace, id).unwrap().unwrap()["version"], 2);
     db.execute_batch("DROP TRIGGER reject_tag").unwrap();
     delete().unwrap();
     let mut stmt = db.prepare("SELECT base_revision_id,new_revision_id,payload_json

@@ -16,7 +16,11 @@
 | 查詢與工作區隔離 | [search.rs](../../src-tauri/src/local_db/search.rs) 的 `list_notes`、`search_notes`、`keyword_notes` | `workspace_search_decodes_query_and_stays_in_scope` |
 | 工作區移轉 | `agent_transfer_plan`、`execute_agent_transfer` | `workspace_transfer_preview_and_commit_revalidate_versions_and_links` |
 | 刪除與級聯 | `delete_note`、`delete_workspace` | `sync_delete_workspace_rolls_back_cascade_and_groups_revisions` |
-| 標籤 | `commit_tag_rewrite`、`update_tag_index` | `tag_revision_chain_and_delete_rollback` |
+| 標籤頁、名稱與版本 | [tags.rs](../../src-tauri/src/local_db/tags.rs) 的 `load_tag_value`、`tag_index_state`、`invalidate_tag_page_index` | `native_tag_index_tracks_versions_and_keeps_tag_pages` |
+| 標籤索引與重寫 | [index.rs](../../src-tauri/src/local_db/tags/index.rs) 的 `commit_tag_rewrite`、`update_tag_index` | `tag_index_records_new_identity_once` |
+| 編輯、改名與別名 | [edit.rs](../../src-tauri/src/local_db/tags/edit.rs) 的 `create_workspace_tag`、`rename_workspace_tag` | `native_tag_import_preserves_uuid_and_rejects_other_workspace_collision` |
+| 刪除與合併 | [merge.rs](../../src-tauri/src/local_db/tags/merge.rs) 的 `delete_tag`、`merge_tags` | `tag_revision_chain_and_delete_rollback`、`four_b_native_merge_and_delete` |
+| 標籤解析與反向查詢 | [lookup.rs](../../src-tauri/src/local_db/tags/lookup.rs) 的 `resolve_hashtag_key`、`list_hashtag_sources` | `tag_page_description_links_are_indexed_and_protect_target_deletion` |
 | 對話 | `visible_timeline`、`load_conversation_usage` | `conversation_history_pages_selected_variants_and_exports_raw_data` |
 | 升級 | `migrate`、[同步狀態](sync-backup.md) | `upgrades_existing_v2_tag_database_to_note_name_index`、`upgrade_preserves_legacy_pending` |
 

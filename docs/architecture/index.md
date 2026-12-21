@@ -9,7 +9,8 @@
 | 啟動、API 走錯環境 | [main.tsx](../../src/main.tsx) → [native-api.ts](../../src/lib/native-api.ts) → [lib.rs](../../src-tauri/src/lib.rs) | [前端](frontend.md) |
 | 編輯、切換、草稿 | [useApp.ts](../../src/lib/useApp.ts) → [editor-history.ts](../../src/lib/editor-history.ts) → [api.ts](../../src/lib/api.ts) | [前端](frontend.md) |
 | 筆記改名、別名、Wiki | [native-wiki-preview.ts](../../src/lib/native-wiki-preview.ts) → [local_db.rs](../../src-tauri/src/local_db.rs) → [wiki-impact.ts](../../shared/wiki-impact.ts) → [sync_outbox.rs](../../src-tauri/src/sync_outbox.rs) | [資料](local-data.md) |
-| 標籤或工作區移轉 | [native-tags.ts](../../src/lib/native-tags.ts) 或 [native-agent.ts](../../src/lib/native-agent.ts) → [local_db.rs](../../src-tauri/src/local_db.rs) → [sync_outbox.rs](../../src-tauri/src/sync_outbox.rs) | [資料](local-data.md) |
+| 標籤與索引 | [native-tags.ts](../../src/lib/native-tags.ts) → [tags.rs](../../src-tauri/src/local_db/tags.rs) → [sync_outbox.rs](../../src-tauri/src/sync_outbox.rs) | [資料](local-data.md) |
+| 工作區移轉 | [native-agent.ts](../../src/lib/native-agent.ts) → [local_db.rs](../../src-tauri/src/local_db.rs) → [sync_outbox.rs](../../src-tauri/src/sync_outbox.rs) | [資料](local-data.md) |
 | SQLite 升級 | [migration.rs](../../src-tauri/src/local_db/migration.rs) → [sync_history.sql](../../src-tauri/src/sync_history.sql) → [sync_store.sql](../../src-tauri/src/sync_store.sql) | [資料](local-data.md) |
 | 對話顯示、分支、匯出 | [chat-state.ts](../../src/lib/chat-state.ts) → [useApp.ts](../../src/lib/useApp.ts) → [native-conversation-export.ts](../../src/lib/native-conversation-export.ts) | [前端](frontend.md) |
 | 串流、取消、工具核准 | [native-api.ts](../../src/lib/native-api.ts) → [lib.rs](../../src-tauri/src/lib.rs) → [native_ai.rs](../../src-tauri/src/native_ai.rs) → [local_db.rs](../../src-tauri/src/local_db.rs) | [AI](ai.md) |
