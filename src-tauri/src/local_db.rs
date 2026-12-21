@@ -592,6 +592,7 @@ fn prepare_chat(
                 [conversation_id],
             )
             .map_err(database_error)?;
+        record_message(&transaction, request_id, &new_id("group"))?;
         transaction.commit().map_err(database_error)?;
     }
 
@@ -674,6 +675,9 @@ fn complete_chat(
             params![assistant_message_id, target_message_id, conversation_id],
         )
         .map_err(database_error)?;
+    let group = new_id("group");
+    record_message(&transaction, assistant_message_id, &group)?;
+    record_message(&transaction, target_message_id, &group)?;
     let mut usage_record = Value::Null;
     if let Some(usage) = usage {
         let (usage_status, cost_source) = usage.sources();
@@ -744,11 +748,64 @@ fn configure(connection: &Connection) -> Result<(), rusqlite::Error> {
 
 fn migrate(connection: &Connection) -> Result<(), rusqlite::Error> {
     let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    if version > 8 {
+    if version > 10 {
         return Err(rusqlite::Error::InvalidQuery);
     }
-    if version == 8 {
+    if version == 10 {
         return Ok(());
+    }
+    if version == 9 {
+        let tx = connection.unchecked_transaction()?;
+        tx.execute_batch(
+            "ALTER TABLE messages ADD COLUMN revision_id TEXT;
+             ALTER TABLE sync_outbox ADD COLUMN group_id TEXT;
+             CREATE VIEW sync_message_values AS
+             SELECT id, conversation_id, revision_id,
+                 json_object('id',id,'conversation_id',conversation_id,'role',role,
+                     'content',content,'created_at',created_at,'sources',json(sources),
+                     'reply_to_message_id',reply_to_message_id,'selected_reply_id',selected_reply_id) AS payload
+             FROM messages WHERE is_control=0;
+             UPDATE messages SET revision_id='rev_' || lower(hex(randomblob(16))) WHERE is_control=0;
+             INSERT INTO sync_outbox(op_id,resource_type,resource_id,scope_id,new_revision_id,payload_json,group_id)
+             SELECT 'op_' || lower(hex(randomblob(16))), 'message', id, conversation_id,
+                    revision_id, payload, 'initial_messages_' || conversation_id FROM sync_message_values;
+             PRAGMA user_version = 10;",
+        )?;
+        tx.commit()?;
+        return Ok(());
+    }
+    if version == 8 {
+        let tx = connection.unchecked_transaction()?;
+        // Before sync, the append-only outbox contains all explicit tag edits in rowid order.
+        tx.execute_batch(
+            "ALTER TABLE tag_pages ADD COLUMN revision_id TEXT;
+             CREATE TEMP TABLE tag_history AS
+             SELECT rowid AS seq, scope_id, resource_id, new_revision_id,
+                    lag(new_revision_id) OVER (PARTITION BY scope_id, resource_id ORDER BY rowid) AS base
+             FROM sync_outbox WHERE resource_type = 'tag';
+             CREATE INDEX tag_history_latest ON tag_history(scope_id, resource_id, seq);
+             UPDATE sync_outbox SET base_revision_id = h.base,
+                 payload_json = json_remove(payload_json, '$.use_count',
+                     CASE WHEN json_extract(payload_json, '$.status') = 'deleted' THEN '$.name' ELSE '$.use_count' END)
+             FROM tag_history h WHERE sync_outbox.rowid = h.seq;
+             UPDATE tag_pages SET revision_id = (
+                 SELECT new_revision_id FROM tag_history WHERE scope_id = tag_pages.workspace_id
+                 AND resource_id = tag_pages.id ORDER BY seq DESC LIMIT 1);
+
+             -- Indexing could create persistent tag identities without any outbox entry.
+             UPDATE tag_pages SET revision_id = 'rev_' || lower(hex(randomblob(16)))
+               WHERE revision_id IS NULL AND status = 'active';
+             INSERT INTO sync_outbox(op_id, resource_type, resource_id, scope_id, new_revision_id, payload_json)
+             SELECT 'op_' || lower(hex(randomblob(16))), 'tag', p.id, p.workspace_id, p.revision_id,
+                 json_object('id', p.id, 'name', p.name, 'description_md', p.description_md,
+                     'version', p.version, 'aliases', json_array())
+             FROM tag_pages p WHERE p.status = 'active' AND NOT EXISTS (
+                 SELECT 1 FROM tag_history o WHERE o.scope_id = p.workspace_id AND o.resource_id = p.id);
+             DROP TABLE temp.tag_history;
+             PRAGMA user_version = 9;",
+        )?;
+        tx.commit()?;
+        return migrate(connection);
     }
     if version == 7 {
         let transaction = connection.unchecked_transaction()?;
@@ -1992,25 +2049,21 @@ fn update_conversation(
 }
 
 fn delete_conversation(connection: &Connection, id: &str) -> Result<Value, (u16, Value)> {
+    let tx = connection.unchecked_transaction().map_err(database_error)?;
     let current =
-        conversation_by_id(connection, id)?.ok_or_else(|| failure_value(404, "找不到對話。"))?;
+        conversation_by_id(&tx, id)?.ok_or_else(|| failure_value(404, "找不到對話。"))?;
     let workspace_id = current["workspace_id"].as_str().unwrap_or("");
-    let base_revision = conversation_revision(connection, id)?;
-    let revision = new_id("rev");
-    let transaction = connection.unchecked_transaction().map_err(database_error)?;
-    transaction
-        .execute("DELETE FROM conversations WHERE id = ?1", [id])
-        .map_err(database_error)?;
-    record_operation(
-        &transaction,
-        "conversation",
-        id,
-        workspace_id,
-        Some(&base_revision),
-        &revision,
-        &json!({ "deleted": true }),
-    )?;
-    transaction.commit().map_err(database_error)?;
+    let base = conversation_revision(&tx, id)?;
+    let group = new_id("group");
+    record_message_deletions(&tx, id, None, &group)?;
+    tx.execute("DELETE FROM conversations WHERE id = ?1", [id]).map_err(database_error)?;
+    tx.execute(
+        "INSERT INTO sync_outbox(op_id,resource_type,resource_id,scope_id,base_revision_id,
+            new_revision_id,payload_json,group_id) VALUES(?1,'conversation',?2,?3,?4,?5,?6,?7)",
+        params![new_id("op"), id, workspace_id, base, new_id("rev"),
+            json!({"deleted":true}).to_string(), group],
+    ).map_err(database_error)?;
+    tx.commit().map_err(database_error)?;
     Ok(json!({ "ok": true }))
 }
 
@@ -2471,8 +2524,6 @@ fn update_tag_index(
                     "INSERT INTO tag_names(workspace_id, key, tag_id, label, is_primary) VALUES(?1, ?2, ?3, ?4, 1)",
                     params![workspace_id, key, tag_id, label],
                 ).map_err(database_error)?;
-                transaction.execute("INSERT INTO tag_page_tag_index(workspace_id, source_tag_id, indexed_version) VALUES(?1, ?2, 1)",
-                    params![workspace_id, tag_id]).map_err(database_error)?;
                 definitions_changed = true;
                 new_empty_pages.push(tag_id);
             }
@@ -2516,6 +2567,12 @@ fn update_tag_index(
     if definitions_changed {
         invalidate_tag_page_index(&transaction, workspace_id)?;
         for id in &new_empty_pages {
+            let name: String = transaction.query_row(
+                "SELECT name FROM tag_pages WHERE id = ?1", [id], |row| row.get(0),
+            ).map_err(database_error)?;
+            record_tag_operation(&transaction, id, workspace_id, &json!({
+                "id": id, "name": name, "description_md": "", "version": 1, "aliases": []
+            }))?;
             transaction.execute("INSERT INTO tag_page_tag_index(workspace_id, source_tag_id, indexed_version) VALUES(?1, ?2, 1)",
                 params![workspace_id, id]).map_err(database_error)?;
         }
@@ -2813,7 +2870,6 @@ fn create_workspace_tag(
         return Ok(json!({ "tag": tag, "existing": true }));
     }
     let id = import_id.map(str::to_owned).unwrap_or_else(|| Uuid::new_v4().to_string());
-    let revision = new_id("rev");
     transaction
         .execute(
             "INSERT INTO tag_pages(id, workspace_id, name, description_md) VALUES(?1, ?2, ?3, ?4)",
@@ -2831,15 +2887,7 @@ fn create_workspace_tag(
     }
     let value = json!({ "id": id, "name": name, "description_md": description,
         "version": 1, "aliases": [], "use_count": 0 });
-    record_operation(
-        &transaction,
-        "tag",
-        &id,
-        workspace_id,
-        None,
-        &revision,
-        &value,
-    )?;
+    record_tag_operation(&transaction, &id, workspace_id, &value)?;
     transaction.commit().map_err(database_error)?;
     Ok(json!({ "tag": value, "existing": false }))
 }
@@ -2867,7 +2915,6 @@ fn update_workspace_tag(
     if current["version"].as_i64() != Some(version) {
         return Err(failure_value(409, "標籤版本或索引狀態已變更，請重新載入。"));
     }
-    let revision = new_id("rev");
     let next_version = version + 1;
     let transaction = connection.unchecked_transaction().map_err(database_error)?;
     transaction
@@ -2880,15 +2927,7 @@ fn update_workspace_tag(
         .map_err(database_error)?;
     let updated = json!({ "id": tag_id, "name": current["name"], "description_md": description,
         "version": next_version, "aliases": current["aliases"], "use_count": current["use_count"] });
-    record_operation(
-        &transaction,
-        "tag",
-        tag_id,
-        workspace_id,
-        None,
-        &revision,
-        &updated,
-    )?;
+    record_tag_operation(&transaction, tag_id, workspace_id, &updated)?;
     transaction.commit().map_err(database_error)?;
     let index = tag_index_state(connection, workspace_id)?;
     let tagged_tags = if index["status"] == "ready" {
@@ -2966,7 +3005,6 @@ fn add_workspace_tag_alias(
         return Err(failure_value(409, "此名稱已屬於其他標籤頁。"));
     }
     let next_version = version + 1;
-    let revision = new_id("rev");
     let transaction = connection.unchecked_transaction().map_err(database_error)?;
     transaction.execute(
         "INSERT INTO tag_names(workspace_id, key, tag_id, label, is_primary) VALUES(?1, ?2, ?3, ?4, 0)",
@@ -2979,15 +3017,7 @@ fn add_workspace_tag_alias(
     aliases.push(json!(name));
     let updated = json!({ "id": tag_id, "name": current["name"], "description_md": current["description_md"],
         "version": next_version, "aliases": aliases, "use_count": current["use_count"] });
-    record_operation(
-        &transaction,
-        "tag",
-        tag_id,
-        workspace_id,
-        None,
-        &revision,
-        &updated,
-    )?;
+    record_tag_operation(&transaction, tag_id, workspace_id, &updated)?;
     transaction.commit().map_err(database_error)?;
     Ok(updated)
 }
@@ -3110,7 +3140,6 @@ fn rename_workspace_tag(
         .map_err(database_error)?
         .ok_or_else(|| failure_value(409, "標籤正名索引無效，請重新載入。"))?;
     let next_version = version + 1;
-    let revision = new_id("rev");
     let transaction = connection.unchecked_transaction().map_err(database_error)?;
     if new_key != previous_key {
         transaction.execute("UPDATE tag_names SET is_primary = 0 WHERE workspace_id = ?1 AND tag_id = ?2 AND key = ?3",
@@ -3132,15 +3161,7 @@ fn rename_workspace_tag(
     invalidate_tag_page_index(&transaction, workspace_id)?;
     let updated = load_tag_value(&transaction, workspace_id, tag_id)?
         .ok_or_else(|| failure_value(404, "找不到標籤。"))?;
-    record_operation(
-        &transaction,
-        "tag",
-        tag_id,
-        workspace_id,
-        None,
-        &revision,
-        &updated,
-    )?;
+    record_tag_operation(&transaction, tag_id, workspace_id, &updated)?;
     transaction.commit().map_err(database_error)?;
     Ok(json!({ "ok": true, "tag": updated }))
 }
@@ -3227,15 +3248,7 @@ fn remove_tag_alias(
     invalidate_tag_page_index(&transaction, workspace_id)?;
     let updated = load_tag_value(&transaction, workspace_id, tag_id)?
         .ok_or_else(|| failure_value(404, "找不到標籤。"))?;
-    record_operation(
-        &transaction,
-        "tag",
-        tag_id,
-        workspace_id,
-        None,
-        &new_id("rev"),
-        &updated,
-    )?;
+    record_tag_operation(&transaction, tag_id, workspace_id, &updated)?;
     transaction.commit().map_err(database_error)?;
     Ok(updated)
 }
@@ -3295,16 +3308,8 @@ fn delete_tag(
         updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE workspace_id = ?1 AND id = ?2 AND version = ?3 AND status = 'active'",
         params![workspace_id, tag_id, version]).map_err(database_error)?;
     invalidate_tag_page_index(&transaction, workspace_id)?;
-    let tombstone = json!({ "id": tag_id, "name": current["name"], "status": "deleted", "version": version + 1 });
-    record_operation(
-        &transaction,
-        "tag",
-        tag_id,
-        workspace_id,
-        None,
-        &new_id("rev"),
-        &tombstone,
-    )?;
+    let tombstone = json!({ "id": tag_id, "status": "deleted", "version": version + 1 });
+    record_tag_operation(&transaction, tag_id, workspace_id, &tombstone)?;
     transaction.commit().map_err(database_error)?;
     Ok(json!({ "ok": true }))
 }
@@ -3467,24 +3472,8 @@ fn merge_tags(
     let target_updated = load_tag_value(&transaction, workspace_id, target_id)?
         .ok_or_else(|| failure_value(404, "找不到目標標籤。"))?;
     let source_tombstone = json!({ "id": source_id, "status": "merged", "merged_into": target_id, "version": source_version + 1 });
-    record_operation(
-        &transaction,
-        "tag",
-        target_id,
-        workspace_id,
-        None,
-        &new_id("rev"),
-        &target_updated,
-    )?;
-    record_operation(
-        &transaction,
-        "tag",
-        source_id,
-        workspace_id,
-        None,
-        &new_id("rev"),
-        &source_tombstone,
-    )?;
+    record_tag_operation(&transaction, target_id, workspace_id, &target_updated)?;
+    record_tag_operation(&transaction, source_id, workspace_id, &source_tombstone)?;
     transaction.commit().map_err(database_error)?;
     let source = load_tag_value(connection, workspace_id, source_id)?;
     Ok(
@@ -4273,6 +4262,49 @@ fn update_workspace(
     Ok(json!({ "workspace": workspace }))
 }
 
+// Message scope follows the conversation even when its workspace changes.
+fn record_message(tx: &Transaction<'_>, id: &str, group: &str) -> Result<(), (u16, Value)> {
+    let revision = new_id("rev");
+    let count = tx.execute(
+        "INSERT INTO sync_outbox(op_id,resource_type,resource_id,scope_id,base_revision_id,
+             new_revision_id,payload_json,group_id)
+         SELECT ?1,'message',id,conversation_id,revision_id,?2,payload,?3
+         FROM sync_message_values WHERE id=?4",
+        params![new_id("op"), revision, group, id],
+    ).map_err(database_error)?;
+    if count != 1 {
+        return Err(failure_value(409, "訊息已變更或不存在。"));
+    }
+    tx.execute("UPDATE messages SET revision_id=?1 WHERE id=?2", params![revision, id])
+        .map_err(database_error)?;
+    Ok(())
+}
+
+// Snapshot descendants before SQLite cascades remove their revision IDs.
+fn record_message_deletions(
+    tx: &Transaction<'_>,
+    conversation: &str,
+    after: Option<(&str, &str)>,
+    group: &str,
+) -> Result<(), (u16, Value)> {
+    tx.execute(
+        "WITH RECURSIVE removed(id) AS (
+            SELECT id FROM messages WHERE conversation_id=?1 AND
+                (?2 IS NULL OR (id != ?2 AND (reply_to_message_id=?2 OR (created_at,id)>(?3,?2))))
+            UNION
+            SELECT m.id FROM messages m JOIN removed r ON m.reply_to_message_id=r.id
+        )
+        INSERT INTO sync_outbox(op_id,resource_type,resource_id,scope_id,base_revision_id,
+            new_revision_id,payload_json,group_id)
+        SELECT 'op_' || lower(hex(randomblob(16))), 'message', m.id, m.conversation_id,
+            m.revision_id, 'rev_' || lower(hex(randomblob(16))), ?4, ?5
+        FROM removed JOIN messages m ON m.id=removed.id WHERE m.is_control=0",
+        params![conversation, after.map(|v| v.0), after.map(|v| v.1),
+            json!({"deleted":true}).to_string(), group],
+    ).map_err(database_error)?;
+    Ok(())
+}
+
 fn select_answer_variant(
     connection: &Connection,
     conversation_id: &str,
@@ -4281,11 +4313,12 @@ fn select_answer_variant(
 ) -> Result<Value, (u16, Value)> {
     let input = parse_body(body)?;
     let answer_id = input.get("answerId").and_then(Value::as_str).unwrap_or("");
-    let valid: bool = connection
+    let transaction = connection.unchecked_transaction().map_err(database_error)?;
+    let valid: bool = transaction
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM messages a JOIN messages u
             ON u.id = a.reply_to_message_id AND u.role = 'user'
-         WHERE a.id = ?1 AND a.conversation_id = ?2 AND a.role = 'assistant'
+         WHERE a.id = ?1 AND a.conversation_id = ?2 AND a.role = 'assistant' AND a.is_control = 0
             AND u.id = ?3 AND u.conversation_id = ?2 AND u.is_control = 0)",
             params![answer_id, conversation_id, user_message_id],
             |row| row.get(0),
@@ -4294,10 +4327,12 @@ fn select_answer_variant(
     if !valid {
         return Err(failure_value(404, "回答版本不屬於指定訊息。"));
     }
-    connection.execute(
+    transaction.execute(
         "UPDATE messages SET selected_reply_id = ?1 WHERE id = ?2 AND conversation_id = ?3 AND role = 'user'",
         params![answer_id, user_message_id, conversation_id],
     ).map_err(database_error)?;
+    record_message(&transaction, user_message_id, &new_id("group"))?;
+    transaction.commit().map_err(database_error)?;
     Ok(json!({ "selected": true, "answerId": answer_id }))
 }
 
@@ -4337,6 +4372,8 @@ fn mutate_user_message(
         "SELECT created_at FROM messages WHERE id = ?1 AND conversation_id = ?2 AND role = 'user' AND is_control = 0",
         params![message_id, conversation_id], |row| row.get::<_, String>(0),
     ).optional().map_err(database_error)?.ok_or_else(|| failure_value(404, "找不到可編輯的使用者訊息。"))?;
+    let group = new_id("group");
+    record_message_deletions(&transaction, conversation_id, Some((message_id, &timestamp)), &group)?;
     transaction
         .execute(
             "DELETE FROM messages WHERE conversation_id = ?1 AND id != ?2 AND
@@ -4355,6 +4392,7 @@ fn mutate_user_message(
             params![message_id, conversation_id],
         ).map_err(database_error)?;
     }
+    record_message(&transaction, message_id, &group)?;
     transaction.execute(
         "UPDATE conversations SET updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?1",
         [conversation_id],
@@ -4914,6 +4952,29 @@ fn invalidate_tag_page_index(
     Ok(())
 }
 
+fn record_tag_operation(
+    tx: &Transaction<'_>,
+    id: &str,
+    workspace: &str,
+    value: &Value,
+) -> Result<(), (u16, Value)> {
+    let base: Option<String> = tx.query_row(
+        "SELECT revision_id FROM tag_pages WHERE workspace_id = ?1 AND id = ?2 AND version = ?3",
+        params![workspace, id, value["version"].as_i64()],
+        |row| row.get(0),
+    ).map_err(database_error)?;
+    let revision = new_id("rev");
+    tx.execute(
+        "UPDATE tag_pages SET revision_id = ?1 WHERE workspace_id = ?2 AND id = ?3",
+        params![revision, workspace, id],
+    ).map_err(database_error)?;
+    let mut payload = value.clone();
+    if let Some(fields) = payload.as_object_mut() {
+        fields.remove("use_count");
+    }
+    record_operation(tx, "tag", id, workspace, base.as_deref(), &revision, &payload)
+}
+
 fn record_operation(
     transaction: &Transaction<'_>,
     resource_type: &str,
@@ -5408,6 +5469,93 @@ mod tests {
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(path.with_extension("sqlite-wal"));
         let _ = fs::remove_file(path.with_extension("sqlite-shm"));
+    }
+
+    #[test]
+    fn sync_message_migration_preserves_links_and_excludes_control() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE messages(id TEXT PRIMARY KEY,conversation_id,role,content,created_at,
+                sources,reply_to_message_id,selected_reply_id,is_control);
+             CREATE TABLE sync_outbox(op_id TEXT PRIMARY KEY,resource_type,resource_id,scope_id,
+                base_revision_id,new_revision_id,payload_json);
+             INSERT INTO messages VALUES
+                ('u','c','user','question','1','[]',NULL,'a',0),
+                ('a','c','assistant','answer','2','[1]','u',NULL,0),
+                ('x','c','user','internal','3','[]',NULL,NULL,1);
+             PRAGMA user_version=9;",
+        ).unwrap();
+        migrate(&db).unwrap();
+        migrate(&db).unwrap();
+        let counts: (i64,i64,i64) = db.query_row(
+            "SELECT count(*),count(DISTINCT group_id),sum(m.revision_id=o.new_revision_id)
+             FROM sync_outbox o JOIN messages m ON m.id=o.resource_id WHERE scope_id='c'",
+            [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)),
+        ).unwrap();
+        assert_eq!(counts, (2,1,2));
+        let selected: String = db.query_row(
+            "SELECT json_extract(payload_json,'$.selected_reply_id') FROM sync_outbox WHERE resource_id='u'",
+            [], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(selected, "a");
+    }
+
+    #[test]
+    fn sync_message_groups_revisions_and_rolls_back_failures() {
+        let store = LocalStore::open(Path::new(":memory:")).unwrap();
+        let w = store.request("/api/workspaces", "POST", Some(r#"{"name":"Chat"}"#));
+        let c = store.request("/api/conversations", "POST",
+            Some(&json!({"workspaceId":w.body["workspace"]["id"]}).to_string()));
+        let cid = c.body["conversation"]["id"].as_str().unwrap();
+        assert_eq!(store.prepare_chat(cid, "u1", "question", None).status, 200);
+        for id in ["a1", "a2"] {
+            let result = store.complete_chat(cid, "u1", id, "answer", "openai/test-model",
+                None, &[], &json!({"sources":[{"path":"source.md"}],
+                    "proposal":{"internal":true},"toolEvents":["internal"],"timeline":["internal"]}));
+            assert_eq!(result.status, 200);
+        }
+        assert_eq!(store.prepare_chat(cid, "u2", "next", None).status, 200);
+        assert_eq!(store.complete_chat(cid, "u2", "a3", "answer", "openai/test-model",
+            None, &[], &Value::Null).status, 200);
+        let db = store.connection.lock().unwrap();
+        select_answer_variant(&db, cid, "u1", Some(r#"{"answerId":"a1"}"#)).unwrap();
+        let count = |sql: &str| db.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!(count("SELECT count(*) FROM sync_outbox WHERE resource_type='message'"), 9);
+        assert_eq!(count("SELECT count(*) FROM sync_outbox WHERE payload_json LIKE '%internal%'"), 0);
+        assert_eq!(count("SELECT count(*) FROM sync_outbox a JOIN sync_outbox u USING(group_id)
+            WHERE a.resource_id='a1' AND u.resource_id='u1'
+            AND json_extract(a.payload_json,'$.sources[0].path')='source.md'
+            AND json_extract(u.payload_json,'$.selected_reply_id')='a1'"), 1);
+        db.execute_batch("CREATE TEMP TRIGGER reject_edit BEFORE INSERT ON sync_outbox
+            WHEN NEW.resource_id='u1' BEGIN SELECT RAISE(ABORT,'failure'); END;").unwrap();
+        assert!(mutate_user_message(&db, cid, "u1", Some("edited")).is_err());
+        assert_eq!(count("SELECT count(*) FROM messages"), 5);
+        assert_eq!(count("SELECT count(*) FROM messages WHERE content='question' AND selected_reply_id='a1'"), 1);
+        assert_eq!(count("SELECT count(*) FROM sync_outbox WHERE resource_type='message'"), 9);
+        db.execute_batch("DROP TRIGGER reject_edit").unwrap();
+        mutate_user_message(&db, cid, "u1", Some("edited")).unwrap();
+        assert_eq!(count("SELECT count(*) FROM messages"), 1);
+        assert_eq!(count("SELECT count(*) FROM sync_outbox WHERE group_id=(
+            SELECT group_id FROM sync_outbox WHERE json_extract(payload_json,'$.content')='edited')
+            AND payload_json='{\"deleted\":true}'"), 4);
+        drop(db);
+        assert_eq!(store.complete_chat(cid, "u1", "a4", "answer", "openai/test-model",
+            None, &[], &Value::Null).status, 200);
+        let db = store.connection.lock().unwrap();
+        rollback_user_message(&db, cid, "u1").unwrap();
+        assert!(db.query_row("SELECT content='edited' AND selected_reply_id IS NULL FROM messages WHERE id='u1'",
+            [], |r| r.get::<_, bool>(0)).unwrap());
+        delete_conversation(&db, cid).unwrap();
+        let deleted: i64 = db.query_row("SELECT count(*) FROM sync_outbox WHERE group_id=(
+            SELECT group_id FROM sync_outbox WHERE resource_type='conversation'
+            AND json_extract(payload_json,'$.deleted')=1) AND payload_json='{\"deleted\":true}'",
+            [], |r| r.get(0)).unwrap();
+        assert_eq!(deleted, 2);
+        let broken: i64 = db.query_row("SELECT count(*) FROM (
+            SELECT base_revision_id,lag(new_revision_id) OVER(PARTITION BY resource_id ORDER BY rowid) AS prev
+            FROM sync_outbox WHERE resource_type='message') WHERE base_revision_id IS NOT prev",
+            [], |r| r.get(0)).unwrap();
+        assert_eq!(broken, 0);
     }
 
     #[test]
@@ -5963,6 +6111,69 @@ mod tests {
     }
 
     #[test]
+    fn tag_index_records_new_identity_once() {
+        let store = LocalStore::open(Path::new(":memory:")).unwrap();
+        let w = store.request("/api/workspaces", "POST", Some(r#"{"name":"Test"}"#));
+        let workspace = w.body["workspace"]["id"].as_str().unwrap();
+        let note = store.request("/api/notes", "POST", Some(&json!({
+            "workspaceId":workspace, "path":"auto.md", "body":"#Auto"
+        }).to_string()));
+        let db = store.connection.lock().unwrap();
+        let mut batch = json!({"notes":[{
+            "id":note.body["note"]["id"], "version":1,
+            "tags":[{"key":"auto","label":"Auto","occurrences":1}],
+            "names":[{"key":"auto","label":"Auto"}]
+        }], "tagPages":[]});
+        update_tag_index(&db, workspace, Some(&batch.to_string())).unwrap();
+        let id: String = db.query_row("SELECT id FROM tag_pages WHERE name='Auto'", [], |r| r.get(0)).unwrap();
+        batch["tagPages"] = json!([{"id":id, "version":1, "tags":[]}]);
+        update_tag_index(&db, workspace, Some(&batch.to_string())).unwrap();
+        let counts: (i64, i64) = db.query_row(
+            "SELECT count(*),sum(o.new_revision_id=p.revision_id) FROM sync_outbox o
+             JOIN tag_pages p ON p.id=o.resource_id AND p.workspace_id=o.scope_id
+             WHERE o.resource_type='tag' AND p.name='Auto'",
+            [], |r| Ok((r.get(0)?, r.get(1)?)),
+        ).unwrap();
+        assert_eq!(counts, (1, 1));
+    }
+
+    #[test]
+    fn tag_revision_chain_and_delete_rollback() {
+        let store = LocalStore::open(Path::new(":memory:")).unwrap();
+        let w = store.request("/api/workspaces", "POST", Some(r#"{"name":"Test"}"#));
+        let workspace = w.body["workspace"]["id"].as_str().unwrap();
+        let db = store.connection.lock().unwrap();
+        let created = create_workspace_tag(&db, workspace, Some(r#"{"name":"Private"}"#)).unwrap();
+        let id = created["tag"]["id"].as_str().unwrap();
+        update_workspace_tag(&db, workspace, id, Some(r#"{"version":1,"description":"private"}"#)).unwrap();
+        update_tag_index(&db, workspace, Some(&json!({
+            "notes": [], "tagPages": [{"id": id, "version": 2, "tags": []}]
+        }).to_string())).unwrap();
+        db.execute_batch("CREATE TEMP TRIGGER reject_tag BEFORE INSERT ON sync_outbox
+            BEGIN SELECT RAISE(ABORT,'test failure'); END;").unwrap();
+        let delete = || delete_tag(&db, workspace, id, Some(r#"{"version":2}"#));
+        assert!(delete().is_err());
+        assert_eq!(load_tag_value(&db, workspace, id).unwrap().unwrap()["version"], 2);
+        db.execute_batch("DROP TRIGGER reject_tag").unwrap();
+        delete().unwrap();
+        let mut stmt = db.prepare("SELECT base_revision_id,new_revision_id,payload_json
+            FROM sync_outbox WHERE resource_type='tag' AND resource_id=?1 ORDER BY rowid").unwrap();
+        let ops = stmt.query_map([id], |r| Ok((r.get::<_, Option<String>>(0)?,
+            r.get::<_, String>(1)?, r.get::<_, String>(2)?))).unwrap()
+            .collect::<Result<Vec<_>, _>>().unwrap();
+        assert_eq!(ops.len(), 3);
+        assert!(ops[0].0.is_none());
+        assert_eq!(ops[1].0.as_ref(), Some(&ops[0].1));
+        assert_eq!(ops[2].0.as_ref(), Some(&ops[1].1));
+        assert!(ops.iter().all(|op| !op.2.contains("use_count")));
+        assert_eq!(serde_json::from_str::<Value>(&ops[2].2).unwrap(),
+            json!({"id":id,"status":"deleted","version":3}));
+        let head: String = db.query_row("SELECT revision_id FROM tag_pages WHERE id=?1 AND status='deleted'",
+            [id], |r| r.get(0)).unwrap();
+        assert_eq!(head, ops[2].1);
+    }
+
+    #[test]
     fn native_tag_import_preserves_uuid_and_rejects_other_workspace_collision() {
         let store = LocalStore::open(Path::new(":memory:")).unwrap();
         let source = store.request("/api/workspaces", "POST", Some(r#"{"name":"Source"}"#));
@@ -6201,6 +6412,7 @@ mod tests {
             let connection = Connection::open(&path).unwrap();
             connection.execute_batch(
                 "CREATE TABLE workspaces(id TEXT PRIMARY KEY);
+                 CREATE TABLE conversations(id TEXT PRIMARY KEY);
                  CREATE TABLE notes(id TEXT PRIMARY KEY, workspace_id TEXT REFERENCES workspaces(id));
                  CREATE TABLE tag_pages(id TEXT PRIMARY KEY, workspace_id TEXT REFERENCES workspaces(id), name TEXT NOT NULL,
                    description_md TEXT NOT NULL DEFAULT '', version INTEGER NOT NULL DEFAULT 1, status TEXT NOT NULL DEFAULT 'active', merged_into TEXT);
@@ -6210,6 +6422,12 @@ mod tests {
                    PRIMARY KEY(workspace_id,note_id));
                  CREATE TABLE note_tag_tokens(workspace_id TEXT NOT NULL, note_id TEXT NOT NULL, key TEXT NOT NULL,
                    label TEXT NOT NULL, occurrences INTEGER NOT NULL, PRIMARY KEY(workspace_id,note_id,key));
+                 CREATE TABLE sync_outbox(op_id TEXT PRIMARY KEY, resource_type TEXT, resource_id TEXT,
+                     scope_id TEXT, base_revision_id TEXT, new_revision_id TEXT, payload_json TEXT);
+                 INSERT INTO workspaces VALUES('w');
+                 INSERT INTO tag_pages(id,workspace_id,name) VALUES('auto','w','Auto'),('t','w','Old');
+                 INSERT INTO sync_outbox VALUES('a','tag','t','w',NULL,'r1','{}'),
+                     ('b','tag','t','w',NULL,'r2','{}');
                  PRAGMA user_version = 2;",
             ).unwrap();
         }
@@ -6218,8 +6436,15 @@ mod tests {
             "SELECT (SELECT user_version FROM pragma_user_version), EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'note_tag_names')",
             [], |row| Ok((row.get(0)?, row.get(1)?)),
         ).unwrap();
-        assert_eq!(version, 6);
+        assert_eq!(version, 10);
         assert!(table_exists);
+        let valid: i64 = store.connection.lock().unwrap().query_row(
+            "SELECT count(*) FROM tag_pages p JOIN sync_outbox o ON p.id=o.resource_id
+             AND p.revision_id=o.new_revision_id WHERE (p.id='auto' AND o.base_revision_id IS NULL)
+             OR (p.id='t' AND o.base_revision_id='r1' AND p.revision_id='r2')",
+            [], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(valid, 2);
         drop(store);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(path.with_extension("sqlite-wal"));
