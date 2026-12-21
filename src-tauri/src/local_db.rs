@@ -12,6 +12,15 @@ pub(crate) mod semantic;
 #[allow(dead_code)]
 #[path = "sync_bundle.rs"]
 pub(crate) mod sync_bundle;
+#[allow(dead_code)]
+#[path = "sync_provider.rs"]
+pub(crate) mod sync_provider;
+#[path = "sync_outbox.rs"]
+mod sync_outbox;
+use sync_outbox::{
+    portable_message, record_grouped_tag, record_message, record_message_deletions,
+    record_operation, record_tag_operation, record_usage,
+};
 
 #[derive(Serialize)]
 pub struct ApiReply {
@@ -1503,12 +1512,7 @@ fn update_settings(
         params![model, notes_enabled.unwrap(), web_enabled.unwrap(), temperature.unwrap(),
             max_tokens.unwrap(), max_tool_calls.unwrap(), system_instructions.unwrap()],
     ).map_err(database_error)?;
-    let revision = new_id("rev");
-    tx.execute("INSERT INTO sync_outbox(op_id,resource_type,resource_id,scope_id,
-            base_revision_id,new_revision_id,payload_json)
-        SELECT ?1,'ai_preferences','default','global',revision_id,?2,payload FROM sync_preferences",
-        params![new_id("op"), revision]).map_err(database_error)?;
-    tx.execute("UPDATE ai_preferences SET revision_id=?1", [revision]).map_err(database_error)?;
+    sync_outbox::record_preferences(&tx)?;
     tx.commit().map_err(database_error)?;
     settings_payload(connection)
 }
@@ -2102,19 +2106,11 @@ fn delete_conversation(connection: &Connection, id: &str) -> Result<Value, (u16,
     let workspace_id = current["workspace_id"].as_str().unwrap_or("");
     let base = conversation_revision(&tx, id)?;
     let group = new_id("group");
-    tx.execute("INSERT INTO sync_outbox(op_id,resource_type,resource_id,scope_id,base_revision_id,
-            new_revision_id,payload_json,group_id)
-        SELECT 'op_'||lower(hex(randomblob(16))), 'ai_call',id,conversation_id,revision_id,
-            'rev_'||lower(hex(randomblob(16))),?2,?3 FROM ai_calls WHERE conversation_id=?1",
-        params![id, json!({"deleted":true}).to_string(), group]).map_err(database_error)?;
+    sync_outbox::record_usage_deletions(&tx, id, &group)?;
     record_message_deletions(&tx, id, None, &group)?;
     tx.execute("DELETE FROM conversations WHERE id = ?1", [id]).map_err(database_error)?;
-    tx.execute(
-        "INSERT INTO sync_outbox(op_id,resource_type,resource_id,scope_id,base_revision_id,
-            new_revision_id,payload_json,group_id) VALUES(?1,'conversation',?2,?3,?4,?5,?6,?7)",
-        params![new_id("op"), id, workspace_id, base, new_id("rev"),
-            json!({"deleted":true}).to_string(), group],
-    ).map_err(database_error)?;
+    record_operation(&tx, "conversation", id, workspace_id, Some(&base),
+        &new_id("rev"), &json!({"deleted":true}), Some(&group))?;
     tx.commit().map_err(database_error)?;
     Ok(json!({ "ok": true }))
 }
@@ -2123,24 +2119,7 @@ fn delete_workspace(connection: &Connection, id: &str) -> Result<Value, (u16, Va
     let tx = connection.unchecked_transaction().map_err(database_error)?;
     workspace_exists(&tx, id)?;
     let group = new_id("group");
-    // Capture the entire cascade before foreign keys remove its revision history.
-    tx.execute(
-        "WITH removed(kind, id, scope, base) AS (
-            SELECT 'message', m.id, m.conversation_id, m.revision_id
-            FROM messages m JOIN conversations c ON c.id=m.conversation_id
-            WHERE c.workspace_id=?1 AND m.is_control=0
-            UNION ALL SELECT 'ai_call', a.id, a.conversation_id, a.revision_id
-            FROM ai_calls a JOIN conversations c ON c.id=a.conversation_id WHERE c.workspace_id=?1
-            UNION ALL SELECT 'conversation', id, workspace_id, revision_id FROM conversations WHERE workspace_id=?1
-            UNION ALL SELECT 'note', id, workspace_id, revision_id FROM notes WHERE workspace_id=?1
-            UNION ALL SELECT 'tag', id, workspace_id, revision_id FROM tag_pages WHERE workspace_id=?1 AND status!='deleted'
-        )
-        INSERT INTO sync_outbox(op_id,resource_type,resource_id,scope_id,base_revision_id,
-            new_revision_id,payload_json,group_id)
-        SELECT 'op_' || lower(hex(randomblob(16))), kind, id, scope, base,
-            'rev_' || lower(hex(randomblob(16))), ?2, ?3 FROM removed",
-        params![id, json!({"deleted":true}).to_string(), group],
-    ).map_err(database_error)?;
+    sync_outbox::record_workspace_cascade(&tx, id, &group)?;
     let base: String = tx.query_row("DELETE FROM workspaces WHERE id=?1 RETURNING revision_id",
         [id], |row| row.get(0)).map_err(database_error)?;
     record_operation(&tx, "workspace", id, id, Some(&base), &new_id("rev"),
@@ -4095,10 +4074,10 @@ fn create_note(connection: &Connection, body: Option<&str>) -> Result<Value, (u1
     let path = input
         .get("path")
         .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim();
+        .unwrap_or("");
     let content = input.get("body").and_then(Value::as_str).unwrap_or("");
-    validate_path(path)?;
+    let normalized = normalize_note_path(path)?;
+    let path = normalized.as_str();
     workspace_exists(connection, workspace_id)?;
     let transaction = connection.unchecked_transaction().map_err(database_error)?;
     let result = insert_note(&transaction, workspace_id, path, content, None)?;
@@ -4115,14 +4094,7 @@ fn insert_note(
 ) -> Result<Value, (u16, Value)> {
     let id = new_id("note");
     let revision = new_id("rev");
-    let note = json!({ "id": id, "workspace_id": workspace_id, "path": path,
-        "title": title_from_path(path), "body": content, "version": 1,
-        "embedding_status": "pending" });
-
-    transaction.execute(
-        "INSERT INTO notes(id, workspace_id, path, title, body, version, revision_id) VALUES(?1, ?2, ?3, ?4, ?5, 1, ?6)",
-        params![id, workspace_id, path, title_from_path(path), content, revision],
-    ).map_err(|error| note_insert_error(error))?;
+    let note = insert_note_row(transaction, &id, workspace_id, path, content, &revision)?;
     record_operation(
         transaction,
         "note",
@@ -4135,6 +4107,42 @@ fn insert_note(
     )?;
 
     Ok(json!({ "note": note }))
+}
+
+// Row writes accept an explicit revision and never echo changes to the outbox.
+// Only the local wrapper allocates IDs and records an operation.
+fn insert_note_row(
+    transaction: &Transaction<'_>,
+    id: &str,
+    workspace_id: &str,
+    path: &str,
+    content: &str,
+    revision: &str,
+) -> Result<Value, (u16, Value)> {
+    let note = json!({ "id": id, "workspace_id": workspace_id, "path": path,
+        "title": title_from_path(path), "body": content, "version": 1,
+        "embedding_status": "pending" });
+
+    transaction.execute(
+        "INSERT INTO notes(id, workspace_id, path, title, body, version, revision_id) VALUES(?1, ?2, ?3, ?4, ?5, 1, ?6)",
+        params![id, workspace_id, path, title_from_path(path), content, revision],
+    ).map_err(|error| note_insert_error(error))?;
+    Ok(note)
+}
+
+#[cfg(test)]
+#[test]
+fn sync_note_paths() {
+    let cases: Vec<(String, Option<String>)> =
+        serde_json::from_str(include_str!("../../shared/note-paths.json")).unwrap();
+    for (input, expected) in cases {
+        assert_eq!(normalize_note_path(&input).ok(), expected, "{input:?}");
+        if let Some(path) = expected {
+            validate_snapshot_path(&path).unwrap();
+        }
+    }
+    assert!(validate_snapshot_path(".legacy/a:b.md").is_ok());
+    assert!(validate_snapshot_path("a\\b.md").is_err());
 }
 
 // Match shared/note-markdown.ts delimiters. Changed YAML can contain escaped alias keys.
@@ -4212,9 +4220,14 @@ fn update_note(
     let path = input
         .get("path")
         .and_then(Value::as_str)
-        .unwrap_or(&existing.path)
-        .trim();
-    validate_path(path)?;
+        .unwrap_or(&existing.path);
+    let normalized;
+    let path = if path == existing.path {
+        path
+    } else {
+        normalized = normalize_note_path(path)?;
+        normalized.as_str()
+    };
     if expected_version != existing.version {
         return Err((
             409,
@@ -4435,87 +4448,6 @@ fn portable_metadata(
     payload
 }
 
-fn portable_message(db: &Connection, id: &str, raw: String) -> rusqlite::Result<String> {
-    let mut payload: Value = serde_json::from_str(&raw).map_err(|_| rusqlite::Error::InvalidQuery)?;
-
-    let detail = db.query_row("SELECT reasoning,tool_events_json,timeline_json,proposal_json FROM messages
-        WHERE id=?1 AND is_control=0", [id], |row| {
-        let parse = |i: usize| -> rusqlite::Result<Value> {
-            Ok(row.get::<_, Option<String>>(i)?.and_then(|v| serde_json::from_str(&v).ok())
-                .unwrap_or(Value::Null))
-        };
-        payload["reasoning"] = json!(row.get::<_, Option<String>>(0)?);
-        Ok((parse(1)?, parse(2)?, parse(3)?))
-    }).optional()?;
-    let (events, timeline, proposal) = detail.unwrap_or_default();
-    let metadata = portable_metadata(&payload["sources"], &events, &timeline, &proposal);
-    if let Value::Object(fields) = metadata {
-        payload.as_object_mut().ok_or(rusqlite::Error::InvalidQuery)?.extend(fields);
-    }
-    Ok(payload.to_string())
-}
-
-fn record_usage(tx: &Transaction<'_>, id: &str, group: &str) -> Result<(), (u16, Value)> {
-    let revision = new_id("rev");
-    let count = tx.execute(
-        "INSERT INTO sync_outbox(op_id,resource_type,resource_id,scope_id,base_revision_id,
-             new_revision_id,payload_json,group_id)
-         SELECT ?1,'ai_call',id,scope,revision_id,?2,payload,?3 FROM sync_usage WHERE id=?4",
-        params![new_id("op"), revision, group, id],
-    ).map_err(database_error)?;
-    if count != 1 {
-        return Err(failure_value(409, "用量事件或訊息關聯無效。"));
-    }
-    tx.execute("UPDATE ai_calls SET revision_id=?1 WHERE id=?2", params![revision, id])
-        .map_err(database_error)?;
-    Ok(())
-}
-
-fn record_message(tx: &Transaction<'_>, id: &str, group: &str) -> Result<(), (u16, Value)> {
-    let revision = new_id("rev");
-    let raw = tx.query_row("SELECT payload FROM sync_message_values WHERE id=?1", [id],
-        |row| row.get(0)).map_err(database_error)?;
-    let payload = portable_message(tx, id, raw).map_err(database_error)?;
-    let count = tx.execute(
-        "INSERT INTO sync_outbox(op_id,resource_type,resource_id,scope_id,base_revision_id,
-             new_revision_id,payload_json,group_id)
-         SELECT ?1,'message',id,conversation_id,revision_id,?2,?5,?3
-         FROM messages WHERE id=?4 AND is_control=0",
-        params![new_id("op"), revision, group, id, payload],
-    ).map_err(database_error)?;
-    if count != 1 {
-        return Err(failure_value(409, "訊息已變更或不存在。"));
-    }
-    tx.execute("UPDATE messages SET revision_id=?1 WHERE id=?2", params![revision, id])
-        .map_err(database_error)?;
-    Ok(())
-}
-
-// Snapshot descendants before SQLite cascades remove their revision IDs.
-fn record_message_deletions(
-    tx: &Transaction<'_>,
-    conversation: &str,
-    after: Option<(&str, &str)>,
-    group: &str,
-) -> Result<(), (u16, Value)> {
-    tx.execute(
-        "WITH RECURSIVE removed(id) AS (
-            SELECT id FROM messages WHERE conversation_id=?1 AND
-                (?2 IS NULL OR (id != ?2 AND (reply_to_message_id=?2 OR (created_at,id)>(?3,?2))))
-            UNION
-            SELECT m.id FROM messages m JOIN removed r ON m.reply_to_message_id=r.id
-        )
-        INSERT INTO sync_outbox(op_id,resource_type,resource_id,scope_id,base_revision_id,
-            new_revision_id,payload_json,group_id)
-        SELECT 'op_' || lower(hex(randomblob(16))), 'message', m.id, m.conversation_id,
-            m.revision_id, 'rev_' || lower(hex(randomblob(16))), ?4, ?5
-        FROM removed JOIN messages m ON m.id=removed.id WHERE m.is_control=0",
-        params![conversation, after.map(|v| v.0), after.map(|v| v.1),
-            json!({"deleted":true}).to_string(), group],
-    ).map_err(database_error)?;
-    Ok(())
-}
-
 fn select_answer_variant(
     connection: &Connection,
     conversation_id: &str,
@@ -4631,8 +4563,7 @@ fn rename_agent_note(
     let new_path = input
         .get("newPath")
         .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim();
+        .unwrap_or("");
     let expected_version = input
         .get("expectedVersion")
         .and_then(Value::as_i64)
@@ -4641,7 +4572,7 @@ fn rename_agent_note(
     if note.version != expected_version {
         return Err(failure_value(409, "筆記版本已變更；未重新命名。"));
     }
-    validate_path(new_path)?;
+    let new_path = normalize_note_path(new_path)?;
     let snapshot = wiki_snapshot(connection, &note.workspace_id)?;
     let has_links = snapshot["notes"].as_array().is_some_and(|notes| {
         notes.iter().any(|other| {
@@ -5175,59 +5106,6 @@ fn invalidate_tag_page_index(
     Ok(())
 }
 
-fn record_tag_operation(
-    tx: &Transaction<'_>,
-    id: &str,
-    workspace: &str,
-    value: &Value,
-) -> Result<(), (u16, Value)> {
-    record_grouped_tag(tx, id, workspace, value, None)
-}
-
-fn record_grouped_tag(
-    tx: &Transaction<'_>,
-    id: &str,
-    workspace: &str,
-    value: &Value,
-    group: Option<&str>,
-) -> Result<(), (u16, Value)> {
-    let base: Option<String> = tx.query_row(
-        "SELECT revision_id FROM tag_pages WHERE workspace_id = ?1 AND id = ?2 AND version = ?3",
-        params![workspace, id, value["version"].as_i64()],
-        |row| row.get(0),
-    ).map_err(database_error)?;
-    let revision = new_id("rev");
-    tx.execute(
-        "UPDATE tag_pages SET revision_id = ?1 WHERE workspace_id = ?2 AND id = ?3",
-        params![revision, workspace, id],
-    ).map_err(database_error)?;
-    let mut payload = value.clone();
-    if let Some(fields) = payload.as_object_mut() {
-        fields.remove("use_count");
-    }
-    record_operation(tx, "tag", id, workspace, base.as_deref(), &revision, &payload, group)
-}
-
-fn record_operation(
-    transaction: &Transaction<'_>,
-    resource_type: &str,
-    resource_id: &str,
-    scope_id: &str,
-    base_revision_id: Option<&str>,
-    revision_id: &str,
-    payload: &Value,
-    group: Option<&str>,
-) -> Result<(), (u16, Value)> {
-    let payload =
-        serde_json::to_string(payload).map_err(|_| failure_value(500, "無法序列化本機資料。"))?;
-    transaction.execute(
-        "INSERT INTO sync_outbox(op_id, resource_type, resource_id, scope_id, base_revision_id, new_revision_id, payload_json, group_id)
-         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-        params![new_id("op"), resource_type, resource_id, scope_id, base_revision_id, revision_id, payload, group],
-    ).map_err(database_error)?;
-    Ok(())
-}
-
 fn parse_body(body: Option<&str>) -> Result<Value, (u16, Value)> {
     match body {
         Some(body) => {
@@ -5237,7 +5115,24 @@ fn parse_body(body: Option<&str>) -> Result<Value, (u16, Value)> {
     }
 }
 
-fn validate_path(path: &str) -> Result<(), (u16, Value)> {
+// Match worker/domain.ts, including ECMAScript trim and UTF-16 segment lengths.
+fn normalize_note_path(input: &str) -> Result<String, (u16, Value)> {
+    let path = input
+        .trim_matches(|c: char| c == '\u{feff}' || (c.is_whitespace() && c != '\u{85}'))
+        .replace('\\', "/");
+    if path.contains([':', '\0'])
+        || !path.to_ascii_lowercase().ends_with(".md")
+        || path.split('/').enumerate().any(|(i, part)| {
+            i >= 12 || part.is_empty() || part.starts_with('.') || part.encode_utf16().count() > 180
+        })
+    {
+        return Err(failure_value(400, "筆記路徑格式無效。"));
+    }
+    Ok(path)
+}
+
+// Frozen pre-R1 snapshots retain the old acceptance rules and exact bytes.
+fn validate_snapshot_path(path: &str) -> Result<(), (u16, Value)> {
     let invalid = path.is_empty()
         || path.len() > 300
         || !path.to_lowercase().ends_with(".md")
@@ -5247,7 +5142,7 @@ fn validate_path(path: &str) -> Result<(), (u16, Value)> {
             .split('/')
             .any(|part| part.is_empty() || part == "." || part == "..")
         || path.chars().any(char::is_control);
-    if invalid {
+    if invalid && !normalize_note_path(path).is_ok_and(|normalized| normalized == path) {
         Err(failure_value(400, "筆記路徑格式無效。"))
     } else {
         Ok(())
@@ -5703,6 +5598,19 @@ mod tests {
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(path.with_extension("sqlite-wal"));
         let _ = fs::remove_file(path.with_extension("sqlite-shm"));
+    }
+
+    #[test]
+    fn sync_explicit_note_revision_does_not_enqueue() {
+        let db = deletion_fixture();
+        let tx = db.unchecked_transaction().unwrap();
+        insert_note_row(&tx, "incoming", "w", "外部.md", "", "remote-rev").unwrap();
+        assert_eq!(note_row(&tx, "incoming").unwrap().unwrap().revision_id, "remote-rev");
+        let echoes: i64 = tx.query_row(
+            "SELECT count(*) FROM sync_outbox WHERE resource_id='incoming'",
+            [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(echoes, 0);
     }
 
     fn deletion_fixture() -> Connection {

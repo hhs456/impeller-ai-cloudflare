@@ -5,10 +5,10 @@
 | 項目 | 狀態 |
 |---|---|
 | 舊行為基準 | `a5bfda1dec016a1909100bf71b6570e0cd16bafa` |
-| 接手 HEAD | `1e9d8d8`，最近功能提交 `dacaf72`，接手時工作樹乾淨 |
+| 接手 HEAD | `40c181f`（M5 4D），接手時工作樹乾淨 |
 | 已放行 | M1～M4，M4 正式結案，不重新驗收 |
-| 最近完成 | M5 4D |
-| 下一步 | M5 R1 待開始 |
+| 最近完成 | M5 R1（工作樹未提交） |
+| 下一步 | M5 5A 待開始 |
 
 本文件是跨對話開發與進度追蹤的主要依據。保留 [產品原案](../../.kilo/plans/1797739480875-local-first-product.md) 及 [M4～M6 救援計畫](../../.kilo/plans/1797761617917-recover-local-first-m4-m6.md) 作為歷史紀錄。依使用者最新決策、AGENTS.md、本文件、原始需求及舊行為基準判定規格。未明確調整的功能表、成本、權限和放行條件繼續有效。以 git show 查舊行為，不用後續測試重新定義需求。
 
@@ -34,12 +34,12 @@ M5 已有 d9ceee5 標籤與訊息 revision、c0052b5 移轉與錨定群組、745
 ## 架構決策
 
 - 共用 React 經窄 IPC 進入原生用例。LocalStore 管理 SQLite 連線與交易，原生端重驗 scope、版本、引用及授權。禁止依賴 WebView 核准。網路期間釋放 DB 鎖，完成後以短交易重驗。
-- local_db.rs 約 6,940 行。R1 先抽同步紀錄，新增狀態表時整理 migration，保留原有 CRUD、外部介面、錯誤與交易界線。
+- local_db.rs 已於 R1 抽出同步紀錄，新增狀態表時整理 migration，保留原有 CRUD、外部介面、錯誤與交易界線。
 - useApp.ts 約 3,664 行。新增 useManualSync、useBackupRestore，保留現有編輯、聊天與導覽。同步後受控刷新，不覆蓋草稿、不觸發外部服務。
 - native_ai.rs 約 2,971 行。暫不拆分串流、取消、核准及結算。同步與 AI 使用獨立憑證。native_semantic.rs 保留現有邊界。
 - 按實際需求建立 sync_outbox（業務紀錄）、sync_bundle（格式與批次）、sync_store（狀態與去重）、sync_engine（手動流程）、sync_apply（交易套用）、sync_conflict（人工解決）、sync_provider（傳輸）、sync_crypto（加密）及 backup（快照與置換）。不預建空模組。
 - 原生前端仍引用 Worker 的 domain、capabilities、agent-actions、agent-operations、conversation-export。R2 檢查間接相依，只抽純規則至 shared，保留舊入口及公開網站。同步 Worker 獨立設定，禁止依賴核心 API、D1、Cron、Workers AI、Vectorize。
-- 舊 TS 路徑會正規化反斜線，檢查冒號、隱藏段、深度及單段長度。Rust 另有總位元組限制。R1 以繁中、Unicode、大小寫與邊界 fixture 對齊，不自動改既有路徑。依改動共用標籤、Wiki、訊息、工具分類、偏好及用量 fixture。保留 QuickJS Wiki 原生重驗。
+- 舊 TS 路徑會正規化反斜線，檢查冒號、隱藏段、深度及單段長度。Rust 舊版另有總位元組限制。R1 以繁中、Unicode、大小寫與邊界 fixture 對齊，不自動改既有路徑。依改動共用標籤、Wiki、訊息、工具分類、偏好及用量 fixture。保留 QuickJS Wiki 原生重驗。
 - 大型模組全面拆分、統一型別生成、刪除舊 Worker、雲端歷史清理及效能最佳化延後。排除 CRDT、多人共編、自動合併或同步、正式 D1 遷移、雙寫、附件及第二個正式 Provider。
 
 ## M5 手動同步
@@ -95,3 +95,11 @@ M5 已有 d9ceee5 標籤與訊息 revision、c0052b5 移轉與錨定群組、745
 - 本次設定安全上限 16,384 操作、64 MiB 編碼內容及單筆原始快照，超限回傳 Error::Limit，保留 outbox。分段依操作數及位元組數決定，單段最多 4 MiB。按序收齊並核對長度與 SHA-256 後只交付一份完整內容。
 - 離線 Rust 篩選測試共 9 項通過。初次 8 項通過，修正合成訊息空引用欄位與墓碑格式後單獨重跑 1 項通過。涵蓋初始 migration、513 筆交錯歷史與級聯墓碑、斷鏈、舊合併邊界、固定重試、缺段、竄改、SQLite 重開、超大單筆及操作數超限保留。git diff --check 通過。
 - 4D 離線格式與批次條件達成。重組仍需整包記憶體，未實測手機峰值或 64 MiB 邊界。未連線、未執行全套。實際傳輸、收件確認、接收端驗證與單次交易套用依 5B、6A／6B、9A／9B 執行。下一步 R1 待開始。
+
+### M5 R1 — 同步紀錄、Provider 與路徑相容性
+
+- 2026-12-22 已完成。起始 HEAD `40c181f`，工作樹原先乾淨，本次未提交。沿用 M4 放行及 4C、4D 的歷史與分段驗證。
+- 純重構部分將本機異動紀錄與級聯快照抽至 sync_outbox，Provider 契約移至 sync_provider 並保留舊入口。筆記底層新增可傳入指定 revision，不產生 outbox。本機包裝層仍配置 ID 並在同一交易記錄。未改 schema、IPC、批次格式或 migration。
+- 路徑行為另行調整。新增、改名及 AI 草稿依 Worker 正規化反斜線，限制 12 層、每段 180 個 UTF-16 單位，取消新路徑的 300 位元組限制。未改名的筆記與舊快照保留原值。快照相容檢查僅供投影。
+- 離線 Rust 篩選共 14 項、Vitest 路徑 2 項通過，涵蓋移轉、級聯、歷史、標籤、bundle、指定 revision 無回送及共用路徑 fixture。修正 PowerShell 編碼後重驗繁中與 emoji。git diff --check 通過。
+- R1 放行條件達成。未跑全套或真實服務。沿用 TS 規則會允許 NUL 以外的部分控制字元，未驗證長路徑與特殊字元的檔案系統匯出。完整接收端重驗與交易套用留待 6A／6B。下一步 5A 待開始。

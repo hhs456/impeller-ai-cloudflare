@@ -1,5 +1,5 @@
 //! Native upload preparation only. No IPC, network, acknowledgement or apply path.
-use super::{new_id, validate_path};
+use super::{new_id, validate_snapshot_path};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -65,30 +65,8 @@ impl Upload {
 const MAX_OPS: usize = 256;
 const MAX_BYTES: usize = 4 * 1024 * 1024;
 
-// One provider instance per endpoint. Cursors identify immutable chain entries.
-pub(crate) enum Commit {
-    Accepted { cursor: String },
-    StaleHead,
-}
-pub(crate) enum Receipt {
-    Committed { cursor: String },
-    Unconfirmed,
-}
-pub(crate) trait Provider {
-    type Error;
-    fn head(&self, dataset: &str) -> Result<Option<String>, Self::Error>;
-    fn fetch(&self, dataset: &str, cursor: &str) -> Result<Vec<u8>, Self::Error>;
-    // Atomically compare head and publish. A transport error requires receipt lookup.
-    fn commit(
-        &self,
-        dataset: &str,
-        expected_cursor: Option<&str>,
-        bundle_id: &str,
-        sealed: &[u8],
-    ) -> Result<Commit, Self::Error>;
-    // Only committed chain membership counts, even after head advances.
-    fn receipt(&self, dataset: &str, bundle_id: &str) -> Result<Receipt, Self::Error>;
-}
+#[allow(unused_imports)]
+pub(crate) use super::sync_provider::{Commit, Provider, Receipt};
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -447,7 +425,7 @@ fn project(kind: &str, id: &str, scope: &str, raw: &str) -> Result<Change, Error
         "workspace" => json!({"name":field("name")?, "description":field("description")?}),
         "note" => {
             let path = field("path")?;
-            validate_path(path).map_err(|_| Error::Invalid)?;
+            validate_snapshot_path(path).map_err(|_| Error::Invalid)?;
             if field("workspace_id")? != scope {
                 return Err(Error::Invalid);
             }

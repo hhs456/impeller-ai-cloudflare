@@ -1,7 +1,14 @@
+import pathCases from "../shared/note-paths.json";
 import { describe, expect, it } from "vitest";
 import { extractTags, extractWikiLinks, findMentionedNotes, normalizeNotePath, prioritizeNoteSources, resolveProposalWebEnabled, splitIntoChunks } from "./domain";
 
 describe("note paths", () => {
+  it("matches native input boundaries", () => {
+    for (const [input, expected] of pathCases) {
+      expect(normalizeNotePath(input!), input ?? "").toBe(expected);
+    }
+  });
+
   it("normalizes separators but rejects traversal and non-markdown files", () => {
     expect(normalizeNotePath("pages\\開發.md")).toBe("pages/開發.md");
     expect(normalizeNotePath("../secrets.md")).toBeNull();

@@ -1,6 +1,6 @@
 use super::super::{
     conversation_by_id, conversation_revision, insert_note, new_id, record_operation,
-    title_from_path, validate_path,
+    normalize_note_path, title_from_path,
 };
 use super::*;
 use sha2::{Digest, Sha256};
@@ -22,16 +22,7 @@ struct Draft {
 impl Draft {
     fn parse(args: &str) -> ReviewResult<Self> {
         let mut d: Self = serde_json::from_str(args).map_err(|_| "建立參數無效。")?;
-        d.path = d.path.trim().replace('\\', "/");
-        if validate_path(&d.path).is_err()
-            || d.path.contains(':')
-            || d.path.split('/').count() > 12
-            || d.path
-                .split('/')
-                .any(|part| part.starts_with('.') || part.encode_utf16().count() > 180)
-        {
-            return Err("筆記路徑無效。");
-        }
+        d.path = normalize_note_path(&d.path).map_err(|_| "筆記路徑無效。")?;
         d.body
             .get_or_insert_with(|| format!("# {}\n\n", title_from_path(&d.path)));
         Ok(d)
