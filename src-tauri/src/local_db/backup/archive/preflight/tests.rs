@@ -1,0 +1,220 @@
+use super::*;
+use crate::local_db::{create_note, create_workspace};
+use std::io::Write;
+
+fn fixture() -> Vec<u8> {
+    let db = Connection::open_in_memory().unwrap();
+    migration::migrate(&db).unwrap();
+    let ws = create_workspace(&db, Some(r#"{"name":"example"}"#)).unwrap();
+    let id = &ws["workspace"]["id"];
+    create_note(
+        &db,
+        Some(&json!({"workspaceId":id,"path":"a.md","body":"hello"}).to_string()),
+    )
+    .unwrap();
+    sync_bundle::prepare(&db, "local", None).unwrap().unwrap();
+    let mut bytes = vec![];
+    super::super::encode(&db, &mut bytes).unwrap();
+    bytes
+}
+
+fn changed(bytes: &[u8], mut change: impl FnMut(&mut Value)) -> Vec<u8> {
+    let mut output = vec![];
+    for line in bytes.lines() {
+        let mut record: Value = serde_json::from_str(&line.unwrap()).unwrap();
+        if record.get("sha256").is_some() {
+            break;
+        }
+        change(&mut record);
+        serde_json::to_writer(&mut output, &record).unwrap();
+        output.push(b'\n');
+    }
+    let digest = format!("{:x}", Sha256::digest(&output));
+    writeln!(output, "{}", json!({"sha256":digest})).unwrap();
+    output
+}
+
+#[test]
+fn pinned_batch_and_preview_round_trip() {
+    let bytes = fixture();
+    let staged = inspect(&bytes[..]).unwrap();
+    assert_eq!(staged.preview.notes, 1);
+    assert_eq!(staged.preview.pending, 1);
+    assert_eq!(staged.preview.bytes, bytes.len() as u64);
+    assert_eq!(
+        staged
+            .db
+            .query_row("SELECT body FROM notes", [], |r| r.get::<_, String>(0))
+            .unwrap(),
+        "hello"
+    );
+    assert!(
+        !serde_json::to_string(&staged.preview)
+            .unwrap()
+            .contains("hello")
+    );
+}
+
+#[test]
+fn rejects_damage_limits_and_resigned_invalid_records() {
+    let bytes = fixture();
+    assert!(read(&bytes[..], bytes.len() as u64 - 1, MAX_LINE).is_err());
+    assert!(read(&bytes[..], MAX_BYTES, 16).is_err());
+    assert!(inspect(&bytes[..bytes.len() - 1]).is_err());
+    let mut trailing = bytes.clone();
+    trailing.push(b'x');
+    assert!(inspect(&trailing[..]).is_err());
+    let mut corrupt = bytes.clone();
+    let pos = corrupt.windows(5).position(|w| w == b"hello").unwrap();
+    corrupt[pos] = b'j';
+    assert!(inspect(&corrupt[..]).is_err());
+    for (table, key, value) in [
+        ("", "schema", json!(13)),
+        ("", "version", json!(2)),
+        ("", "format", json!("other")),
+        ("notes", "workspace_id", json!("missing")),
+        ("notes", "revision_id", json!("bad")),
+        ("notes", "path", json!("../a.md")),
+        ("notes", "extra", json!("unexpected")),
+        ("sync_outbox", "base_revision_id", json!("cycle")),
+        ("sync_pending", "dataset_id", json!("wrong")),
+        ("sync_pending", "op_ids", json!(["wrong"])),
+        ("sync_pending", "parent_cursor", json!("wrong")),
+    ] {
+        let bad = changed(&bytes, |r| {
+            if table.is_empty() && r.get("format").is_some() {
+                r[key] = value.clone()
+            } else if r["table"] == table {
+                r["data"][key] = value.clone()
+            }
+        });
+        assert!(inspect(&bad[..]).is_err(), "{table}.{key}");
+    }
+}
+
+#[test]
+fn upgrades_logical_v11_in_isolation() {
+    let db = Connection::open_in_memory().unwrap();
+    migration::migrate(&db).unwrap();
+    create_workspace(&db, Some(r#"{"name":"legacy"}"#)).unwrap();
+    let mut bytes = vec![];
+    super::super::encode(&db, &mut bytes).unwrap();
+    let older = changed(&bytes, |r| {
+        if r.get("schema").is_some() {
+            r["schema"] = json!(11)
+        }
+    });
+    let staged = inspect(&older[..]).unwrap();
+    assert_eq!(staged.preview.header.schema, 11);
+    assert_eq!(
+        staged
+            .db
+            .pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))
+            .unwrap(),
+        12
+    );
+    staged.db.execute("DELETE FROM workspaces", []).unwrap();
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM workspaces", [], |r| r
+            .get::<_, i32>(0))
+            .unwrap(),
+        1
+    );
+}
+#[test]
+fn full_history_preserves_pinned_bytes_and_rejects_broken_branches() {
+    let (db, _) = sync_bundle::tests::history_fixture();
+    let expected = sync_bundle::prepare(&db, "local", None).unwrap().unwrap();
+    let mut bytes = vec![];
+    super::super::encode(&db, &mut bytes).unwrap();
+    let staged = inspect(&bytes[..]).unwrap();
+    let retry = sync_bundle::prepare(&staged.db, "local", None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        expected.parts().collect::<Vec<_>>(),
+        retry.parts().collect::<Vec<_>>()
+    );
+    for (table, key, value) in [
+        ("messages", "selected_reply_id", json!("missing")),
+        ("messages", "is_control", json!(1)),
+        (
+            "conversations",
+            "source_workspace_ids",
+            json!("[\"nonexistent\"]"),
+        ),
+        ("tag_names", "workspace_id", json!("other")),
+    ] {
+        let bad = changed(&bytes, |r| {
+            if r["table"] == table {
+                r["data"][key] = value.clone()
+            }
+        });
+        assert!(inspect(&bad[..]).is_err(), "{table}.{key}");
+    }
+}
+#[test]
+fn unpinned_chain_and_legacy_manifest_are_checked_separately() {
+    let db = Connection::open_in_memory().unwrap();
+    migration::migrate(&db).unwrap();
+    db.execute_batch(r#"
+        INSERT INTO workspaces(id,name,revision_id) VALUES('w','one','w1'),('other','two','w2');
+        INSERT INTO notes(id,workspace_id,path,title,body,version,revision_id)
+            VALUES('n','w','a.md','a','new',2,'r2');
+        INSERT INTO conversations(id,workspace_id,note_id,model,revision_id) VALUES('c','w','n','test/model','c1');
+        INSERT INTO sync_outbox(op_id,resource_type,resource_id,scope_id,base_revision_id,new_revision_id,payload_json)
+            VALUES('op1','note','n','w',NULL,'r1','{"id":"n","workspace_id":"w","path":"a.md","title":"a","body":"old","version":1}'),
+                  ('op2','note','n','w','r1','r2','{"id":"n","workspace_id":"w","path":"a.md","title":"a","body":"new","version":2}');
+    "#).unwrap();
+    let mut bytes = vec![];
+    super::super::encode(&db, &mut bytes).unwrap();
+    assert_eq!(inspect(&bytes[..]).unwrap().preview.operations, 2);
+    for (table, key, value) in [
+        ("sync_outbox", "base_revision_id", "unrelated"),
+        ("conversations", "workspace_id", "other"),
+        ("notes", "body", "diverged"),
+    ] {
+        let bad = changed(&bytes, |r| {
+            if r["table"] == table && r["data"]["op_id"] != "op1" {
+                r["data"][key] = json!(value)
+            }
+        });
+        assert!(inspect(&bad[..]).is_err(), "{table}.{key}");
+    }
+    sync_bundle::prepare(&db, "old", Some("previous"))
+        .unwrap()
+        .unwrap();
+    db.execute_batch("DELETE FROM sync_pending").unwrap();
+    let mut archive = vec![];
+    super::super::encode(&db, &mut archive).unwrap();
+    let staged = inspect(&archive[..]).unwrap();
+    assert_eq!(staged.preview.legacy_pending, 1);
+    assert_eq!(staged.preview.pending, 0);
+}
+
+#[test]
+fn writer_and_reader_share_inclusive_limits() {
+    let db = Connection::open_in_memory().unwrap();
+    migration::migrate(&db).unwrap();
+    let mut bytes = vec![];
+    super::super::encode(&db, &mut bytes).unwrap();
+    let size = bytes.len() as u64;
+    let longest = bytes
+        .split_inclusive(|b| *b == b'\n')
+        .map(|s| s.len())
+        .max()
+        .unwrap() as u64;
+    read(&bytes[..], size, longest).unwrap();
+    for (limit, line, ok) in [
+        (size, longest, true),
+        (size - 1, longest, false),
+        (size, longest - 1, false),
+    ] {
+        let mut out = vec![];
+        assert_eq!(
+            super::super::encode_limited(&db, &mut out, limit, line).is_ok(),
+            ok
+        );
+        assert_eq!(read(&out[..], limit, line).is_ok(), ok);
+    }
+}

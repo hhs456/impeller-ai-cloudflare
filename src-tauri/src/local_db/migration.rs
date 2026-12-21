@@ -9,10 +9,22 @@ pub(super) fn migrate(connection: &Connection) -> Result<(), rusqlite::Error> {
     if version == 12 {
         return Ok(());
     }
+    if version < 11 {
+        migrate_to_v11(connection)?;
+    }
+    let tx = connection.unchecked_transaction()?;
+    tx.execute_batch(include_str!("../sync_store.sql"))?;
+    tx.commit()
+}
+
+// Backup staging can populate v11 before the endpoint tables are introduced.
+pub(super) fn migrate_to_v11(connection: &Connection) -> Result<(), rusqlite::Error> {
+    let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
     if version == 11 {
-        let tx = connection.unchecked_transaction()?;
-        tx.execute_batch(include_str!("../sync_store.sql"))?;
-        return tx.commit();
+        return Ok(());
+    }
+    if version > 11 {
+        return Err(rusqlite::Error::InvalidQuery);
     }
     if version == 10 {
         let tx = connection.unchecked_transaction()?;
@@ -37,7 +49,7 @@ pub(super) fn migrate(connection: &Connection) -> Result<(), rusqlite::Error> {
             }
         }
         tx.commit()?;
-        return migrate(connection);
+        return migrate_to_v11(connection);
     }
     if version == 9 {
         let tx = connection.unchecked_transaction()?;
@@ -57,7 +69,7 @@ pub(super) fn migrate(connection: &Connection) -> Result<(), rusqlite::Error> {
              PRAGMA user_version = 10;",
         )?;
         tx.commit()?;
-        return migrate(connection);
+        return migrate_to_v11(connection);
     }
     if version == 8 {
         let tx = connection.unchecked_transaction()?;
@@ -90,7 +102,7 @@ pub(super) fn migrate(connection: &Connection) -> Result<(), rusqlite::Error> {
              PRAGMA user_version = 9;",
         )?;
         tx.commit()?;
-        return migrate(connection);
+        return migrate_to_v11(connection);
     }
     if version == 7 {
         let transaction = connection.unchecked_transaction()?;
@@ -147,7 +159,7 @@ pub(super) fn migrate(connection: &Connection) -> Result<(), rusqlite::Error> {
             PRAGMA user_version = 8;",
         )?;
         transaction.commit()?;
-        return migrate(connection);
+        return migrate_to_v11(connection);
     }
     if version == 6 {
         let transaction = connection.unchecked_transaction()?;
@@ -183,7 +195,7 @@ pub(super) fn migrate(connection: &Connection) -> Result<(), rusqlite::Error> {
             PRAGMA user_version = 7;",
         )?;
         transaction.commit()?;
-        return migrate(connection);
+        return migrate_to_v11(connection);
     }
     if version == 5 {
         let transaction = connection.unchecked_transaction()?;
@@ -202,7 +214,7 @@ pub(super) fn migrate(connection: &Connection) -> Result<(), rusqlite::Error> {
             PRAGMA user_version = 6;",
         )?;
         transaction.commit()?;
-        return migrate(connection);
+        return migrate_to_v11(connection);
     }
     if version == 4 {
         let transaction = connection.unchecked_transaction()?;
@@ -248,7 +260,7 @@ pub(super) fn migrate(connection: &Connection) -> Result<(), rusqlite::Error> {
             PRAGMA user_version = 5;",
         )?;
         transaction.commit()?;
-        return migrate(connection);
+        return migrate_to_v11(connection);
     }
     if version == 3 {
         let transaction = connection.unchecked_transaction()?;
@@ -272,7 +284,7 @@ pub(super) fn migrate(connection: &Connection) -> Result<(), rusqlite::Error> {
             PRAGMA user_version = 4;",
         )?;
         transaction.commit()?;
-        return migrate(connection);
+        return migrate_to_v11(connection);
     }
     if version == 2 {
         let transaction = connection.unchecked_transaction()?;
@@ -285,7 +297,7 @@ pub(super) fn migrate(connection: &Connection) -> Result<(), rusqlite::Error> {
         PRAGMA user_version = 3;",
         )?;
         transaction.commit()?;
-        return migrate(connection);
+        return migrate_to_v11(connection);
     }
 
     if version == 0 {
@@ -401,5 +413,5 @@ pub(super) fn migrate(connection: &Connection) -> Result<(), rusqlite::Error> {
         PRAGMA user_version = 3;",
     )?;
     transaction.commit()?;
-    migrate(connection)
+    migrate_to_v11(connection)
 }

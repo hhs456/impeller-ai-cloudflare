@@ -1,3 +1,6 @@
+#[allow(dead_code)]
+pub(crate) mod preflight;
+
 use super::super::{portable_metadata, sync_bundle};
 use rusqlite::{types::ValueRef, Connection, Row};
 use serde_json::{json, Value};
@@ -6,12 +9,19 @@ use std::{io::Write, path::Path};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
+const MAX_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_LINE: u64 = 64 * 1024 * 1024;
+
 // Only logical records leave the private snapshot. Discard partial output on error.
 pub(crate) fn write_archive(path: &Path, output: &mut impl Write) -> Result<()> {
     encode(&super::snapshot(path)?, output)
 }
 
 fn encode(db: &Connection, output: &mut impl Write) -> Result<()> {
+    encode_limited(db, output, MAX_BYTES, MAX_LINE)
+}
+
+fn encode_limited(db: &Connection, output: &mut impl Write, limit: u64, line_limit: u64) -> Result<()> {
     let schema: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
     if schema != 12 {
         return Err("unsupported snapshot schema".into());
@@ -27,16 +37,25 @@ fn encode(db: &Connection, output: &mut impl Write) -> Result<()> {
         return Err("missing snapshot identity".into());
     }
     let mut hash = Sha256::new();
-    let mut line = |record: Value| -> Result<()> {
+    let mut remaining = limit;
+    let mut line = |record: Value, digest: Option<&mut Sha256>| -> Result<()> {
         let mut bytes = serde_json::to_vec(&record)?;
         bytes.push(b'\n');
+        let size = bytes.len() as u64;
+        if size > line_limit || size > remaining {
+            return Err("backup exceeds preflight limits".into());
+        }
+        remaining -= size;
         output.write_all(&bytes)?;
-        hash.update(bytes);
+        if let Some(hash) = digest {
+            hash.update(bytes);
+        }
         Ok(())
     };
     line(
         json!({"format":"impeller-backup","version":1,"schema":schema,
         "datasetId":dataset,"sourceDeviceId":device,"createdAt":timestamp}),
+        Some(&mut hash),
     )?;
     let prefix = format!("pending_upload:{}:{}:", dataset.len(), dataset);
     for &(table, columns, suffix) in TABLES {
@@ -75,14 +94,10 @@ fn encode(db: &Connection, output: &mut impl Write) -> Result<()> {
                 }
                 _ => {}
             }
-            line(json!({"table":table,"data":data}))?;
+            line(json!({"table":table,"data":data}), Some(&mut hash))?;
         }
     }
-    writeln!(
-        output,
-        "{}",
-        json!({"sha256":format!("{:x}",hash.finalize())})
-    )?;
+    line(json!({"sha256": format!("{:x}", hash.finalize())}), None)?;
     output.flush()?;
     Ok(())
 }

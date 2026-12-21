@@ -37,9 +37,17 @@
 - [Manifest](../../src-tauri/gen/android/app/src/main/AndroidManifest.xml) 關閉自動備份，搭配 [舊版規則](../../src-tauri/gen/android/app/src/main/res/xml/backup_rules.xml) 及 [雲端與裝置移轉規則](../../src-tauri/gen/android/app/src/main/res/xml/data_extraction_rules.xml) 排除私庫。使用者匯出的副本由所選位置管理。
 - Windows 離線 Rust 篩選 `backup_export::`。Android 依 [原生庫建置](../../src-tauri/ANDROID.md) 檢查 arm64，並在 src-tauri/gen/android 執行 `./gradlew.bat --offline :app:compileArm64ReleaseKotlin :app:processArm64ReleaseResources`。實機需用隔離資料驗證選檔、取消、拒絕權限、寫入失敗清理及輸出摘要。
 
+## 還原預檢與預覽
+
+[preflight.rs](../../src-tauri/src/local_db/backup/archive/preflight.rs) 的 `inspect` 接收原生讀取串流。僅解析 JSON Lines v1。暫定整檔 512 MiB、每行 64 MiB（含 LF），超限拒絕。輸出端共用同一上限，計入摘要行，超限時呼叫端須丟棄部分輸出。核對標頭、時間、SHA-256、結尾與欄位白名單。schema 11 僅支援沿用 v1 業務欄位且沒有 v12 端點表的邏輯資料，以合成資料驗證。原始 SQLite 檔不在支援範圍。
+
+- 每次新建私有暫存庫。從 change 還原歷史 payload 後以 project 重驗。[validate.rs](../../src-tauri/src/local_db/backup/archive/preflight/validate.rs) 及 [invalid.sql](../../src-tauri/src/local_db/backup/archive/preflight/invalid.sql) 檢查 SQLite 完整性、外鍵、工作區、標籤、對話分支、用量、版本鏈及同步範圍。整份佇列重用 validate_references。固定批次依原裝置及父游標離線重建，核對摘要與 op 清單。
+- Preview 僅含來源資訊、摘要、大小及數量。legacyPending 是缺少固定批次紀錄的舊清單數，尚無法核對父游標及重試摘要，不能據此放行上傳。Staged 保有暫存連線，丟棄即關閉。來源 device_id 只供查驗，後續置換必須建立新身分。摘要無法認證來源，預覽也不構成置換授權。
+- [合成測試](../../src-tauri/src/local_db/backup/archive/preflight/tests.rs) 篩選 `local_db::backup::archive::preflight::`。同步核對升級時可另選 `upgrade_preserves_legacy_pending` 及 `upgrades_existing_v2_tag_database_to_note_name_index`。
+
 ## 尚待實作
 
-- **B4～B6** 串接預檢、還原與操作介面。驗證損毀、空間不足、斷電與雙平台回復。內容匯出不具此保證。
+- **B5～B6** 串接置換、回復、選檔讀取與操作介面。驗證損毀、空間不足、斷電與雙平台回復。內容匯出不具此保證。
 - **S1～S6** 串接上述模組。測試遺失回應、同筆衝突、不同資料合併、舊備份重新接入及交易回滾。替身測試不代表引擎已放行。
 - **U1～U3、C1～C4** 僅手動連線，確認無背景請求，驗證授權、費用及限額。實際 R2 驗證另需授權。
 

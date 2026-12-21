@@ -2,7 +2,7 @@
 
 ## 交接摘要
 
-- **B3 原生輸出已實作，待平台驗收**。依[同步與備份導引](../architecture/sync-backup.md)驗證 Windows 選檔與 Android SAF。後續 B4 預檢、B6 操作介面及 S1 尚未開始。
+- **下一步 B5** B4 原生串流預檢與預覽已實作。先讀[同步與備份導引](../architecture/sync-backup.md)及[資料導引](../architecture/local-data.md)，規劃回復點、置換與啟動復原。B3 仍待 Windows 選檔與 Android SAF 驗收。B6、S1 尚未開始。
 - M1～M4 正式放行，不重新驗收。M5 4C、4D、R1 及 5A 已完成。R1 提交 `9e75c8d`，5A 提交 `04c217a`，SQLite schema v12。
 - P0 已核對 5A 六檔。提交時的 Roadmap 完整保留於 [v1.0 封存](local-first-roadmap-v1.md)。
 - 本文件為主要進度依據。舊版封存含 4C～5A 驗證證據，舊順序與下一步已失效。[產品原案](../../.kilo/plans/1797739480875-local-first-product.md)及[救援計畫](../../.kilo/plans/1797761617917-recover-local-first-m4-m6.md)保留作歷史參照。未調整的產品能力及安全門檻繼續有效。舊行為基準為 `a5bfda1dec016a1909100bf71b6570e0cd16bafa`。
@@ -65,7 +65,7 @@
 | B1 已完成 | 10A | SQLite Online Backup API 建立一致快照，不直接複製活動庫。驗證 WAL、並行寫入及回滾。 |
 | B2 已完成 | 10A | 記錄格式、schema、資料集、時間及完整性。核對業務資料、歷史、revision、墓碑、outbox、待確認及去重狀態。排除秘密並檢查空白頁與附帶檔案無殘留。 |
 | B3 待平台驗收 | 10B | Windows 原生檔案選擇與 Android SAF 串流至外部位置。驗證取消、權限、空間不足、部分寫入及私庫排除 OS 自動備份。 |
-| B4 | 11A | 暫存預檢及預覽。檢查大小、格式、舊版升級、integrity_check、foreign_key_check、scope、引用與版本鏈。拒絕損毀和未知新版，確認前現庫不變。 |
+| B4 原生預檢已完成 | 11A | 暫存預檢及預覽。檢查大小、格式、舊版升級、integrity_check、foreign_key_check、scope、引用與版本鏈。拒絕損毀和未知新版，確認前現庫不變。 |
 | B5 | 11B | 暫停寫入與同步，收斂生成、索引及連線。建立回復點、記錄置換階段、啟動復原。測試斷電、鎖定及空間不足，只能回到完整原庫或還原庫。新裝置身分預設離線。 |
 | B6 | 新增 | useBackupRestore 提供備份、預覽、還原與回復點。兩平台同份合成資料互還，提示卸載、遺失及明文風險。 |
 
@@ -135,3 +135,4 @@
 - B1｜local_db/backup.rs 以獨立唯讀交易與 SQLite Online Backup API 建立私有暫存快照。Windows 離線 Rust 2 項通過、65 項未選取，涵蓋 WAL、未提交與回滾、分頁間並行提交及 integrity_check。未接 IPC 或檔案匯出。
 - B2｜JSON Lines v1 白名單封裝與 SHA-256。Windows 離線 Rust 2 項通過，補強後單項複驗通過。核對業務、歷史、版本、墓碑、固定批次、舊清單、去重與摘要，含來源 WAL 已刪標記及輸出無附帶檔。未知 schema 或操作拒絕完成。尚未驗證跨平台還原及重試。
 - B3｜export_backup 串接 Windows 新檔發布、Android SAF 與私庫備份排除。Windows 離線 Rust 2 項通過，涵蓋取消、部分寫入、模擬權限及空間不足、同名競爭、清理與短寫。Android arm64 Debug 原生庫、Release Kotlin 與資源離線編譯通過，核對 JNI 與合併 Manifest。尚未操作系統選檔器、實機 SAF、實際低空間及 OS 備份移轉。
+- B4｜獨立暫存庫、摘要與大小限制、schema 11 邏輯資料升級至 12、完整性與關聯檢查、原生預覽。Windows 離線 Rust 7 項通過（新增 5、升級回歸 2），另有讀寫共用上限及輸出回歸 2 項通過。含重算摘要後的錯誤引用、版本鏈、固定批次逐位元組重建及現庫隔離。上限暫定 512 MiB／行 64 MiB。尚未驗證 Android 記憶體峰值、實體大檔及平台讀取。

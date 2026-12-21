@@ -6,6 +6,8 @@
 
 調整 schema 或訊息欄位時，核對 [備份白名單](../../src-tauri/src/local_db/backup/archive.rs) 與 `portable_metadata`。原始快照僅供原生端讀取。備份只保存可攜資料，索引與 embedding 狀態須重建。
 
+[還原預檢](sync-backup.md)只在全新 SQLite 暫存庫載入白名單資料。[migration.rs](../../src-tauri/src/local_db/migration.rs) 的 `migrate_to_v11` 可供 schema 11 暫存庫先建立舊結構，填入資料後再由 `migrate` 補齊 v12。一般開庫仍以 `migrate` 升至 v12。預檢不取得 LocalStore 或現庫路徑。
+
 ## 寫入邊界
 
 - 先查下表指定模組，其餘符號查 [local_db.rs](../../src-tauri/src/local_db.rs)。沿既有連線追到交易提交位置，同時核對 [sync_outbox.rs](../../src-tauri/src/sync_outbox.rs) 的異動紀錄。跨領域寫入須一起成功或回滾。
