@@ -1,0 +1,21 @@
+# SQLite 與業務交易
+
+[lib.rs](../../src-tauri/src/lib.rs) 的 `run` 在 App 資料目錄開啟 impeller.sqlite，註冊 `LocalStore`。不要拿實際使用者資料庫做測試。一般請求經 `local_api_request` 進 [local_db.rs](../../src-tauri/src/local_db.rs)，沿 `request`、`request_with_web`、`route` 找業務處理。憑證、模型與語意設定先在 IPC 層分流。
+
+## 寫入邊界
+
+- 在 [local_db.rs](../../src-tauri/src/local_db.rs) 搜尋下表符號。沿既有連線追到交易提交位置，同時核對 [sync_outbox.rs](../../src-tauri/src/sync_outbox.rs) 的異動紀錄。跨領域寫入須一起成功或回滾。
+- Wiki 預覽不能取代交易內重驗。[build.rs](../../src-tauri/build.rs) 透過 [wiki-check.ts](../../src-tauri/wiki-check.ts) 打包 [wiki-impact.ts](../../shared/wiki-impact.ts) 供 QuickJS 執行。路徑相容性用 [note-paths.json](../../shared/note-paths.json)。
+- `migrate` 依 user_version 選擇升級路徑。v10 → v11 使用 [sync_history.sql](../../src-tauri/src/sync_history.sql)，v11 → v12 使用 [sync_store.sql](../../src-tauri/src/sync_store.sql)。保留拒絕未知新版及舊 pending 相容性。
+
+| 情境 | 符號 | Rust 測試篩選 |
+|---|---|---|
+| 路徑、筆記儲存 | `normalize_note_path`、`update_note`、`validate_wiki_change` | `sync_note_paths`、`wiki_save_rechecks_membership_inside_transaction` |
+| 查詢與工作區隔離 | `search_notes`、`keyword_notes` | `workspace_search_decodes_query_and_stays_in_scope` |
+| 工作區移轉 | `agent_transfer_plan`、`execute_agent_transfer` | `workspace_transfer_preview_and_commit_revalidate_versions_and_links` |
+| 刪除與級聯 | `delete_note`、`delete_workspace` | `sync_delete_workspace_rolls_back_cascade_and_groups_revisions` |
+| 標籤 | `commit_tag_rewrite`、`update_tag_index` | `tag_revision_chain_and_delete_rollback` |
+| 對話 | `visible_timeline`、`load_conversation_usage` | `conversation_history_pages_selected_variants_and_exports_raw_data` |
+| 升級 | `migrate`、[同步狀態](sync-backup.md) | `upgrades_existing_v2_tag_database_to_note_name_index`、`upgrade_preserves_legacy_pending` |
+
+目前主測試區在檔尾的 `mod tests`。另有獨立的 `sync_note_paths`，分離測試時保留其 fixture 相對路徑與測試可發現性。

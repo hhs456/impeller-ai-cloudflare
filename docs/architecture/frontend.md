@@ -1,0 +1,20 @@
+# 前端與本機傳輸
+
+## 入口
+
+[main.tsx](../../src/main.tsx) 在 native 模式動態載入 [native-api.ts](../../src/lib/native-api.ts)，以 [api.ts](../../src/lib/api.ts) 的 `setApiTransport` 註冊本機傳輸後才啟動 [App.tsx](../../src/App.tsx)。其他模式直接啟動。先查模式與傳輸，再追個別路由。
+
+[App.tsx](../../src/App.tsx) 使用 [useApp.ts](../../src/lib/useApp.ts) 的 `useApp` 及 `AppController` 契約。重構保留呼叫端與回傳結構。[native-api.ts](../../src/lib/native-api.ts) 會分流 Wiki、標籤、匯出及聊天，普通請求才經 `local_api_request` 進 [lib.rs](../../src-tauri/src/lib.rs)。
+
+## 定位與測試
+
+| 情境 | 搜尋位置與不變條件 | 選用 Vitest |
+|---|---|---|
+| 初始化、傳輸、寫入錯誤 | [useApp.ts](../../src/lib/useApp.ts) 的 `loadBootstrap`，[api.ts](../../src/lib/api.ts) 的 `saveNoteRequest`。保留版本及 Wiki 錯誤資訊。 | [api.test.ts](../../src/lib/api.test.ts)、[native-api.test.ts](../../src/lib/native-api.test.ts) |
+| 編輯與儲存 | [useApp.ts](../../src/lib/useApp.ts) 的 `commitDraft`、`saveNote`、`draftRevision`，再查 [editor-history.ts](../../src/lib/editor-history.ts)。舊回應不可蓋掉新草稿。 | [editor-history.test.ts](../../src/lib/editor-history.test.ts)、[useApp.test.ts](../../src/lib/useApp.test.ts) |
+| 工作區切換 | `selectNote`、`switchWorkspace`、[deferred-navigation.ts](../../src/lib/deferred-navigation.ts)、[workspace-view-state.ts](../../src/lib/workspace-view-state.ts)。分別檢查筆記及標籤草稿。 | [deferred-navigation.test.ts](../../src/lib/deferred-navigation.test.ts)、[workspace-view-state.test.ts](../../src/lib/workspace-view-state.test.ts) |
+| 對話分頁與分支 | `loadOlderMessages`、`normalizeVariants`、[chat-state.ts](../../src/lib/chat-state.ts)。區分顯示選版與持久歷史。 | [chat-state.test.ts](../../src/lib/chat-state.test.ts)、[useApp.test.ts](../../src/lib/useApp.test.ts) |
+| 匯出 | [native-conversation-export.ts](../../src/lib/native-conversation-export.ts)、[native-workspace-export.ts](../../src/lib/native-workspace-export.ts)。檢查對話版本與內容格式。 | [native-conversation-export.test.ts](../../src/lib/native-conversation-export.test.ts) |
+| Wiki 或標籤 | [native-wiki-preview.ts](../../src/lib/native-wiki-preview.ts)、[native-tags.ts](../../src/lib/native-tags.ts)。寫入後續看[原生交易](local-data.md)。 | [native-wiki.test.ts](../../src/lib/native-wiki.test.ts)、[native-tags.test.ts](../../src/lib/native-tags.test.ts) |
+
+[串流與工具](ai.md)另走 Tauri 命令。未來同步或還原後重新載入時，先收斂未保存草稿、未完成請求及生成。

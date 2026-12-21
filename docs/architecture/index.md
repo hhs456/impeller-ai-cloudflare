@@ -1,0 +1,35 @@
+# Impeller AI 架構索引
+
+先看 [Roadmap 交接摘要](../plans/local-first-roadmap.md) 確認當前關卡，再依下表選一份導引。每列從左到右是建議閱讀順序。搜尋符號即可定位，無須載入整個大檔。
+
+## 從修改需求找入口
+
+| 要改什麼 | 優先閱讀 | 驗證入口 |
+|---|---|---|
+| 啟動、API 走錯環境 | [main.tsx](../../src/main.tsx) → [native-api.ts](../../src/lib/native-api.ts) → [lib.rs](../../src-tauri/src/lib.rs) | [前端](frontend.md) |
+| 編輯、切換、草稿 | [useApp.ts](../../src/lib/useApp.ts) → [editor-history.ts](../../src/lib/editor-history.ts) → [api.ts](../../src/lib/api.ts) | [前端](frontend.md) |
+| 筆記改名、別名、Wiki | [native-wiki-preview.ts](../../src/lib/native-wiki-preview.ts) → [local_db.rs](../../src-tauri/src/local_db.rs) → [wiki-impact.ts](../../shared/wiki-impact.ts) → [sync_outbox.rs](../../src-tauri/src/sync_outbox.rs) | [資料](local-data.md) |
+| 標籤或工作區移轉 | [native-tags.ts](../../src/lib/native-tags.ts) 或 [native-agent.ts](../../src/lib/native-agent.ts) → [local_db.rs](../../src-tauri/src/local_db.rs) → [sync_outbox.rs](../../src-tauri/src/sync_outbox.rs) | [資料](local-data.md) |
+| SQLite 升級 | [local_db.rs](../../src-tauri/src/local_db.rs) → [sync_history.sql](../../src-tauri/src/sync_history.sql) → [sync_store.sql](../../src-tauri/src/sync_store.sql) | [資料](local-data.md) |
+| 對話顯示、分支、匯出 | [chat-state.ts](../../src/lib/chat-state.ts) → [useApp.ts](../../src/lib/useApp.ts) → [native-conversation-export.ts](../../src/lib/native-conversation-export.ts) | [前端](frontend.md) |
+| 串流、取消、工具核准 | [native-api.ts](../../src/lib/native-api.ts) → [lib.rs](../../src-tauri/src/lib.rs) → [native_ai.rs](../../src-tauri/src/native_ai.rs) → [local_db.rs](../../src-tauri/src/local_db.rs) | [AI](ai.md) |
+| 價格與用量 | [native_ai.rs](../../src-tauri/src/native_ai.rs) → [local_db.rs](../../src-tauri/src/local_db.rs) → [sync_outbox.rs](../../src-tauri/src/sync_outbox.rs) | [AI](ai.md) |
+| 搜尋及 embedding | [note-search.ts](../../src/lib/note-search.ts) → [local_db.rs](../../src-tauri/src/local_db.rs) → [native_semantic.rs](../../src-tauri/src/native_semantic.rs) | [AI](ai.md) |
+| 變更包、重試與端點 | [sync_bundle.rs](../../src-tauri/src/sync_bundle.rs) → [sync_store.rs](../../src-tauri/src/sync_store.rs) → [sync_provider.rs](../../src-tauri/src/sync_provider.rs) | [同步與備份](sync-backup.md) |
+
+## 相依方向
+
+- 原生模式由 React 經傳輸介面進 Tauri。Rust 管理 SQLite、交易、憑證與執行權限。前端可預覽，不能自行核准寫入。
+- SQLite 是各裝置正本。一般編輯只記本機異動。雲端交換須另由使用者觸發。現有內容匯出無法完整復原資料庫。
+- 原生前端仍引用部分 worker 純規則。改共用規則時檢查兩端使用處，不引入 D1、舊 Worker 執行環境或外部服務依賴。
+
+## 最小驗證
+
+在專案根目錄依導引選一個受影響案例。Rust 篩選要確認實際執行數大於零。Vitest 用現有本機相依。僅用隔離資料，禁止測試連往正式服務。
+
+~~~powershell
+cargo test --offline --manifest-path src-tauri/Cargo.toml --lib workspace_search_decodes_query_and_stays_in_scope
+npm test -- src/lib/editor-history.test.ts
+~~~
+
+拆檔時就地更新對應連結、符號及測試。進度與未來目錄只記在 Roadmap。
