@@ -62,6 +62,7 @@ struct Operation {
 #[serde(rename_all = "camelCase")]
 enum Change {
     Tombstone,
+    TagTombstone { version: i64 },
     Upsert(Value),
 }
 
@@ -93,18 +94,103 @@ impl From<rusqlite::Error> for Error {
 fn project(kind: &str, id: &str, scope: &str, raw: &str) -> Result<Change, Error> {
     match kind {
         "workspace" if id != scope => return Err(Error::Invalid),
-        "workspace" | "note" => (),
+        "ai_preferences" if id != "default" || scope != "global" => return Err(Error::Invalid),
+        "workspace" | "note" | "tag" | "conversation" | "ai_preferences" => (),
         _ => return Err(Error::Unsupported),
     }
     let p: Value = serde_json::from_str(raw).map_err(|_| Error::Invalid)?;
     if p == json!({"deleted":true}) {
-        return Ok(Change::Tombstone);
+        return if kind == "ai_preferences" {
+            Err(Error::Invalid)
+        } else {
+            Ok(Change::Tombstone)
+        };
     }
     let field = |key: &str| p[key].as_str().ok_or(Error::Invalid);
+    let flag = |key: &str| match p[key].as_i64() {
+        Some(0) => Ok(false),
+        Some(1) => Ok(true),
+        _ => Err(Error::Invalid),
+    };
+    let model = |key: &str| {
+        field(key).and_then(|m| super::valid_model_id(m).then_some(m).ok_or(Error::Invalid))
+    };
+    if kind == "ai_preferences" {
+        let instructions = field("system_instructions")?;
+        let temperature = p["temperature"].as_f64().ok_or(Error::Invalid)?;
+        let tokens = p["max_tokens"].as_i64().ok_or(Error::Invalid)?;
+        let calls = p["max_tool_calls"].as_i64().ok_or(Error::Invalid)?;
+        if p.get("deleted").is_some()
+            || instructions.encode_utf16().count() > 4000
+            || !(0.0..=2.0).contains(&temperature)
+            || !(1..=8192).contains(&tokens)
+            || !(1..=10).contains(&calls)
+        {
+            return Err(Error::Invalid);
+        }
+        return Ok(Change::Upsert(
+            json!({"defaultModel":model("default_model")?,
+            "notesEnabled":flag("notes_enabled")?,"webEnabled":flag("web_enabled")?,
+            "temperature":temperature,"maxTokens":tokens,"maxToolCalls":calls,"systemInstructions":instructions}),
+        ));
+    }
     if field("id")? != id || p.get("deleted").is_some() {
         return Err(Error::Invalid);
     }
+    let version = || {
+        p["version"]
+            .as_i64()
+            .filter(|v| *v > 0)
+            .ok_or(Error::Invalid)
+    };
     let data = match kind {
+        "tag" => {
+            let version = version()?;
+            match p.get("status").map(Value::as_str) {
+                Some(Some("deleted")) => return Ok(Change::TagTombstone { version }),
+                Some(Some("merged")) => {
+                    let target = field("merged_into")?;
+                    if target.trim().is_empty() || target == id {
+                        return Err(Error::Invalid);
+                    }
+                    json!({"status":"merged","mergedInto":target,"version":version})
+                }
+                None | Some(Some("active")) => {
+                    let name = field("name")?;
+                    let aliases = p["aliases"].as_array().ok_or(Error::Invalid)?;
+                    let mut names = HashSet::from([name]);
+                    if name.trim().is_empty()
+                        || aliases.len() > 64
+                        || aliases.iter().any(|a| {
+                            a.as_str()
+                                .is_none_or(|s| s.trim().is_empty() || !names.insert(s))
+                        })
+                    {
+                        return Err(Error::Invalid);
+                    }
+                    json!({"status":"active","name":name,"descriptionMd":field("description_md")?,"aliases":aliases,"version":version})
+                }
+                _ => return Err(Error::Invalid),
+            }
+        }
+        "conversation" => {
+            let sources: Vec<String> =
+                serde_json::from_str(field("source_workspace_ids")?).map_err(|_| Error::Invalid)?;
+            let mut seen = HashSet::new();
+            if field("workspace_id")? != scope
+                || sources.len() > 20
+                || sources
+                    .iter()
+                    .any(|s| s.trim().is_empty() || !seen.insert(s))
+                || !matches!(p.get("note_id"), Some(Value::Null))
+                    && field("note_id")?.trim().is_empty()
+            {
+                return Err(Error::Invalid);
+            }
+            json!({"workspaceId":scope,"noteId":p["note_id"],"title":field("title")?,"subtitle":field("subtitle")?,
+                "model":model("model")?,"notesEnabled":flag("notes_enabled")?,"webEnabled":flag("web_enabled")?,
+                "sourceWorkspaceIds":sources,"createdAt":field("created_at")?,"updatedAt":field("updated_at")?})
+        }
         "workspace" => json!({"name":field("name")?, "description":field("description")?}),
         "note" => {
             let path = field("path")?;
@@ -113,11 +199,66 @@ fn project(kind: &str, id: &str, scope: &str, raw: &str) -> Result<Change, Error
                 return Err(Error::Invalid);
             }
             json!({"workspaceId":scope,"path":path,"title":field("title")?,
-                "body":field("body")?,"version":p["version"].as_u64().filter(|v| *v>0).ok_or(Error::Invalid)?})
+                "body":field("body")?,"version":version()?})
         }
         _ => return Err(Error::Unsupported),
     };
     Ok(Change::Upsert(data))
+}
+
+// Resolve only against the frozen prefix. Current SQLite rows may already
+// reflect a later move or deletion. Earlier bundles need a receiver-side check.
+fn validate_references(ops: &[Operation], initial: bool) -> Result<(), Error> {
+    let mut workspaces = HashSet::new();
+    let mut removed = HashSet::new();
+    let mut notes = HashMap::new();
+    let mut anchors = HashMap::new();
+    for op in ops {
+        let id = op.resource_id.as_str();
+        let scope = op.scope_id.as_str();
+        let exists = |w: &str| !removed.contains(w) && (!initial || workspaces.contains(w));
+        match (op.resource_type.as_str(), &op.change) {
+            ("workspace", Change::Upsert(_)) => {
+                workspaces.insert(id);
+            }
+            ("workspace", Change::Tombstone) => {
+                removed.insert(id);
+            }
+            ("note" | "tag" | "conversation", Change::Upsert(_)) if !exists(scope) => {
+                return Err(Error::Invalid);
+            }
+            ("note", change) => {
+                notes.insert(id, matches!(change, Change::Upsert(_)).then_some(scope));
+            }
+            ("conversation", Change::Upsert(data)) => {
+                if data["sourceWorkspaceIds"]
+                    .as_array()
+                    .ok_or(Error::Invalid)?
+                    .iter()
+                    .any(|s| !exists(s.as_str().unwrap_or("")))
+                {
+                    return Err(Error::Invalid);
+                }
+                anchors.remove(id);
+                if let Some(note) = data["noteId"].as_str() {
+                    if notes.get(note).map_or(initial, |w| *w != Some(scope)) {
+                        return Err(Error::Invalid);
+                    }
+                    anchors.insert(id, (note, scope));
+                }
+            }
+            ("conversation", Change::Tombstone) => {
+                anchors.remove(id);
+            }
+            _ => (),
+        }
+    }
+    for (note, scope) in anchors.values() {
+        if removed.contains(scope) || notes.get(note).is_some_and(|w| *w != Some(*scope)) {
+            return Err(Error::Invalid);
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn prepare(
@@ -161,6 +302,8 @@ pub(crate) fn prepare(
     };
     let mut revisions = HashSet::new();
     let mut latest = HashMap::new();
+    let mut bases = HashSet::new();
+    let mut legacy_source = None;
     let mut bytes = serde_json::to_vec(&bundle)
         .map_err(|_| Error::Invalid)?
         .len();
@@ -189,15 +332,51 @@ pub(crate) fn prepare(
             let scope: String = r.get(4)?;
             let base: Option<String> = r.get(5)?;
             let rev: String = r.get(6)?;
-            let group: Option<String> = r.get(7)?;
+            let mut group: Option<String> = r.get(7)?;
             let op: String = r.get(1)?;
             let change = match project(&kind, &id, &scope, raw) {
                 Err(Error::Unsupported) if complete > 0 => break,
                 result => result?,
             };
+            // Older merges wrote adjacent target/source rows without group IDs.
+            // Look one row beyond the prefix so a cut cannot strand the source.
+            if let Some((expected, token)) = legacy_source.take() {
+                if seq != expected || group.is_some() {
+                    return Err(Error::Invalid);
+                }
+                group = Some(token);
+            } else if kind == "tag" && group.is_none() {
+                let next:Option<i64>=tx.query_row("SELECT rowid FROM sync_outbox
+                    WHERE rowid=(SELECT min(rowid) FROM sync_outbox WHERE rowid>?1)
+                    AND resource_type='tag' AND group_id IS NULL AND json_extract(payload_json,'$.status')='merged'",
+                    [seq],|r|r.get(0)).optional()?;
+                if let Some(end) = next {
+                    let token = format!("legacy_merge_{op}");
+                    group = Some(token.clone());
+                    legacy_source = Some((end, token));
+                    group_end = group_end.max(end);
+                }
+            }
+            if let Change::Upsert(data) = &change {
+                if data["status"] == "merged" {
+                    let target = bundle.operations.last().ok_or(Error::Invalid)?;
+                    if group.is_none()
+                        || group != target.group_id
+                        || target.resource_type != "tag"
+                        || target.scope_id != scope
+                        || data["mergedInto"] != target.resource_id
+                        || base.is_none()
+                        || target.base_revision_id.is_none()
+                        || !matches!(&target.change,Change::Upsert(t) if t["status"]=="active")
+                    {
+                        return Err(Error::Invalid);
+                    }
+                }
+            }
+            let deleted = matches!(change, Change::Tombstone | Change::TagTombstone { .. });
             let previous = latest.insert(
                 (kind.clone(), id.clone()),
-                (rev.clone(), matches!(change, Change::Tombstone)),
+                (rev.clone(), deleted, scope.clone()),
             );
             if [&op, &kind, &id, &scope, &rev]
                 .iter()
@@ -207,8 +386,19 @@ pub(crate) fn prepare(
                     .as_ref()
                     .is_some_and(|s| s.trim().is_empty() || s == &rev)
                 || !revisions.insert(rev.clone())
-                || previous.is_some_and(|(prior, deleted)| deleted || Some(&prior) != base.as_ref())
-                || (matches!(change, Change::Tombstone) && base.is_none())
+                || bases.contains(&rev)
+                || base.as_ref().is_some_and(|b| {
+                    !bases.insert(b.clone()) || (previous.is_none() && revisions.contains(b))
+                })
+                || previous.is_some_and(|(prior, was_deleted, prior_scope)| {
+                    (was_deleted
+                        && !(kind == "tag"
+                            && group.is_some()
+                            && matches!(change, Change::Tombstone)))
+                        || Some(&prior) != base.as_ref()
+                        || (prior_scope != scope && (deleted || kind == "tag" || group.is_none()))
+                })
+                || (deleted && base.is_none())
             {
                 return Err(Error::Invalid);
             }
@@ -243,6 +433,7 @@ pub(crate) fn prepare(
         return Err(Error::Limit);
     }
     bundle.operations.truncate(complete);
+    validate_references(&bundle.operations, parent.is_none())?;
     let encoded = serde_json::to_vec(&bundle).map_err(|_| Error::Invalid)?;
     if encoded.len() > MAX_BYTES {
         return Err(Error::Limit);
@@ -289,6 +480,155 @@ mod tests {
         )
         .unwrap();
         db
+    }
+
+    fn ids(db: &Connection) -> (String, String) {
+        db.query_row("SELECT workspace_id,id FROM notes", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn four_b_mixed_retry() {
+        let db = fixture();
+        let (w, n) = ids(&db);
+        super::super::create_conversation(
+            &db,
+            Some(&json!({"workspaceId":w,"noteId":n}).to_string()),
+            false,
+        )
+        .unwrap();
+        super::super::update_settings(&db,Some(r#"{"defaultModel":"openai/test","notesEnabled":true,"webEnabled":false,"temperature":0.5,"maxTokens":400,"maxToolCalls":3,"systemInstructions":"test"}"#),false).unwrap();
+        super::super::create_workspace_tag(&db, &w, Some(r#"{"name":"Topic"}"#)).unwrap();
+        db.execute_batch("UPDATE sync_outbox SET payload_json=json_set(payload_json,'$.credentials','SECRET','$.approval','SECRET','$.running',1,'$.use_count',7)").unwrap();
+        let first = prepare(&db, "local", None).unwrap().unwrap();
+        let b: Value = serde_json::from_slice(&first).unwrap();
+        let ops = &b["operations"];
+        assert_eq!(ops[2]["change"]["upsert"]["noteId"], n);
+        assert_eq!(ops[3]["change"]["upsert"]["maxTokens"], 400);
+        assert_eq!(ops[4]["change"]["upsert"]["name"], "Topic");
+        for s in ["SECRET", "running", "use_count"] {
+            assert!(!b.to_string().contains(s));
+        }
+        delete_workspace(&db, &w).unwrap();
+        assert_eq!(prepare(&db, "local", None).unwrap().unwrap(), first);
+        let cascade = prepare(&db, "other", None).unwrap().unwrap();
+        let b: Value = serde_json::from_slice(&cascade).unwrap();
+        assert_eq!(b["operations"].as_array().unwrap().len(), 9);
+    }
+
+    #[test]
+    fn four_b_invalid_references() {
+        for sql in [
+            "UPDATE sync_outbox SET payload_json=json_set(payload_json,'$.note_id','missing') WHERE resource_type='conversation'",
+            "UPDATE sync_outbox SET payload_json=json_set(payload_json,'$.source_workspace_ids','[\"missing\"]') WHERE resource_type='conversation'",
+            "UPDATE sync_outbox SET base_revision_id=(SELECT new_revision_id FROM sync_outbox WHERE resource_type='note') WHERE resource_type='conversation'",
+            "UPDATE sync_outbox SET scope_id='wrong' WHERE resource_type='conversation'",
+        ] {
+            let db = fixture();
+            let (w, n) = ids(&db);
+            super::super::create_conversation(
+                &db,
+                Some(&json!({"workspaceId":w,"noteId":n}).to_string()),
+                false,
+            )
+            .unwrap();
+
+            db.execute_batch(sql).unwrap();
+            assert!(matches!(prepare(&db, "local", None), Err(Error::Invalid)));
+            assert_eq!(
+                db.query_row(
+                    "SELECT count(*) FROM local_meta WHERE key LIKE 'pending_upload:%'",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )
+                .unwrap(),
+                0
+            );
+        }
+    }
+
+    #[test]
+    fn four_b_native_merge_and_delete() {
+        use super::super::{create_workspace_tag, delete_tag, merge_tags, update_tag_index};
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("PRAGMA foreign_keys=ON").unwrap();
+        migrate(&db).unwrap();
+        let ws = create_workspace(&db, Some(r#"{"name":"Test"}"#)).unwrap();
+        let w = ws["workspace"]["id"].as_str().unwrap();
+        let create = |name: &str| {
+            create_workspace_tag(&db,w,Some(&json!({"name":name}).to_string())).unwrap()["tag"]["id"].as_str().unwrap().to_owned()
+        };
+        let a = create("Alpha");
+        let b = create("Beta");
+        let c = create("Gamma");
+        let index = |pages: Value| {
+            update_tag_index(
+                &db,
+                w,
+                Some(&json!({"notes":[],"tagPages":pages}).to_string()),
+            )
+            .unwrap()
+        };
+        index(
+            json!([{"id":a,"version":1,"tags":[]},{"id":b,"version":1,"tags":[]},{"id":c,"version":1,"tags":[]}]),
+        );
+        merge_tags(&db,w,&a,Some(&json!({"targetId":b,"sourceVersion":1,"targetVersion":1,"sourceReferences":[],"targetReferences":[],"sourceTagPageReferences":[],"targetTagPageReferences":[]}).to_string())).unwrap();
+        index(json!([{"id":b,"version":2,"tags":[]},{"id":c,"version":1,"tags":[]}]));
+        delete_tag(&db, w, &c, Some(r#"{"version":1}"#)).unwrap();
+        delete_workspace(&db, w).unwrap();
+        let bytes = prepare(&db, "local", None).unwrap().unwrap();
+        let data: Value = serde_json::from_slice(&bytes).unwrap();
+        let ops = &data["operations"];
+        assert!(ops[4]["groupId"].is_string());
+        assert_eq!(ops[4]["groupId"], ops[5]["groupId"]);
+        assert_eq!(ops[5]["change"]["upsert"]["mergedInto"], b);
+        assert_eq!(ops[6]["change"], json!({"tagTombstone":{"version":2}}));
+        assert_eq!(
+            ops.as_array()
+                .unwrap()
+                .iter()
+                .filter(|o| o["resourceId"] == c)
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn four_b_merge_boundary() {
+        let db = fixture();
+        let (w, _) = ids(&db);
+        let create = |name: &str| {
+            super::super::create_workspace_tag(&db, &w, Some(&json!({"name":name}).to_string()))
+                .unwrap()["tag"]["id"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let a = create("Alpha");
+        let b = create("Beta");
+        db.execute_batch("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<251)
+            INSERT INTO sync_outbox(op_id,resource_type,resource_id,scope_id,new_revision_id,payload_json)
+            SELECT 'o'||i,'workspace','w'||i,'w'||i,'r'||i,json_object('id','w'||i,'name','test','description','') FROM n").unwrap();
+        db.execute("INSERT INTO sync_outbox(op_id,resource_type,resource_id,scope_id,base_revision_id,new_revision_id,payload_json)
+            SELECT 'target','tag',id,workspace_id,revision_id,'rt',json_object('id',id,'name',name,'description_md','','aliases',json_array('Alpha'),'version',2) FROM tag_pages WHERE id=?1",[&b]).unwrap();
+        db.execute("INSERT INTO sync_outbox(op_id,resource_type,resource_id,scope_id,base_revision_id,new_revision_id,payload_json)
+            SELECT 'source','tag',id,workspace_id,revision_id,'rs',json_object('id',id,'status','merged','merged_into',?2,'version',2) FROM tag_pages WHERE id=?1",params![a,b]).unwrap();
+        let read = |endpoint| {
+            serde_json::from_slice::<Value>(&prepare(&db, endpoint, None).unwrap().unwrap())
+                .unwrap()
+        };
+        assert_eq!(read("local")["operations"].as_array().unwrap().len(), 255);
+        db.execute_batch("DELETE FROM sync_outbox WHERE op_id='o1'")
+            .unwrap();
+        let full = read("full");
+        let ops = &full["operations"];
+        assert_eq!(ops[255]["change"]["upsert"]["mergedInto"], b);
+        assert!(ops[254]["groupId"].is_string());
+        assert_eq!(ops[255]["groupId"], ops[254]["groupId"]);
+        db.execute_batch("UPDATE sync_outbox SET payload_json=json_set(payload_json,'$.merged_into','wrong') WHERE op_id='source'").unwrap();
+        assert!(matches!(prepare(&db, "bad", None), Err(Error::Invalid)));
     }
 
     #[test]

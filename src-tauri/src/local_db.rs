@@ -2130,7 +2130,7 @@ fn delete_workspace(connection: &Connection, id: &str) -> Result<Value, (u16, Va
             FROM ai_calls a JOIN conversations c ON c.id=a.conversation_id WHERE c.workspace_id=?1
             UNION ALL SELECT 'conversation', id, workspace_id, revision_id FROM conversations WHERE workspace_id=?1
             UNION ALL SELECT 'note', id, workspace_id, revision_id FROM notes WHERE workspace_id=?1
-            UNION ALL SELECT 'tag', id, workspace_id, revision_id FROM tag_pages WHERE workspace_id=?1
+            UNION ALL SELECT 'tag', id, workspace_id, revision_id FROM tag_pages WHERE workspace_id=?1 AND status!='deleted'
         )
         INSERT INTO sync_outbox(op_id,resource_type,resource_id,scope_id,base_revision_id,
             new_revision_id,payload_json,group_id)
@@ -3588,8 +3588,9 @@ fn merge_tags(
     let target_updated = load_tag_value(&transaction, workspace_id, target_id)?
         .ok_or_else(|| failure_value(404, "找不到目標標籤。"))?;
     let source_tombstone = json!({ "id": source_id, "status": "merged", "merged_into": target_id, "version": source_version + 1 });
-    record_tag_operation(&transaction, target_id, workspace_id, &target_updated)?;
-    record_tag_operation(&transaction, source_id, workspace_id, &source_tombstone)?;
+    let group = new_id("group");
+    record_grouped_tag(&transaction, target_id, workspace_id, &target_updated, Some(&group))?;
+    record_grouped_tag(&transaction, source_id, workspace_id, &source_tombstone, Some(&group))?;
     transaction.commit().map_err(database_error)?;
     let source = load_tag_value(connection, workspace_id, source_id)?;
     Ok(
@@ -5162,6 +5163,16 @@ fn record_tag_operation(
     workspace: &str,
     value: &Value,
 ) -> Result<(), (u16, Value)> {
+    record_grouped_tag(tx, id, workspace, value, None)
+}
+
+fn record_grouped_tag(
+    tx: &Transaction<'_>,
+    id: &str,
+    workspace: &str,
+    value: &Value,
+    group: Option<&str>,
+) -> Result<(), (u16, Value)> {
     let base: Option<String> = tx.query_row(
         "SELECT revision_id FROM tag_pages WHERE workspace_id = ?1 AND id = ?2 AND version = ?3",
         params![workspace, id, value["version"].as_i64()],
@@ -5176,7 +5187,7 @@ fn record_tag_operation(
     if let Some(fields) = payload.as_object_mut() {
         fields.remove("use_count");
     }
-    record_operation(tx, "tag", id, workspace, base.as_deref(), &revision, &payload, None)
+    record_operation(tx, "tag", id, workspace, base.as_deref(), &revision, &payload, group)
 }
 
 fn record_operation(
