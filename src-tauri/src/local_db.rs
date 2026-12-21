@@ -6,6 +6,7 @@ use std::path::Path;
 use uuid::Uuid;
 
 mod backup;
+pub(crate) use backup::archive::write_archive;
 mod migration;
 mod notes;
 mod search;

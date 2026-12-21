@@ -12,6 +12,7 @@
 | 筆記改名、別名、Wiki | [native-wiki-preview.ts](../../src/lib/native-wiki-preview.ts) → [notes.rs](../../src-tauri/src/local_db/notes.rs) → [wiki.rs](../../src-tauri/src/local_db/wiki.rs) → [wiki-impact.ts](../../shared/wiki-impact.ts) → [sync_outbox.rs](../../src-tauri/src/sync_outbox.rs) | [資料](local-data.md) |
 | 標籤與索引 | [native-tags.ts](../../src/lib/native-tags.ts) → [tags.rs](../../src-tauri/src/local_db/tags.rs) → [sync_outbox.rs](../../src-tauri/src/sync_outbox.rs) | [資料](local-data.md) |
 | 工作區移轉 | [native-agent.ts](../../src/lib/native-agent.ts) → [local_db.rs](../../src-tauri/src/local_db.rs) → [sync_outbox.rs](../../src-tauri/src/sync_outbox.rs) | [資料](local-data.md) |
+| 原生備份輸出 | [backup_export.rs](../../src-tauri/src/backup_export.rs) 的 `export_backup` → [Windows](../../src-tauri/src/backup_export/windows.rs) 或 [Android](../../src-tauri/src/backup_export/android.rs) | [同步與備份](sync-backup.md) |
 | 備份格式與欄位 | [archive.rs](../../src-tauri/src/local_db/backup/archive.rs) 的 `write_archive`、`TABLES` → [sync_bundle.rs](../../src-tauri/src/sync_bundle.rs) 的 `project` | [同步與備份](sync-backup.md) |
 | SQLite 一致快照 | [backup.rs](../../src-tauri/src/local_db/backup.rs) 的 `snapshot` | [同步與備份](sync-backup.md) |
 | SQLite 升級 | [migration.rs](../../src-tauri/src/local_db/migration.rs) → [sync_history.sql](../../src-tauri/src/sync_history.sql) → [sync_store.sql](../../src-tauri/src/sync_store.sql) | [資料](local-data.md) |

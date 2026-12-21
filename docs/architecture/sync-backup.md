@@ -28,9 +28,18 @@
 - 僅逐筆輸出白名單，不輸出 SQLite 頁面、附帶檔、裝置憑證、向量與索引。檔案為明文，使用者自行寫入筆記或對話的秘密仍會保留。
 - [隔離測試](../../src-tauri/src/local_db/backup/archive/tests.rs) 篩選 `local_db::backup::archive::`。核對單檔、來源 WAL 標記、歷史與待確認狀態、摘要和未知格式拒絕。
 
+## 原生備份輸出
+
+[lib.rs](../../src-tauri/src/lib.rs) 在開庫成功後記錄正本路徑。[export_backup](../../src-tauri/src/backup_export.rs) 無路徑或內容參數，選定目的地後才透過 `write_archive` 串流。成功回傳 true，取消回傳 false，錯誤以代碼拒絕。備份含明文業務內容，目的地由使用者選擇。
+
+- [Windows](../../src-tauri/src/backup_export/windows.rs) 用 GetSaveFileNameW 選新檔。同目錄建立唯一 .part，寫入並同步後以 MoveFileW 發布。既有檔名回報 exists。一般失敗移除暫存檔，程序中斷或無刪除權限仍可能殘留。
+- [Android](../../src-tauri/src/backup_export/android.rs) 經 [BackupPlugin.kt](../../src-tauri/gen/android/app/src/main/java/com/impellerai/localfirst/BackupPlugin.kt) 啟動 ACTION_CREATE_DOCUMENT。僅接受 SAF 文件，背景執行緒透過 JNI 轉交複製的描述符。失敗嘗試刪除本次新文件，無法清理回報 partial_file。提供者可能延後寫回，管線無法保證落盤。
+- [Manifest](../../src-tauri/gen/android/app/src/main/AndroidManifest.xml) 關閉自動備份，搭配 [舊版規則](../../src-tauri/gen/android/app/src/main/res/xml/backup_rules.xml) 及 [雲端與裝置移轉規則](../../src-tauri/gen/android/app/src/main/res/xml/data_extraction_rules.xml) 排除私庫。使用者匯出的副本由所選位置管理。
+- Windows 離線 Rust 篩選 `backup_export::`。Android 依 [原生庫建置](../../src-tauri/ANDROID.md) 檢查 arm64，並在 src-tauri/gen/android 執行 `./gradlew.bat --offline :app:compileArm64ReleaseKotlin :app:processArm64ReleaseResources`。實機需用隔離資料驗證選檔、取消、拒絕權限、寫入失敗清理及輸出摘要。
+
 ## 尚待實作
 
-- **B3～B6** 串接檔案輸出、預檢與還原。驗證損毀、空間不足、斷電與雙平台回復。內容匯出不具此保證。
+- **B4～B6** 串接預檢、還原與操作介面。驗證損毀、空間不足、斷電與雙平台回復。內容匯出不具此保證。
 - **S1～S6** 串接上述模組。測試遺失回應、同筆衝突、不同資料合併、舊備份重新接入及交易回滾。替身測試不代表引擎已放行。
 - **U1～U3、C1～C4** 僅手動連線，確認無背景請求，驗證授權、費用及限額。實際 R2 驗證另需授權。
 

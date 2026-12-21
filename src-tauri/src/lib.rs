@@ -1,3 +1,4 @@
+mod backup_export;
 mod local_db;
 mod native_ai;
 
@@ -8,18 +9,23 @@ use tauri::{Manager, State, ipc::Channel};
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(target_os = "android")]
+    let builder = builder.plugin(backup_export::android::plugin());
+    builder
         .plugin(tauri_plugin_keyring_store::init())
         .setup(|app| {
             let data_dir: PathBuf = app.path().app_data_dir()?;
             fs::create_dir_all(&data_dir)?;
             let database_path = data_dir.join("impeller.sqlite");
             app.manage(LocalStore::open(&database_path)?);
+            let _ = backup_export::SOURCE.set(database_path);
             app.manage(ModelCatalogCache::default());
             app.manage(native_ai::ChatCancellations::default());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            backup_export::export_backup,
             local_api_request,
             native_chat_stream,
             cancel_native_chat,

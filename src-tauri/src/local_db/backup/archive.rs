@@ -7,7 +7,6 @@ use std::{io::Write, path::Path};
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 // Only logical records leave the private snapshot. Discard partial output on error.
-#[allow(dead_code)]
 pub(crate) fn write_archive(path: &Path, output: &mut impl Write) -> Result<()> {
     encode(&super::snapshot(path)?, output)
 }
