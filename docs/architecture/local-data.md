@@ -18,4 +18,4 @@
 | 對話 | `visible_timeline`、`load_conversation_usage` | `conversation_history_pages_selected_variants_and_exports_raw_data` |
 | 升級 | `migrate`、[同步狀態](sync-backup.md) | `upgrades_existing_v2_tag_database_to_note_name_index`、`upgrade_preserves_legacy_pending` |
 
-目前主測試區在檔尾的 `mod tests`。另有獨立的 `sync_note_paths`，分離測試時保留其 fixture 相對路徑與測試可發現性。
+主測試在 [local_db/tests.rs](../../src-tauri/src/local_db/tests.rs)，以 `local_db::tests::` 篩選。路徑相容性案例 `local_db::sync_note_paths` 仍在 local_db.rs，需單獨選取。
