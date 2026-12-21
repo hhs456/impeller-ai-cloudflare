@@ -17,6 +17,9 @@ pub(crate) mod sync_bundle;
 pub(crate) mod sync_provider;
 #[path = "sync_outbox.rs"]
 mod sync_outbox;
+#[allow(dead_code)]
+#[path = "sync_store.rs"]
+mod sync_store;
 use sync_outbox::{
     portable_message, record_grouped_tag, record_message, record_message_deletions,
     record_operation, record_tag_operation, record_usage,
@@ -763,11 +766,16 @@ fn configure(connection: &Connection) -> Result<(), rusqlite::Error> {
 
 fn migrate(connection: &Connection) -> Result<(), rusqlite::Error> {
     let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    if version > 11 {
+    if version > 12 {
         return Err(rusqlite::Error::InvalidQuery);
     }
-    if version == 11 {
+    if version == 12 {
         return Ok(());
+    }
+    if version == 11 {
+        let tx = connection.unchecked_transaction()?;
+        tx.execute_batch(include_str!("sync_store.sql"))?;
+        return tx.commit();
     }
     if version == 10 {
         let tx = connection.unchecked_transaction()?;
@@ -791,7 +799,8 @@ fn migrate(connection: &Connection) -> Result<(), rusqlite::Error> {
                 last = seq;
             }
         }
-        return tx.commit();
+        tx.commit()?;
+        return migrate(connection);
     }
     if version == 9 {
         let tx = connection.unchecked_transaction()?;
@@ -6774,7 +6783,7 @@ mod tests {
             "SELECT (SELECT user_version FROM pragma_user_version), EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'note_tag_names')",
             [], |row| Ok((row.get(0)?, row.get(1)?)),
         ).unwrap();
-        assert_eq!(version, 11);
+        assert_eq!(version, 12);
         assert!(table_exists);
         let valid: i64 = store.connection.lock().unwrap().query_row(
             "SELECT count(*) FROM tag_pages p JOIN sync_outbox o ON p.id=o.resource_id

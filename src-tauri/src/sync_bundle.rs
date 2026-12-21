@@ -511,12 +511,16 @@ pub(crate) fn prepare(
     if dataset.trim().is_empty() || device.trim().is_empty() {
         return Err(Error::Invalid);
     }
-    let key = format!("pending_upload:{}:{dataset}:{endpoint_id}", dataset.len());
+    let scope = super::sync_store::Scope::open(&tx, &dataset, endpoint_id)?;
+    let key = scope.manifest_key();
     let pending = meta(&key)
         .optional()?
         .map(|s| serde_json::from_str::<Pending>(&s))
         .transpose()
         .map_err(|_| Error::PendingMismatch)?;
+    if pending.is_none() && scope.pending(&tx)?.is_some() {
+        return Err(Error::PendingMismatch);
+    }
     let limit = pending.as_ref().map_or(HARD_OPS, |p| p.count);
     if !(1..=HARD_OPS).contains(&limit)
         || pending
@@ -707,6 +711,11 @@ pub(crate) fn prepare(
             ],
         )?;
     }
+    scope.pin(&tx, &super::sync_store::Batch {
+        id: bundle.bundle_id.clone(),
+        parent: parent.map(str::to_owned),
+        ops: bundle.operations.iter().map(|op| op.op_id.clone()).collect(),
+    })?;
     tx.commit()?;
     Ok(Some(Upload {
         manifest: Manifest {
