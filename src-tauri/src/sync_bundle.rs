@@ -6,6 +6,62 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 
+const HARD_OPS: usize = 16_384;
+const HARD_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Manifest {
+    id: String,
+    count: usize,
+    bytes: usize,
+    digest: [u8; 32],
+}
+
+impl Manifest {
+    fn part_size(&self) -> usize {
+        let parts = self
+            .count
+            .div_ceil(MAX_OPS)
+            .max(self.bytes.div_ceil(MAX_BYTES));
+        self.bytes.div_ceil(parts)
+    }
+
+    // Opaque ranges are never independently applicable or acknowledged.
+    pub(crate) fn assemble<'a>(
+        &self,
+        parts: impl IntoIterator<Item = (usize, &'a [u8])>,
+    ) -> Result<Vec<u8>, Error> {
+        if !(1..=HARD_OPS).contains(&self.count) || !(1..=HARD_BYTES).contains(&self.bytes) {
+            return Err(Error::Limit);
+        }
+        let size = self.part_size();
+        let mut bytes = Vec::with_capacity(self.bytes);
+        for (expected, (index, part)) in parts.into_iter().enumerate() {
+            let remaining = self.bytes - bytes.len();
+            if index != expected || remaining == 0 || part.len() != size.min(remaining) {
+                return Err(Error::Invalid);
+            }
+            bytes.extend_from_slice(part);
+        }
+        if bytes.len() != self.bytes || Sha256::digest(&bytes)[..] != self.digest {
+            return Err(Error::Invalid);
+        }
+        Ok(bytes)
+    }
+}
+
+pub(crate) struct Upload {
+    pub(crate) manifest: Manifest,
+    bytes: Vec<u8>,
+}
+
+impl Upload {
+    pub(crate) fn parts(&self) -> impl Iterator<Item = (usize, &[u8])> {
+        self.bytes.chunks(self.manifest.part_size()).enumerate()
+    }
+}
+
 const MAX_OPS: usize = 256;
 const MAX_BYTES: usize = 4 * 1024 * 1024;
 
@@ -462,7 +518,7 @@ pub(crate) fn prepare(
     db: &Connection,
     endpoint_id: &str,
     parent: Option<&str>,
-) -> Result<Option<Vec<u8>>, Error> {
+) -> Result<Option<Upload>, Error> {
     if endpoint_id.trim().is_empty() || parent == Some("") {
         return Err(Error::Invalid);
     }
@@ -483,8 +539,12 @@ pub(crate) fn prepare(
         .map(|s| serde_json::from_str::<Pending>(&s))
         .transpose()
         .map_err(|_| Error::PendingMismatch)?;
-    let limit = pending.as_ref().map_or(MAX_OPS, |p| p.count);
-    if !(1..=MAX_OPS).contains(&limit) || pending.as_ref().is_some_and(|p| p.version != 1) {
+    let limit = pending.as_ref().map_or(HARD_OPS, |p| p.count);
+    if !(1..=HARD_OPS).contains(&limit)
+        || pending
+            .as_ref()
+            .is_some_and(|p| !matches!(p.version, 1 | 2) || (p.version == 1 && limit > MAX_OPS))
+    {
         return Err(Error::PendingMismatch);
     }
     let mut bundle = Bundle {
@@ -521,7 +581,7 @@ pub(crate) fn prepare(
             let seq: i64 = r.get(0)?;
             let raw = r.get_ref(8)?.as_str().map_err(|_| Error::Invalid)?;
             saw_row = true;
-            if raw.len() > MAX_BYTES {
+            if raw.len() > HARD_BYTES {
                 break;
             }
             let kind: String = r.get(2)?;
@@ -618,11 +678,16 @@ pub(crate) fn prepare(
                 + serde_json::to_vec(bundle.operations.last().ok_or(Error::Invalid)?)
                     .map_err(|_| Error::Invalid)?
                     .len();
-            if bytes > MAX_BYTES {
+            if bytes > HARD_BYTES
+                || (complete > 0 && (bytes > MAX_BYTES || bundle.operations.len() > MAX_OPS))
+            {
                 break;
             }
             if seq == group_end {
                 complete = bundle.operations.len();
+                if complete >= MAX_OPS || bytes >= MAX_BYTES {
+                    break;
+                }
             }
         }
         if !saw_row && pending.is_none() {
@@ -635,18 +700,24 @@ pub(crate) fn prepare(
     bundle.operations.truncate(complete);
     validate_references(&bundle.operations, parent.is_none())?;
     let encoded = serde_json::to_vec(&bundle).map_err(|_| Error::Invalid)?;
-    if encoded.len() > MAX_BYTES {
+    if encoded.len() > HARD_BYTES {
         return Err(Error::Limit);
     }
-    let digest = format!("{:x}", Sha256::digest(&encoded));
+    let hash = Sha256::digest(&encoded);
+    let digest = format!("{hash:x}");
+    let version = if complete > MAX_OPS || encoded.len() > MAX_BYTES {
+        2
+    } else {
+        1
+    };
     if let Some(p) = pending {
-        if complete != p.count || digest != p.digest {
+        if version != p.version || complete != p.count || digest != p.digest {
             return Err(Error::PendingMismatch);
         }
     } else {
         let manifest = Pending {
-            version: 1,
-            id: bundle.bundle_id,
+            version,
+            id: bundle.bundle_id.clone(),
             count: complete,
             digest,
         };
@@ -659,13 +730,29 @@ pub(crate) fn prepare(
         )?;
     }
     tx.commit()?;
-    Ok(Some(encoded))
+    Ok(Some(Upload {
+        manifest: Manifest {
+            id: bundle.bundle_id,
+            count: complete,
+            bytes: encoded.len(),
+            digest: hash.into(),
+        },
+        bytes: encoded,
+    }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::{create_note, create_workspace, delete_workspace, migrate};
     use super::*;
+
+    fn prepare(
+        db: &Connection,
+        endpoint: &str,
+        parent: Option<&str>,
+    ) -> Result<Option<Vec<u8>>, Error> {
+        Ok(super::prepare(db, endpoint, parent)?.map(|upload| upload.bytes))
+    }
 
     fn fixture() -> Connection {
         let db = Connection::open_in_memory().unwrap();
@@ -708,7 +795,11 @@ mod tests {
             )
             .unwrap();
             super::super::update_settings(&db,Some(r#"{"defaultModel":"openai/test","notesEnabled":true,"webEnabled":false,"temperature":0.5,"maxTokens":400,"maxToolCalls":3,"systemInstructions":"test"}"#),false).unwrap();
-            create_conversation(&db, Some(&json!({"workspaceId":w}).to_string()),false).unwrap()["conversation"]["id"].as_str().unwrap().to_owned()
+            create_conversation(&db, Some(&json!({"workspaceId":w}).to_string()), false).unwrap()
+                ["conversation"]["id"]
+                .as_str()
+                .unwrap()
+                .to_owned()
         };
         let usage = ChatUsage {
             call_id: "evt".into(),
@@ -966,7 +1057,11 @@ mod tests {
         let ws = create_workspace(&db, Some(r#"{"name":"Test"}"#)).unwrap();
         let w = ws["workspace"]["id"].as_str().unwrap();
         let create = |name: &str| {
-            create_workspace_tag(&db,w,Some(&json!({"name":name}).to_string())).unwrap()["tag"]["id"].as_str().unwrap().to_owned()
+            create_workspace_tag(&db, w, Some(&json!({"name":name}).to_string())).unwrap()["tag"]
+                ["id"]
+                .as_str()
+                .unwrap()
+                .to_owned()
         };
         let a = create("Alpha");
         let b = create("Beta");
@@ -1149,5 +1244,97 @@ mod tests {
         let raw = prepare(&db, "local", None).unwrap().unwrap();
         let b: Value = serde_json::from_slice(&raw).unwrap();
         assert_eq!(b["operations"].as_array().unwrap().len(), 1);
+    }
+    #[test]
+    fn four_d_history_cascade_and_restart() {
+        let db = fixture();
+        db.execute_batch("DELETE FROM sync_outbox;
+            WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<513)
+            INSERT INTO sync_outbox(op_id,resource_type,resource_id,scope_id,new_revision_id,payload_json,group_id)
+            SELECT 'o'||i,'message','m'||i,'c','r'||i,json_object('id','m'||i,'conversation_id','c',
+            'reply_to_message_id',NULL,'selected_reply_id',NULL,'role','user','content','歷史','sources',json_array(),'created_at','1'),
+            CASE WHEN i%2=1 THEN 'initial_messages_c' ELSE 'other' END FROM n;
+            INSERT INTO sync_outbox(op_id,resource_type,resource_id,scope_id,base_revision_id,new_revision_id,payload_json,group_id)
+            SELECT 'del'||op_id,'message',resource_id,'c',new_revision_id,'d'||new_revision_id,
+            json_object('deleted',json('true')),'cascade' FROM sync_outbox;").unwrap();
+        let first = super::prepare(&db, "local", Some("prior"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.manifest.count, 513);
+        assert_eq!(first.parts().count(), 3);
+        assert!(first.manifest.assemble(first.parts().take(2)).is_err());
+        assert!(first.manifest.assemble(first.parts().skip(1)).is_err());
+        let path = std::env::temp_dir().join(format!("{}.sqlite", new_id("four_d")));
+        db.execute("VACUUM INTO ?1", [path.to_str().unwrap()])
+            .unwrap();
+        drop(db);
+        let db = Connection::open(&path).unwrap();
+        migrate(&db).unwrap();
+        let retry = super::prepare(&db, "local", Some("prior"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.manifest, retry.manifest);
+        assert_eq!(retry.manifest.assemble(retry.parts()).unwrap(), first.bytes);
+        // Simulate removal of the confirmed prefix in this isolated fixture.
+        db.execute_batch("DELETE FROM sync_outbox WHERE rowid<=513")
+            .unwrap();
+        let cascade = super::prepare(&db, "next", Some("cursor"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(cascade.manifest.count, 513);
+        let value: Value =
+            serde_json::from_slice(&cascade.manifest.assemble(cascade.parts()).unwrap()).unwrap();
+        assert_eq!(value["operations"][512]["change"], "tombstone");
+        assert_eq!(value["operations"][512]["baseRevisionId"], "r513");
+        drop(db);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn four_d_large_single_and_corruption() {
+        let db = fixture();
+        db.execute_batch("DELETE FROM sync_outbox WHERE resource_type='workspace'")
+            .unwrap();
+        db.execute(
+            "UPDATE sync_outbox SET payload_json=json_set(payload_json,'$.body',?1)",
+            ["文".repeat(MAX_BYTES / 3 + 1)],
+        )
+        .unwrap();
+        let mut upload = super::prepare(&db, "local", Some("p")).unwrap().unwrap();
+        assert_eq!(upload.parts().count(), 2);
+        assert!(upload.parts().all(|(_, p)| p.len() <= MAX_BYTES));
+        assert_eq!(
+            upload.manifest.assemble(upload.parts()).unwrap(),
+            upload.bytes
+        );
+        upload.bytes[1] ^= 1;
+        assert!(upload.manifest.assemble(upload.parts()).is_err());
+    }
+
+    #[test]
+    fn four_d_hard_limit_preserves_queue() {
+        let db = fixture();
+        db.execute_batch("DELETE FROM sync_outbox").unwrap();
+        db.execute("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<=?1)
+            INSERT INTO sync_outbox(op_id,resource_type,resource_id,scope_id,new_revision_id,payload_json,group_id)
+            SELECT 'o'||i,'workspace','w'||i,'w'||i,'r'||i,json_object('id','w'||i,'name','test','description',''),'g' FROM n",[HARD_OPS]).unwrap();
+        assert!(matches!(prepare(&db, "local", None), Err(Error::Limit)));
+        db.query_row(
+            "SELECT 1 WHERE (SELECT count(*) FROM sync_outbox)=?1 AND NOT EXISTS
+            (SELECT 1 FROM local_meta WHERE key LIKE 'pending_upload:%')",
+            [HARD_OPS + 1],
+            |_| Ok(()),
+        )
+        .unwrap();
+        db.execute_batch("UPDATE sync_outbox SET group_id=NULL")
+            .unwrap();
+        assert_eq!(
+            super::prepare(&db, "local", None)
+                .unwrap()
+                .unwrap()
+                .manifest
+                .count,
+            MAX_OPS
+        );
     }
 }
