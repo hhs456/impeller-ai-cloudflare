@@ -6,7 +6,7 @@
 
 - 在 [local_db.rs](../../src-tauri/src/local_db.rs) 搜尋下表符號。沿既有連線追到交易提交位置，同時核對 [sync_outbox.rs](../../src-tauri/src/sync_outbox.rs) 的異動紀錄。跨領域寫入須一起成功或回滾。
 - Wiki 預覽不能取代交易內重驗。[build.rs](../../src-tauri/build.rs) 透過 [wiki-check.ts](../../src-tauri/wiki-check.ts) 打包 [wiki-impact.ts](../../shared/wiki-impact.ts) 供 QuickJS 執行。路徑相容性用 [note-paths.json](../../shared/note-paths.json)。
-- `migrate` 依 user_version 選擇升級路徑。v10 → v11 使用 [sync_history.sql](../../src-tauri/src/sync_history.sql)，v11 → v12 使用 [sync_store.sql](../../src-tauri/src/sync_store.sql)。保留拒絕未知新版及舊 pending 相容性。
+- [migration.rs](../../src-tauri/src/local_db/migration.rs) 的 `migrate` 依 user_version 選擇升級路徑。v10 → v11 使用 [sync_history.sql](../../src-tauri/src/sync_history.sql)，v11 → v12 使用 [sync_store.sql](../../src-tauri/src/sync_store.sql)。保留拒絕未知新版及舊 pending 相容性。
 
 | 情境 | 符號 | Rust 測試篩選 |
 |---|---|---|
