@@ -2,6 +2,8 @@
 
 [lib.rs](../../src-tauri/src/lib.rs) 的 `run` 在 App 資料目錄開啟 impeller.sqlite，註冊 `LocalStore`。不要拿實際使用者資料庫做測試。一般請求經 `local_api_request` 進 [local_db.rs](../../src-tauri/src/local_db.rs)，沿 `request`、`request_with_web`、`route` 找業務處理。憑證、模型與語意設定先在 IPC 層分流。
 
+[一致快照](sync-backup.md)由原生端提供正本路徑，另開唯讀連線，不占用 LocalStore 的寫入連線或執行遷移。
+
 ## 寫入邊界
 
 - 先查下表指定模組，其餘符號查 [local_db.rs](../../src-tauri/src/local_db.rs)。沿既有連線追到交易提交位置，同時核對 [sync_outbox.rs](../../src-tauri/src/sync_outbox.rs) 的異動紀錄。跨領域寫入須一起成功或回滾。

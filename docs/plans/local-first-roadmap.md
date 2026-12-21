@@ -2,7 +2,7 @@
 
 ## 交接摘要
 
-- **下一步 B1** 使用 SQLite Online Backup API 建立一致快照。先讀[架構索引](../architecture/index.md)及[同步與備份導引](../architecture/sync-backup.md)，驗證 WAL、並行寫入及回滾。原 M5 5B 改為 S1，尚未開始。
+- **下一步 B2** B1 一致快照已完成。依[同步與備份導引](../architecture/sync-backup.md)處理格式、完整性與敏感資料排除。原始快照不可直接匯出。S1 尚未開始。
 - M1～M4 正式放行，不重新驗收。M5 4C、4D、R1 及 5A 已完成。R1 提交 `9e75c8d`，5A 提交 `04c217a`，SQLite schema v12。
 - P0 已核對 5A 六檔。提交時的 Roadmap 完整保留於 [v1.0 封存](local-first-roadmap-v1.md)。
 - 本文件為主要進度依據。舊版封存含 4C～5A 驗證證據，舊順序與下一步已失效。[產品原案](../../.kilo/plans/1797739480875-local-first-product.md)及[救援計畫](../../.kilo/plans/1797761617917-recover-local-first-m4-m6.md)保留作歷史參照。未調整的產品能力及安全門檻繼續有效。舊行為基準為 `a5bfda1dec016a1909100bf71b6570e0cd16bafa`。
@@ -62,7 +62,7 @@
 
 | 關卡 | 原關卡 | 工作及放行條件 |
 |---|---|---|
-| B1 | 10A | SQLite Online Backup API 建立一致快照，不直接複製活動庫。驗證 WAL、並行寫入及回滾。 |
+| B1 已完成 | 10A | SQLite Online Backup API 建立一致快照，不直接複製活動庫。驗證 WAL、並行寫入及回滾。 |
 | B2 | 10A | 記錄格式、schema、資料集、時間及完整性。核對業務資料、歷史、revision、墓碑、outbox、待確認及去重狀態。排除秘密並檢查空白頁與附帶檔案無殘留。 |
 | B3 | 10B | Windows 原生檔案選擇與 Android SAF 串流至外部位置。驗證取消、權限、空間不足、部分寫入及私庫排除 OS 自動備份。 |
 | B4 | 11A | 暫存預檢及預覽。檢查大小、格式、舊版升級、integrity_check、foreign_key_check、scope、引用與版本鏈。拒絕損毀和未知新版，確認前現庫不變。 |
@@ -132,3 +132,4 @@
 - R3D-3｜筆記 CRUD、版本、路徑與 Agent 改名移至 local_db/notes.rs。14 個函式本體一致，保留原交易及 schema v12。離線 Rust 7 項通過、57 項未選取，涵蓋重開、路徑、重複新增、指定 revision 不回送、刪除解除錨定、Wiki 重驗與移轉。已提交 fb0bae0。
 - R4A｜useApp 的筆記清單與快取世代驗證移至 note-snapshot.ts，暫態訊息、回答分支、用量合併與顯示資料轉換移至 chat-messages.ts。保留 AppController 契約。tsconfig.app.json 型別檢查通過，note-snapshot、chat-messages、chat-state、useApp 四檔 Vitest 共 77 項通過，含 5 項新增純函式測試。已提交 5415078。
 - R5A｜native_ai 的測試、憑證與用量分至 tests.rs、credentials.rs、usage.rs，保留原呼叫路徑及結算流程。離線 Rust 5 項通過、60 項未選取，涵蓋合成憑證遮罩、模型目錄、用量估算及費率快照、重試去重結算與 Agent 續跑。未操作實際金鑰庫或外部服務。
+- B1｜local_db/backup.rs 以獨立唯讀交易與 SQLite Online Backup API 建立私有暫存快照。Windows 離線 Rust 2 項通過、65 項未選取，涵蓋 WAL、未提交與回滾、分頁間並行提交及 integrity_check。未接 IPC 或檔案匯出。

@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use uuid::Uuid;
 
+mod backup;
 mod migration;
 mod notes;
 mod search;
