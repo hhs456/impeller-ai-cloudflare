@@ -589,7 +589,9 @@ body.is-resizing { cursor: col-resize; user-select: none; }
   background: var(--surface-2);
   color: var(--accent-strong);
   font-family: var(--font-display);
-  font-size: var(--fs-sm);
+  font-size: 12px;
+  line-height: 1;
+  white-space: nowrap;
   font-weight: 600;
   letter-spacing: 0.02em;
 }
