@@ -5,12 +5,12 @@
 ## 寫入邊界
 
 - 先查下表指定模組，其餘符號查 [local_db.rs](../../src-tauri/src/local_db.rs)。沿既有連線追到交易提交位置，同時核對 [sync_outbox.rs](../../src-tauri/src/sync_outbox.rs) 的異動紀錄。跨領域寫入須一起成功或回滾。
-- Wiki 預覽不能取代交易內重驗。[build.rs](../../src-tauri/build.rs) 透過 [wiki-check.ts](../../src-tauri/wiki-check.ts) 打包 [wiki-impact.ts](../../shared/wiki-impact.ts) 供 QuickJS 執行。路徑相容性用 [note-paths.json](../../shared/note-paths.json)。
+- Wiki 預覽不能取代交易內重驗。[wiki.rs](../../src-tauri/src/local_db/wiki.rs) 負責快照、成員版本、frontmatter 判斷與 QuickJS 驗證。更新與刪除仍由呼叫端傳入原交易。移轉與聊天上下文共用 `extract_transfer_wiki_links`，此解析器不負責核准寫入。[build.rs](../../src-tauri/build.rs) 透過 [wiki-check.ts](../../src-tauri/wiki-check.ts) 打包 [wiki-impact.ts](../../shared/wiki-impact.ts) 供 QuickJS 執行。路徑相容性用 [note-paths.json](../../shared/note-paths.json)。
 - [migration.rs](../../src-tauri/src/local_db/migration.rs) 的 `migrate` 依 user_version 選擇升級路徑。v10 → v11 使用 [sync_history.sql](../../src-tauri/src/sync_history.sql)，v11 → v12 使用 [sync_store.sql](../../src-tauri/src/sync_store.sql)。保留拒絕未知新版及舊 pending 相容性。
 
 | 情境 | 符號 | Rust 測試篩選 |
 |---|---|---|
-| 路徑、筆記儲存 | `normalize_note_path`、`update_note`、`validate_wiki_change` | `sync_note_paths`、`wiki_save_rechecks_membership_inside_transaction` |
+| 路徑、筆記儲存 | `normalize_note_path`、`update_note` → [wiki.rs](../../src-tauri/src/local_db/wiki.rs) 的 `validate_wiki_change` | `sync_note_paths`、`wiki_save_rechecks_membership_inside_transaction` |
 | 偏好設定 | [settings.rs](../../src-tauri/src/local_db/settings.rs) 的 `update_settings` | `ai_preferences_persist_validate_and_seed_new_conversations` |
 | 工作區 CRUD | [workspace.rs](../../src-tauri/src/local_db/workspace.rs) 的 `workspace_exists`、`update_workspace` | `workspace_patch_preserves_revision_on_name_collision` |
 | 查詢與工作區隔離 | [search.rs](../../src-tauri/src/local_db/search.rs) 的 `list_notes`、`search_notes`、`keyword_notes` | `workspace_search_decodes_query_and_stays_in_scope` |

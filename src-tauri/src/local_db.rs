@@ -9,6 +9,7 @@ mod migration;
 mod search;
 mod settings;
 mod tags;
+mod wiki;
 mod workspace;
 
 use migration::migrate;
@@ -23,6 +24,12 @@ use tags::{
     preview_tag_delete, preview_tag_merge, preview_workspace_tag_rename, remove_tag_alias,
     rename_workspace_tag, resolve_hashtag_key, resolve_hashtag_target, tag_index_state,
     tag_pages_snapshot, update_tag_index, update_workspace_tag,
+};
+#[cfg(test)]
+use wiki::WIKI_WORKLOAD;
+use wiki::{
+    extract_transfer_wiki_links, transfer_note_matches_target, transfer_target_without_extension,
+    validate_wiki_change, wiki_frontmatter, wiki_membership, wiki_snapshot,
 };
 use workspace::{
     create_workspace, delete_workspace, get_workspace, update_workspace, workspace_exists,
@@ -1649,25 +1656,6 @@ fn delete_note(connection: &Connection, id: &str) -> Result<Value, (u16, Value)>
     Ok(json!({"ok":true}))
 }
 
-fn wiki_snapshot(connection: &Connection, workspace_id: &str) -> Result<Value, (u16, Value)> {
-    workspace_exists(connection, workspace_id)?;
-    let (count, body_bytes): (i64, i64) = connection
-        .query_row(
-            "SELECT count(*), coalesce(sum(length(CAST(body AS BLOB))), 0)
-             FROM notes WHERE workspace_id = ?1",
-            [workspace_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .map_err(database_error)?;
-    if count > 500 || body_bytes > 1024 * 1024 {
-        return Err(failure_value(
-            503,
-            "工作區筆記超出 Wiki 連結檢查上限（500 篇或正文合計 1 MiB）。",
-        ));
-    }
-    list_notes(connection, workspace_id)
-}
-
 fn query_parameter(path: &str, key: &str) -> Option<String> {
     path.split_once('?')?.1.split('&').find_map(|part| {
         let (name, value) = part.split_once('=').unwrap_or((part, ""));
@@ -1779,63 +1767,6 @@ fn sync_note_paths() {
 }
 
 // Match shared/note-markdown.ts delimiters. Changed YAML can contain escaped alias keys.
-fn wiki_frontmatter(body: &str) -> Option<&str> {
-    let rest = body.strip_prefix('\u{feff}').unwrap_or(body)
-        .strip_prefix("---")?.trim_start_matches([' ', '\t']);
-    let source = rest.strip_prefix("\r\n").or_else(|| rest.strip_prefix(['\r', '\n']))?;
-    for (i, _) in source.match_indices("---") {
-        if i != 0 && !source[..i].ends_with(['\r', '\n', '\u{2028}', '\u{2029}']) {
-            continue;
-        }
-        let tail = source[i + 3..].trim_start_matches([' ', '\t']);
-        if tail.is_empty() || tail.starts_with(['\r', '\n', '\u{2028}', '\u{2029}']) {
-            return Some(&source[..i]);
-        }
-    }
-    None
-}
-
-// One-shot synthetic workloads on the calling test thread only.
-#[cfg(test)]
-thread_local! {
-    static WIKI_WORKLOAD: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
-}
-
-fn validate_wiki_change(
-    transaction: &Transaction<'_>,
-    workspace_id: &str,
-    candidate: &Value,
-    deleting: bool,
-) -> Result<(), (u16, Value)> {
-    use rquickjs::{Context, Function, Runtime};
-    let mut snapshot = wiki_snapshot(transaction, workspace_id)?;
-    snapshot["deleting"] = json!(deleting);
-    snapshot["candidate"] = candidate.clone();
-    let unavailable = || failure_value(503, "無法完整檢查 Wiki 連結，請稍後再試。");
-    // Only bundled code runs here. Note contents are passed as data, never evaluated.
-    let runtime = Runtime::new().map_err(|_| unavailable())?;
-    runtime.set_memory_limit(128 * 1024 * 1024);
-    let start = std::time::Instant::now();
-    runtime.set_interrupt_handler(Some(Box::new(move || start.elapsed().as_secs() >= 5)));
-    let context = Context::full(&runtime).map_err(|_| unavailable())?;
-    let result = context.with(|ctx| -> rquickjs::Result<String> {
-        ctx.eval::<(), _>(include_str!(concat!(env!("OUT_DIR"), "/wiki-check.js")))?;
-        #[cfg(test)]
-        if let Some(workload) = WIKI_WORKLOAD.take() {
-            ctx.eval::<(), _>(workload)?;
-        }
-        let check: Function = ctx.eval("wiki.validate")?;
-        let bytes = Function::new(ctx.clone(), |text: String| text.len())?;
-        check.call((snapshot.to_string(), bytes))
-    }).map_err(|_| unavailable())?;
-    if result == "clear" {
-        return Ok(());
-    }
-    let error: Value = serde_json::from_str(&result).map_err(|_| unavailable())?;
-    let status = if error["code"] == "wiki_snapshot_limit" { 503 } else { 409 };
-    Err((status, error))
-}
-
 fn update_note(
     connection: &Connection,
     note_id: &str,
@@ -1915,21 +1846,6 @@ fn update_note(
     )?;
     transaction.commit().map_err(database_error)?;
     Ok(json!({ "note": note }))
-}
-
-fn wiki_membership(connection: &Connection, workspace_id: &str) -> Result<Value, (u16, Value)> {
-    let mut statement = connection
-        .prepare("SELECT id, version FROM notes WHERE workspace_id = ?1 ORDER BY path COLLATE NOCASE, path, id LIMIT 501")
-        .map_err(database_error)?;
-    let rows = statement
-        .query_map([workspace_id], |row| {
-            Ok(json!([row.get::<_, String>(0)?, row.get::<_, i64>(1)?]))
-        })
-        .map_err(database_error)?;
-    Ok(Value::Array(
-        rows.collect::<Result<Vec<_>, _>>()
-            .map_err(database_error)?,
-    ))
 }
 
 fn get_note(connection: &Connection, id: &str) -> Result<Value, (u16, Value)> {
@@ -2153,75 +2069,6 @@ fn rename_agent_note(
         "wikiMembership": members })
         .to_string();
     update_note(connection, note_id, Some(&body))
-}
-
-fn transfer_path_without_extension(value: &str) -> &str {
-    if value
-        .as_bytes()
-        .last_chunk::<3>()
-        .is_some_and(|suffix| suffix.eq_ignore_ascii_case(b".md"))
-    {
-        &value[..value.len() - 3]
-    } else {
-        value
-    }
-}
-
-fn transfer_target_without_extension(value: &str) -> String {
-    transfer_path_without_extension(value).to_lowercase()
-}
-
-fn transfer_note_matches_target(note: &Value, target: &str) -> bool {
-    let path = note["path"].as_str().unwrap_or_default();
-    let target = target.to_lowercase();
-    [
-        note["title"].as_str().unwrap_or_default(),
-        path,
-        transfer_path_without_extension(path),
-    ]
-    .iter()
-    .any(|candidate| candidate.to_lowercase() == target)
-}
-
-fn extract_transfer_wiki_links(markdown: &str) -> Vec<String> {
-    let mut links = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    let mut remaining = markdown;
-    while let Some(start) = remaining.find("[[") {
-        let candidate = &remaining[start + 2..];
-        let Some(end) = candidate.find(']') else {
-            break;
-        };
-        let content = &candidate[..end];
-        let (reference, has_valid_label) = content
-            .split_once('|')
-            .map_or((content, true), |(reference, label)| {
-                (reference, !label.is_empty())
-            });
-        let (target, has_valid_fragment) = reference
-            .split_once('#')
-            .map_or((reference, true), |(target, fragment)| {
-                (target, !fragment.is_empty())
-            });
-        // Match the Worker pattern: optional fragments and labels cannot be empty.
-        if !candidate[end..].starts_with("]]")
-            || target.is_empty()
-            || !has_valid_fragment
-            || !has_valid_label
-        {
-            remaining = &remaining[start + 1..];
-            continue;
-        }
-        let target = target.trim();
-        if !target.is_empty() {
-            let target = transfer_path_without_extension(target).to_string();
-            if seen.insert(target.clone()) {
-                links.push(target);
-            }
-        }
-        remaining = &candidate[end + 2..];
-    }
-    links
 }
 
 fn agent_transfer_plan(
