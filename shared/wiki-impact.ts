@@ -71,3 +71,29 @@ export function checkWikiNoteChange(snapshot: { notes: WikiNote[]; bodyBytes: nu
   }
   return affectedLinks.length ? { status: "affected", affectedLinks, hasMore: false } as const : { status: "clear" } as const;
 }
+
+export const WIKI_DELETE_LINK_ERROR = "刪除會讓既有 Wiki 連結改為指向其他筆記；請先處理受影響的連結。";
+
+export function checkWikiNoteDeletion(snapshot: { notes: WikiNote[] }, note: WikiNote) {
+  const before = buildNoteIndex(snapshot.notes);
+  const after = buildNoteIndex(snapshot.notes.filter(({ id }) => id !== note.id));
+  const affectedLinks: LinkImpact[] = [];
+
+  for (const source of snapshot.notes) {
+    if (source.id === note.id) continue;
+    const seen = new Set<string>();
+    for (const { target } of before.documents.get(source.id)!.links) {
+      const normalized = normalizeWikiTarget(target);
+      const key = normalized && `${normalized.kind}:${normalized.key}`;
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      const previous = before.resolve(target);
+      if (previous.status !== "resolved" || previous.note.id !== note.id) continue;
+      const next = after.resolve(target);
+      if (next.status !== "resolved") continue;
+      if (affectedLinks.length === MAX_AFFECTED_LINKS) return { status: "affected", affectedLinks, hasMore: true } as const;
+      affectedLinks.push({ id: source.id, path: source.path, title: source.title, target: target.slice(0, 400), status: "redirected" });
+    }
+  }
+  return affectedLinks.length ? { status: "affected", affectedLinks, hasMore: false } as const : { status: "clear" } as const;
+}

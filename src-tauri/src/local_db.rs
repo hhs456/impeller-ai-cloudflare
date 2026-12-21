@@ -1174,6 +1174,7 @@ fn route(
     if segments.len() == 3 && segments[0] == "api" && segments[1] == "workspaces" {
         match method {
             "GET" => return get_workspace(connection, segments[2]),
+            "DELETE" => return delete_workspace(connection, segments[2]),
             "PATCH" => return update_workspace(connection, segments[2], body),
             _ => {}
         }
@@ -1301,6 +1302,9 @@ fn route(
         let notes = semantic::note_index_status(connection, segments[2], &ids)
             .map_err(database_error)?;
         return Ok(json!({ "notes": notes }));
+    }
+    if let ("DELETE", ["api", "notes", id]) = (method, segments.as_slice()) {
+        return delete_note(connection, id);
     }
     if segments.len() == 3 && segments[0] == "api" && segments[1] == "notes" && method == "PUT" {
         return update_note(connection, segments[2], body);
@@ -2067,6 +2071,62 @@ fn delete_conversation(connection: &Connection, id: &str) -> Result<Value, (u16,
     ).map_err(database_error)?;
     tx.commit().map_err(database_error)?;
     Ok(json!({ "ok": true }))
+}
+
+fn delete_workspace(connection: &Connection, id: &str) -> Result<Value, (u16, Value)> {
+    let tx = connection.unchecked_transaction().map_err(database_error)?;
+    workspace_exists(&tx, id)?;
+    let group = new_id("group");
+    // Capture the entire cascade before foreign keys remove its revision history.
+    tx.execute(
+        "WITH removed(kind, id, scope, base) AS (
+            SELECT 'message', m.id, m.conversation_id, m.revision_id
+            FROM messages m JOIN conversations c ON c.id=m.conversation_id
+            WHERE c.workspace_id=?1 AND m.is_control=0
+            UNION ALL SELECT 'conversation', id, workspace_id, revision_id FROM conversations WHERE workspace_id=?1
+            UNION ALL SELECT 'note', id, workspace_id, revision_id FROM notes WHERE workspace_id=?1
+            UNION ALL SELECT 'tag', id, workspace_id, revision_id FROM tag_pages WHERE workspace_id=?1
+        )
+        INSERT INTO sync_outbox(op_id,resource_type,resource_id,scope_id,base_revision_id,
+            new_revision_id,payload_json,group_id)
+        SELECT 'op_' || lower(hex(randomblob(16))), kind, id, scope, base,
+            'rev_' || lower(hex(randomblob(16))), ?2, ?3 FROM removed",
+        params![id, json!({"deleted":true}).to_string(), group],
+    ).map_err(database_error)?;
+    let base: String = tx.query_row("DELETE FROM workspaces WHERE id=?1 RETURNING revision_id",
+        [id], |row| row.get(0)).map_err(database_error)?;
+    record_operation(&tx, "workspace", id, id, Some(&base), &new_id("rev"),
+        &json!({"deleted":true}), Some(&group))?;
+    tx.commit().map_err(database_error)?;
+    Ok(json!({"ok":true}))
+}
+
+fn delete_note(connection: &Connection, id: &str) -> Result<Value, (u16, Value)> {
+    let tx = connection.unchecked_transaction().map_err(database_error)?;
+    let note = note_row(&tx, id)?.ok_or_else(|| failure_value(404, "找不到筆記。"))?;
+    validate_wiki_change(&tx, &note.workspace_id, &json!({"id":id}), true)?;
+    let group = new_id("group");
+    if let Some(anchor) = conversation_for_note(&tx, id)? {
+        let cid = anchor["id"].as_str().ok_or_else(|| failure_value(409, "錨定對話已變更。"))?;
+        let base = conversation_revision(&tx, cid)?;
+        let revision = new_id("rev");
+        let changed = tx.execute(
+            "UPDATE conversations SET note_id=NULL, revision_id=?1, updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
+             WHERE id=?2 AND note_id=?3 AND workspace_id=?4",
+            params![revision, cid, id, note.workspace_id],
+        ).map_err(database_error)?;
+        if changed != 1 {
+            return Err(failure_value(409, "錨定對話已變更。"));
+        }
+        let updated = conversation_by_id(&tx, cid)?.ok_or_else(|| failure_value(404, "找不到對話。"))?;
+        record_operation(&tx, "conversation", cid, &note.workspace_id, Some(&base),
+            &revision, &updated, Some(&group))?;
+    }
+    tx.execute("DELETE FROM notes WHERE id=?1", [id]).map_err(database_error)?;
+    record_operation(&tx, "note", id, &note.workspace_id, Some(&note.revision_id),
+        &new_id("rev"), &json!({"deleted":true}), Some(&group))?;
+    tx.commit().map_err(database_error)?;
+    Ok(json!({"ok":true}))
 }
 
 fn create_workspace(connection: &Connection, body: Option<&str>) -> Result<Value, (u16, Value)> {
@@ -4055,9 +4115,11 @@ fn validate_wiki_change(
     transaction: &Transaction<'_>,
     workspace_id: &str,
     candidate: &Value,
+    deleting: bool,
 ) -> Result<(), (u16, Value)> {
     use rquickjs::{Context, Function, Runtime};
     let mut snapshot = wiki_snapshot(transaction, workspace_id)?;
+    snapshot["deleting"] = json!(deleting);
     snapshot["candidate"] = candidate.clone();
     let unavailable = || failure_value(503, "無法完整檢查 Wiki 連結，請稍後再試。");
     // Only bundled code runs here. Note contents are passed as data, never evaluated.
@@ -4132,7 +4194,7 @@ fn update_note(
         ));
     }
     if needs_snapshot {
-        validate_wiki_change(&transaction, &existing.workspace_id, &note)?;
+        validate_wiki_change(&transaction, &existing.workspace_id, &note, false)?;
     }
     let changed = transaction.execute(
         "UPDATE notes SET path = ?1, title = ?2, body = ?3, version = ?4, embedding_status = 'pending',
@@ -5489,6 +5551,73 @@ mod tests {
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(path.with_extension("sqlite-wal"));
         let _ = fs::remove_file(path.with_extension("sqlite-shm"));
+    }
+
+    fn deletion_fixture() -> Connection {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("PRAGMA foreign_keys=ON").unwrap();
+        migrate(&db).unwrap();
+        db.execute_batch("INSERT INTO workspaces(id,name,revision_id) VALUES ('w','Test','rw'),('other','Keep','keep');
+            INSERT INTO notes(id,workspace_id,path,title,body,version,revision_id) VALUES
+              ('n','w','Target.md','Target','private',2,'rn'),
+              ('s','w','Source.md','Source','[[Target]]',1,'rs');
+            INSERT INTO conversations(id,workspace_id,note_id,model,revision_id) VALUES ('c','w','n','test','rc');
+            INSERT INTO messages(id,conversation_id,role,content,is_control,revision_id) VALUES
+              ('m','c','user','private',0,'rm'),('x','c','user','control',1,NULL);
+            INSERT INTO tag_pages(id,workspace_id,name,revision_id) VALUES ('t','w','Test','rt');
+            CREATE TEMP TRIGGER reject_delete BEFORE INSERT ON sync_outbox
+              WHEN NEW.resource_type IN ('note','workspace') AND NEW.resource_id IN ('n','w')
+                AND NOT EXISTS(SELECT 1 FROM notes WHERE id='n')
+              BEGIN SELECT RAISE(ABORT,'reject tombstone'); END;").unwrap();
+        db
+    }
+
+    #[test]
+    fn sync_delete_note_checks_redirect_and_detaches_atomically() {
+        let db = deletion_fixture();
+        let delete = || route(&db, "/api/notes/n", "DELETE", Some(r#"{"approved":true}"#), false);
+        db.execute("INSERT INTO notes(id,workspace_id,path,title,body,version,revision_id)
+            VALUES ('r','w','Redirect.md','Redirect',?1,1,'rr')", ["---\naliases: [Target]\n---\n"]).unwrap();
+        let (status, error) = delete().unwrap_err();
+        assert_eq!(status, 409);
+        assert_eq!(error["affectedLinks"][0]["status"], "redirected");
+        db.execute("DELETE FROM notes WHERE id='r'", []).unwrap();
+        assert_eq!(delete().unwrap_err().0, 500);
+        assert_eq!(conversation_revision(&db, "c").unwrap(), "rc");
+        assert!(conversation_for_note(&db, "n").unwrap().is_some());
+        assert_eq!(db.query_row("SELECT count(*) FROM sync_outbox", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+        db.execute_batch("DROP TRIGGER reject_delete").unwrap();
+        assert_eq!(delete().unwrap(), json!({"ok":true}));
+        assert_eq!(delete().unwrap_err().0, 404);
+        db.query_row("SELECT 1 FROM sync_outbox n JOIN sync_outbox a USING(group_id)
+            JOIN conversations c ON c.id=a.resource_id JOIN messages m ON m.conversation_id=c.id
+            WHERE n.resource_id='n' AND n.base_revision_id='rn' AND n.payload_json='{\"deleted\":true}'
+              AND a.base_revision_id='rc' AND a.new_revision_id=c.revision_id AND c.revision_id!='rc'
+              AND c.note_id IS NULL AND json_type(a.payload_json,'$.note_id')='null' AND m.id='m'",
+            [], |_| Ok(())).unwrap();
+    }
+
+    #[test]
+    fn sync_delete_workspace_rolls_back_cascade_and_groups_revisions() {
+        let db = deletion_fixture();
+        let delete = || route(&db, "/api/workspaces/w", "DELETE", None, false);
+        let count = |sql: &str| db.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!(delete().unwrap_err().0, 500);
+        assert_eq!(count("SELECT count(*) FROM messages"), 2);
+        assert_eq!(count("SELECT count(*) FROM sync_outbox"), 0);
+        db.execute_batch("DROP TRIGGER reject_delete").unwrap();
+        assert_eq!(delete().unwrap(), json!({"ok":true}));
+        assert_eq!(delete().unwrap_err().0, 404);
+        workspace_exists(&db, "other").unwrap();
+        for table in ["messages", "conversations", "notes", "tag_pages"] {
+            assert_eq!(count(&format!("SELECT count(*) FROM {table}")), 0);
+        }
+        assert_eq!(count("SELECT count(*) FROM sync_outbox"), 6);
+        assert_eq!(count("SELECT count(DISTINCT group_id) FROM sync_outbox"), 1);
+        assert_eq!(count("SELECT count(DISTINCT new_revision_id) FROM sync_outbox
+            WHERE group_id IS NOT NULL AND base_revision_id='r'||resource_id AND new_revision_id!=base_revision_id
+              AND scope_id=CASE WHEN resource_type='message' THEN 'c' ELSE 'w' END
+              AND payload_json='{\"deleted\":true}'"), 6);
     }
 
     #[test]

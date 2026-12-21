@@ -1,12 +1,12 @@
-import { buildNoteIndex, normalizeWikiTarget } from "../shared/note-markdown";
+import { buildNoteIndex } from "../shared/note-markdown";
 import { noteTitle } from "./domain";
 import { matchNoteReference } from "./note-tools";
 
 export const WIKI_SNAPSHOT_MAX_NOTES = 500;
-import { checkWikiNoteChange, WIKI_SNAPSHOT_MAX_BYTES, WIKI_SNAPSHOT_ERRORS, WIKI_RENAME_LINK_ERROR, MAX_AFFECTED_LINKS, type LinkImpact } from "../shared/wiki-impact";
+import { checkWikiNoteChange, WIKI_SNAPSHOT_MAX_BYTES, WIKI_SNAPSHOT_ERRORS, WIKI_RENAME_LINK_ERROR } from "../shared/wiki-impact";
 export { checkWikiNoteChange, WIKI_SNAPSHOT_MAX_BYTES, WIKI_SNAPSHOT_ERRORS, WIKI_RENAME_LINK_ERROR, WIKI_ALIAS_LINK_ERROR } from "../shared/wiki-impact";
 const SNAPSHOT_PAGE_SIZE = 32;
-export const WIKI_DELETE_LINK_ERROR = "刪除會讓既有 Wiki 連結改為指向其他筆記；請先處理受影響的連結。";
+export { checkWikiNoteDeletion, WIKI_DELETE_LINK_ERROR } from "../shared/wiki-impact";
 
 type NoteVersion = { id: string; version: number };
 type WikiNote = NoteVersion & { path: string; title: string; body: string };
@@ -72,30 +72,6 @@ export function wikiBacklinks(notes: readonly WikiNote[], noteId: string) {
     const resolved = index.resolve(target);
     return resolved.status === "resolved" && resolved.note.id === noteId;
   })).map(({ id, path, title }) => ({ id, path, title }));
-}
-
-export function checkWikiNoteDeletion(snapshot: WorkspaceSnapshot, note: WikiNote) {
-  const before = buildNoteIndex(snapshot.notes);
-  const after = buildNoteIndex(snapshot.notes.filter(({ id }) => id !== note.id));
-  const affectedLinks: LinkImpact[] = [];
-
-  for (const source of snapshot.notes) {
-    if (source.id === note.id) continue;
-    const seen = new Set<string>();
-    for (const { target } of before.documents.get(source.id)!.links) {
-      const normalized = normalizeWikiTarget(target);
-      const key = normalized && `${normalized.kind}:${normalized.key}`;
-      if (!key || seen.has(key)) continue;
-      seen.add(key);
-      const previous = before.resolve(target);
-      if (previous.status !== "resolved" || previous.note.id !== note.id) continue;
-      const next = after.resolve(target);
-      if (next.status !== "resolved") continue;
-      if (affectedLinks.length === MAX_AFFECTED_LINKS) return { status: "affected", affectedLinks, hasMore: true } as const;
-      affectedLinks.push({ id: source.id, path: source.path, title: source.title, target: target.slice(0, 400), status: "redirected" });
-    }
-  }
-  return affectedLinks.length ? { status: "affected", affectedLinks, hasMore: false } as const : { status: "clear" } as const;
 }
 
 export function writeWikiNoteChange<T>(db: D1Database, snapshot: WorkspaceSnapshot, note: WikiNote, path: string, title: string, body: string, agent = false) {

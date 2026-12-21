@@ -1,12 +1,20 @@
 import { readNoteAliasKeys } from "../shared/note-markdown";
-import { checkWikiNoteChange, WIKI_ALIAS_LINK_ERROR, WIKI_RENAME_LINK_ERROR, WIKI_SNAPSHOT_ERRORS } from "../shared/wiki-impact";
+import { checkWikiNoteDeletion, WIKI_DELETE_LINK_ERROR, checkWikiNoteChange, WIKI_ALIAS_LINK_ERROR, WIKI_RENAME_LINK_ERROR, WIKI_SNAPSHOT_ERRORS } from "../shared/wiki-impact";
 
 type Note = Parameters<typeof checkWikiNoteChange>[1];
 
 export function validate(payload: string, byteLength: (text: string) => number) {
-  const { notes, candidate }: { notes: Note[]; candidate: Note } = JSON.parse(payload);
+  const { notes, candidate, deleting }: { notes: Note[]; candidate: Note; deleting: boolean } = JSON.parse(payload);
   const original = notes.find(n => n.id === candidate.id);
   if (!original) throw new Error("Incomplete Wiki snapshot");
+  if (deleting) {
+    const impact = checkWikiNoteDeletion({ notes }, original);
+    if (impact.status === "clear") return "clear";
+    const paths = [...new Set(impact.affectedLinks.map(link => link.path))];
+    const more = paths.length > 10 || impact.hasMore ? "等" : "";
+    return JSON.stringify({ code: "wiki_link_impact", affectedLinks: impact.affectedLinks, hasMore: impact.hasMore,
+      error: `${WIKI_DELETE_LINK_ERROR} 受影響筆記：${paths.slice(0, 10).join("、")}${more}` });
+  }
   const old = readNoteAliasKeys(original.body).keys;
   const next = readNoteAliasKeys(candidate.body);
   const added = new Set([...next.keys].filter(key => !old.has(key)));
