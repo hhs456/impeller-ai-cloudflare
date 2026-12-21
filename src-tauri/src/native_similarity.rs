@@ -315,8 +315,9 @@ pub(crate) fn commit(
         return Err(CHANGED);
     }
     let w = &d.workspace_id;
-    let result =
-        insert_note(&tx, w, &d.path, d.body.as_deref().unwrap()).map_err(|_| "建立筆記失敗。")?;
+    let group = d.anchor_current_conversation.then(|| new_id("group"));
+    let result = insert_note(&tx, w, &d.path, d.body.as_deref().unwrap(), group.as_deref())
+        .map_err(|_| "建立筆記失敗。")?;
     let note = &result["note"];
     if d.anchor_current_conversation {
         let base = conversation_revision(&tx, cid).map_err(|_| CHANGED)?;
@@ -331,6 +332,7 @@ pub(crate) fn commit(
             Some(&base),
             &revision,
             &current,
+            group.as_deref(),
         )
         .map_err(|_| CHANGED)?;
     }
@@ -421,6 +423,12 @@ mod tests {
         let approved = &new_card["pause"]["payload"]["nativeCreateReview"];
         let created = commit(&store, &args, &cid, false, approved).unwrap();
         assert!(created["newAnchor"].is_string());
+        let paired: bool = store.connection.lock().unwrap().query_row(
+            "SELECT EXISTS(SELECT 1 FROM sync_outbox n JOIN sync_outbox c USING(group_id)
+             WHERE n.resource_id=?1 AND c.resource_id=?2 AND c.base_revision_id IS NOT NULL)",
+            params![created["newAnchor"].as_str(), cid], |r| r.get(0),
+        ).unwrap();
+        assert!(paired);
         assert_eq!(
             store
                 .request(&format!("/api/conversations/{cid}"), "GET", None)

@@ -1536,14 +1536,15 @@ fn create_conversation(
     web_available: bool,
 ) -> Result<Value, (u16, Value)> {
     let input = parse_body(body)?;
+    let transaction = connection.unchecked_transaction().map_err(database_error)?;
     let workspace_id = input
         .get("workspaceId")
         .and_then(Value::as_str)
         .unwrap_or("");
-    workspace_exists(connection, workspace_id)?;
+    workspace_exists(&transaction, workspace_id)?;
     let note_id = input.get("noteId").and_then(Value::as_str);
     if let Some(note_id) = note_id {
-        let note_workspace: Option<String> = connection
+        let note_workspace: Option<String> = transaction
             .query_row(
                 "SELECT workspace_id FROM notes WHERE id = ?1",
                 [note_id],
@@ -1554,11 +1555,11 @@ fn create_conversation(
         if note_workspace.as_deref() != Some(workspace_id) {
             return Err(failure_value(404, "找不到此工作區中的筆記。"));
         }
-        if let Some(existing) = conversation_for_note(connection, note_id)? {
+        if let Some(existing) = conversation_for_note(&transaction, note_id)? {
             return Ok(json!({ "conversation": existing }));
         }
     }
-    let preferences = read_preferences(connection)?;
+    let preferences = read_preferences(&transaction)?;
     let notes_enabled = input
         .get("notesEnabled")
         .and_then(Value::as_bool)
@@ -1597,7 +1598,6 @@ fn create_conversation(
     }
     let id = new_id("chat");
     let revision = new_id("rev");
-    let transaction = connection.unchecked_transaction().map_err(database_error)?;
     transaction.execute(
         "INSERT INTO conversations(id, workspace_id, note_id, title, model, notes_enabled, web_enabled,
          source_workspace_ids, revision_id) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, '[]', ?8)",
@@ -1614,6 +1614,7 @@ fn create_conversation(
         None,
         &revision,
         &conversation,
+        None,
     )?;
     transaction.commit().map_err(database_error)?;
     Ok(json!({ "conversation": conversation }))
@@ -1963,8 +1964,9 @@ fn update_conversation(
     web_available: bool,
 ) -> Result<Value, (u16, Value)> {
     let input = parse_body(body)?;
+    let transaction = connection.unchecked_transaction().map_err(database_error)?;
     let current =
-        conversation_by_id(connection, id)?.ok_or_else(|| failure_value(404, "找不到對話。"))?;
+        conversation_by_id(&transaction, id)?.ok_or_else(|| failure_value(404, "找不到對話。"))?;
     let workspace_id = current["workspace_id"].as_str().unwrap_or("");
     let title = input
         .get("title")
@@ -2012,7 +2014,7 @@ fn update_conversation(
     for value in sources {
         let source_id = value.as_str().unwrap_or("");
         if source_id != workspace_id {
-            workspace_exists(connection, source_id)
+            workspace_exists(&transaction, source_id)
                 .map_err(|_| failure_value(404, "找不到來源工作區。"))?;
         }
         if !source_ids
@@ -2025,8 +2027,7 @@ fn update_conversation(
     let sources_json = serde_json::to_string(&source_ids)
         .map_err(|_| failure_value(400, "來源工作區清單格式無效。"))?;
     let revision = new_id("rev");
-    let base_revision = conversation_revision(connection, id)?;
-    let transaction = connection.unchecked_transaction().map_err(database_error)?;
+    let base_revision = conversation_revision(&transaction, id)?;
     transaction.execute(
         "UPDATE conversations SET title = ?1, subtitle = ?2, model = ?3, notes_enabled = ?4,
          source_workspace_ids = ?5, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), revision_id = ?6
@@ -2043,6 +2044,7 @@ fn update_conversation(
         Some(&base_revision),
         &revision,
         &updated,
+        None,
     )?;
     transaction.commit().map_err(database_error)?;
     Ok(json!({ "conversation": updated }))
@@ -2099,6 +2101,7 @@ fn create_workspace(connection: &Connection, body: Option<&str>) -> Result<Value
         None,
         &revision,
         &workspace,
+        None,
     )?;
     transaction.commit().map_err(database_error)?;
     Ok(json!({ "workspace": workspace }))
@@ -2208,6 +2211,7 @@ fn commit_tag_rewrite(
     body: Option<&str>,
 ) -> Result<Value, (u16, Value)> {
     let input = parse_body(body)?;
+    let transaction = connection.unchecked_transaction().map_err(database_error)?;
     let tag_id = input.get("tagId").and_then(Value::as_str).unwrap_or("");
     let tag_version = input
         .get("version")
@@ -2224,12 +2228,12 @@ fn commit_tag_rewrite(
     if snapshot.len() > 500 || changes.len() > 20 || tag_id.is_empty() {
         return Err(failure_value(409, "標籤索引或安全限制已變更，請重新預覽。"));
     }
-    let active_tag: bool = connection.query_row("SELECT EXISTS(SELECT 1 FROM tag_pages WHERE workspace_id = ?1 AND id = ?2 AND version = ?3 AND status = 'active')",
+    let active_tag: bool = transaction.query_row("SELECT EXISTS(SELECT 1 FROM tag_pages WHERE workspace_id = ?1 AND id = ?2 AND version = ?3 AND status = 'active')",
         params![workspace_id, tag_id, tag_version], |row| row.get(0)).map_err(database_error)?;
     if !active_tag {
         return Err(failure_value(409, "標籤版本或索引狀態已變更，請重新預覽。"));
     }
-    let total: i64 = connection
+    let total: i64 = transaction
         .query_row(
             "SELECT count(*) FROM notes WHERE workspace_id = ?1",
             [workspace_id],
@@ -2246,7 +2250,7 @@ fn commit_tag_rewrite(
         if id.is_empty() || version < 1 || !seen.insert(id.to_owned()) {
             return Err(failure_value(400, "標籤批次改寫提交格式錯誤。"));
         }
-        let current: Option<i64> = connection
+        let current: Option<i64> = transaction
             .query_row(
                 "SELECT version FROM notes WHERE workspace_id = ?1 AND id = ?2",
                 params![workspace_id, id],
@@ -2274,7 +2278,7 @@ fn commit_tag_rewrite(
         let in_snapshot = snapshot
             .iter()
             .any(|item| item["id"] == id && item["version"].as_i64() == Some(version));
-        let current: Option<String> = connection
+        let current: Option<String> = transaction
             .query_row(
                 "SELECT body FROM notes WHERE workspace_id = ?1 AND id = ?2 AND version = ?3",
                 params![workspace_id, id, version],
@@ -2293,14 +2297,17 @@ fn commit_tag_rewrite(
     if payload_bytes > 2 * 1024 * 1024 {
         return Err(failure_value(409, "改寫內容超出安全上限。"));
     }
-    let transaction = connection.unchecked_transaction().map_err(database_error)?;
+    let group = new_id("group");
     let mut updated_notes = Vec::new();
     for change in changes {
         let id = change["id"].as_str().unwrap_or_default();
         let version = change["version"].as_i64().unwrap_or_default();
         let after = change["after"].as_str().unwrap_or_default();
         let revision = new_id("rev");
-        transaction
+        let base: String = transaction.query_row(
+            "SELECT revision_id FROM notes WHERE id = ?1", [id], |row| row.get(0),
+        ).map_err(database_error)?;
+        let rows = transaction
             .execute(
                 "UPDATE notes SET body = ?1, version = version + 1, embedding_status = 'pending',
             revision_id = ?2, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
@@ -2315,6 +2322,9 @@ fn commit_tag_rewrite(
                 ],
             )
             .map_err(database_error)?;
+        if rows != 1 {
+            return Err(failure_value(409, "工作區筆記在改寫期間已變更。"));
+        }
         let updated = note_row(&transaction, id)?
             .ok_or_else(|| failure_value(409, "工作區筆記在改寫期間已變更。"))?;
         record_operation(
@@ -2322,9 +2332,10 @@ fn commit_tag_rewrite(
             "note",
             id,
             workspace_id,
-            None,
+            Some(&base),
             &revision,
             &updated.value,
+            Some(&group),
         )?;
         updated_notes.push(json!({ "id": updated.id, "version": updated.version }));
     }
@@ -3981,7 +3992,7 @@ fn create_note(connection: &Connection, body: Option<&str>) -> Result<Value, (u1
     validate_path(path)?;
     workspace_exists(connection, workspace_id)?;
     let transaction = connection.unchecked_transaction().map_err(database_error)?;
-    let result = insert_note(&transaction, workspace_id, path, content)?;
+    let result = insert_note(&transaction, workspace_id, path, content, None)?;
     transaction.commit().map_err(database_error)?;
     Ok(result)
 }
@@ -3991,6 +4002,7 @@ fn insert_note(
     workspace_id: &str,
     path: &str,
     content: &str,
+    group: Option<&str>,
 ) -> Result<Value, (u16, Value)> {
     let id = new_id("note");
     let revision = new_id("rev");
@@ -4010,6 +4022,7 @@ fn insert_note(
         None,
         &revision,
         &note,
+        group,
     )?;
 
     Ok(json!({ "note": note }))
@@ -4141,6 +4154,7 @@ fn update_note(
         Some(&existing.revision_id),
         &revision,
         &note,
+        None,
     )?;
     transaction.commit().map_err(database_error)?;
     Ok(json!({ "note": note }))
@@ -4211,7 +4225,8 @@ fn update_workspace(
     body: Option<&str>,
 ) -> Result<Value, (u16, Value)> {
     let input = parse_body(body)?;
-    let current = get_workspace(connection, id)?["workspace"].clone();
+    let transaction = connection.unchecked_transaction().map_err(database_error)?;
+    let current = get_workspace(&transaction, id)?["workspace"].clone();
     let name = input
         .get("name")
         .and_then(Value::as_str)
@@ -4228,7 +4243,7 @@ fn update_workspace(
     if name.is_empty() || name.chars().count() > 80 || description.chars().count() > 500 {
         return Err(failure_value(400, "工作區名稱或說明長度無效。"));
     }
-    let collision: bool = connection
+    let collision: bool = transaction
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM workspaces WHERE lower(name) = lower(?1) AND id != ?2)",
             params![name, id],
@@ -4240,7 +4255,6 @@ fn update_workspace(
     }
     let base_revision = current["revision_id"].as_str().unwrap_or("").to_string();
     let revision = new_id("rev");
-    let transaction = connection.unchecked_transaction().map_err(database_error)?;
     transaction
         .execute(
             "UPDATE workspaces SET name = ?1, description = ?2, revision_id = ?3,
@@ -4257,6 +4271,7 @@ fn update_workspace(
         Some(&base_revision),
         &revision,
         &workspace,
+        None,
     )?;
     transaction.commit().map_err(database_error)?;
     Ok(json!({ "workspace": workspace }))
@@ -4785,6 +4800,7 @@ fn execute_agent_transfer(
         .filter(|note| !conflicts.contains(note["path"].as_str().unwrap_or("")))
         .collect::<Vec<_>>();
     let mut changed = Vec::new();
+    let group = new_id("group");
     for note in &eligible {
         let note_id = note["id"].as_str().unwrap_or("");
         let expected_version = note["version"].as_i64().unwrap_or_default();
@@ -4814,6 +4830,7 @@ fn execute_agent_transfer(
                 None,
                 &revision,
                 &copied,
+                Some(&group),
             )?;
             changed.push(json!({ "id": copy_id, "path": current.path, "mode": "copy" }));
         } else {
@@ -4855,6 +4872,7 @@ fn execute_agent_transfer(
                 Some(&base_revision),
                 &revision,
                 &updated.value,
+                Some(&group),
             )?;
             if let Some(anchor) = note["anchor"].as_object() {
                 let conversation_id = anchor.get("id").and_then(Value::as_str).unwrap_or("");
@@ -4884,6 +4902,7 @@ fn execute_agent_transfer(
                     Some(&base),
                     &conversation_revision,
                     &moved_conversation,
+                    Some(&group),
                 )?;
             }
             changed.push(json!({ "id": note_id, "path": note["path"], "mode": "move" }));
@@ -4972,7 +4991,7 @@ fn record_tag_operation(
     if let Some(fields) = payload.as_object_mut() {
         fields.remove("use_count");
     }
-    record_operation(tx, "tag", id, workspace, base.as_deref(), &revision, &payload)
+    record_operation(tx, "tag", id, workspace, base.as_deref(), &revision, &payload, None)
 }
 
 fn record_operation(
@@ -4983,13 +5002,14 @@ fn record_operation(
     base_revision_id: Option<&str>,
     revision_id: &str,
     payload: &Value,
+    group: Option<&str>,
 ) -> Result<(), (u16, Value)> {
     let payload =
         serde_json::to_string(payload).map_err(|_| failure_value(500, "無法序列化本機資料。"))?;
     transaction.execute(
-        "INSERT INTO sync_outbox(op_id, resource_type, resource_id, scope_id, base_revision_id, new_revision_id, payload_json)
-         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        params![new_id("op"), resource_type, resource_id, scope_id, base_revision_id, revision_id, payload],
+        "INSERT INTO sync_outbox(op_id, resource_type, resource_id, scope_id, base_revision_id, new_revision_id, payload_json, group_id)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![new_id("op"), resource_type, resource_id, scope_id, base_revision_id, revision_id, payload, group],
     ).map_err(database_error)?;
     Ok(())
 }
@@ -6043,9 +6063,22 @@ mod tests {
 
         let mut refreshed_input = move_input;
         refreshed_input["expectedVersions"][1] = updated_companion.body["note"]["version"].clone();
+        let chat = store.request("/api/conversations", "POST", Some(
+            &json!({"workspaceId": source_id, "noteId": companion_id}).to_string(),
+        ));
+        assert_eq!(chat.status, 200);
         let final_plan = preview_move(&refreshed_input);
         assert_eq!(final_plan.status, 200);
         assert_eq!(final_plan.body["plan"]["linkImpacts"], json!([]));
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch("CREATE TRIGGER reject_anchor BEFORE INSERT ON sync_outbox
+            WHEN NEW.resource_type='conversation' BEGIN SELECT RAISE(ABORT,'reject'); END;").unwrap();
+        let count = || db.query_row("SELECT count(*) FROM sync_outbox", [], |r| r.get::<_, i64>(0)).unwrap();
+        let prior = count();
+        assert_ne!(commit_move(&refreshed_input, &final_plan).status, 200);
+        assert_eq!(count(), prior);
+        assert_eq!((list(source_id), list(target_id)), before);
+        db.execute_batch("DROP TRIGGER reject_anchor").unwrap();
         let moved = commit_move(&refreshed_input, &final_plan);
         assert_eq!(moved.status, 200, "{:#?}", moved.body);
         assert_eq!(moved.body["moved"].as_array().unwrap().len(), 2);
@@ -6054,6 +6087,20 @@ mod tests {
             json!(["Guide/首頁@更新.md"])
         );
 
+        assert_eq!(count(), prior + 3);
+        let grouped: i64 = db.query_row(
+            "SELECT count(*) FROM sync_outbox o WHERE group_id=(
+                SELECT group_id FROM sync_outbox ORDER BY rowid DESC LIMIT 1)
+             AND scope_id=?1 AND resource_id IN (?2,?3,?4)
+             AND base_revision_id=(SELECT new_revision_id FROM sync_outbox p
+                WHERE p.resource_id=o.resource_id AND p.rowid<o.rowid ORDER BY p.rowid DESC LIMIT 1)
+             AND new_revision_id=coalesce((SELECT revision_id FROM notes WHERE id=o.resource_id),
+                (SELECT revision_id FROM conversations WHERE id=o.resource_id))",
+            params![target_id, linked_id, companion_id, chat.body["conversation"]["id"].as_str()],
+            |r| r.get(0),
+        ).unwrap();
+        assert_eq!(grouped, 3);
+        drop(db);
         drop(store);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(path.with_extension("sqlite-wal"));
@@ -6395,6 +6442,12 @@ mod tests {
         );
         assert_eq!(rewrite.status, 200);
         assert_eq!(rewrite.body["rewritten"], 1);
+        let chained: bool = store.connection.lock().unwrap().query_row(
+            "SELECT EXISTS(SELECT 1 FROM sync_outbox o JOIN notes n ON n.revision_id=o.new_revision_id
+             JOIN sync_outbox p ON p.new_revision_id=o.base_revision_id AND p.resource_id=n.id
+             WHERE n.id=?1 AND o.group_id IS NOT NULL)", [note_id], |r| r.get(0),
+        ).unwrap();
+        assert!(chained);
         let stale = store.request(&format!("/api/workspaces/{workspace_id}/tags"), "GET", None);
         assert_eq!(stale.body["index"]["status"], "pending");
         assert_eq!(stale.body["tags"][0]["use_count"], Value::Null);
