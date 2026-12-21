@@ -8,6 +8,11 @@ use uuid::Uuid;
 #[path = "native_semantic.rs"]
 pub(crate) mod semantic;
 
+// Consumed by the manual sync engine in the next checkpoint.
+#[allow(dead_code)]
+#[path = "sync_bundle.rs"]
+pub(crate) mod sync_bundle;
+
 #[derive(Serialize)]
 pub struct ApiReply {
     pub status: u16,
