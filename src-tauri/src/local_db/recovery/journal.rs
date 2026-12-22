@@ -133,6 +133,24 @@ pub(in crate::local_db) fn resume(live: &Path, commit: bool) -> Result<Connectio
     Ok(db)
 }
 
+// Change the SQLite file format only on the disposable candidate. An interrupted
+// WAL transition can leave a rollback journal, which must never belong to live.
+fn seal_candidate(path: &Path) -> Result<String> {
+    standalone(path)?;
+    reopen(path)?.close().map_err(|(_, error)| error)?;
+    standalone(path)?;
+    let mut header = [0; 20];
+    File::open(path)?.read_exact(&mut header)?;
+    // SQLite file header write/read versions must both persist as WAL (2).
+    if header[18..20] != [2, 2] {
+        return Err("candidate did not persist WAL mode".into());
+    }
+    let hash = copy_and_hash(File::open(path)?, io::sink())?;
+    verify(path, &hash)?;
+    File::options().write(true).open(path)?.sync_all()?;
+    Ok(hash)
+}
+
 impl LocalStore {
     pub(crate) fn open_after_lock(path: &Path) -> Result<Self> {
         if !pending(path)? {
@@ -150,17 +168,15 @@ impl LocalStore {
         &self,
         candidate: &Path,
     ) -> std::result::Result<(), MaintenanceError<Box<dyn std::error::Error + Send + Sync>>> {
+        if candidate.parent() != self.connection.path().parent()
+            || candidate.extension().and_then(|s| s.to_str()) != Some("candidate")
+        {
+            return Err(MaintenanceError::Operation(
+                "invalid candidate location".into(),
+            ));
+        }
+        let hash = seal_candidate(candidate).map_err(MaintenanceError::Operation)?;
         self.with_recovery_point(|live, point| {
-            if candidate.parent() != live.parent()
-                || candidate.extension().and_then(|s| s.to_str()) != Some("candidate")
-            {
-                return Err("invalid candidate location".into());
-            }
-            standalone(candidate)?;
-            let file = File::open(candidate)?;
-            let hash = copy_and_hash(file, io::sink())?;
-            verify(candidate, &hash)?;
-            File::options().write(true).open(candidate)?.sync_all()?;
             prepare(live, point)?;
             move_file(candidate, live, true)?;
             verify(live, &hash)

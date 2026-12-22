@@ -4,7 +4,10 @@ use std::fs::{self, File};
 
 impl Staged {
     // Only inspect() constructs this type. Consume its private, validated database once.
-    pub(crate) fn install(mut self, store: &LocalStore) -> Result<()> {
+    pub(in crate::local_db) fn write_candidate(
+        mut self,
+        candidate: &std::path::Path,
+    ) -> Result<()> {
         let tx = self.db.transaction()?;
         // The v1 digest binds pending batches to their original device. Preserve
         // that provenance for re-export only, never as the local device identity.
@@ -27,14 +30,19 @@ impl Staged {
         )?;
         tx.commit()?;
 
+        self.db.backup("main", candidate, None)?;
+        self.db.close().map_err(|(_, e)| e)?;
+        Ok(())
+    }
+
+    pub(crate) fn install(self, store: &LocalStore) -> Result<()> {
         let candidate = store
             .connection
             .path()
             .with_file_name(format!("{}.candidate", uuid::Uuid::new_v4()));
         drop(File::create_new(&candidate)?);
         let result = (|| -> Result<()> {
-            self.db.backup("main", &candidate, None)?;
-            self.db.close().map_err(|(_, e)| e)?;
+            self.write_candidate(&candidate)?;
             store.install_sealed(&candidate).map_err(
                 |e| -> Box<dyn std::error::Error + Send + Sync> {
                     match e {

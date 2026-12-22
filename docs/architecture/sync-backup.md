@@ -85,6 +85,21 @@
 - [restore_policy.rs](../../src-tauri/src/local_db/restore_policy.rs) 依本機標記限制遠端操作。sync_bundle::prepare 拒絕離線還原庫的所有端點。後續同步須先處理原批次對帳與明確授權，未提供解除限制介面。
 - [隔離測試](../../src-tauri/src/local_db/backup/archive/preflight/tests.rs) 篩選 preflight::tests::restore_tests。真實 IPC、平台檔案讀取、畫面快取切換與重新授權尚未驗收。
 
+## B5 放行核對
+
+B5-7 已修正 8fe7b95 核對時發現的候選庫日誌切換風險。以下沿用 Windows 合成資料與子程序證據，平台驗收仍待確認。
+
+| 條件 | 既有證據及限制 |
+|---|---|
+| 工作與鎖定 | B5-1、2、4 涵蓋互斥、WAL 讀者及子程序。既有工作未結束會拒絕還原。未實測完整 IPC 競爭，正式同步尚未接入。 |
+| 完整回復點與空間不足 | B5-3 核對完整副本與三份有效輪替，模擬部分寫入後空間不足。未驗證實際磁碟滿或回滾空間不足後重試。 |
+| 中斷與啟動 | B5-5 覆蓋階段模擬、缺庫、重開失敗、損毀拒絕與重啟。完成界線為 SQLite 重開。未驗證實體斷電、完整 App 啟動或 Android。 |
+| 身分與授權 | B5-6 驗證新 ID、持久離線、拒絕準備上傳及再次備份的批次一致性。未實測 WebView 與系統鑰匙圈。 |
+
+**B5-7 候選庫 WAL**　[write_candidate](../../src-tauri/src/local_db/backup/archive/preflight/restore.rs) 產生候選檔後，[seal_candidate](../../src-tauri/src/local_db/recovery/journal.rs) 先在私有候選檔上切換 WAL，避免正本置換後才改寫 SQLite 檔頭。關閉後確認無附帶檔、檔頭第 18、19 位元組（從 0 起算）均為 2，再核對摘要、完整性、外鍵並同步落盤。失敗時不進入正本維護。未知非空附帶檔仍阻止回復。
+
+[新增測試](../../src-tauri/src/local_db/recovery/journal/tests.rs) 使用實際匯出及 B4 預檢資料。locked_wal_conversion 驗證 SQLite 讀鎖阻擋模式切換，原庫及回復點不變。archive_candidate_reopen 驗證重開不改變候選摘要，模擬完成更名前中斷及空 WAL、SHM 殘留，重啟後原庫與回復點逐位元組相同。未實測斷電。
+
 ## 尚待實作
 
 - **B5～B6** 核對置換放行條件，後續串接回復點選取、選檔讀取與操作介面。驗證損毀、空間不足、斷電與雙平台回復。內容匯出不具此保證。

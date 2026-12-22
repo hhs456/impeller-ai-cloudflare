@@ -113,3 +113,73 @@ fn unexpected_wal_blocks_rollback_without_losing_frames() {
         assert_eq!(value(&LocalStore::open_after_lock(live).unwrap()), 1);
     });
 }
+
+fn from_archive(live: &Path, candidate: &Path) {
+    let store = LocalStore::open_after_lock(live).unwrap();
+    let mut bytes = Vec::new();
+    crate::local_db::write_archive(live, &mut bytes).unwrap();
+    drop(store);
+    standalone(live).unwrap();
+    let staged = crate::local_db::backup::archive::preflight::inspect(&bytes[..]).unwrap();
+    staged.write_candidate(candidate).unwrap();
+}
+
+#[test]
+fn archive_candidate_reopen_before_commit_recovers_original() {
+    fixture(|live, point, candidate| {
+        fs::remove_file(candidate).unwrap();
+        File::create_new(candidate).unwrap();
+        from_archive(live, candidate);
+        let digest = seal_candidate(candidate).unwrap();
+        standalone(candidate).unwrap();
+        assert_eq!(&fs::read(candidate).unwrap()[18..20], &[2, 2]);
+        prepare(live, point).unwrap();
+        move_file(candidate, live, true).unwrap();
+        let db = reopen(live).unwrap();
+        assert!(crate::local_db::restore_offline(&db).unwrap());
+        assert_eq!(
+            copy_and_hash(File::open(live).unwrap(), io::sink()).unwrap(),
+            digest
+        );
+        assert!(!live.with_extension("sqlite-journal").exists());
+        drop(db);
+        // Simulate interruption before finish(), including empty WAL/SHM remnants.
+        fs::write(live.with_extension("sqlite-wal"), []).unwrap();
+        fs::write(live.with_extension("sqlite-shm"), [0; 32]).unwrap();
+        let original = LocalStore::open_after_lock(live).unwrap();
+        assert_eq!(value(&original), 1);
+        assert!(!pending(live).unwrap());
+        drop(original);
+        assert_eq!(fs::read(live).unwrap(), fs::read(point).unwrap());
+    });
+}
+
+#[test]
+fn locked_wal_conversion_never_starts_replacement() {
+    fixture(|live, point, candidate| {
+        fs::remove_file(candidate).unwrap();
+        File::create_new(candidate).unwrap();
+        from_archive(live, candidate);
+        let reader = Connection::open(candidate).unwrap();
+        reader
+            .execute_batch("PRAGMA journal_mode=DELETE; BEGIN; SELECT * FROM local_meta;")
+            .unwrap();
+        let store = LocalStore::open_after_lock(live).unwrap();
+        let err = store.install_sealed(candidate).unwrap_err();
+        let MaintenanceError::Operation(source) = err else {
+            panic!("{err:?}")
+        };
+        assert_eq!(
+            source
+                .downcast_ref::<rusqlite::Error>()
+                .unwrap()
+                .sqlite_error_code(),
+            Some(rusqlite::ErrorCode::DatabaseBusy)
+        );
+        assert!(!pending(live).unwrap());
+        assert_eq!(points(&live.with_file_name("recovery")).unwrap().len(), 1);
+        assert_eq!(value(&store), 1);
+        drop(store);
+        assert_eq!(fs::read(live).unwrap(), fs::read(point).unwrap());
+    });
+}

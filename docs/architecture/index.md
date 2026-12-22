@@ -13,6 +13,7 @@
 | 標籤與索引 | [native-tags.ts](../../src/lib/native-tags.ts) → [tags.rs](../../src-tauri/src/local_db/tags.rs) → [sync_outbox.rs](../../src-tauri/src/sync_outbox.rs) | [資料](local-data.md) |
 | 工作區移轉 | [native-agent.ts](../../src/lib/native-agent.ts) → [local_db.rs](../../src-tauri/src/local_db.rs) → [sync_outbox.rs](../../src-tauri/src/sync_outbox.rs) | [資料](local-data.md) |
 | 還原後身分及離線限制 | [restore.rs](../../src-tauri/src/local_db/backup/archive/preflight/restore.rs) → [restore_policy.rs](../../src-tauri/src/local_db/restore_policy.rs) → [lib.rs](../../src-tauri/src/lib.rs) | [同步與備份](sync-backup.md)、[AI](ai.md) |
+| 候選庫 WAL 與放行核對 | [候選庫產生](../../src-tauri/src/local_db/backup/archive/preflight/restore.rs) → [seal_candidate](../../src-tauri/src/local_db/recovery/journal.rs) | [放行核對](sync-backup.md#b5-放行核對) |
 | 置換紀錄與啟動復原 | [database_owner.rs](../../src-tauri/src/database_owner.rs) → [journal.rs](../../src-tauri/src/local_db/recovery/journal.rs) 的 open_after_lock、install_sealed、resume | [同步與備份](sync-backup.md) |
 | 本機回復點 | [recovery.rs](../../src-tauri/src/local_db/recovery.rs) 的 with_recovery_point → create → verify → publish_file | [同步與備份](sync-backup.md) |
 | 啟動鎖與跨程序排他 | [lib.rs](../../src-tauri/src/lib.rs) setup → [database_owner.rs](../../src-tauri/src/database_owner.rs) open、source | [資料](local-data.md) |
