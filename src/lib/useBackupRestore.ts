@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useToast, type ToastInput } from "../ui/toast";
 import type { useDialogs } from "./useDialogs";
 
@@ -35,23 +35,88 @@ export async function requestBackup(confirm: Confirm): Promise<ToastInput | null
   }
 }
 
+type Summary = {
+  id: string;
+  createdAt: string;
+  schema: number;
+  bytes: number;
+  workspaces: number;
+  notes: number;
+  conversations: number;
+  messages: number;
+  pending: number;
+  legacyPending: number;
+  sha256: string;
+};
+
+export async function requestPreview() {
+  if (import.meta.env.MODE !== "native") return null;
+  const { invoke } = await import("@tauri-apps/api/core");
+  const summary = await invoke<Summary | null>("preview_backup");
+  if (!summary) return null;
+  const { id, ...data } = summary;
+  return {
+    data,
+    discard: () => invoke<void>("discard_backup_preview", { id })
+  };
+}
+
+function previewFailure(code: unknown) {
+  switch (code) {
+    case "permission": return "無法讀取所選檔案，請確認讀取權限。";
+    case "space":
+    case "picker": return failureDetail(code);
+    case "invalid_backup": return "檔案可能損毀、版本不支援或超出限制（整檔 512 MiB、單行 64 MiB）。";
+    default: return "請確認檔案可讀取，再重新選檔。";
+  }
+}
+
 export function useBackupRestore(confirm: Confirm) {
   const toast = useToast();
   const active = useRef(false);
   const [busy, setBusy] = useState(false);
 
-  async function exportBackup() {
-    if (active.current) return;
+  const [preview, setPreview] = useState<Awaited<ReturnType<typeof requestPreview>>>(null);
+  const mounted = useRef(true);
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+
+  useEffect(() => () => {
+    // The native timeout also covers a lost IPC connection.
+    void preview?.discard().catch(() => {});
+  }, [preview]);
+
+  async function run(action: "export" | "preview") {
+    if (active.current || preview) return;
     active.current = true;
     setBusy(true);
     try {
-      const result = await requestBackup(confirm);
-      if (result) toast(result);
+      if (action === "preview") {
+        const selected = await requestPreview();
+        if (mounted.current) setPreview(selected);
+        else await selected?.discard();
+      } else {
+        const result = await requestBackup(confirm);
+        if (result) toast(result);
+      }
+    } catch (error) {
+      if (mounted.current) toast(action === "preview"
+        ? { tone: "error", title: "無法預覽備份", detail: previewFailure(error) }
+        : { tone: "error", title: "備份失敗", detail: failureDetail(error) });
     } finally {
       active.current = false;
       setBusy(false);
     }
   }
 
-  return { busy, exportBackup };
+  return {
+    busy,
+    exportBackup: () => run("export"),
+    previewBackup: () => run("preview"),
+    preview: preview?.data,
+    closePreview: () => setPreview(null)
+  };
 }

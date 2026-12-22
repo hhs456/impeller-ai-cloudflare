@@ -1,8 +1,35 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { requestBackup } from "./useBackupRestore";
+import { requestBackup, requestPreview } from "./useBackupRestore";
 
 const invoke = vi.hoisted(() => vi.fn());
 vi.mock("@tauri-apps/api/core", () => ({ invoke }));
+
+it("keeps preview native-only and treats picker cancellation as empty", async () => {
+  vi.stubEnv("MODE", "production");
+  expect(await requestPreview()).toBeNull();
+  expect(invoke).not.toHaveBeenCalled();
+  vi.stubEnv("MODE", "native");
+  invoke.mockResolvedValueOnce(null);
+  expect(await requestPreview()).toBeNull();
+  expect(invoke.mock.calls).toEqual([["preview_backup"]]);
+});
+
+it("discards only the selected preview without forwarding its metadata", async () => {
+  invoke.mockResolvedValueOnce({ id: "one", notes: 4, schema: 12 });
+  const preview = await requestPreview();
+  expect(preview?.data).toEqual({ notes: 4, schema: 12 });
+  await preview?.discard();
+  expect(invoke.mock.calls).toEqual([
+    ["preview_backup"],
+    ["discard_backup_preview", { id: "one" }]
+  ]);
+});
+
+it("never returns a preview after failed validation", async () => {
+  invoke.mockRejectedValueOnce("invalid_backup");
+  await expect(requestPreview()).rejects.toBe("invalid_backup");
+  expect(invoke).toHaveBeenCalledTimes(1);
+});
 
 beforeEach(() => {
   vi.stubEnv("MODE", "native");

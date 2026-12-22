@@ -7,6 +7,7 @@ import { useBackupRestore } from "./lib/useBackupRestore";
 import { useApp } from "./lib/useApp";
 import { AuthScreen, LoadingScreen } from "./views/Screens";
 import { SearchPalette } from "./views/SearchPalette";
+import { BackupPreview } from "./views/BackupPreview";
 import { Topbar } from "./views/Topbar";
 import { WelcomeView } from "./views/WelcomeView";
 import { WorkspaceView } from "./views/workspace/WorkspaceView";
@@ -59,6 +60,7 @@ function Shell() {
   return (
     <div className="shell">
       <Topbar app={app} backup={backup} />
+      {backup.preview && <BackupPreview data={backup.preview} close={backup.closePreview} />}
       <OfflineBar app={app} />
       {screen}
       <SearchPalette app={app} />

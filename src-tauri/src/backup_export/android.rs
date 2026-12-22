@@ -5,7 +5,7 @@ use tauri::{
     plugin::{Builder, PluginHandle, TauriPlugin},
 };
 
-struct Picker(PluginHandle<Wry>);
+pub(crate) struct Picker(pub(crate) PluginHandle<Wry>);
 
 pub(crate) fn plugin() -> TauriPlugin<Wry> {
     Builder::new("backup-export")

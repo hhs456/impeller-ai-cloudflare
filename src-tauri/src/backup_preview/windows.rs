@@ -1,0 +1,37 @@
+use std::{ffi::OsString, fs::File, io, os::windows::ffi::OsStringExt};
+use windows_sys::Win32::UI::Controls::Dialogs::*;
+
+pub(super) fn open(owner: usize) -> Result<Option<File>, &'static str> {
+    let mut name = vec![0u16; 32768];
+    let mut dialog = OPENFILENAMEW {
+        lStructSize: size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: owner as _,
+        lpstrFilter: windows_sys::w!("Impeller backup (*.jsonl)\0*.jsonl\0"),
+        lpstrFile: name.as_mut_ptr(),
+        nMaxFile: name.len() as u32,
+        Flags: OFN_EXPLORER
+            | OFN_FILEMUSTEXIST
+            | OFN_PATHMUSTEXIST
+            | OFN_NOCHANGEDIR
+            | OFN_HIDEREADONLY
+            | OFN_DONTADDTORECENT,
+        ..Default::default()
+    };
+    // The modal dialog borrows name until it returns.
+    if unsafe { GetOpenFileNameW(&mut dialog) } == 0 {
+        return if unsafe { CommDlgExtendedError() } == 0 {
+            Ok(None)
+        } else {
+            Err("picker")
+        };
+    }
+    let end = name.iter().position(|&c| c == 0).ok_or("picker")?;
+    let file = File::open(OsString::from_wide(&name[..end])).map_err(|e| match e.kind() {
+        io::ErrorKind::PermissionDenied => "permission",
+        _ => "read_failed",
+    })?;
+    if !file.metadata().map_err(|_| "read_failed")?.is_file() {
+        return Err("read_failed");
+    }
+    Ok(Some(file))
+}

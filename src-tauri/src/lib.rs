@@ -1,4 +1,5 @@
 mod backup_export;
+mod backup_preview;
 mod database_owner;
 mod local_db;
 mod native_ai;
@@ -30,6 +31,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             backup_export::export_backup,
+            backup_preview::preview_backup,
+            backup_preview::discard_backup_preview,
             local_api_request,
             native_chat_stream,
             cancel_native_chat,

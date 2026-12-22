@@ -8,7 +8,7 @@ use uuid::Uuid;
 mod backup;
 mod restore_policy;
 use restore_policy::restore_offline;
-pub(crate) use backup::archive::write_archive;
+pub(crate) use backup::archive::{preflight, write_archive};
 mod lifecycle;
 mod migration;
 mod notes;

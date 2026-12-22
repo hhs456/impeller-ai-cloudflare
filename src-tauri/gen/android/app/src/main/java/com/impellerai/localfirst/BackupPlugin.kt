@@ -20,6 +20,51 @@ import kotlin.concurrent.thread
 @TauriPlugin
 class BackupPlugin(private val host: Activity) : Plugin(host) {
   private external fun writeArchive(fd: Int): Int
+  private external fun receiveBackup(fd: Int): Int
+
+  @Command
+  fun openBackup(invoke: Invoke) {
+    val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+      addCategory(Intent.CATEGORY_OPENABLE)
+      type = "*/*"
+      addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    }
+    try {
+      startActivityForResult(invoke, intent, "backupChosen")
+    } catch (_: Exception) {
+      invoke.resolveObject("picker")
+    }
+  }
+
+  @ActivityCallback
+  fun backupChosen(invoke: Invoke, result: ActivityResult) {
+    if (result.resultCode == Activity.RESULT_CANCELED) {
+      invoke.resolveObject("cancelled")
+      return
+    }
+    val uri = result.data?.data
+    if (result.resultCode != Activity.RESULT_OK || uri == null ||
+        uri.scheme != "content" || uri.authority == "${host.packageName}.fileprovider") {
+      invoke.resolveObject("permission")
+      return
+    }
+    thread(name = "backup-open") {
+      val status = try {
+        if (!DocumentsContract.isDocumentUri(host, uri)) {
+          "permission"
+        } else {
+          host.contentResolver.openFileDescriptor(uri, "r")?.use {
+            if (receiveBackup(it.fd) == 0) "opened" else "read_failed"
+          } ?: "read_failed"
+        }
+      } catch (_: SecurityException) {
+        "permission"
+      } catch (_: Exception) {
+        "read_failed"
+      }
+      invoke.resolveObject(status)
+    }
+  }
 
   @Command
   fun saveBackup(invoke: Invoke) {

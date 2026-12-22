@@ -106,9 +106,15 @@ B5 原生核心已條件式放行。B5-7 已修正 8fe7b95 核對時發現的候
 
 [模擬 IPC 測試](../../src/lib/useBackupRestore.test.ts) 篩選 npm test -- src/lib/useBackupRestore.test.ts。平台驗收時另核對提示、取消、同名衝突、權限、空間不足、殘檔及輸出摘要。
 
+## B6-2 選檔與預覽
+
+原生版選單「預覽備份檔」呼叫 [preview_backup](../../src-tauri/src/backup_preview.rs)，不接收路徑或 URI。[Windows](../../src-tauri/src/backup_preview/windows.rs) 使用 GetOpenFileNameW 唯讀開檔。[Android](../../src-tauri/src/backup_preview/android.rs) 經 [BackupPlugin](../../src-tauri/gen/android/app/src/main/java/com/impellerai/localfirst/BackupPlugin.kt) 的 ACTION_OPEN_DOCUMENT 取得 content 文件，JNI 複製唯讀描述符，不保留 URI 權限。取消回傳 null。讀取或預檢失敗不發布預覽。
+
+原生端一次只接受一個預覽請求。B4 inspect 串流完成即關檔，以隨機 UUID 綁定同一份 Staged。前端只收到識別碼及摘要，排除資料集與裝置 ID。重新選檔前丟棄前次結果，關閉時 discard_backup_preview 按 ID 釋放，五分鐘後原生端也會按 ID 清理。逾時後畫面可保留摘要。後續置換須另做原生確認、核對有效期及一次性取用，禁止重讀來源或採信前端摘要。此階段未註冊置換 IPC。
+
 ## 尚待實作
 
-- **B6** 串接回復點選取、選檔讀取與操作介面。驗證損毀、空間不足、斷電與雙平台回復。內容匯出不具此保證。
+- **B6** 串接原生確認、還原與回復點選取。驗證損毀、空間不足、斷電與雙平台回復。內容匯出不具此保證。
 - **S1～S6** 串接上述模組。測試遺失回應、同筆衝突、不同資料合併、舊備份重新接入及交易回滾。替身測試不代表引擎已放行。
 - **U1～U3、C1～C4** 僅手動連線，確認無背景請求，驗證授權、費用及限額。實際 R2 驗證另需授權。
 

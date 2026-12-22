@@ -1,5 +1,5 @@
 import type { useBackupRestore } from "../lib/useBackupRestore";
-import { Archive, CloudOff, FolderPlus, LogIn, Moon, RefreshCw, Search, Settings, Sun } from "lucide-react";
+import { Archive, FileSearch, CloudOff, FolderPlus, LogIn, Moon, RefreshCw, Search, Settings, Sun } from "lucide-react";
 import { Badge, IconButton, Kbd } from "../ui/primitives";
 import { LogoMark } from "../ui/Logo";
 import { Menu, MenuItem, MenuLabel, MenuSeparator, Select } from "../ui/overlay";
@@ -92,6 +92,13 @@ export function Topbar({ app, backup }: { app: AppController; backup: ReturnType
               onClick={() => { close(); void backup.exportBackup(); }}
             >
               {backup.busy ? "備份處理中…" : "備份全部資料"}
+            </MenuItem>}
+            {isNative && <MenuItem
+              icon={<FileSearch size={15} strokeWidth={1.9} aria-hidden="true" />}
+              disabled={backup.busy}
+              onClick={() => { close(); void backup.previewBackup(); }}
+            >
+              預覽備份檔
             </MenuItem>}
             {!isNative && <MenuItem
               icon={<LogIn size={15} strokeWidth={1.9} aria-hidden="true" />}
