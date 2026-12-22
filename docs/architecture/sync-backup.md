@@ -110,7 +110,13 @@ B5 原生核心已條件式放行。B5-7 已修正 8fe7b95 核對時發現的候
 
 原生版選單「預覽備份檔」呼叫 [preview_backup](../../src-tauri/src/backup_preview.rs)，不接收路徑或 URI。[Windows](../../src-tauri/src/backup_preview/windows.rs) 使用 GetOpenFileNameW 唯讀開檔。[Android](../../src-tauri/src/backup_preview/android.rs) 經 [BackupPlugin](../../src-tauri/gen/android/app/src/main/java/com/impellerai/localfirst/BackupPlugin.kt) 的 ACTION_OPEN_DOCUMENT 取得 content 文件，JNI 複製唯讀描述符，不保留 URI 權限。取消回傳 null。讀取或預檢失敗不發布預覽。
 
-原生端一次只接受一個預覽請求。B4 inspect 串流完成即關檔，以隨機 UUID 綁定同一份 Staged。前端只收到識別碼及摘要，排除資料集與裝置 ID。重新選檔前丟棄前次結果，關閉時 discard_backup_preview 按 ID 釋放，五分鐘後原生端也會按 ID 清理。逾時後畫面可保留摘要。後續置換須另做原生確認、核對有效期及一次性取用，禁止重讀來源或採信前端摘要。此階段未註冊置換 IPC。
+原生端一次只接受一個預覽請求。B4 inspect 串流完成即關檔，以隨機 UUID 綁定同一份 Staged。前端只收到識別碼及摘要，排除資料集與裝置 ID。重新選檔前丟棄前次結果，關閉時 discard_backup_preview 按 ID 釋放，五分鐘後原生端也會按 ID 清理。逾時後畫面可保留摘要。此階段未註冊置換 IPC。
+
+## B6-3a 原生確認與取用核心
+
+[confirmation.rs](../../src-tauri/src/backup_preview/confirmation.rs) 的 confirm 與選檔共用互斥鎖。僅供原生端接入平台提示，禁止 IPC 傳入核准值。提示從 Staged 取得數量與 SHA-256，等待期間不鎖住暫存庫，允許關閉及逾時清理。提示前及同 ID 原子取出時均檢查單調時鐘。取消、錯誤或等待遭丟棄時清除相符預覽。取出後無法再撤銷或重試，失敗須重新預檢。
+
+目前僅以模擬提示測試。後續將同一份 Staged 交給 install，沿用 B5 排他、回復點及離線限制。既有工作忙碌時拒絕。開放入口前須確保置換成功後舊 WebView 延遲送達的操作無法寫入新庫。
 
 ## 尚待實作
 

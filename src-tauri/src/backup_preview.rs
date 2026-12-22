@@ -7,12 +7,16 @@ mod android;
 #[cfg(windows)]
 mod windows;
 
+const TTL: Duration = Duration::from_secs(300);
+mod confirmation;
+
 // Serialize pickers even if IPC is invoked outside the hook.
 static PICKING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static SESSION: Mutex<Option<Session>> = Mutex::new(None);
 
 struct Session {
     id: String,
+    expires: std::time::Instant,
     staged: Staged,
 }
 
@@ -32,6 +36,7 @@ fn inspect(input: impl io::Read) -> Result<Session, &'static str> {
     })?;
     Ok(Session {
         id: Uuid::new_v4().to_string(),
+        expires: std::time::Instant::now() + TTL,
         staged,
     })
 }
@@ -66,7 +71,7 @@ pub(crate) async fn preview_backup(
     summary["id"] = serde_json::json!(id);
     *SESSION.lock().unwrap() = Some(session);
     tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(Duration::from_secs(300)).await;
+        tokio::time::sleep(TTL).await;
         discard_backup_preview(id);
     });
     Ok(Some(summary))

@@ -6,7 +6,7 @@
 
 調整 schema 或訊息欄位時，核對 [備份白名單](../../src-tauri/src/local_db/backup/archive.rs) 與 `portable_metadata`。原始快照僅供原生端讀取。備份只保存可攜資料，索引與 embedding 狀態須重建。
 
-[還原預檢](sync-backup.md)只在全新 SQLite 暫存庫載入白名單資料。[migration.rs](../../src-tauri/src/local_db/migration.rs) 的 `migrate_to_v11` 可供 schema 11 暫存庫先建立舊結構，填入資料後再由 `migrate` 補齊 v12。一般開庫仍以 `migrate` 升至 v12。預檢不取得 LocalStore 或現庫路徑。[backup_preview.rs](../../src-tauri/src/backup_preview.rs) 持有唯一的 Staged 暫存連線，關閉預覽、重新選檔或逾時時丟棄。後續還原須由原生端另行授權並消耗同一份 Staged。
+[還原預檢](sync-backup.md)只在全新 SQLite 暫存庫載入白名單資料。[migration.rs](../../src-tauri/src/local_db/migration.rs) 的 `migrate_to_v11` 可供 schema 11 暫存庫先建立舊結構，填入資料後再由 `migrate` 補齊 v12。一般開庫仍以 `migrate` 升至 v12。預檢不取得 LocalStore 或現庫路徑。[backup_preview.rs](../../src-tauri/src/backup_preview.rs) 持有唯一的 Staged 暫存連線，關閉預覽、重新選檔或逾時時丟棄。[確認核心](sync-backup.md#b6-3a-原生確認與取用核心) 僅能一次取出同一份 Staged，尚未串接平台提示及 install。
 
 ## 跨程序排他
 
