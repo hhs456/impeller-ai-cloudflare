@@ -3,6 +3,7 @@ import { Suspense, lazy } from "react";
 import { ToastProvider } from "./ui/toast";
 import { DialogHost } from "./ui/overlay";
 import { useDialogs } from "./lib/useDialogs";
+import { restoreDraftBlockers } from "./lib/restore-drafts";
 import { useBackupRestore } from "./lib/useBackupRestore";
 import { useApp } from "./lib/useApp";
 import { AuthScreen, LoadingScreen } from "./views/Screens";
@@ -60,7 +61,8 @@ function Shell() {
   return (
     <div className="shell">
       <Topbar app={app} backup={backup} />
-      {backup.preview && <BackupPreview data={backup.preview} close={backup.closePreview} />}
+      {backup.preview && <BackupPreview data={backup.preview} close={backup.closePreview}
+        blockers={restoreDraftBlockers(app, app.bootstrap?.settings.preferences)} />}
       <OfflineBar app={app} />
       {screen}
       <SearchPalette app={app} />

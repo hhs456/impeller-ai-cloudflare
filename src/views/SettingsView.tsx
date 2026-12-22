@@ -4,6 +4,7 @@ import {
 } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Badge, Button, Field, IconButton, Segmented, Toggle } from "../ui/primitives";
+import { preferencesChanged } from "../lib/restore-drafts";
 import { api } from "../lib/api";
 import { formatCount, formatPrice } from "../lib/utils";
 import type { AppController } from "../lib/useApp";
@@ -20,7 +21,7 @@ export function SettingsView({ app }: { app: AppController }) {
   const settings = app.bootstrap?.settings;
   const draft = app.settingsDraft;
   const saved = settings?.preferences;
-  const dirty = Boolean(draft && saved && JSON.stringify(draft) !== JSON.stringify(saved));
+  const dirty = Boolean(draft && saved && preferencesChanged(draft, saved));
 
   const close = () => {
     app.setCredentialKeys({ openrouter: "", tavily: "" });
