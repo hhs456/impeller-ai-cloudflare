@@ -10,6 +10,8 @@ pub(crate) use backup::archive::write_archive;
 mod lifecycle;
 mod migration;
 mod notes;
+#[allow(dead_code)] // B5 replacement coordinator will consume this entry point.
+mod recovery;
 mod search;
 mod settings;
 mod tags;

@@ -12,6 +12,7 @@
 | 筆記改名、別名、Wiki | [native-wiki-preview.ts](../../src/lib/native-wiki-preview.ts) → [notes.rs](../../src-tauri/src/local_db/notes.rs) → [wiki.rs](../../src-tauri/src/local_db/wiki.rs) → [wiki-impact.ts](../../shared/wiki-impact.ts) → [sync_outbox.rs](../../src-tauri/src/sync_outbox.rs) | [資料](local-data.md) |
 | 標籤與索引 | [native-tags.ts](../../src/lib/native-tags.ts) → [tags.rs](../../src-tauri/src/local_db/tags.rs) → [sync_outbox.rs](../../src-tauri/src/sync_outbox.rs) | [資料](local-data.md) |
 | 工作區移轉 | [native-agent.ts](../../src/lib/native-agent.ts) → [local_db.rs](../../src-tauri/src/local_db.rs) → [sync_outbox.rs](../../src-tauri/src/sync_outbox.rs) | [資料](local-data.md) |
+| 本機回復點 | [recovery.rs](../../src-tauri/src/local_db/recovery.rs) 的 with_recovery_point → create → verify → publish_file | [同步與備份](sync-backup.md) |
 | WAL 與連線關閉、重開 | [lifecycle.rs](../../src-tauri/src/local_db/lifecycle.rs) 的 with_closed_database → run_closed → reopen | [資料](local-data.md) |
 | 還原期間的工作互斥 | [restore_gate.rs](../../src-tauri/src/restore_gate.rs) → [lib.rs](../../src-tauri/src/lib.rs)、[backup_export.rs](../../src-tauri/src/backup_export.rs) | [同步與備份](sync-backup.md) |
 | 還原預檢與預覽 | [preflight.rs](../../src-tauri/src/local_db/backup/archive/preflight.rs) 的 `inspect` → [validate.rs](../../src-tauri/src/local_db/backup/archive/preflight/validate.rs) → [invalid.sql](../../src-tauri/src/local_db/backup/archive/preflight/invalid.sql) | [同步與備份](sync-backup.md) |

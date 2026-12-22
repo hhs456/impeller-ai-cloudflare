@@ -55,6 +55,14 @@
 
 [連線生命週期](local-data.md)已提供原生維護入口，尚無正式置換呼叫端。WAL checkpoint 成功不能保證其他程序此後不再寫入。實際換庫前仍須確保跨程序排他，處理附帶檔與中斷復原。重開只確認版本、可寫及 WAL，完整性與正本選擇須由後續回復點及置換流程負責。
 
+## B5-3 本機回復點
+
+[recovery.rs](../../src-tauri/src/local_db/recovery.rs) 在 B5-2 關庫後檢查 WAL、SHM 及 journal 均不存在。將原庫串流到同目錄下的 recovery 私有子目錄，保留裝置身分、同步狀態及可能含敏感資訊的原始頁面。限本機復原，禁止上傳或作為跨裝置備份。實際換庫前仍需跨程序排他。
+
+- 新建唯一 .part，複製時算 SHA-256，落盤後重讀比對，透過唯讀 immutable 連線核對 v12、integrity_check 及 foreign_key_check。Windows 以 MoveFileExW WRITE_THROUGH 發布，Unix 使用 rename 及目錄同步。摘要不認證來源。
+- 檔名為 20 位遞增序號、連字號、摘要與 .sqlite。發布成功才依序號由新到舊驗證舊份，超過三份有效副本才刪除較舊有效檔。損毀或無法驗證者保留且不計入三份，中斷殘留 .part 不參與輪替，實際檔數可能超過三份。
+- [隔離測試](../../src-tauri/src/local_db/recovery/tests.rs) 篩選 local_db::recovery::。置換階段紀錄、啟動復原、實際掉電與 Android 檔案系統行為待驗證。
+
 ## 尚待實作
 
 - **B5～B6** 串接置換、回復、選檔讀取與操作介面。驗證損毀、空間不足、斷電與雙平台回復。內容匯出不具此保證。
