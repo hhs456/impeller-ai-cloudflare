@@ -1,11 +1,7 @@
 use std::{
     io::{self, BufWriter, Write},
     path::Path,
-    path::PathBuf,
-    sync::OnceLock,
 };
-
-pub(crate) static SOURCE: OnceLock<PathBuf> = OnceLock::new();
 
 fn stream(source: &Path, target: impl Write) -> io::Result<()> {
     let _operation = crate::restore_gate::GATE.operation().map_err(io::Error::other)?;
@@ -30,7 +26,7 @@ mod windows;
 pub(crate) async fn export_backup(window: tauri::WebviewWindow) -> Result<bool, String> {
     #[cfg(windows)]
     {
-        let source = SOURCE.get().ok_or("source")?;
+        let source = crate::database_owner::source().ok_or("source")?;
         let owner = window.hwnd().map_err(|_| "window")?.0 as usize;
         tauri::async_runtime::spawn_blocking(move || windows::save(owner, source))
             .await

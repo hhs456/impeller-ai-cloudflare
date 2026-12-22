@@ -47,7 +47,7 @@ pub extern "system" fn Java_com_impellerai_localfirst_BackupPlugin_writeArchive(
     // SAF callback passes ownership via ParcelFileDescriptor.detachFd().
     let file = unsafe { File::from_raw_fd(fd) };
     std::panic::catch_unwind(|| {
-        let Some(source) = SOURCE.get() else {
+        let Some(source) = crate::database_owner::source() else {
             return 1;
         };
         match stream(source, file) {

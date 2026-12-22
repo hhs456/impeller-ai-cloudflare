@@ -1,4 +1,5 @@
 mod backup_export;
+mod database_owner;
 mod local_db;
 mod native_ai;
 mod restore_gate;
@@ -18,9 +19,11 @@ pub fn run() {
         .setup(|app| {
             let data_dir: PathBuf = app.path().app_data_dir()?;
             fs::create_dir_all(&data_dir)?;
-            let database_path = data_dir.join("impeller.sqlite");
-            app.manage(LocalStore::open(&database_path)?);
-            let _ = backup_export::SOURCE.set(database_path);
+            let Some(store) = database_owner::open(&data_dir)? else {
+                app.handle().exit(0);
+                return Ok(());
+            };
+            app.manage(store);
             app.manage(ModelCatalogCache::default());
             app.manage(native_ai::ChatCancellations::default());
             Ok(())

@@ -57,11 +57,15 @@
 
 ## B5-3 本機回復點
 
-[recovery.rs](../../src-tauri/src/local_db/recovery.rs) 在 B5-2 關庫後檢查 WAL、SHM 及 journal 均不存在。將原庫串流到同目錄下的 recovery 私有子目錄，保留裝置身分、同步狀態及可能含敏感資訊的原始頁面。限本機復原，禁止上傳或作為跨裝置備份。實際換庫前仍需跨程序排他。
+[recovery.rs](../../src-tauri/src/local_db/recovery.rs) 在 B5-2 關庫後檢查 WAL、SHM 及 journal 均不存在。將原庫串流到同目錄下的 recovery 私有子目錄，保留裝置身分、同步狀態及可能含敏感資訊的原始頁面。限本機復原，禁止上傳或作為跨裝置備份。跨程序限制見 B5-4。
 
 - 新建唯一 .part，複製時算 SHA-256，落盤後重讀比對，透過唯讀 immutable 連線核對 v12、integrity_check 及 foreign_key_check。Windows 以 MoveFileExW WRITE_THROUGH 發布，Unix 使用 rename 及目錄同步。摘要不認證來源。
 - 檔名為 20 位遞增序號、連字號、摘要與 .sqlite。發布成功才依序號由新到舊驗證舊份，超過三份有效副本才刪除較舊有效檔。損毀或無法驗證者保留且不計入三份，中斷殘留 .part 不參與輪替，實際檔數可能超過三份。
 - [隔離測試](../../src-tauri/src/local_db/recovery/tests.rs) 篩選 local_db::recovery::。置換階段紀錄、啟動復原、實際掉電與 Android 檔案系統行為待驗證。
+
+## B5-4 啟動鎖
+
+[程序排他](local-data.md)與 GATE 分工。新版 App 在整個程序期間持有鎖。Windows 選檔與 Android SAF 回呼由 database_owner::source 取得已鎖定的正本路徑，實際串流仍須取得 GATE 共享權。啟動復原應在 Owner::acquire 成功後、LocalStore::open 前執行。此鎖無法阻止外部 SQLite 工具或舊版直接存取正本。
 
 ## 尚待實作
 

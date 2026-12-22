@@ -2,7 +2,7 @@
 
 ## 交接摘要
 
-- **下一步 B5-4** B5-3 已完成原生回復點建立、驗證與輪替。先處理跨程序排他，避免其他程序在關庫後重開或改寫正本。先讀[同步與備份導引](../architecture/sync-backup.md)及[資料導引](../architecture/local-data.md)，規劃回復點、置換與啟動復原。B3 仍待 Windows 選檔與 Android SAF 驗收。B6、S1 尚未開始。
+- **下一步 B5-5** B5-4 已完成新版 App 同資料目錄跨程序排他。接續設計置換階段紀錄及啟動復原，須在取得鎖後、開庫前判斷復原狀態。先讀[同步與備份導引](../architecture/sync-backup.md)及[資料導引](../architecture/local-data.md)，規劃回復點、置換與啟動復原。B3 仍待 Windows 選檔與 Android SAF 驗收。B6、S1 尚未開始。
 - M1～M4 正式放行，不重新驗收。M5 4C、4D、R1 及 5A 已完成。R1 提交 `9e75c8d`，5A 提交 `04c217a`，SQLite schema v12。
 - P0 已核對 5A 六檔。提交時的 Roadmap 完整保留於 [v1.0 封存](local-first-roadmap-v1.md)。
 - 本文件為主要進度依據。舊版封存含 4C～5A 驗證證據，舊順序與下一步已失效。[產品原案](../../.kilo/plans/1797739480875-local-first-product.md)及[救援計畫](../../.kilo/plans/1797761617917-recover-local-first-m4-m6.md)保留作歷史參照。未調整的產品能力及安全門檻繼續有效。舊行為基準為 `a5bfda1dec016a1909100bf71b6570e0cd16bafa`。
@@ -140,3 +140,4 @@
 - B5-1｜原生工作與還原互斥。Windows 離線 Rust restore_gate:: 1 項通過，涵蓋多工作、跨 await、排他衝突及釋放。尚無置換呼叫端，未驗證實際 IPC 競爭、跨程序鎖、回復點、故障復原及新身分。
 - B5-2｜LocalStore 可關閉及重開。Windows 離線 Rust 5 項通過（WAL 讀者阻擋與重試、操作失敗重開、缺檔停用、互斥與工作區查詢）。尚未接入置換，未涵蓋跨程序排他、實際磁碟滿、斷電、啟動復原與 Android。
 - B5-3｜完整私有 SQLite 回復點，預設保留三份有效副本。Windows 離線 Rust 3 項通過，涵蓋關庫後逐位元組一致、輪替、損毀舊份、模擬空間不足、摘要不符、外鍵及 WAL 拒絕。未接入實際置換，跨程序、斷電、實際低空間及 Android 待驗證。
+- B5-4｜啟動先鎖定 impeller.sqlite.lock，程序退出才釋放。Windows 離線 Rust 2 項通過，含子程序競爭、關庫期間排他、退出後再取得及鎖檔開啟錯誤。未驗證實際雙開 UI、異常終止及 Android。無法約束舊版或外部工具。
