@@ -1,0 +1,115 @@
+use super::*;
+
+fn fixture(test: impl FnOnce(&Path, &Path, &Path)) {
+    let dir = std::env::temp_dir().join(format!("impeller-b5-journal-{}", Uuid::new_v4()));
+    fs::create_dir(&dir).unwrap();
+    let live = dir.join("impeller.sqlite");
+    let candidate = dir.join("new.candidate");
+    for (path, value) in [(&live, 1), (&candidate, 2)] {
+        let store = LocalStore::open(path).unwrap();
+        store
+            .connection
+            .lock()
+            .unwrap()
+            .execute_batch(&format!(
+                "CREATE TABLE marker(n INTEGER); INSERT INTO marker VALUES({value});"
+            ))
+            .unwrap();
+    }
+    let point = create(&live, |src, dst| copy_and_hash(src, dst)).unwrap();
+    test(&live, &point, &candidate);
+    for entry in fs::read_dir(dir.join("recovery")).unwrap() {
+        fs::remove_file(entry.unwrap().path()).unwrap();
+    }
+    fs::remove_dir(dir.join("recovery")).unwrap();
+    for entry in fs::read_dir(&dir).unwrap() {
+        fs::remove_file(entry.unwrap().path()).unwrap();
+    }
+    fs::remove_dir(dir).unwrap();
+}
+
+fn value(store: &LocalStore) -> i64 {
+    store
+        .connection
+        .lock()
+        .unwrap()
+        .query_row("SELECT n FROM marker", [], |r| r.get(0))
+        .unwrap()
+}
+
+#[test]
+fn interrupted_phases_restore_exact_original_and_retry() {
+    for stage in 0..4 {
+        fixture(|live, point, candidate| {
+            prepare(live, point).unwrap();
+            match stage {
+                0 => (),
+                1 => fs::remove_file(live).unwrap(),
+                2 => move_file(candidate, live, true).unwrap(),
+                _ => {
+                    move_file(candidate, live, true).unwrap();
+                    rollback(live).unwrap();
+                    assert!(pending(live).unwrap());
+                }
+            }
+            let store = LocalStore::open_after_lock(live).unwrap();
+            assert_eq!(value(&store), 1);
+            assert!(!pending(live).unwrap());
+            drop(store);
+            assert_eq!(fs::read(live).unwrap(), fs::read(point).unwrap());
+        });
+    }
+}
+
+#[test]
+fn failed_reopen_keeps_marker_until_next_start() {
+    fixture(|live, point, _| {
+        prepare(live, point).unwrap();
+        fs::write(live, b"broken").unwrap();
+        assert!(resume(live, true).is_err());
+        assert!(pending(live).unwrap());
+        assert_eq!(value(&LocalStore::open_after_lock(live).unwrap()), 1);
+    });
+}
+
+#[test]
+fn corrupt_marker_or_point_blocks_empty_startup() {
+    for damage_marker in [false, true] {
+        fixture(|live, point, _| {
+            prepare(live, point).unwrap();
+            fs::remove_file(live).unwrap();
+            let marker = live.with_file_name(PENDING);
+            fs::write(if damage_marker { &marker } else { point }, b"broken").unwrap();
+            assert!(LocalStore::open_after_lock(live).is_err());
+            assert!(pending(live).unwrap());
+            assert!(!live.exists());
+        });
+    }
+}
+
+#[test]
+fn committed_replacement_survives_restart() {
+    fixture(|live, _, candidate| {
+        let store = LocalStore::open_after_lock(live).unwrap();
+        store.install_sealed(candidate).unwrap();
+        assert_eq!(value(&store), 2);
+        assert!(!pending(live).unwrap());
+        drop(store);
+        assert_eq!(value(&LocalStore::open_after_lock(live).unwrap()), 2);
+    });
+}
+
+#[test]
+fn unexpected_wal_blocks_rollback_without_losing_frames() {
+    fixture(|live, point, candidate| {
+        prepare(live, point).unwrap();
+        move_file(candidate, live, true).unwrap();
+        let wal = live.with_extension("sqlite-wal");
+        fs::write(&wal, b"unresolved frames").unwrap();
+        assert!(LocalStore::open_after_lock(live).is_err());
+        assert!(pending(live).unwrap());
+        assert_eq!(fs::read(&wal).unwrap(), b"unresolved frames");
+        fs::write(&wal, b"").unwrap();
+        assert_eq!(value(&LocalStore::open_after_lock(live).unwrap()), 1);
+    });
+}

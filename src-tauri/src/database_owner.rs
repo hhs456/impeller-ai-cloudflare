@@ -38,8 +38,8 @@ pub(crate) fn open(dir: &Path) -> Result<Option<LocalStore>, Box<dyn std::error:
     let Some(owner) = Owner::acquire(dir)? else {
         return Ok(None);
     };
-    // Startup recovery must run here, before SQLite can create a missing file.
-    let store = LocalStore::open(&owner.path)?;
+    let store =
+        LocalStore::open_after_lock(&owner.path).map_err(|e| e as Box<dyn std::error::Error>)?;
     OWNER
         .set(owner)
         .map_err(|_| "database already initialized")?;

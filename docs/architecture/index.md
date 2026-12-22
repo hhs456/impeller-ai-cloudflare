@@ -12,6 +12,7 @@
 | 筆記改名、別名、Wiki | [native-wiki-preview.ts](../../src/lib/native-wiki-preview.ts) → [notes.rs](../../src-tauri/src/local_db/notes.rs) → [wiki.rs](../../src-tauri/src/local_db/wiki.rs) → [wiki-impact.ts](../../shared/wiki-impact.ts) → [sync_outbox.rs](../../src-tauri/src/sync_outbox.rs) | [資料](local-data.md) |
 | 標籤與索引 | [native-tags.ts](../../src/lib/native-tags.ts) → [tags.rs](../../src-tauri/src/local_db/tags.rs) → [sync_outbox.rs](../../src-tauri/src/sync_outbox.rs) | [資料](local-data.md) |
 | 工作區移轉 | [native-agent.ts](../../src/lib/native-agent.ts) → [local_db.rs](../../src-tauri/src/local_db.rs) → [sync_outbox.rs](../../src-tauri/src/sync_outbox.rs) | [資料](local-data.md) |
+| 置換紀錄與啟動復原 | [database_owner.rs](../../src-tauri/src/database_owner.rs) → [journal.rs](../../src-tauri/src/local_db/recovery/journal.rs) 的 open_after_lock、install_sealed、resume | [同步與備份](sync-backup.md) |
 | 本機回復點 | [recovery.rs](../../src-tauri/src/local_db/recovery.rs) 的 with_recovery_point → create → verify → publish_file | [同步與備份](sync-backup.md) |
 | 啟動鎖與跨程序排他 | [lib.rs](../../src-tauri/src/lib.rs) setup → [database_owner.rs](../../src-tauri/src/database_owner.rs) open、source | [資料](local-data.md) |
 | WAL 與連線關閉、重開 | [lifecycle.rs](../../src-tauri/src/local_db/lifecycle.rs) 的 with_closed_database → run_closed → reopen | [資料](local-data.md) |

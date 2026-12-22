@@ -61,11 +61,21 @@
 
 - 新建唯一 .part，複製時算 SHA-256，落盤後重讀比對，透過唯讀 immutable 連線核對 v12、integrity_check 及 foreign_key_check。Windows 以 MoveFileExW WRITE_THROUGH 發布，Unix 使用 rename 及目錄同步。摘要不認證來源。
 - 檔名為 20 位遞增序號、連字號、摘要與 .sqlite。發布成功才依序號由新到舊驗證舊份，超過三份有效副本才刪除較舊有效檔。損毀或無法驗證者保留且不計入三份，中斷殘留 .part 不參與輪替，實際檔數可能超過三份。
-- [隔離測試](../../src-tauri/src/local_db/recovery/tests.rs) 篩選 local_db::recovery::。置換階段紀錄、啟動復原、實際掉電與 Android 檔案系統行為待驗證。
+- [隔離測試](../../src-tauri/src/local_db/recovery/tests.rs) 篩選 local_db::recovery::。置換及啟動復原見 B5-5。實際掉電與 Android 檔案系統行為待驗證。
 
 ## B5-4 啟動鎖
 
 [程序排他](local-data.md)與 GATE 分工。新版 App 在整個程序期間持有鎖。Windows 選檔與 Android SAF 回呼由 database_owner::source 取得已鎖定的正本路徑，實際串流仍須取得 GATE 共享權。啟動復原應在 Owner::acquire 成功後、LocalStore::open 前執行。此鎖無法阻止外部 SQLite 工具或舊版直接存取正本。
+
+## B5-5 置換紀錄與啟動復原
+
+[journal.rs](../../src-tauri/src/local_db/recovery/journal.rs) 只處理原生端產生的同目錄 .candidate。install_sealed 尚未接入 B4 或 IPC。檔案完整性不代表身分或授權安全，後續必須由原生端完成資料重建及裝置隔離，不得讓 WebView 指定候選檔。
+
+1. 在程序鎖、GATE 與關庫期間建立回復點。核對正本及回復點一致，驗證候選庫並同步落盤。將版本、回復點檔名及紀錄摘要寫入暫存檔，同步後更名為 restore.pending。未成功發布前不替換正本。
+2. 同目錄更名置換，重驗候選摘要、SQLite 完整性及外鍵。實際重開成功後將 pending 更名為唯一 .done 才放行工作。.done 可清理，殘留不觸發回復。置換操作回報錯誤且 pending 仍在時，先回滾再開庫。
+3. 啟動取得程序鎖後若仍有 pending，一律回復原庫。只從私有目錄比對紀錄指定的回復點，驗證後複製到新暫存檔再置換，保留原回復點。正本已符合原摘要時略過複製。重開前再次中斷可重試。紀錄、回復點損毀或有非空 WAL、rollback journal 時停止，不建立空庫。空間不足可能需先釋放空間再啟動。
+
+[隔離測試](../../src-tauri/src/local_db/recovery/journal/tests.rs) 篩選 local_db::recovery::journal::。透過合成檔案重建中斷階段，未驗證實際斷電、作業系統寫回順序或完整 App 啟動。完成界線為 SQLite 重開，後續 UI 初始化失敗不會自動撤銷已完成置換。
 
 ## 尚待實作
 

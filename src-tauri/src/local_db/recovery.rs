@@ -7,6 +7,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub(super) mod journal;
 #[cfg(test)]
 mod tests;
 
@@ -44,6 +45,10 @@ fn standalone(path: &Path) -> Result<()> {
     if !path.symlink_metadata()?.is_file() {
         return Err("expected regular database file".into());
     }
+    no_sidecars(path)
+}
+
+fn no_sidecars(path: &Path) -> Result<()> {
     for suffix in ["-wal", "-shm", "-journal"] {
         let mut sidecar = path.as_os_str().to_owned();
         sidecar.push(suffix);
@@ -152,21 +157,36 @@ fn create(
     Ok(point)
 }
 
-#[cfg(unix)]
 fn publish_file(temp: &Path, point: &Path) -> io::Result<()> {
+    move_file(temp, point, false)
+}
+
+#[cfg(unix)]
+fn move_file(temp: &Path, point: &Path, replace: bool) -> io::Result<()> {
+    if !replace && point.try_exists()? {
+        return Err(io::ErrorKind::AlreadyExists.into());
+    }
     fs::rename(temp, point)?;
     File::open(point.parent().unwrap())?.sync_all()
 }
 
 #[cfg(windows)]
-fn publish_file(temp: &Path, point: &Path) -> io::Result<()> {
+fn move_file(temp: &Path, point: &Path, replace: bool) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
+    use windows_sys::Win32::Storage::FileSystem::{
+        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    };
     let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
     let from = wide(temp);
     let to = wide(point);
+    let flags = MOVEFILE_WRITE_THROUGH
+        | if replace {
+            MOVEFILE_REPLACE_EXISTING
+        } else {
+            0
+        };
     // SAFETY: both paths remain NUL-terminated and live throughout the call.
-    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_WRITE_THROUGH) } == 0 {
+    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), flags) } == 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(())

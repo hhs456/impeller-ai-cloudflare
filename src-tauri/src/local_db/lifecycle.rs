@@ -1,5 +1,5 @@
 use super::{LocalStore, configure};
-use crate::restore_gate::{GATE, Gate};
+use crate::restore_gate::Gate;
 use rusqlite::{Connection, OpenFlags};
 use std::{
     ops::{Deref, DerefMut},
@@ -10,6 +10,8 @@ use std::{
 pub(super) struct LiveConnection {
     path: PathBuf,
     slot: Mutex<Option<Connection>>,
+    #[cfg(test)]
+    test_gate: Gate,
 }
 
 pub(super) struct LiveGuard<'a>(MutexGuard<'a, Option<Connection>>);
@@ -33,6 +35,8 @@ impl LiveConnection {
         Self {
             path: path.to_owned(),
             slot: Mutex::new(Some(db)),
+            #[cfg(test)]
+            test_gate: Gate::default(),
         }
     }
 
@@ -57,12 +61,12 @@ pub(super) enum MaintenanceError<E> {
     Close(rusqlite::Error),
     Operation(E),
     Reopen {
-        source: rusqlite::Error,
+        source: Box<dyn std::error::Error + Send + Sync>,
         operation: Option<E>,
     },
 }
 
-fn reopen(path: &Path) -> rusqlite::Result<Connection> {
+pub(super) fn reopen(path: &Path) -> rusqlite::Result<Connection> {
     let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     if version != 12 || db.is_readonly("main")? {
@@ -84,7 +88,12 @@ impl LocalStore {
         &self,
         action: impl FnOnce(&Path) -> Result<(), E>,
     ) -> Result<(), MaintenanceError<E>> {
-        self.connection.run_closed(&GATE, action)
+        #[cfg(not(test))]
+        let gate = &crate::restore_gate::GATE;
+        // Independent temporary stores in parallel tests do not share a production database.
+        #[cfg(test)]
+        let gate = &self.connection.test_gate;
+        self.connection.run_closed(gate, action)
     }
 }
 
@@ -116,7 +125,7 @@ impl LiveConnection {
         *offline = true;
         let result = action(&self.path);
         // Missing or unusable database: keep the slot offline, never create a replacement.
-        match reopen(&self.path) {
+        match super::recovery::journal::resume(&self.path, result.is_ok()) {
             Ok(db) => {
                 *slot = Some(db);
                 *offline = false;
