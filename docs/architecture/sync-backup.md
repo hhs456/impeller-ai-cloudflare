@@ -116,7 +116,13 @@ B5 原生核心已條件式放行。B5-7 已修正 8fe7b95 核對時發現的候
 
 [confirmation.rs](../../src-tauri/src/backup_preview/confirmation.rs) 的 confirm 與選檔共用互斥鎖。僅供原生端接入平台提示，禁止 IPC 傳入核准值。提示從 Staged 取得數量與 SHA-256，等待期間不鎖住暫存庫，允許關閉及逾時清理。提示前及同 ID 原子取出時均檢查單調時鐘。取消、錯誤或等待遭丟棄時清除相符預覽。取出後無法再撤銷或重試，失敗須重新預檢。
 
-目前僅以模擬提示測試。後續將同一份 Staged 交給 install，沿用 B5 排他、回復點及離線限制。既有工作忙碌時拒絕。開放入口前須確保置換成功後舊 WebView 延遲送達的操作無法寫入新庫。
+B6-3a 僅以模擬提示測試。
+
+## B6-3b 平台確認視窗
+
+backup_preview::confirm 僅供原生協調流程呼叫，未註冊還原 IPC。Windows 使用有擁有者的 MessageBoxW，預設取消，僅 IDOK 放行。Android 沿用 BackupPlugin 的 confirmRestore，由 AlertDialog 正向按鈕設定確認，關閉時回傳一次，Activity 暫停會關閉視窗。平台錯誤不放行。視窗開啟期間若預覽過期，確認後仍拒絕取用。
+
+尚待實機驗收預設焦點、取消、背景切換、逾時及 Rust 與 Kotlin 串接。後續將同一份 Staged 交給 install，沿用 B5 排他、回復點及離線限制。既有工作忙碌時拒絕。開放入口前須確保置換成功後舊 WebView 延遲送達的操作無法寫入新庫。
 
 ## 尚待實作
 

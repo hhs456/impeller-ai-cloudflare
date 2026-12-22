@@ -9,6 +9,8 @@ mod windows;
 
 const TTL: Duration = Duration::from_secs(300);
 mod confirmation;
+#[allow(unused_imports)]
+pub(crate) use confirmation::confirm;
 
 // Serialize pickers even if IPC is invoked outside the hook.
 static PICKING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());

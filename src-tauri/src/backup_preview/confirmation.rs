@@ -14,7 +14,32 @@ impl Drop for Reservation<'_> {
 
 // Only native platform adapters may supply the prompt. Never expose its result via IPC.
 #[allow(dead_code)]
-pub(super) async fn confirm<F: Future<Output = Result<bool, &'static str>>>(
+pub(crate) async fn confirm(
+    window: tauri::WebviewWindow,
+    id: &str,
+) -> Result<Option<Staged>, &'static str> {
+    with_prompt(id, |message| async move {
+        #[cfg(windows)]
+        {
+            let owner = window.hwnd().map_err(|_| "window")?.0 as usize;
+            tauri::async_runtime::spawn_blocking(move || super::windows::confirm(owner, message))
+                .await
+                .map_err(|_| "worker")?
+        }
+        #[cfg(target_os = "android")]
+        {
+            super::android::confirm(window, message).await
+        }
+        #[cfg(not(any(windows, target_os = "android")))]
+        {
+            let _ = (window, message);
+            Err("unsupported")
+        }
+    })
+    .await
+}
+
+async fn with_prompt<F: Future<Output = Result<bool, &'static str>>>(
     id: &str,
     prompt: impl FnOnce(String) -> F,
 ) -> Result<Option<Staged>, &'static str> {
@@ -119,7 +144,7 @@ mod tests {
         );
         assert!(slot.lock().unwrap().is_some());
         let lock = super::super::PICKING.try_lock().unwrap();
-        assert_eq!(confirm(&id, yes).await.err(), Some("busy"));
+        assert_eq!(with_prompt(&id, yes).await.err(), Some("busy"));
         drop(lock);
     }
 }

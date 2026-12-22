@@ -1,6 +1,8 @@
 package com.impellerai.localfirst
 
 import android.app.Activity
+import android.app.AlertDialog
+import androidx.appcompat.app.AppCompatActivity
 import android.content.Intent
 import android.net.Uri
 import android.os.ParcelFileDescriptor
@@ -19,6 +21,46 @@ import kotlin.concurrent.thread
 
 @TauriPlugin
 class BackupPlugin(private val host: Activity) : Plugin(host) {
+  private var restoreDialog: AlertDialog? = null
+
+  override fun onPause(activity: AppCompatActivity) {
+    restoreDialog?.dismiss()
+  }
+
+  @Command
+  fun confirmRestore(invoke: Invoke) {
+    host.runOnUiThread {
+      if (host.isFinishing || host.isDestroyed || restoreDialog != null) {
+        invoke.resolveObject("dialog")
+        return@runOnUiThread
+      }
+      var confirmed = false
+      try {
+        val message = invoke.getArgs().getString("message")
+        val dialog = AlertDialog.Builder(host)
+          .setTitle("Impeller AI — 確認還原")
+          .setMessage(message)
+          .setNegativeButton("取消", null)
+          .setPositiveButton("還原全部資料") { _, _ -> confirmed = true }
+          .create()
+        dialog.setOnDismissListener {
+          if (restoreDialog === dialog) {
+            restoreDialog = null
+            invoke.resolveObject(if (confirmed) "confirmed" else "cancelled")
+          }
+        }
+        restoreDialog = dialog
+        dialog.show()
+        dialog.getButton(AlertDialog.BUTTON_NEGATIVE).requestFocus()
+      } catch (_: Exception) {
+        val failed = restoreDialog
+        restoreDialog = null
+        failed?.dismiss()
+        invoke.resolveObject("dialog")
+      }
+    }
+  }
+
   private external fun writeArchive(fd: Int): Int
   private external fun receiveBackup(fd: Int): Int
 

@@ -19,7 +19,7 @@
 | 啟動鎖與跨程序排他 | [lib.rs](../../src-tauri/src/lib.rs) setup → [database_owner.rs](../../src-tauri/src/database_owner.rs) open、source | [資料](local-data.md) |
 | WAL 與連線關閉、重開 | [lifecycle.rs](../../src-tauri/src/local_db/lifecycle.rs) 的 with_closed_database → run_closed → reopen | [資料](local-data.md) |
 | 還原期間的工作互斥 | [restore_gate.rs](../../src-tauri/src/restore_gate.rs) → [lib.rs](../../src-tauri/src/lib.rs)、[backup_export.rs](../../src-tauri/src/backup_export.rs) | [同步與備份](sync-backup.md) |
-| 還原確認核心（尚未接 IPC） | [confirmation.rs](../../src-tauri/src/backup_preview/confirmation.rs) | [同步與備份](sync-backup.md#b6-3a-原生確認與取用核心) |
+| 還原確認核心與平台視窗（尚未接 IPC） | [confirmation.rs](../../src-tauri/src/backup_preview/confirmation.rs) | [同步與備份](sync-backup.md#b6-3a-原生確認與取用核心) |
 | 備份選檔與預覽 | [useBackupRestore.ts](../../src/lib/useBackupRestore.ts) → [backup_preview.rs](../../src-tauri/src/backup_preview.rs) → [BackupPreview.tsx](../../src/views/BackupPreview.tsx) | [同步與備份](sync-backup.md)、[前端](frontend.md) |
 | 還原預檢與預覽 | [preflight.rs](../../src-tauri/src/local_db/backup/archive/preflight.rs) 的 `inspect` → [validate.rs](../../src-tauri/src/local_db/backup/archive/preflight/validate.rs) → [invalid.sql](../../src-tauri/src/local_db/backup/archive/preflight/invalid.sql) | [同步與備份](sync-backup.md) |
 | App 備份入口 | [Topbar.tsx](../../src/views/Topbar.tsx) → [useBackupRestore.ts](../../src/lib/useBackupRestore.ts) → export_backup | [前端](frontend.md)、[同步與備份](sync-backup.md) |

@@ -6,6 +6,27 @@ use tauri::Manager;
 // callback cannot leave an open descriptor behind.
 static INPUT: Mutex<Option<tokio::sync::oneshot::Sender<File>>> = Mutex::new(None);
 
+pub(super) async fn confirm(
+    window: tauri::WebviewWindow,
+    message: String,
+) -> Result<bool, &'static str> {
+    let status: String = window
+        .state::<Picker>()
+        .0
+        .run_mobile_plugin_with_webview_async(
+            window.as_ref(),
+            "confirmRestore",
+            serde_json::json!({ "message": message }),
+        )
+        .await
+        .map_err(|_| "dialog")?;
+    match status.as_str() {
+        "confirmed" => Ok(true),
+        "cancelled" => Ok(false),
+        _ => Err("dialog"),
+    }
+}
+
 pub(super) async fn open(window: tauri::WebviewWindow) -> Result<Option<File>, &'static str> {
     let (tx, mut rx) = tokio::sync::oneshot::channel();
     *INPUT.lock().unwrap() = Some(tx);

@@ -29,4 +29,4 @@ rquickjs = "0.15.0"
 rquickjs = { version = "0.15.0", features = ["bindgen"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_UI_Controls_Dialogs", "Win32_Storage_FileSystem"] }
+windows-sys = { version = "0.61.2", features = ["Win32_UI_Controls_Dialogs", "Win32_UI_WindowsAndMessaging", "Win32_Storage_FileSystem"] }

@@ -1,6 +1,24 @@
 use std::{ffi::OsString, fs::File, io, os::windows::ffi::OsStringExt};
 use windows_sys::Win32::UI::Controls::Dialogs::*;
 
+pub(super) fn confirm(owner: usize, message: String) -> Result<bool, &'static str> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    let text: Vec<u16> = message.encode_utf16().chain([0]).collect();
+    // The UTF-16 buffer lives until the modal call returns. Default to Cancel.
+    match unsafe {
+        MessageBoxW(
+            owner as _,
+            text.as_ptr(),
+            windows_sys::w!("Impeller AI — 確認還原"),
+            MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2,
+        )
+    } {
+        IDOK => Ok(true),
+        IDCANCEL => Ok(false),
+        _ => Err("dialog"),
+    }
+}
+
 pub(super) fn open(owner: usize) -> Result<Option<File>, &'static str> {
     let mut name = vec![0u16; 32768];
     let mut dialog = OPENFILENAMEW {
