@@ -49,7 +49,7 @@
 
 [restore_gate.rs](../../src-tauri/src/restore_gate.rs) 的 GATE 限同一程序。[lib.rs](../../src-tauri/src/lib.rs) 一般 API（含索引）、聊天、提案與網搜從入口到返回持有共享權，涵蓋等待及結算。取消與工具回覆可繼續。兩平台在 [stream](../../src-tauri/src/backup_export.rs) 取得共享權，範圍從實際輸出開始，不含選檔。未來手動同步須涵蓋完整工作。
 
-原生置換流程尚未接入。begin_restore 遇既有工作回報 database_busy，待結束後重試，不強制取消。取得排他權後新工作立即失敗，避免排隊跨庫。須持有到重開或回滾成功，若兩者都失敗必須維持停用。此機制無法阻擋其他程序或置換後才送達的舊畫面操作。離線測試篩選 restore_gate::。
+B5 原生置換已使用工作鎖，尚無還原 IPC。begin_restore 遇既有工作回報 database_busy，待結束後重試，不強制取消。取得排他權後新工作立即失敗，避免排隊跨庫。須持有到重開或回滾成功，若兩者都失敗必須維持停用。跨程序排他另見 B5-4，舊畫面隔離見 B6-3c-1。離線測試篩選 restore_gate::。
 
 ## B5-2 關閉與重開
 
@@ -122,7 +122,13 @@ B6-3a 僅以模擬提示測試。
 
 backup_preview::confirm 僅供原生協調流程呼叫，未註冊還原 IPC。Windows 使用有擁有者的 MessageBoxW，預設取消，僅 IDOK 放行。Android 沿用 BackupPlugin 的 confirmRestore，由 AlertDialog 正向按鈕設定確認，關閉時回傳一次，Activity 暫停會關閉視窗。平台錯誤不放行。視窗開啟期間若預覽過期，確認後仍拒絕取用。
 
-尚待實機驗收預設焦點、取消、背景切換、逾時及 Rust 與 Kotlin 串接。後續將同一份 Staged 交給 install，沿用 B5 排他、回復點及離線限制。既有工作忙碌時拒絕。開放入口前須確保置換成功後舊 WebView 延遲送達的操作無法寫入新庫。
+尚待實機驗收預設焦點、取消、背景切換、逾時及 Rust 與 Kotlin 串接。後續將同一份 Staged 交給 install，沿用 B5 排他、回復點及離線限制。既有工作忙碌時拒絕。
+
+## B6-3c-1 置換後隔離
+
+journal::resume 在有 pending、操作成功、重開及完成標記成功時回報已置換。lifecycle 在同一段排他期間將程序全域 GATE 設為 RestartRequired。所有經 operation 的請求及再次 begin_restore 均拒絕，避免舊畫面延遲寫入。未提供解鎖 IPC。回滾成功或一般維護完成恢復 Ready，重開失敗保持 Offline。
+
+單純重載 WebView 或重建 Android Activity 不會重設程序全域狀態。開放入口前須驗證兩平台能安全重新啟動程序。測試篩選 restore_boundary，以每個隔離庫獨立的 Gate 模擬新程序。
 
 ## 尚待實作
 

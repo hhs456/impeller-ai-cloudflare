@@ -2,7 +2,7 @@
 
 ## 交接摘要
 
-- **下一步建議 B6-3c** B5 原生核心已條件式放行，保留[平台與故障驗收缺口](../architecture/sync-backup.md#b5-放行核對)。B6-1 已接上原生備份輸出，B6-2 已接上原生選檔及 B4 預覽。B6-3a 已完成原生確認流程的一次性取用核心。B6-3b 已接入兩平台原生對話框。下一步處理草稿、執行中工作及重載前舊畫面延遲寫入，再開放置換。Windows 選檔與 Android SAF 仍待實測。S1 尚未開始。
+- **下一步建議 B6-3c-2** B5 原生核心已條件式放行，保留[平台與故障驗收缺口](../architecture/sync-backup.md#b5-放行核對)。B6-1 已接上原生備份輸出，B6-2 已接上原生選檔及 B4 預覽。B6-3a 已完成原生確認流程的一次性取用核心。B6-3b 已接入兩平台原生對話框。B6-3c-1 已隔離置換後的舊程序工作。下一步處理草稿與前端工作，確認平台重啟方案後再開放置換。Windows 選檔與 Android SAF 仍待實測。S1 尚未開始。
 - M1～M4 正式放行，不重新驗收。M5 4C、4D、R1 及 5A 已完成。R1 提交 `9e75c8d`，5A 提交 `04c217a`，SQLite schema v12。
 - P0 已核對 5A 六檔。提交時的 Roadmap 完整保留於 [v1.0 封存](local-first-roadmap-v1.md)。
 - 本文件為主要進度依據。舊版封存含 4C～5A 驗證證據，舊順序與下一步已失效。[產品原案](../../.kilo/plans/1797739480875-local-first-product.md)及[救援計畫](../../.kilo/plans/1797761617917-recover-local-first-m4-m6.md)保留作歷史參照。未調整的產品能力及安全門檻繼續有效。舊行為基準為 `a5bfda1dec016a1909100bf71b6570e0cd16bafa`。
@@ -147,6 +147,7 @@
 - B5-7｜候選庫在置換前完成 WAL 切換及關閉，核對檔頭、附帶檔與完整性。Windows 離線 Rust 新增 2 項及新身分回歸 1 項通過。鎖定時不建立回復點或開始置換，模擬重開後提交前中斷可逐位元組回復原庫。實體掉電、實際磁碟滿、完整 App 啟動及 Android 仍未驗證。
 - B5 放行決策｜使用者同意 f018704 原生核心條件式放行，保留實際斷電、低空間、完整 App 啟動及 Android 等驗收。
 - B6-1｜原生右上角選單「備份全部資料」，確認範圍及明文、解除安裝、裝置遺失風險。Vitest 模擬 IPC 8 項及前端型別檢查通過。未實測選單、系統選檔或實際寫入。
+- B6-3c-1｜成功置換後要求程序重啟。Windows 離線 Rust restore_boundary 兩項通過，含工作忙碌、延遲操作、重複置換、模擬重啟及回滾。未測完整程序重啟、IPC 競爭或 Android，未開放還原入口。
 - B6-3b｜Windows MessageBoxW 與 Android AlertDialog 接入原生確認核心。Windows、Android arm64 Rust 離線 cargo check 及 arm64 Debug Kotlin 編譯通過。未開放還原 IPC，尚待平台互動及完整 App 驗收。
 - B6-3a｜Windows 離線 Rust native_reservation 1 項通過，使用合成備份與模擬確認。尚無平台確認窗、還原 IPC 或實際置換。既有平台及故障驗收缺口保留。
 - B6-2｜原生選單「預覽備份檔」，Windows 唯讀開檔、Android SAF 讀取、B4 串流預檢與暫存庫識別碼。關閉、重選或五分鐘逾時釋放。未接置換或同步。Windows 合成 Rust 測試 2 項、新增 Vitest 模擬 IPC 3 項及前端型別檢查通過。Android arm64 Rust `cargo check --locked --offline` 通過。尚未驗收實際選檔、Kotlin 與 JNI 串接、逾時清理、完整 App、實體斷電、磁碟滿或跨平台互還。

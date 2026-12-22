@@ -16,7 +16,7 @@
 
 LocalStore::open 建立單一 LiveConnection，configure 啟用 WAL，再執行 migrate。semantic_index 只限制索引工作。生成與索引在等待網路時可放開 SQLite 鎖，完成後仍會寫入。另有備份唯讀連線，換庫須先取得[程序內排他權](sync-backup.md)。
 
-[lifecycle.rs](../../src-tauri/src/local_db/lifecycle.rs) 的 with_closed_database 先取得程序內排他權，再嘗試鎖定連線。交易未結束、wal_checkpoint(TRUNCATE) 未回傳三個零或 close 失敗均不得進入維護操作。操作期間持有鎖，不得回呼 LocalStore。操作成功或失敗都須留下完整可開啟的正本。reopen 僅讀寫既有 v12 庫，重設外鍵與 WAL，不建立或遷移。重開失敗時連線保持空缺，GATE 拒絕一般請求及備份。測試篩選 local_db::lifecycle::。
+[lifecycle.rs](../../src-tauri/src/local_db/lifecycle.rs) 的 with_closed_database 先取得程序內排他權，再嘗試鎖定連線。交易未結束、wal_checkpoint(TRUNCATE) 未回傳三個零或 close 失敗均不得進入維護操作。操作期間持有鎖，不得回呼 LocalStore。操作成功或失敗都須留下完整可開啟的正本。reopen 僅讀寫既有 v12 庫，重設外鍵與 WAL，不建立或遷移。置換提交後即使已重開，仍由 [GATE](sync-backup.md#b6-3c-1-置換後隔離) 拒絕工作直到程序重啟。重開失敗時連線保持空缺，GATE 拒絕一般請求及備份。測試篩選 local_db::lifecycle::。
 [回復點](sync-backup.md)的 with_recovery_point 在同一段排他期間建立完整副本並將正本及回復點路徑交給原生操作。建立、驗證、發布或輪替刪檔失敗時不執行操作，沿用 B5-2 重開流程。僅限已關閉且無附帶檔的正本，仍須避免舊版或其他工具同時開庫。
 
 取得程序鎖後由 [open_after_lock](../../src-tauri/src/local_db/recovery/journal.rs) 檢查 restore.pending。無紀錄才執行一般 LocalStore::open。有紀錄時先回復原庫再用 reopen 開啟既有 v12 檔案。復原失敗時停止啟動，避免缺檔時建立空庫。不得只搬移活動中的主檔或直接刪除 WAL。

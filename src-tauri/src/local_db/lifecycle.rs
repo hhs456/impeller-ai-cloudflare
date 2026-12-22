@@ -1,5 +1,5 @@
 use super::{LocalStore, configure};
-use crate::restore_gate::Gate;
+use crate::restore_gate::{Availability, Gate};
 use rusqlite::{Connection, OpenFlags};
 use std::{
     ops::{Deref, DerefMut},
@@ -11,7 +11,7 @@ pub(super) struct LiveConnection {
     path: PathBuf,
     slot: Mutex<Option<Connection>>,
     #[cfg(test)]
-    test_gate: Gate,
+    pub(super) test_gate: Gate,
 }
 
 pub(super) struct LiveGuard<'a>(MutexGuard<'a, Option<Connection>>);
@@ -108,7 +108,10 @@ impl LiveConnection {
         action: impl FnOnce(&Path) -> Result<(), E>,
     ) -> Result<(), MaintenanceError<E>> {
         use MaintenanceError::*;
-        let mut offline = gate.begin_restore().map_err(|_| Busy)?;
+        let mut state = gate.begin_restore().map_err(|reason| match reason {
+            "database_busy" => Busy,
+            _ => Offline,
+        })?;
         let mut slot = self.slot.try_lock().map_err(|_| Busy)?;
         let db = slot.as_ref().ok_or(Offline)?;
         if !db.is_autocommit() {
@@ -126,13 +129,19 @@ impl LiveConnection {
             *slot = Some(db);
             return Err(Close(error));
         }
-        *offline = true;
+        *state = Availability::Offline;
         let result = action(&self.path);
         // Missing or unusable database: keep the slot offline, never create a replacement.
         match super::recovery::journal::resume(&self.path, result.is_ok()) {
-            Ok(db) => {
+            Ok((db, replaced)) => {
                 *slot = Some(db);
-                *offline = false;
+                // Publish before releasing either lock. A WebView reload cannot
+                // invalidate requests already sent by the previous document.
+                *state = if replaced {
+                    Availability::RestartRequired
+                } else {
+                    Availability::Ready
+                };
                 result.map_err(Operation)
             }
             Err(source) => Err(Reopen {

@@ -121,7 +121,7 @@ fn rollback(live: &Path) -> Result<()> {
     result
 }
 
-pub(in crate::local_db) fn resume(live: &Path, commit: bool) -> Result<Connection> {
+pub(in crate::local_db) fn resume(live: &Path, commit: bool) -> Result<(Connection, bool)> {
     let active = pending(live)?;
     if active && !commit {
         rollback(live)?;
@@ -130,7 +130,7 @@ pub(in crate::local_db) fn resume(live: &Path, commit: bool) -> Result<Connectio
     if active {
         finish(live)?;
     }
-    Ok(db)
+    Ok((db, active && commit))
 }
 
 // Change the SQLite file format only on the disposable candidate. An interrupted
@@ -156,7 +156,7 @@ impl LocalStore {
         if !pending(path)? {
             return Ok(Self::open(path)?);
         }
-        let db = resume(path, false)?;
+        let (db, _) = resume(path, false)?;
         Ok(Self {
             connection: crate::local_db::lifecycle::LiveConnection::new(path, db),
             semantic_index: tokio::sync::Mutex::new(()),

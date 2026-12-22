@@ -2,23 +2,37 @@ use tokio::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 // One live database per process, including the separate export reader.
 // Fail fast so an old request can never queue behind a database replacement.
-pub(crate) static GATE: Gate = Gate(RwLock::const_new(false));
+pub(crate) static GATE: Gate = Gate(RwLock::const_new(Availability::Ready));
+
+#[derive(Debug, Default, PartialEq)]
+pub(crate) enum Availability {
+    #[default]
+    Ready,
+    Offline,
+    RestartRequired,
+}
 
 #[derive(Default)]
-pub(crate) struct Gate(RwLock<bool>);
+pub(crate) struct Gate(RwLock<Availability>);
 
 impl Gate {
-    pub(crate) fn operation(&self) -> Result<RwLockReadGuard<'_, bool>, &'static str> {
-        let offline = self.0.try_read().map_err(|_| "restore_in_progress")?;
-        if *offline {
-            return Err("database_offline");
+    pub(crate) fn operation(&self) -> Result<RwLockReadGuard<'_, Availability>, &'static str> {
+        let state = self.0.try_read().map_err(|_| "restore_in_progress")?;
+        match *state {
+            Availability::Ready => Ok(state),
+            Availability::Offline => Err("database_offline"),
+            Availability::RestartRequired => Err("restart_required"),
         }
-        Ok(offline)
     }
 
     // The replacement coordinator must keep this guard through reopen or rollback.
-    pub(crate) fn begin_restore(&self) -> Result<RwLockWriteGuard<'_, bool>, &'static str> {
-        self.0.try_write().map_err(|_| "database_busy")
+    pub(crate) fn begin_restore(&self) -> Result<RwLockWriteGuard<'_, Availability>, &'static str> {
+        let state = self.0.try_write().map_err(|_| "database_busy")?;
+        match *state {
+            Availability::Ready => Ok(state),
+            Availability::Offline => Err("database_offline"),
+            Availability::RestartRequired => Err("restart_required"),
+        }
     }
 }
 #[cfg(test)]

@@ -88,6 +88,45 @@ fn corrupt_marker_or_point_blocks_empty_startup() {
 }
 
 #[test]
+fn restore_boundary_blocks_late_work_until_restart() {
+    fixture(|live, _, candidate| {
+        let store = LocalStore::open_after_lock(live).unwrap();
+        let gate = &store.connection.test_gate;
+        let work = gate.operation().unwrap();
+        assert!(matches!(
+            store.install_sealed(candidate),
+            Err(MaintenanceError::Busy)
+        ));
+        assert_eq!(value(&store), 1);
+        assert!(!pending(live).unwrap());
+        drop(work);
+        store.install_sealed(candidate).unwrap();
+        assert_eq!(gate.operation().unwrap_err(), "restart_required");
+        assert_eq!(gate.begin_restore().unwrap_err(), "restart_required");
+        drop(store);
+        let restarted = LocalStore::open_after_lock(live).unwrap();
+        let _work = restarted.connection.test_gate.operation().unwrap();
+        assert_eq!(value(&restarted), 2);
+    });
+}
+
+#[test]
+fn restore_boundary_rollback_allows_original_work() {
+    fixture(|live, _, candidate| {
+        let store = LocalStore::open_after_lock(live).unwrap();
+        let result = store.with_recovery_point(|db, point| {
+            prepare(db, point)?;
+            move_file(candidate, db, true)?;
+            Err("simulated failure".into())
+        });
+        assert!(matches!(result, Err(MaintenanceError::Operation(_))));
+        let _work = store.connection.test_gate.operation().unwrap();
+        assert_eq!(value(&store), 1);
+        assert!(!pending(live).unwrap());
+    });
+}
+
+#[test]
 fn committed_replacement_survives_restart() {
     fixture(|live, _, candidate| {
         let store = LocalStore::open_after_lock(live).unwrap();
