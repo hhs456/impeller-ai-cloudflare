@@ -47,7 +47,7 @@ function OfflineBar({ app }: { app: AppController }) {
 function Shell() {
   const dialogs = useDialogs();
   const app = useApp(dialogs);
-  const backup = useBackupRestore(dialogs.confirm);
+  const backup = useBackupRestore(dialogs.confirm, app, Boolean(dialogs.request));
 
   if (app.loading) return <LoadingScreen />;
   if (app.accessBlocked) return <AuthScreen />;
@@ -59,9 +59,9 @@ function Shell() {
       : <WelcomeView app={app} />;
 
   return (
-    <div className="shell">
+    <div className="shell" inert={Boolean(backup.preview) || backup.frozen}>
       <Topbar app={app} backup={backup} />
-      {backup.preview && <BackupPreview data={backup.preview} close={backup.closePreview}
+      {backup.preview && <BackupPreview workPending={backup.workPending} frozen={backup.frozen} data={backup.preview} close={backup.closePreview}
         blockers={restoreDraftBlockers(app, app.bootstrap?.settings.preferences)} />}
       <OfflineBar app={app} />
       {screen}

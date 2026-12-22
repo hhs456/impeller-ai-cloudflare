@@ -15,7 +15,8 @@ import { handleNativeTagRewrite, syncNativeTagIndex } from "./native-tags";
 import { nativeConversationExportResponse } from "./native-conversation-export";
 import { nativeWorkspaceExportResponse } from "./native-workspace-export";
 import { noteTagKey } from "../../shared/note-markdown";
-import { setApiTransport } from "./api";
+import { restoreWork } from "./restore-work";
+import { setApiTransport, type ApiTransport } from "./api";
 
 type NativeReply = { status: number; body: unknown };
 
@@ -62,7 +63,7 @@ function chatStreamRequest(init?: RequestInit) {
         if (closed) return;
         closed = true;
         signal?.removeEventListener("abort", abort);
-        if (requestStarted) void invoke("cancel_native_chat", { requestId });
+        if (requestStarted) void restoreWork.run(() => invoke("cancel_native_chat", { requestId })).catch(() => {});
       };
       const abort = () => {
         if (closed) return;
@@ -75,11 +76,11 @@ function chatStreamRequest(init?: RequestInit) {
           const data = event.split("\n").find((line) => line.startsWith("data: "))?.slice(6);
           try {
             const toolCall = JSON.parse(data ?? "null");
-            void handleNativeToolCall(toolCall).catch(() => invoke("native_tool_result", {
+            void restoreWork.run(() => handleNativeToolCall(toolCall).catch(() => invoke("native_tool_result", {
               requestId: toolCall?.requestId,
               toolCallId: toolCall?.toolCallId,
               result: { content: "本機工具通道失敗；未回報操作成功。" }
-            }).catch(() => {}));
+            }))).catch(() => {});
           } catch {
             controller.enqueue(encoder.encode("event: error\ndata: {\"error\":\"原生工具請求格式無效。\"}\n\n"));
           }
@@ -94,7 +95,7 @@ function chatStreamRequest(init?: RequestInit) {
       }
       signal?.addEventListener("abort", abort, { once: true });
       requestStarted = true;
-      void invoke("native_chat_stream", { input: JSON.stringify(nativeInput), onEvent: channel }).then(close, () => {
+      void restoreWork.run(() => invoke("native_chat_stream", { input: JSON.stringify(nativeInput), onEvent: channel })).then(close, () => {
         if (!closed) {
           controller.enqueue(encoder.encode("event: error\ndata: {\"error\":\"原生 AI 串流無法使用。\"}\n\ndata: [DONE]\n\n"));
           close();
@@ -221,7 +222,7 @@ async function handleConversationExport(path: string) {
   return nativeConversationExportResponse(data, format, noteTitle);
 }
 
-setApiTransport({
+const nativeTransport: ApiTransport = {
   async request(path, init) {
     const normalizedPath = normalizeTagTargetQuery(path);
     const method = (init?.method ?? "GET").toUpperCase();
@@ -260,4 +261,8 @@ setApiTransport({
     if (response.ok && workspaceId) await syncNativeTagIndex(workspaceId, localRequest);
     return response;
   }
+};
+
+setApiTransport({
+  request: (path, init) => restoreWork.run(() => nativeTransport.request(path, init))
 });

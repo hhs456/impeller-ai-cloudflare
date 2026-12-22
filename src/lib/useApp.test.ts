@@ -3,6 +3,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Conversation, Message, Note } from "./types";
 import { searchCompleteNotes } from "./note-search";
+import { useRestorePreparation } from "./useRestorePreparation";
 import { useApp } from "./useApp";
 
 vi.mock("../ui/toast", () => ({ useToast: () => toast }));
@@ -134,8 +135,12 @@ describe("useApp explicit note saves", () => {
     location: { pathname: string; search: string; hash: string }; history: { state: unknown; go: ReturnType<typeof vi.fn> };
     sessionStorage: { getItem: (key: string) => string | null; setItem: (key: string, value: string) => void } };
 
+  const preview = {};
+  let preparation: ReturnType<typeof useRestorePreparation>;
+
   function Harness() {
     app = useApp(dialogs);
+    preparation = useRestorePreparation(app, preview, false);
     return null;
   }
 
@@ -219,6 +224,24 @@ describe("useApp explicit note saves", () => {
     testDocument.activeElement = focused as unknown as HTMLElement;
     testDocument.querySelector = (selector) => panel === "dialog" && selector === ".dialog-scrim" ? {} as Element : null;
   }
+
+  it("rechecks live edits before restore without saving or clearing drafts", async () => {
+    let check!: ReturnType<typeof preparation.prepareRestore>;
+    await act(() => { check = preparation.prepareRestore(); });
+    expect(preparation.frozen).toBe(true);
+    await act(() => app.setChatInput("late draft"));
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    expect(await check).toBeNull();
+    expect(preparation.frozen).toBe(false);
+    expect(app.chatInput).toBe("late draft");
+    await act(() => app.setChatInput(""));
+    await act(async () => {
+      app.setDraft(draft);
+      expect(await preparation.prepareRestore()).toBeNull();
+    });
+    expect(app.draft).toBe(draft);
+    expect(mutations()).toHaveLength(0);
+  });
 
   it("does not submit after the old debounce interval or on same-note panel switches", async () => {
     fetchMock.mockClear();

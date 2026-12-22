@@ -1,5 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { useToast, type ToastInput } from "../ui/toast";
+import type { AppController } from "./useApp";
+import { useRestorePreparation } from "./useRestorePreparation";
+import { restoreWork } from "./restore-work";
 import type { useDialogs } from "./useDialogs";
 
 type Confirm = ReturnType<typeof useDialogs>["confirm"];
@@ -71,12 +74,13 @@ function previewFailure(code: unknown) {
   }
 }
 
-export function useBackupRestore(confirm: Confirm) {
+export function useBackupRestore(confirm: Confirm, app: AppController, dialogOpen: boolean) {
   const toast = useToast();
   const active = useRef(false);
   const [busy, setBusy] = useState(false);
 
   const [preview, setPreview] = useState<Awaited<ReturnType<typeof requestPreview>>>(null);
+  const preparation = useRestorePreparation(app, preview, busy || dialogOpen);
   const mounted = useRef(true);
 
   useEffect(() => {
@@ -90,7 +94,7 @@ export function useBackupRestore(confirm: Confirm) {
   }, [preview]);
 
   async function run(action: "export" | "preview") {
-    if (active.current || preview) return;
+    if (active.current || preview || restoreWork.frozen()) return;
     active.current = true;
     setBusy(true);
     try {
@@ -114,9 +118,10 @@ export function useBackupRestore(confirm: Confirm) {
 
   return {
     busy,
+    ...preparation,
     exportBackup: () => run("export"),
     previewBackup: () => run("preview"),
     preview: preview?.data,
-    closePreview: () => setPreview(null)
+    closePreview: () => { if (!restoreWork.frozen()) setPreview(null); }
   };
 }

@@ -3561,6 +3561,7 @@ export function useApp(dialogs: DialogActions) {
     },
     draft, getDraft, setDraft, draftRevision: draftRevision.current, setDraftSelection, beginDraftComposition, endDraftComposition,
     undoDraft, redoDraft, canUndoDraft: draftHistory.current.canUndo, canRedoDraft: draftHistory.current.canRedo,
+    hasPendingEdits: () => saveInFlight.current.size > 0 || hasDirtyDraft() || tagDraftRef.current !== tagSavedDescriptionRef.current,
     savedBody, version, saveState, saveError, dirty, saveNote, saveAndView, reloadRemoteNote, addNoteTag,
     indexStatusRefreshing, refreshNoteIndexStatus,
     wikiImpact, checkWikiImpact,
