@@ -1,3 +1,5 @@
+import { useState } from "react";
+import { ManualSync } from "./ManualSync";
 import type { useBackupRestore } from "../lib/useBackupRestore";
 import { Archive, FileSearch, CloudOff, FolderPlus, LogIn, Moon, RefreshCw, Search, Settings, Sun } from "lucide-react";
 import { Badge, IconButton, Kbd } from "../ui/primitives";
@@ -8,6 +10,7 @@ import { initialsOf, modKeyLabel } from "../lib/utils";
 import type { AppController } from "../lib/useApp";
 
 export function Topbar({ app, backup }: { app: AppController; backup: ReturnType<typeof useBackupRestore> }) {
+  const [syncOpen, setSyncOpen] = useState(false);
   const isNative = import.meta.env.MODE === "native";
   const workspaces = app.bootstrap?.workspaces ?? [];
   const options = workspaces.map((workspace) => ({
@@ -86,6 +89,8 @@ export function Topbar({ app, backup }: { app: AppController; backup: ReturnType
             <MenuLabel>{isNative ? "本機資料集" : "已登入"}</MenuLabel>
             <span className="menu-email">{app.bootstrap?.identity.email}</span>
             <MenuSeparator />
+            {isNative && <MenuItem icon={<RefreshCw size={15} />} disabled={backup.busy}
+              onClick={() => { close(); setSyncOpen(true); }}>手動同步</MenuItem>}
             {isNative && <MenuItem
               icon={<Archive size={15} strokeWidth={1.9} aria-hidden="true" />}
               disabled={backup.busy}
@@ -133,6 +138,7 @@ export function Topbar({ app, backup }: { app: AppController; backup: ReturnType
           </>}
         </Menu>
       </div>
+      {syncOpen && <ManualSync app={app} close={() => setSyncOpen(false)} />}
     </header>
   );
 }

@@ -61,7 +61,8 @@ function Shell() {
   return (
     <div className="shell" inert={Boolean(backup.preview) || backup.frozen}>
       <Topbar app={app} backup={backup} />
-      {backup.preview && <BackupPreview workPending={backup.workPending} frozen={backup.frozen} data={backup.preview} close={backup.closePreview}
+      {backup.preview && <BackupPreview restore={backup.restore} message={backup.restoreMessage}
+        workPending={backup.workPending} frozen={backup.frozen} data={backup.preview} close={backup.closePreview}
         blockers={restoreDraftBlockers(app, app.bootstrap?.settings.preferences)} />}
       <OfflineBar app={app} />
       {screen}

@@ -1,0 +1,223 @@
+use super::*;
+use crate::local_db::{tags::invalidate_tag_page_index, wiki::validate_wiki_change};
+use rusqlite::{Transaction, types::Value as Sql};
+
+// Only these columns can cross devices. Keys and SQL identifiers never come from the wire.
+fn columns(kind: &str) -> Result<(&'static str, &'static str), Error> {
+    Ok(match kind {
+        "workspace" => ("workspaces", "name description"),
+        "note" => ("notes", "workspace_id path title body version"),
+        "tag" => (
+            "tag_pages",
+            "workspace_id name description_md version status merged_into",
+        ),
+        "conversation" => (
+            "conversations",
+            "workspace_id note_id title subtitle model notes_enabled web_enabled source_workspace_ids created_at updated_at",
+        ),
+        "ai_preferences" => (
+            "ai_preferences",
+            "default_model notes_enabled web_enabled temperature max_tokens max_tool_calls system_instructions",
+        ),
+        "message" => (
+            "messages",
+            "conversation_id role content sources proposal_json tool_events_json timeline_json reasoning reply_to_message_id selected_reply_id created_at",
+        ),
+        "ai_call" => (
+            "ai_calls",
+            "conversation_id message_id call_type provider model input_tokens output_tokens cached_tokens cost_usd input_price_per_million output_price_per_million usage_status cost_source created_at",
+        ),
+        _ => return Err(Error::Unsupported),
+    })
+}
+
+fn wire_key(column: &str) -> String {
+    let mut words = column.trim_end_matches("_json").split('_');
+    let mut name = words.next().unwrap().to_owned();
+    for word in words {
+        name.push_str(&word[..1].to_ascii_uppercase());
+        name.push_str(&word[1..]);
+    }
+    name
+}
+
+fn sql(v: &Value) -> Result<Sql, Error> {
+    Ok(match v {
+        Value::Null => Sql::Null,
+        Value::Bool(b) => Sql::Integer(i64::from(*b)),
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Sql::Integer(i)
+            } else {
+                Sql::Real(n.as_f64().ok_or(Error::Invalid)?)
+            }
+        }
+        Value::String(s) => Sql::Text(s.clone()),
+        _ => Sql::Text(v.to_string()),
+    })
+}
+
+pub(super) fn write(tx: &Transaction<'_>, op: &Operation) -> Result<(), Error> {
+    let kind = op.resource_type.as_str();
+    let (table, fields) = columns(kind)?;
+    let id = op.resource_id.as_str();
+    let scope = op.scope_id.as_str();
+    if [id, scope, &op.op_id, &op.new_revision_id]
+        .iter()
+        .any(|s| s.trim().is_empty())
+        || op.base_revision_id.as_ref() == Some(&op.new_revision_id)
+    {
+        return Err(Error::Invalid);
+    }
+    let key = if kind == "ai_preferences" { "1" } else { id };
+    let scope_expr = match kind {
+        "workspace" => "id",
+        "message" => "conversation_id",
+        "ai_call" => "coalesce(conversation_id,'global')",
+        "ai_preferences" => "'global'",
+        _ => "workspace_id",
+    };
+    let existing: Option<(String, String)> = tx
+        .query_row(
+            &format!("SELECT revision_id,{scope_expr} FROM {table} WHERE id=?1"),
+            [key],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    if existing.as_ref().map(|x| &x.0) != op.base_revision_id.as_ref()
+        || existing.as_ref().is_some_and(|x| x.1 != scope)
+        || tx
+            .prepare("SELECT 1 FROM sync_outbox WHERE resource_type=?1 AND resource_id=?2")?
+            .exists([kind, id])?
+    {
+        return Err(Error::Conflict);
+    }
+    if matches!(kind, "conversation" | "message") {
+        let cid = if kind == "conversation" { id } else { scope };
+        let dirty = "SELECT 1 FROM sync_outbox WHERE (resource_type='message' AND scope_id=?1)
+            OR (resource_type='conversation' AND resource_id=?1)";
+        if tx.prepare(dirty)?.exists([cid])? {
+            return Err(Error::Conflict);
+        }
+    }
+    if matches!(op.change, Change::Tombstone) {
+        if existing.is_none()
+            || kind == "ai_preferences"
+            || (kind == "ai_call" && op.group_id.is_none())
+        {
+            return Err(Error::Conflict);
+        }
+        // Never let a cascading delete silently discard another local change.
+        let dependents = match kind {
+            "workspace" => {
+                "SELECT 1 FROM notes WHERE workspace_id=?1 UNION ALL SELECT 1 FROM conversations WHERE workspace_id=?1 UNION ALL SELECT 1 FROM tag_pages WHERE workspace_id=?1 AND status!='deleted'"
+            }
+            "conversation" => {
+                "SELECT 1 FROM messages WHERE conversation_id=?1 UNION ALL SELECT 1 FROM ai_calls WHERE conversation_id=?1"
+            }
+            "message" => {
+                "SELECT 1 FROM messages WHERE reply_to_message_id=?1 UNION ALL SELECT 1 FROM ai_calls WHERE message_id=?1"
+            }
+            "note" => "SELECT 1 FROM conversations WHERE note_id=?1",
+            _ => "SELECT 1 WHERE ?1 IS NULL",
+        };
+        if tx.prepare(dependents)?.exists([id])? {
+            return Err(Error::Conflict);
+        }
+        if kind == "note" {
+            validate_wiki_change(tx, scope, &json!({"id":id}), true)
+                .map_err(|_| Error::Conflict)?;
+        }
+        if kind == "ai_call" {
+            tx.execute(
+                "INSERT INTO local_meta(key,value) SELECT ?1,payload FROM sync_usage WHERE id=?2",
+                params![format!("sync_usage_archive:{}", op.op_id), id],
+            )?;
+        }
+        tx.execute(&format!("DELETE FROM {table} WHERE id=?1"), [key])?;
+        return Ok(());
+    }
+    if kind == "tag" {
+        tx.execute("DELETE FROM tag_names WHERE tag_id=?1", [id])?;
+        if let Change::TagTombstone { version } = op.change {
+            if version<=0 || tx.execute("UPDATE tag_pages SET status='deleted',merged_into=NULL,version=?1,revision_id=?2 WHERE id=?3",params![version,op.new_revision_id,id])?!=1{return Err(Error::Invalid)}
+            invalidate_tag_page_index(tx, scope).map_err(|_| Error::Invalid)?;
+            return Ok(());
+        }
+    }
+    let Change::Upsert(data) = &op.change else {
+        return Err(Error::Invalid);
+    };
+    let mut raw = json!({"id":id,"workspace_id":scope});
+    let mut values = vec![Sql::Text(key.into()), Sql::Text(op.new_revision_id.clone())];
+    let mut names = vec!["id", "revision_id"];
+    let mut updates = vec!["revision_id=excluded.revision_id".to_string()];
+    for col in fields.split_whitespace() {
+        let k = wire_key(col);
+        let mut v = data[&k].clone();
+        if col == "source_workspace_ids" {
+            v = json!(v.to_string());
+        }
+        if matches!(col, "notes_enabled" | "web_enabled") {
+            v = json!(i64::from(v.as_bool().ok_or(Error::Invalid)?));
+        }
+        if kind == "tag" {
+            if col == "workspace_id" {
+                v = json!(scope)
+            }
+            if data["status"] == "merged" && matches!(col, "name" | "description_md") {
+                v = json!("")
+            }
+        }
+        raw[col.trim_end_matches("_json")] = v.clone();
+        values.push(sql(&v)?);
+        names.push(col);
+        updates.push(format!("{col}=excluded.{col}"));
+    }
+    if kind == "tag" {
+        raw["aliases"] = data["aliases"].clone();
+    }
+    let Change::Upsert(checked) = project(kind, id, scope, &raw.to_string())? else {
+        return Err(Error::Invalid);
+    };
+    if checked != *data {
+        return Err(Error::Invalid);
+    }
+    if kind == "note" {
+        let mut candidate = data.clone();
+        candidate["id"] = json!(id);
+        if existing.is_some() {
+            validate_wiki_change(tx, scope, &candidate, false).map_err(|_| Error::Conflict)?;
+        }
+        for name in [
+            "note_tag_names",
+            "note_tag_index",
+            "note_tag_tokens",
+            "note_embedding_chunks",
+        ] {
+            tx.execute(&format!("DELETE FROM {name} WHERE note_id=?1"), [id])?;
+        }
+        updates.push("embedding_status='pending'".into());
+    }
+    if matches!(kind, "note" | "workspace" | "tag" | "ai_preferences") {
+        updates.push("updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')".into());
+    }
+    let stmt = format!(
+        "INSERT INTO {table}({}) VALUES({}) ON CONFLICT(id) DO UPDATE SET {}",
+        names.join(","),
+        vec!["?"; names.len()].join(","),
+        updates.join(",")
+    );
+    tx.execute(&stmt, rusqlite::params_from_iter(values))?;
+    if kind == "tag" {
+        if data["status"] == "active" {
+            let aliases = data["aliases"].as_array().ok_or(Error::Invalid)?;
+            for (i, label) in std::iter::once(&data["name"]).chain(aliases).enumerate() {
+                let label = label.as_str().ok_or(Error::Invalid)?;
+                tx.execute("INSERT INTO tag_names(workspace_id,key,tag_id,label,is_primary) VALUES(?1,?2,?3,?4,?5)",params![scope,label.to_lowercase(),id,label,i==0])?;
+            }
+        }
+        invalidate_tag_page_index(tx, scope).map_err(|_| Error::Invalid)?;
+    }
+    Ok(())
+}

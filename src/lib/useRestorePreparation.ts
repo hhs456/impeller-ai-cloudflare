@@ -22,7 +22,7 @@ export function useRestorePreparation(app: AppController, preview: object | null
   return {
     frozen,
     workPending: hasActiveWork(app),
-    // No UI or IPC consumer until process restart is verified. Never release
+    // Never release
     // after success or an unknown outcome, even if the preview unmounts.
     prepareRestore: () => restoreWork.prepare(() =>
       !preview || (latest.current?.(preview) ?? true))

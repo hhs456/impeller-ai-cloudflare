@@ -3,6 +3,7 @@ mod backup_preview;
 mod database_owner;
 mod local_db;
 mod native_ai;
+mod manual_sync;
 mod restore_gate;
 
 use local_db::{ApiReply, LocalStore};
@@ -30,9 +31,12 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            manual_sync::manual_sync,
             backup_export::export_backup,
             backup_preview::preview_backup,
             backup_preview::discard_backup_preview,
+            #[cfg(any(windows, target_os = "android"))]
+            backup_preview::restore_backup,
             local_api_request,
             native_chat_stream,
             cancel_native_chat,

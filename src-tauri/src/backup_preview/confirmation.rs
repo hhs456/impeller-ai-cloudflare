@@ -28,7 +28,7 @@ pub(crate) async fn confirm(
         }
         #[cfg(target_os = "android")]
         {
-            super::android::confirm(window, message).await
+            super::android::confirm(window, message, false).await
         }
         #[cfg(not(any(windows, target_os = "android")))]
         {
@@ -60,7 +60,7 @@ async fn request<F: Future<Output = Result<bool, &'static str>>>(
             .filter(|s| s.id == id && Instant::now() < s.expires)
             .ok_or("preview_expired")?;
         let p = serde_json::to_value(&session.staged.preview).map_err(|_| "preview")?;
-        format!("還原將取代本機所有工作區，未儲存的變更會遺失。還原後將保持離線。\n工作區 {}、筆記 {}、對話 {}\nSHA-256 {}\n確定還原？",
+        format!("還原將取代本機所有工作區，未儲存的變更會遺失。還原成功後須結束並重新開啟程式，資料將保持離線。\n工作區 {}、筆記 {}、對話 {}\nSHA-256 {}\n確定還原？",
             p["workspaces"], p["notes"], p["conversations"], p["sha256"].as_str().ok_or("preview")?)
     };
     if !prompt(message).await? {

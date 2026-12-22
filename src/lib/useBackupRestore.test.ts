@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { runRestore } from "./restore-backup";
 import { requestBackup, requestPreview } from "./useBackupRestore";
 
 const invoke = vi.hoisted(() => vi.fn());
@@ -69,4 +70,31 @@ it.each([
   expect(result?.tone).toBe("error");
   expect(result?.detail).toContain(message);
   expect(result?.detail).not.toContain(code);
+});
+
+it("keeps unsupported platforms preview-only and sends only the native preview ID", async () => {
+  invoke.mockResolvedValueOnce({ id: "android", canRestore: false });
+  expect((await requestPreview())?.restore).toBeUndefined();
+  invoke.mockResolvedValueOnce({ id: "windows", canRestore: true, notes: 4 });
+  const preview = await requestPreview();
+  expect(preview?.data).toEqual({ notes: 4 });
+  expect(await runRestore(async () => null, preview!.restore!)).toBe("blocked");
+  expect(invoke).toHaveBeenCalledTimes(2);
+  const release = vi.fn();
+  invoke.mockResolvedValueOnce("cancelled");
+  expect(await runRestore(async () => ({ release }), preview!.restore!)).toBe("cancelled");
+  expect(invoke).toHaveBeenLastCalledWith("restore_backup", { id: "windows" });
+  expect(release).toHaveBeenCalledOnce();
+});
+
+it("releases on safe failure but stays frozen on replacement or lost IPC", async () => {
+  const release = vi.fn();
+  const prepare = async () => ({ release });
+  expect(await runRestore(prepare, async () => "restart_required")).toBe("restart");
+  expect(await runRestore(prepare, async () => true)).toBe("unknown");
+  expect(await runRestore(prepare, async () => { throw "database_offline"; })).toBe("unknown");
+  expect(await runRestore(prepare, async () => { throw Error("lost"); })).toBe("unknown");
+  expect(release).not.toHaveBeenCalled();
+  expect(await runRestore(prepare, async () => { throw "restore_failed"; })).toBe("restore_failed");
+  expect(release).toHaveBeenCalledOnce();
 });

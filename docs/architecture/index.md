@@ -1,6 +1,13 @@
 # Impeller AI 架構索引
 
-先看 [Roadmap 交接摘要](../plans/local-first-roadmap.md) 確認當前關卡，再依下表選一份導引。每列從左到右是建議閱讀順序。搜尋符號即可定位，無須載入整個大檔。
+先看 [Roadmap 交接摘要](../plans/local-first-roadmap.md) 確認交付範圍，再依下表選一份導引。每列從左到右是建議閱讀順序。搜尋符號即可定位，無須載入整個大檔。
+
+## v3 模組
+
+- [前端 Hooks](../../src/lib/app/) 由 useApp 組合，功能對照見[前端](frontend.md)。
+- [SQLite](../../src-tauri/src/local_db/) 的 conversations、messages、chat_transactions、agent_transfer 分別負責對話、訊息編輯、聊天交易與移轉。
+- [原生 AI](../../src-tauri/src/native_ai/) 的 catalog、stream、tool_dispatch、agent 分別處理模型目錄、串流、工具及執行迴圈。
+- [手動同步與備份](sync-backup.md) 涵蓋原生確認、條件上傳、交易套用及裝置配對。
 
 ## 從修改需求找入口
 

@@ -1,8 +1,18 @@
 # 同步與備份
 
-## 目前可追蹤的本機實作
+## 手動同步
 
-下列 Rust 模組由 [local_db.rs](../../src-tauri/src/local_db.rs) 以 path 宣告。業務交易已記錄異動。變更包、狀態與 Provider 各有離線驗證，尚未接成正式上下載流程。
+頭像 → 手動同步。前端入口為 `ManualSync.tsx`。原生 `manual_sync.rs` 驗證 HTTPS 來源、資料集及裝置權杖，經原生確認後執行。權杖以來源與資料集區分，成功後存入系統憑證庫。還原後的離線隔離仍有效。
+
+- 伺服器需另外設定，未隨 App 部署。專用 [Worker](../../worker/manual-sync.ts) 使用 [Wrangler 範例](../../wrangler.sync.example.jsonc)。將 DATASET 設為來源裝置的資料集 ID，SYNC 綁定專用私有 R2 bucket。以 Worker secret DEVICE_TOKENS 設定每台裝置各自的高熵隨機權杖，至少 32 個隨機位元組以無填充 base64url 編碼，多組用逗號隔開。移除該權杖即可撤銷。不得使用 Cloudflare 管理金鑰當裝置權杖。
+- 兩端輸入相同 HTTPS 來源（不含路徑）及資料集 ID，各用自己的權杖。來源端按上傳，若有多批則再按直到沒有待送。新裝置在空白庫按下載，成功後一起寫入資料集 ID 和進度。已綁定的庫拒絕切換端點。上傳發現遠端領先會提示先下載。下載不順帶上傳。
+- [同步模組](../../src-tauri/src/sync_bundle/) 的 transfer 處理固定批次、條件提交與回執。download 取回固定鏈，apply 在單一交易內寫入七類投影、去重並推進進度。conflicts 以本機版本和下載內容重驗選版，僅處理同路徑、未分組的筆記雙改。一次至多十篇一起選版。雙方內容留在本機 local_meta 的 sync_conflict 記錄，尚無查閱介面，完整備份不含這些記錄。
+- 下載一次最多 256 包、16,384 操作、64 MiB。超限會停止，暫無分頁補齊。伺服器可讀內容。Worker 使用條件寫入更新鏈，限制已提交內容合計 8 GiB 及 16,384 包。孤立物件、請求及帳戶其他用量另計，沒有費用保證。未驗證真實服務、費用、實機憑證庫及雙平台互還。
+- Windows 和 Android 共用同一還原命令。下方為舊版實作紀錄，平台範圍以本節和 v3 為準。
+
+## 既有本機實作
+
+下列 Rust 模組由 [local_db.rs](../../src-tauri/src/local_db.rs) 以 path 宣告。業務交易已記錄異動。變更包、狀態與 Provider 各有離線驗證。
 
 | 責任 | 入口與限制 | Rust 測試篩選 |
 |---|---|---|
@@ -49,11 +59,11 @@
 
 [restore_gate.rs](../../src-tauri/src/restore_gate.rs) 的 GATE 限同一程序。[lib.rs](../../src-tauri/src/lib.rs) 一般 API（含索引）、聊天、提案與網搜從入口到返回持有共享權，涵蓋等待及結算。取消與工具回覆可繼續。兩平台在 [stream](../../src-tauri/src/backup_export.rs) 取得共享權，範圍從實際輸出開始，不含選檔。未來手動同步須涵蓋完整工作。
 
-B5 原生置換已使用工作鎖，尚無還原 IPC。begin_restore 遇既有工作回報 database_busy，待結束後重試，不強制取消。取得排他權後新工作立即失敗，避免排隊跨庫。須持有到重開或回滾成功，若兩者都失敗必須維持停用。跨程序排他另見 B5-4，舊畫面隔離見 B6-3c-1。離線測試篩選 restore_gate::。
+B5 原生置換已使用工作鎖，Windows 由 restore_backup 呼叫。begin_restore 遇既有工作回報 database_busy，待結束後重試，不強制取消。取得排他權後新工作立即失敗，避免排隊跨庫。須持有到重開或回滾成功，若兩者都失敗必須維持停用。跨程序排他另見 B5-4，舊畫面隔離見 B6-3c-1。離線測試篩選 restore_gate::。
 
 ## B5-2 關閉與重開
 
-[連線生命週期](local-data.md)已提供原生維護入口，尚無正式置換呼叫端。WAL checkpoint 成功不能保證其他程序此後不再寫入。實際換庫前仍須確保跨程序排他，處理附帶檔與中斷復原。重開只確認版本、可寫及 WAL，完整性與正本選擇須由後續回復點及置換流程負責。
+[連線生命週期](local-data.md)已提供原生維護入口，供 Staged::install 執行置換。WAL checkpoint 成功不能保證其他程序此後不再寫入。實際換庫前仍須確保跨程序排他，處理附帶檔與中斷復原。重開只確認版本、可寫及 WAL，完整性與正本選擇須由後續回復點及置換流程負責。
 
 ## B5-3 本機回復點
 
@@ -69,7 +79,7 @@ B5 原生置換已使用工作鎖，尚無還原 IPC。begin_restore 遇既有�
 
 ## B5-5 置換紀錄與啟動復原
 
-[journal.rs](../../src-tauri/src/local_db/recovery/journal.rs) 只處理原生端產生的同目錄 .candidate。install_sealed 由 B5-6 的原生暫存庫產生候選檔，未接入 IPC。不得讓 WebView 指定候選檔。
+[journal.rs](../../src-tauri/src/local_db/recovery/journal.rs) 只處理原生端產生的同目錄 .candidate。install_sealed 由 B5-6 的原生暫存庫產生候選檔。不得讓 WebView 指定候選檔。
 
 1. 在程序鎖、GATE 與關庫期間建立回復點。核對正本及回復點一致，驗證候選庫並同步落盤。將版本、回復點檔名及紀錄摘要寫入暫存檔，同步後更名為 restore.pending。未成功發布前不替換正本。
 2. 同目錄更名置換，重驗候選摘要、SQLite 完整性及外鍵。實際重開成功後將 pending 更名為唯一 .done 才放行工作。.done 可清理，殘留不觸發回復。置換操作回報錯誤且 pending 仍在時，先回滾再開庫。
@@ -110,7 +120,7 @@ B5 原生核心已條件式放行。B5-7 已修正 8fe7b95 核對時發現的候
 
 原生版選單「預覽備份檔」呼叫 [preview_backup](../../src-tauri/src/backup_preview.rs)，不接收路徑或 URI。[Windows](../../src-tauri/src/backup_preview/windows.rs) 使用 GetOpenFileNameW 唯讀開檔。[Android](../../src-tauri/src/backup_preview/android.rs) 經 [BackupPlugin](../../src-tauri/gen/android/app/src/main/java/com/impellerai/localfirst/BackupPlugin.kt) 的 ACTION_OPEN_DOCUMENT 取得 content 文件，JNI 複製唯讀描述符，不保留 URI 權限。取消回傳 null。讀取或預檢失敗不發布預覽。
 
-原生端一次只接受一個預覽請求。B4 inspect 串流完成即關檔，以隨機 UUID 綁定同一份 Staged。前端只收到識別碼及摘要，排除資料集與裝置 ID。重新選檔前丟棄前次結果，關閉時 discard_backup_preview 按 ID 釋放，五分鐘後原生端也會按 ID 清理。逾時後畫面可保留摘要。此階段未註冊置換 IPC。
+原生端一次只接受一個預覽請求。B4 inspect 串流完成即關檔，以隨機 UUID 綁定同一份 Staged。前端只收到識別碼及摘要，排除資料集與裝置 ID。重新選檔前丟棄前次結果，關閉時 discard_backup_preview 按 ID 釋放，五分鐘後原生端也會按 ID 清理。逾時後畫面可保留摘要。canRestore 由原生平台決定。
 
 ## B6-3a 原生確認與取用核心
 
@@ -120,7 +130,7 @@ B6-3a 僅以模擬提示測試。
 
 ## B6-3b 平台確認視窗
 
-backup_preview::confirm 僅供原生協調流程呼叫，未註冊還原 IPC。Windows 使用有擁有者的 MessageBoxW，預設取消，僅 IDOK 放行。Android 沿用 BackupPlugin 的 confirmRestore，由 AlertDialog 正向按鈕設定確認，關閉時回傳一次，Activity 暫停會關閉視窗。平台錯誤不放行。視窗開啟期間若預覽過期，確認後仍拒絕取用。
+backup_preview::confirm 僅供原生協調流程呼叫，不可由前端單獨呼叫。Windows 使用有擁有者的 MessageBoxW，預設取消，僅 IDOK 放行。Android 沿用 BackupPlugin 的 confirmRestore，由 AlertDialog 正向按鈕設定確認，關閉時回傳一次，Activity 暫停會關閉視窗。平台錯誤不放行。視窗開啟期間若預覽過期，確認後仍拒絕取用。
 
 尚待實機驗收預設焦點、取消、背景切換、逾時及 Rust 與 Kotlin 串接。後續將同一份 Staged 交給 install，沿用 B5 排他、回復點及離線限制。既有工作忙碌時拒絕。
 
@@ -132,17 +142,17 @@ journal::resume 在有 pending、操作成功、重開及完成標記成功時�
 
 ## B6-3c-2 前端與程序重啟
 
-2a 已完成[草稿提示](frontend.md)，2b 已加入[工作追蹤與準備檢查](frontend.md#還原準備)。尚未提供觸發置換的按鈕或 IPC，不傳送草稿、憑證或核准布林值。
+2a 已完成[草稿提示](frontend.md)，2b 已加入[工作追蹤與準備檢查](frontend.md#還原準備)。Windows 的 [restore_backup](../../src-tauri/src/backup_preview.rs) 只接受識別碼，原生確認後使用一次性 Staged 建立候選庫並置換。成功時確認 GATE 已封鎖，再顯示完成提示、退出程序，由使用者手動重開。Android 未註冊此命令。
 
 - 接入時先呼叫 prepareRestore，繁忙或有草稿就返回，不自動送出。取得的暫停權僅限目前 WebView，不能證明原生端閒置。原生端仍須自行確認、一次取用並取得 GATE 排他權。取消或確認安全回滾才恢復操作，結果不明保持封鎖。
 - 2c-1 [Windows Rust 子程序測試](../../src-tauri/src/local_db/backup/archive/preflight/tests/process_restart.rs) 以合成備份進行置換。第一個程序釋放 LocalStore 後仍持有啟動鎖並拒絕工作，競爭程序無法開庫。退出後新程序取得鎖，驗證 bootstrap、筆記、遠端存取封鎖及原庫回復點雜湊與內容。未經 Tauri 視窗或實際 WebView。
-- 2c-2 Windows 應用層仍須驗證完整退出後手動重開，避免新程序搶先取得 database_owner 啟動鎖。
+- 2c-2 windows_tauri_restore_exit_and_reopen 已用隔離資料與隱藏 WebView2 視窗驗證 Tauri 退出、冷啟動及離線限制。尚未實測正式介面選檔與確認。
 - 2c-3 Android MainActivity.onCreate 只設定畫面，返回桌面、重建 Activity 或移除工作卡片均不可當作程序已結束。先在隔離裝置驗證完成置換後從系統設定強制停止再手動開啟，未確認可靠流程前維持停用。
 - 兩平台均須確認舊程序結束、新程序重新進入 setup、啟動復原與鎖定成功，舊工作區狀態不回寫，B5 回復點可用且維持 restore_offline。不得以頁面重載或解鎖命令解除 RestartRequired。
 
 ## 尚待實作
 
-- **B6** 串接原生確認、還原與回復點選取。驗證損毀、空間不足、斷電與雙平台回復。內容匯出不具此保證。
+- **B6** 串接回復點選取與 Android 還原。驗證損毀、空間不足、斷電與雙平台回復。內容匯出不具此保證。
 - **S1～S6** 串接上述模組。測試遺失回應、同筆衝突、不同資料合併、舊備份重新接入及交易回滾。替身測試不代表引擎已放行。
 - **U1～U3、C1～C4** 僅手動連線，確認無背景請求，驗證授權、費用及限額。實際 R2 驗證另需授權。
 

@@ -1,0 +1,132 @@
+import { useCallback, useEffect } from "react";
+import type { Bootstrap, Note } from "../types";
+import { historyWorkspaceIndex, parseWorkspacePath, writeWorkspacePath } from "../workspace-route";
+import type { useAppState } from "./useAppState";
+import type { useNoteCache } from "./useNoteCache";
+import type { useNoteSaving } from "./useNoteSaving";
+
+export function useNavigation(appState: Pick<ReturnType<typeof useAppState>,
+    "initialRouteResolvedRef" | "setWorkspaceId" | "restoreWorkspaceView" | "historyIndexRef" |
+    "workspaceId" | "workspaceIdRef" | "setSelectedTagTarget" | "setTagTab" | "canonicalNotesRef" |
+    "noteIdRef" | "restoredNoteAnchorRef" | "workspaceEntryRef" | "loginGenerationRef" | "conversations" |
+    "setConversationId" | "selectedConversation" | "hasDirtyDraft" | "loadNote" | "bootstrap" |
+    "discardActiveChat" | "tagDirty" | "saveState" | "setMobilePanel" | "flushWorkspaceViewState" |
+    "navigationSequenceRef" | "setQuery" | "setSettingsOpen" | "setPaletteOpen" |
+    "ignoreCorrectedPopstateRef">,
+  noteCache: Pick<ReturnType<typeof useNoteCache>,
+    "ensureNotesFresh">,
+  noteSaving: Pick<ReturnType<typeof useNoteSaving>,
+    "guardDraft" | "guardTagDraft">) {
+  const { initialRouteResolvedRef, setWorkspaceId, restoreWorkspaceView, historyIndexRef, workspaceId,
+    workspaceIdRef, setSelectedTagTarget, setTagTab, canonicalNotesRef, noteIdRef, restoredNoteAnchorRef,
+    workspaceEntryRef, loginGenerationRef, conversations, setConversationId, selectedConversation,
+    hasDirtyDraft, loadNote, bootstrap, discardActiveChat, tagDirty, saveState, setMobilePanel,
+    flushWorkspaceViewState, navigationSequenceRef, setQuery, setSettingsOpen, setPaletteOpen,
+    ignoreCorrectedPopstateRef } = appState;
+  const { ensureNotesFresh } = noteCache;
+  const { guardDraft, guardTagDraft } = noteSaving;
+
+  const abortActiveChat = useCallback((conversationId?: string) => discardActiveChat(conversationId), [discardActiveChat]);
+
+  useEffect(() => {
+    const guard = (event: BeforeUnloadEvent) => {
+      if (hasDirtyDraft() || tagDirty || saveState === "saving") { event.preventDefault(); event.returnValue = ""; }
+    };
+    window.addEventListener("beforeunload", guard);
+    return () => window.removeEventListener("beforeunload", guard);
+  }, [hasDirtyDraft, saveState, tagDirty]);
+
+  const selectNote = useCallback(async (note: Note, draftAlreadyGuarded = false) => {
+    if (note.id === noteIdRef.current) {
+      restoredNoteAnchorRef.current = null;
+      const entry = workspaceEntryRef.current;
+      const login = loginGenerationRef.current;
+      await ensureNotesFresh(note.workspace_id).catch(() => null);
+      if (workspaceIdRef.current !== note.workspace_id || noteIdRef.current !== note.id
+        || workspaceEntryRef.current !== entry || loginGenerationRef.current !== login) return false;
+      const noteConversation = conversations.find((conversation) => conversation.note_id === note.id);
+      if (selectedConversation?.note_id !== note.id) setConversationId(noteConversation?.id ?? "");
+      setSelectedTagTarget(null);
+      setTagTab("notes");
+      setMobilePanel("edit");
+      return true;
+    }
+    if (note.workspace_id !== workspaceIdRef.current) return false;
+    const proceed = draftAlreadyGuarded ? () => true : await guardDraft();
+    if (!proceed?.()) return false;
+    await ensureNotesFresh(note.workspace_id).catch(() => null);
+    if (!proceed() || workspaceIdRef.current !== note.workspace_id) return false;
+    restoredNoteAnchorRef.current = null;
+    note = canonicalNotesRef.current?.find((item) => item.id === note.id) ?? note;
+    loadNote(note, true);
+    setSelectedTagTarget(null);
+    setTagTab("notes");
+    const noteConversation = conversations.find((conversation) => conversation.note_id === note.id);
+    setConversationId(noteConversation?.id ?? "");
+    setMobilePanel("edit");
+    return true;
+  }, [conversations, ensureNotesFresh, guardDraft, loadNote, selectedConversation]);
+
+  const navigateWorkspace = useCallback(async (next: string, historyMode: "push" | "replace" | "pop" = "push",
+    forcedConversationId?: string | null, navigationBootstrap?: Bootstrap) => {
+    flushWorkspaceViewState();
+    const sequence = ++navigationSequenceRef.current;
+    const targetBootstrap = navigationBootstrap ?? bootstrap;
+    if (next && !targetBootstrap?.workspaces.some((workspace) => workspace.id === next)) return false;
+    if (next === workspaceIdRef.current) return true;
+    const proceed = await guardDraft();
+    if (!proceed?.() || navigationSequenceRef.current !== sequence) return false;
+    if (!await guardTagDraft() || !proceed() || navigationSequenceRef.current !== sequence) return false;
+    abortActiveChat();
+    setWorkspaceId(next);
+    setConversationId("");
+    setQuery("");
+    setSettingsOpen(false);
+    setPaletteOpen(false);
+    if (next && targetBootstrap) restoreWorkspaceView(targetBootstrap, next, forcedConversationId);
+    if (historyMode !== "pop") historyIndexRef.current = writeWorkspacePath(next || null, historyMode);
+    return true;
+  }, [abortActiveChat, bootstrap, flushWorkspaceViewState, guardDraft, guardTagDraft, restoreWorkspaceView, setWorkspaceId]);
+
+  const switchWorkspace = useCallback(async (next: string) => {
+    await navigateWorkspace(next);
+  }, [navigateWorkspace]);
+
+  useEffect(() => {
+    if (!initialRouteResolvedRef.current) return;
+    const onPopState = async (event: PopStateEvent) => {
+      if (ignoreCorrectedPopstateRef.current) {
+        const route = parseWorkspacePath(window.location.pathname);
+        const correctedToCurrent = historyWorkspaceIndex(event.state) === historyIndexRef.current
+          && route.valid && (route.workspaceId ?? "") === workspaceIdRef.current;
+        ignoreCorrectedPopstateRef.current = false;
+        if (correctedToCurrent) return;
+      }
+      const targetIndex = historyWorkspaceIndex(event.state);
+      const route = parseWorkspacePath(window.location.pathname);
+      const workspace = route.valid && route.workspaceId
+        ? bootstrap?.workspaces.find((item) => item.id === route.workspaceId) : undefined;
+      const invalid = !route.valid || Boolean(route.workspaceId && !workspace);
+      const next = workspace?.id ?? "";
+      const expectedSequence = navigationSequenceRef.current + 1;
+      const accepted = await navigateWorkspace(next, "pop");
+      if (accepted) {
+        historyIndexRef.current = targetIndex ?? historyIndexRef.current;
+        if (invalid) historyIndexRef.current = writeWorkspacePath(null, "replace");
+      } else if (navigationSequenceRef.current === expectedSequence
+        && targetIndex !== null && targetIndex !== historyIndexRef.current) {
+        ignoreCorrectedPopstateRef.current = true;
+        window.history.go(historyIndexRef.current - targetIndex);
+      }
+    };
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, [bootstrap?.workspaces, navigateWorkspace]);
+
+  useEffect(() => {
+    if (!initialRouteResolvedRef.current || !workspaceId || bootstrap?.workspaces.some((item) => item.id === workspaceId)) return;
+    void navigateWorkspace("", "replace");
+  }, [bootstrap?.workspaces, navigateWorkspace, workspaceId]);
+
+  return { navigateWorkspace, abortActiveChat, selectNote, switchWorkspace };
+}

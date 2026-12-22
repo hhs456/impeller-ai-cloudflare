@@ -36,6 +36,10 @@ fn worker() {
     let id = Uuid::parse_str(&raw).unwrap();
     let dir = directory(id);
     let phase = env::var(PHASE).unwrap();
+    if phase.starts_with("window-") {
+        window_worker(dir, phase);
+        return;
+    }
     let store = database_owner::open(&dir).unwrap();
     match phase.as_str() {
         "busy" => assert!(store.is_none()),
@@ -105,4 +109,66 @@ fn windows_process_restart_preserves_restore_and_recovery_point() {
         fs::remove_file(dir.join(name)).unwrap();
     }
     fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+#[ignore = "requires a Windows desktop and WebView2"]
+fn windows_tauri_restore_exit_and_reopen() {
+    let id = Uuid::new_v4();
+    let dir = directory(id);
+    fs::create_dir(&dir).unwrap();
+    launch(id, "window-install");
+    launch(id, "window-reopen");
+    // Only this test owns the freshly created UUID directory and WebView profile.
+    // WebView2 child processes can briefly outlive the Tauri host.
+    for _ in 0..50 {
+        match fs::remove_dir_all(&dir) {
+            Ok(()) => return,
+            Err(e) if matches!(e.raw_os_error(), Some(32 | 145 | 5)) => {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            Err(e) => panic!("isolated profile cleanup: {e}"),
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+fn window_worker(dir: PathBuf, phase: String) {
+    use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
+    let mut context = tauri::generate_context!();
+    context.config_mut().app.windows.clear();
+    let root = dir.clone();
+    let install = phase == "window-install";
+    assert!(install || phase == "window-reopen");
+    let app = tauri::Builder::default()
+        .any_thread()
+        .setup(move |app| {
+            app.manage(database_owner::open(&root)?.expect("exclusive startup"));
+            WebviewWindowBuilder::new(app, "main", WebviewUrl::External("about:blank".parse()?))
+                .data_directory(root.join("profile"))
+                .visible(false)
+                .build()?;
+            Ok(())
+        })
+        .build(context)
+        .unwrap();
+    let marker = dir.join(phase);
+    let checked = marker.clone();
+    let code = app.run_return(move |app, event| {
+        if let tauri::RunEvent::Ready = event {
+            let store = app.state::<crate::local_db::LocalStore>();
+            if install {
+                inspect(&fixture()[..]).unwrap().install(&store).unwrap();
+                assert_eq!(GATE.operation().unwrap_err(), "restart_required");
+            } else {
+                let _guard = GATE.operation().unwrap();
+                assert_eq!(store.require_remote_access(), Err("restore_offline"));
+                assert_eq!(store.request("/api/bootstrap", "GET", None).status, 200);
+            }
+            fs::write(&checked, b"ok").unwrap();
+            app.exit(0);
+        }
+    });
+    assert_eq!(code, 0);
+    assert!(marker.exists());
 }

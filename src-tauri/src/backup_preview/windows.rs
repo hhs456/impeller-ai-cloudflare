@@ -9,13 +9,26 @@ pub(super) fn confirm(owner: usize, message: String) -> Result<bool, &'static st
         MessageBoxW(
             owner as _,
             text.as_ptr(),
-            windows_sys::w!("Impeller AI — 確認還原"),
+            windows_sys::w!("Impeller AI — 確認操作"),
             MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2,
         )
     } {
         IDOK => Ok(true),
         IDCANCEL => Ok(false),
         _ => Err("dialog"),
+    }
+}
+
+pub(super) fn notify_exit(owner: usize) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    // Both strings are static, null-terminated UTF-16 literals.
+    unsafe {
+        MessageBoxW(
+            owner as _,
+            windows_sys::w!("已還原全部工作區，並保留還原前的本機回復點。\n按「確定」結束程式，再從開始功能表或捷徑重新開啟 Impeller AI。重新開啟後會保持離線。"),
+            windows_sys::w!("Impeller AI 還原完成"),
+            MB_OK | MB_ICONINFORMATION,
+        );
     }
 }
 

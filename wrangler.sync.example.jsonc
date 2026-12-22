@@ -1,0 +1,7 @@
+{
+  "name": "impeller-manual-sync",
+  "main": "worker/manual-sync.ts",
+  "compatibility_date": "2026-01-01",
+  "vars": { "DATASET": "replace-with-source-dataset-id" },
+  "r2_buckets": [{ "binding": "SYNC", "bucket_name": "replace-with-private-bucket" }]
+}

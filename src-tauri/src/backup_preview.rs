@@ -12,6 +12,20 @@ mod confirmation;
 #[allow(unused_imports)]
 pub(crate) use confirmation::confirm;
 
+pub(crate) async fn confirm_sync(window: tauri::WebviewWindow, message: String) -> Result<bool, &'static str> {
+    let _exclusive = PICKING.try_lock().map_err(|_| "busy")?;
+    #[cfg(windows)]
+    {
+        let owner = window.hwnd().map_err(|_| "window")?.0 as usize;
+        tauri::async_runtime::spawn_blocking(move || windows::confirm(owner, message))
+            .await.map_err(|_| "worker")?
+    }
+    #[cfg(target_os = "android")]
+    { android::confirm(window, message, true).await }
+    #[cfg(not(any(windows, target_os = "android")))]
+    { let _ = (window, message); Err("unsupported") }
+}
+
 // Serialize pickers even if IPC is invoked outside the hook.
 static PICKING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static SESSION: Mutex<Option<Session>> = Mutex::new(None);
@@ -71,12 +85,55 @@ pub(crate) async fn preview_backup(
     summary.as_object_mut().unwrap().remove("datasetId");
     summary.as_object_mut().unwrap().remove("sourceDeviceId");
     summary["id"] = serde_json::json!(id);
+    summary["canRestore"] = serde_json::json!(cfg!(any(windows, target_os = "android")));
     *SESSION.lock().unwrap() = Some(session);
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(TTL).await;
         discard_backup_preview(id);
     });
     Ok(Some(summary))
+}
+
+#[cfg(any(windows, target_os = "android"))]
+#[tauri::command]
+pub(crate) async fn restore_backup(
+    window: tauri::WebviewWindow,
+    id: String,
+) -> Result<&'static str, &'static str> {
+    use crate::{local_db::LocalStore, restore_gate::GATE};
+    use tauri::Manager;
+
+    // Keep the reservation through the blocking work even if IPC disconnects.
+    static RESTORING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let reservation = RESTORING.try_lock().map_err(|_| "restore_in_progress")?;
+    drop(GATE.operation()?);
+    let Some(staged) = confirm(window.clone(), &id).await? else {
+        return Ok("cancelled");
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        let _reservation = reservation;
+        let app = window.app_handle();
+        #[cfg(windows)]
+        let owner = window.hwnd().map_err(|_| "window")?.0 as usize;
+        if let Err(error) = staged.install(&app.state::<LocalStore>()) {
+            // Resume the UI only if the live database is available after rollback.
+            drop(GATE.operation()?);
+            return Err(if error.to_string() == "database_busy" {
+                "database_busy"
+            } else {
+                "restore_failed"
+            });
+        }
+        if !matches!(GATE.operation(), Err("restart_required")) {
+            return Err("unknown_outcome");
+        }
+        #[cfg(windows)]
+        windows::notify_exit(owner);
+        app.exit(0);
+        Ok("restart_required")
+    })
+    .await
+    .map_err(|_| "unknown_outcome")?
 }
 
 async fn choose(window: tauri::WebviewWindow) -> Result<Option<std::fs::File>, &'static str> {

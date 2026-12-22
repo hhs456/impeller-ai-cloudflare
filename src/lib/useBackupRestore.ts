@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { useToast, type ToastInput } from "../ui/toast";
 import type { AppController } from "./useApp";
 import { useRestorePreparation } from "./useRestorePreparation";
+import { runRestore } from "./restore-backup";
 import { restoreWork } from "./restore-work";
 import type { useDialogs } from "./useDialogs";
 
@@ -40,6 +41,7 @@ export async function requestBackup(confirm: Confirm): Promise<ToastInput | null
 
 type Summary = {
   id: string;
+  canRestore?: boolean;
   createdAt: string;
   schema: number;
   bytes: number;
@@ -57,9 +59,10 @@ export async function requestPreview() {
   const { invoke } = await import("@tauri-apps/api/core");
   const summary = await invoke<Summary | null>("preview_backup");
   if (!summary) return null;
-  const { id, ...data } = summary;
+  const { id, canRestore, ...data } = summary;
   return {
     data,
+    restore: canRestore === true ? () => invoke<unknown>("restore_backup", { id }) : undefined,
     discard: () => invoke<void>("discard_backup_preview", { id })
   };
 }
@@ -81,6 +84,7 @@ export function useBackupRestore(confirm: Confirm, app: AppController, dialogOpe
 
   const [preview, setPreview] = useState<Awaited<ReturnType<typeof requestPreview>>>(null);
   const preparation = useRestorePreparation(app, preview, busy || dialogOpen);
+  const [restoreMessage, setRestoreMessage] = useState("");
   const mounted = useRef(true);
 
   useEffect(() => {
@@ -99,6 +103,7 @@ export function useBackupRestore(confirm: Confirm, app: AppController, dialogOpe
     setBusy(true);
     try {
       if (action === "preview") {
+        setRestoreMessage("");
         const selected = await requestPreview();
         if (mounted.current) setPreview(selected);
         else await selected?.discard();
@@ -116,7 +121,32 @@ export function useBackupRestore(confirm: Confirm, app: AppController, dialogOpe
     }
   }
 
+  async function restore() {
+    if (!preview?.restore || restoreWork.frozen()) return;
+    setRestoreMessage("");
+    const result = await runRestore(preparation.prepareRestore, preview.restore);
+    if (!mounted.current) return;
+    if (result === "blocked") {
+      setRestoreMessage("請先關閉預覽，處理草稿或等待工作結束後再試。");
+      return;
+    }
+    if (result === "unknown" || result === "restart") {
+      setRestoreMessage(result === "restart"
+        ? "已還原。請完全退出並重新開啟 Impeller AI。"
+        : "無法確認還原結果，已暫停操作。請完全退出並重新開啟 Impeller AI，核對本機資料。");
+      return;
+    }
+    setPreview(null);
+    if (result === "cancelled") return;
+    const detail = result === "preview_expired" ? "預覽已逾時，請重新選檔。"
+      : result === "database_busy" || result === "busy" ? "本機仍有工作進行中，請稍後重新選檔。"
+      : "請確認可用空間與檔案權限，再重新選檔。";
+    toast({ tone: "error", title: "未完成還原", detail });
+  }
+
   return {
+    restore: preview?.restore ? restore : undefined,
+    restoreMessage,
     busy,
     ...preparation,
     exportBackup: () => run("export"),

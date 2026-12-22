@@ -1,0 +1,701 @@
+use super::*;
+
+pub(super) const NATIVE_TOOL_NAMES: [&str; 23] = [
+    "search_notes",
+    "read_note",
+    "search_web",
+    "propose_note_edit",
+    "create_note",
+    "rename_note",
+    "apply_note_edit",
+    "get_ui_guide",
+    "list_workspaces",
+    "list_conversations",
+    "create_workspace",
+    "update_workspace",
+    "create_conversation",
+    "update_conversation",
+    "update_ai_preferences",
+    "list_workspace_notes",
+    "select_answer_variant",
+    "edit_user_message",
+    "rollback_user_message",
+    "import_notes",
+    "preview_import",
+    "export_workspace",
+    "transfer_notes",
+];
+
+pub(super) fn allowed_tool_schemas(input: &Value) -> Vec<Value> {
+    input["tools"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|tool| {
+            tool["type"] == "function"
+                && tool["function"]["name"]
+                    .as_str()
+                    .is_some_and(|name| NATIVE_TOOL_NAMES.contains(&name))
+                && tool.to_string().len() <= 12_000
+        })
+        .take(NATIVE_TOOL_NAMES.len())
+        .cloned()
+        .collect()
+}
+
+pub(super) fn tool_capability(name: &str) -> Option<&'static str> {
+    match name {
+        "search_notes" | "read_note" | "propose_note_edit" | "create_note" | "rename_note"
+        | "apply_note_edit" | "import_notes" | "preview_import" | "export_workspace"
+        | "transfer_notes" => Some("notes"),
+        "search_web" => Some("web"),
+        _ => None,
+    }
+}
+
+pub(super) fn is_write_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "create_workspace"
+            | "update_workspace"
+            | "create_conversation"
+            | "update_conversation"
+            | "update_ai_preferences"
+            | "create_note"
+            | "rename_note"
+            | "propose_note_edit"
+            | "apply_note_edit"
+            | "import_notes"
+            | "transfer_notes"
+            | "edit_user_message"
+            | "rollback_user_message"
+            | "select_answer_variant"
+    )
+}
+
+pub(super) fn tool_arguments_hash(arguments: &str) -> String {
+    let hash = sha2::Sha256::digest(arguments.as_bytes());
+    hash.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+pub(super) fn provider_tool_json(call: &ProviderToolCall) -> Value {
+    json!({
+        "id": call.id,
+        "type": "function",
+        "function": { "name": call.name, "arguments": call.arguments }
+    })
+}
+
+pub(super) fn event_tool(run: &ChatContinuation, call: &ProviderToolCall, result: &Value) -> Value {
+    let details = run
+        .tool_labels
+        .get(&call.name)
+        .and_then(Value::as_str)
+        .unwrap_or(&call.name);
+    json!({
+        "id": call.id,
+        "order": run.tool_events.iter().position(|e| e["id"] == call.id).unwrap_or(run.tool_events.len()) + 1,
+        "name": call.name,
+        "label": details,
+        "status": result["toolEvent"]["status"].as_str().unwrap_or("完成"),
+        "detail": result["toolEvent"]["detail"].as_str().unwrap_or("")
+    })
+}
+
+pub(super) fn count_dispatched_tool(run: &mut ChatContinuation, result: &Value) {
+    match result["toolEvent"]["status"].as_str() {
+        Some("參數無效" | "工具格式無效" | "缺少明確指令，未執行" | "未授權") =>
+        {
+            run.tools_stopped = true;
+        }
+        _ => run.tool_count += 1,
+    }
+}
+
+pub(super) fn apply_tool_result(
+    store: &LocalStore,
+    run: &mut ChatContinuation,
+    call: &ProviderToolCall,
+    result: &Value,
+    channel: &Channel<String>,
+) -> Result<(), String> {
+    let mut content = result["content"]
+        .as_str()
+        .unwrap_or("工具未回傳結果。")
+        .to_string();
+    if content.len() > 60_000 {
+        content.truncate(content.floor_char_boundary(59_900));
+        content.push_str("\n[本機安全限制：工具結果已截斷]");
+    }
+    let tool_event = event_tool(run, call, result);
+    if let Some(existing) = run
+        .tool_events
+        .iter_mut()
+        .find(|item| item["id"] == call.id)
+    {
+        *existing = tool_event.clone();
+    } else {
+        run.tool_events.push(tool_event.clone());
+        run.timeline
+            .push(json!({ "type": "tool", "toolId": call.id }));
+    }
+    if result["toolEvent"]["status"] == "失敗"
+        || (result["stateChanged"] == true && matches!(call.name.as_str(),
+            "edit_user_message" | "rollback_user_message" | "select_answer_variant" | "import_notes"))
+    {
+        run.tools_stopped = true;
+    }
+    run.messages
+        .push(json!({ "role": "tool", "tool_call_id": call.id, "content": content }));
+
+    if let Some(usage_value) = result.get("usage").filter(|value| value.is_object()) {
+        let usage: ChatUsage = serde_json::from_value(usage_value.clone())
+            .map_err(|_| "原生工具用量格式無效。".to_string())?;
+        if !usage.call_id.is_empty()
+            && !run
+                .usages
+                .iter()
+                .any(|current| current.call_id == usage.call_id)
+        {
+            let model = if call.name == "search_notes" {
+                result["usage"]["model"].as_str().unwrap_or(&run.model)
+            } else {
+                &run.model
+            };
+            let mut usage_event = store.record_chat_usage(
+                &run.conversation_id,
+                model,
+                result["usage"]["call_type"].as_str().unwrap_or("chat"),
+                &usage,
+            )?;
+            usage_event["message_id"] = json!(run.target_message_id);
+            send_event(channel, &format!("event: usage\ndata: {usage_event}\n\n"))?;
+            run.usages.push(usage);
+        }
+    }
+
+    if let Some(sources) = result["sources"].as_array() {
+        for source in sources
+            .iter()
+            .take(20usize.saturating_sub(run.sources.len()))
+        {
+            let kind = source["type"].as_str().unwrap_or_default();
+            if !matches!(kind, "note" | "web") {
+                continue;
+            }
+            if kind == "web" {
+                let url = source["url"].as_str().unwrap_or_default();
+                if !url.starts_with("https://") && !url.starts_with("http://") {
+                    continue;
+                }
+            }
+            let mut source = source.clone();
+            if let Some(object) = source.as_object_mut() {
+                for key in ["title", "path", "url", "excerpt", "noteId", "relation"] {
+                    if let Some(value) = object.get(key).and_then(Value::as_str) {
+                        object.insert(
+                            key.to_string(),
+                            Value::String(value.chars().take(1000).collect()),
+                        );
+                    }
+                }
+            }
+            if !run.sources.iter().any(|current| current == &source) {
+                run.sources.push(source);
+            }
+        }
+        send_event(
+            channel,
+            &format!(
+                "event: sources\ndata: {}\n\n",
+                Value::Array(run.sources.clone())
+            ),
+        )?;
+    }
+    send_event(channel, &format!("event: tool\ndata: {tool_event}\n\n"))?;
+    send_event(
+        channel,
+        &format!(
+            "event: timeline\ndata: {}\n\n",
+            json!({ "entries": run.timeline, "tools": run.tool_events })
+        ),
+    )?;
+    if let Some(download) = result.get("downloadAction") {
+        send_event(channel, &format!("event: download\ndata: {download}\n\n"))?;
+    }
+    if result["stateChanged"] == true {
+        send_event(
+            channel,
+            &format!(
+                "event: state_changed\ndata: {}\n\n",
+                json!({ "conversationId": run.conversation_id })
+            ),
+        )?;
+    }
+    if let Some(proposal) = result.get("proposal") {
+        run.proposal = Some(proposal.clone());
+        send_event(channel, &format!("event: proposal\ndata: {proposal}\n\n"))?;
+    }
+    Ok(())
+}
+
+pub(super) fn handle_tool_pause(
+    store: &LocalStore,
+    run: &mut ChatContinuation,
+    call: &ProviderToolCall,
+    result: &Value,
+    channel: &Channel<String>,
+) -> Result<bool, String> {
+    let Some(pause) = result.get("pause") else {
+        return Ok(false);
+    };
+    let approval_type = pause["kind"].as_str().unwrap_or_default();
+    let capability = pause["capability"].as_str();
+    if !matches!(approval_type, "capability" | "action")
+        || (approval_type == "capability" && !matches!(capability, Some("notes") | Some("web")))
+    {
+        return Err("工具核准卡格式無效；未執行操作。".to_string());
+    }
+    let payload = pause.get("payload").cloned().unwrap_or(Value::Null);
+    let mut payload = payload;
+    if approval_type == "action" {
+        let action_id = payload["actionId"].as_str().unwrap_or_default();
+        let label = payload["label"].as_str().unwrap_or_default();
+        let target = payload["target"].as_str().unwrap_or_default();
+        let impact = payload["impact"].as_str().unwrap_or_default();
+        if action_id.is_empty()
+            || label.is_empty()
+            || target.is_empty()
+            || impact.is_empty()
+            || target.chars().count() > 100_000
+            || impact.chars().count() > 1_000
+        {
+            return Err("操作確認卡缺少完整目標或影響說明；未執行。".to_string());
+        }
+        payload["expiresAt"] = json!(now_ms() + 300_000);
+        payload["requestId"] = json!(run.request_id);
+        payload["targetMessageId"] = json!(run.target_message_id);
+        payload["conversationId"] = json!(run.conversation_id);
+    }
+    if let Some(event) = result.get("embeddingUsage").filter(|v| v.is_object()) {
+        let usage = serde_json::from_value(event.clone()).map_err(|_| "相似查詢用量格式無效。".to_string())?;
+        run.usages.push(usage);
+        let mut event = event.clone();
+        event["message_id"] = json!(run.target_message_id);
+        send_event(channel, &format!("event: usage\ndata: {event}\n\n"))?;
+    }
+    run.pending_tool_call = call.clone();
+    run.pending_approval_token = None;
+    run.pending_approval_decision = None;
+    let waiting_event = event_tool(run, call, result);
+    if let Some(existing) = run
+        .tool_events
+        .iter_mut()
+        .find(|item| item["id"] == call.id)
+    {
+        *existing = waiting_event.clone();
+    } else {
+        run.tool_events.push(waiting_event.clone());
+        run.timeline
+            .push(json!({ "type": "tool", "toolId": call.id }));
+    }
+    send_event(channel, &format!("event: tool\ndata: {waiting_event}\n\n"))?;
+    send_event(
+        channel,
+        &format!(
+            "event: timeline\ndata: {}\n\n",
+            json!({ "entries": run.timeline, "tools": run.tool_events })
+        ),
+    )?;
+    let serialized =
+        serde_json::to_value(&*run).map_err(|_| "無法保存原生 Agent 繼續狀態。".to_string())?;
+    let approval = store.pause_agent_run(
+        &run.conversation_id,
+        &run.request_id,
+        &run.target_message_id,
+        run.tool_count,
+        &serialized,
+        approval_type,
+        &call.id,
+        &call.name,
+        capability,
+        &tool_arguments_hash(&call.arguments),
+        &payload,
+        now_ms() + 300_000,
+    )?;
+    let mut event = payload;
+    if let Some(object) = event.as_object_mut() {
+        object.remove("nativeTransferPlan");
+        object.remove("nativeCreateReview");
+    }
+    event["token"] = approval["token"].clone();
+    if approval_type == "capability" {
+        send_event(channel, &format!("event: consent\ndata: {event}\n\n"))?;
+    } else {
+        event["expiresAt"] = approval["expiresAt"].clone();
+        send_event(
+            channel,
+            &format!("event: action_approval\ndata: {event}\n\n"),
+        )?;
+    }
+    send_event(channel, "data: [DONE]\n\n")?;
+    Ok(true)
+}
+
+pub(super) async fn dispatch_tool_call(
+    run: &ChatContinuation,
+    call: &ProviderToolCall,
+    capability_approved: bool,
+    action_approved: bool,
+    cancellations: &ChatCancellations,
+    cancellation: &mut watch::Receiver<bool>,
+    channel: &Channel<String>,
+    store: &LocalStore,
+    key: &str,
+) -> Result<Value, String> {
+    if !NATIVE_TOOL_NAMES.contains(&call.name.as_str())
+        || call.id.is_empty()
+        || call.id.len() > 100
+        || call.arguments.len() > 16_000
+    {
+        return Ok(
+            json!({ "content": "工具名稱或參數不受支援；未執行。", "toolEvent": { "name": call.name, "status": "工具格式無效" } }),
+        );
+    }
+    if call.name == "search_notes" {
+        if !capability_approved {
+            return Ok(json!({ "content": "本輪未授權搜尋筆記。", "toolEvent": { "status": "未授權" } }));
+        }
+        let arguments = serde_json::from_str::<Value>(&call.arguments).unwrap_or_default();
+        let query = arguments["query"].as_str().unwrap_or_default().trim();
+        if query.is_empty() || query.encode_utf16().count() > 500 || query.contains('\0') {
+            return Ok(json!({ "content": "筆記搜尋字詞無效。", "toolEvent": { "status": "工具格式無效" } }));
+        }
+        if *cancellation.borrow() {
+            return Err("聊天請求已取消。".to_string());
+        }
+        let approved_once = run.approved_capabilities.iter().any(|item| item == "notes");
+        return tokio::select! {
+            biased;
+            _ = cancellation.changed() => Err("聊天請求已取消。".to_string()),
+            result = semantic::search_tool(store, key, &run.conversation_id, approved_once, query, run.sources.len()) => Ok(result),
+        };
+    }
+    let waiter = cancellations.register_tool_waiter(
+        &run.request_id,
+        &call.id,
+        &call.name,
+        capability_approved,
+        action_approved,
+    )?;
+    let conversation_reply = store.request(
+        &format!("/api/conversations/{}", run.conversation_id),
+        "GET",
+        None,
+    );
+    if conversation_reply.status != 200 {
+        return Err("找不到目前對話；未執行工具。".to_string());
+    }
+    let event = json!({
+        "requestId": run.request_id,
+        "toolCallId": call.id,
+        "conversationId": run.conversation_id,
+        "targetMessageId": run.target_message_id,
+        "userContent": run.user_content,
+        "fileHandoffId": run.agent_file_handoff_id,
+        "fileHandoff": run.agent_file_handoff,
+        "toolCall": { "id": call.id, "name": call.name, "arguments": call.arguments },
+        "conversation": conversation_reply.body["conversation"],
+        "uiContext": run.ui_context,
+        "capabilityApproved": capability_approved,
+        "actionApproved": action_approved,
+        "tavilyConfigured": run.tavily_configured,
+        "sourceOffset": run.sources.len()
+    });
+    send_event(
+        channel,
+        &format!("event: native_tool_call\ndata: {event}\n\n"),
+    )?;
+    let mut result = tokio::select! {
+        result = waiter => result.map_err(|_| "本機工具結果通道已關閉。".to_string()),
+        changed = cancellation.changed() => {
+            let _ = changed;
+            Err("聊天請求已取消。".to_string())
+        }
+    }?;
+    if call.name == "create_note" && result["pause"]["kind"] == "action" {
+        if !capability_approved || action_approved || *cancellation.borrow() {
+            return Ok(create_failed("沒有有效的建立授權。"));
+        }
+        let once = run.approved_capabilities.iter().any(|item| item == "notes");
+        return tokio::select! {
+            biased;
+            _ = cancellation.changed() => Err("聊天請求已取消。".to_string()),
+            preview = semantic::similarity::preview(store, &call.arguments, &run.conversation_id, once, key) =>
+                Ok(preview.unwrap_or_else(create_failed)),
+        };
+    }
+    if call.name == "transfer_notes" && result["pause"]["kind"] == "action" {
+        let args = serde_json::from_str::<Value>(&call.arguments).unwrap_or(Value::Null);
+        let preview = store.agent_transfer(&args, None);
+        if preview.status != 200 {
+            return Ok(transfer_failed(
+                preview.body["error"].as_str().unwrap_or("無法預覽移轉。"),
+            ));
+        }
+        let plan = &preview.body["plan"];
+        if plan["blocked"]
+            .as_array()
+            .is_some_and(|items| !items.is_empty())
+        {
+            return Ok(transfer_failed(
+                &plan["blocked"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join("；"),
+            ));
+        }
+        let lines = |key: &str, render: fn(&Value) -> String| {
+            plan[key]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(render)
+                .collect::<Vec<_>>()
+                .join("；")
+        };
+        let notes = lines("notes", |note| {
+            let anchor = &note["anchor"];
+            let conversation = if anchor.is_object() {
+                format!(" ＋錨定對話 {}", anchor["title"])
+            } else {
+                String::new()
+            };
+            format!("{} V{}{conversation}", note["path"], note["version"])
+        });
+        let conflicts = lines("conflicts", Value::to_string);
+        let impacts = lines("linkImpacts", |link| {
+            let direction = if link["direction"] == "incoming" {
+                "入向"
+            } else {
+                "出向"
+            };
+            let source = link
+                .get("sourcePath")
+                .map(|path| format!("（來源 {path}）"))
+                .unwrap_or_default();
+            format!(
+                "{} {direction}影響 {}{source}",
+                link["notePath"], link["target"]
+            )
+        });
+        let move_notes = plan["mode"] == "move";
+        let target = format!(
+            "來源 {} → 目標 {}；{}：{notes}；路徑衝突（略過）：{}；可能失效的 Wiki 連結（{}）：{}",
+            plan["source"]["name"],
+            plan["target"]["name"],
+            if move_notes {
+                "移動筆記"
+            } else {
+                "複製筆記"
+            },
+            if conflicts.is_empty() {
+                "無"
+            } else {
+                &conflicts
+            },
+            plan["linkImpactCount"],
+            if impacts.is_empty() { "無" } else { &impacts }
+        );
+        let impact = if move_notes {
+            "錨定筆記與對話成組移動；不改寫 Wiki 連結。衝突項目略過；提交前若版本或影響已變更，整批不寫入。"
+        } else {
+            "只複製筆記，不複製對話或改寫 Wiki 連結。衝突項目略過；提交前若版本或影響已變更，整批不寫入。"
+        };
+        result["pause"]["payload"] = json!({
+            "actionId": "notes.transfer", "label": "跨工作區移轉或複製筆記", "target": target, "impact": impact,
+            "nativeTransferPlan": plan
+        });
+    }
+    Ok(result)
+}
+
+pub(super) fn create_failed(message: &str) -> Value {
+    json!({ "content": message, "toolEvent": { "name": "create_note", "status": "未建立筆記" } })
+}
+
+pub(super) fn transfer_failed(message: &str) -> Value {
+    json!({ "content": message, "toolEvent": { "name": "transfer_notes", "status": "未執行移轉" } })
+}
+
+pub(super) fn commit_approved_transfer(
+    store: &LocalStore,
+    call: &ProviderToolCall,
+    token: &str,
+    approval: &Value,
+    now: i64,
+) -> Result<Value, String> {
+    if !store.consume_agent_approval(token, "approved", now)? {
+        return Ok(transfer_failed(
+            "一次性移轉核准已被使用或逾時；未執行操作。",
+        ));
+    }
+    let Some(plan) = approval["payload"]
+        .get("nativeTransferPlan")
+        .filter(|plan| plan.is_object())
+    else {
+        return Ok(transfer_failed(
+            "找不到與此核准綁定的原生移轉預覽；請重新預覽。",
+        ));
+    };
+    let args = serde_json::from_str::<Value>(&call.arguments).unwrap_or(Value::Null);
+    let reply = store.agent_transfer(&args, Some(plan));
+    if reply.status != 200 {
+        return Ok(transfer_failed(
+            reply.body["error"].as_str().unwrap_or("移轉未完成。"),
+        ));
+    }
+    let count = |key: &str| reply.body[key].as_array().map_or(0, Vec::len);
+    let (moved, copied, skipped) = (count("moved"), count("copied"), count("skippedConflicts"));
+    Ok(
+        json!({ "content": reply.body.to_string(), "stateChanged": moved + copied > 0,
+        "toolEvent": { "name": call.name, "status": "移轉／複製完成", "detail": format!("{moved} 移動、{copied} 複製、{skipped} 衝突略過") } }),
+    )
+}
+
+// prepare_chat uses the first model call ID to reject duplicate retries.
+// Embedding usage may already exist before that call.
+pub(super) async fn dispatch_queued(
+    store: &LocalStore,
+    cancellations: &ChatCancellations,
+    cancellation: &mut watch::Receiver<bool>,
+    channel: &Channel<String>,
+    key: &str,
+    run: &mut ChatContinuation,
+    call: ProviderToolCall,
+) -> Result<bool, String> {
+    if run.tools_stopped || run.tool_count >= run.max_tool_calls {
+        let status = if run.tools_stopped {
+            "工具鏈已停止，未執行"
+        } else {
+            "達到工具上限，未執行"
+        };
+        apply_tool_result(
+            store,
+            run,
+            &call,
+            &json!({"content":status,"toolEvent":{"status":status}}),
+            channel,
+        )?;
+        return Ok(true);
+    }
+    if !run
+        .tools
+        .iter()
+        .any(|tool| tool["function"]["name"] == call.name)
+    {
+        let result = json!({ "content": "模型呼叫了未提供的工具；未執行。", "toolEvent": { "name": call.name, "status": "工具未提供" } });
+        apply_tool_result(store, run, &call, &result, channel)?;
+        run.tools_stopped = true;
+        return Ok(true);
+    }
+    let args_hash = tool_arguments_hash(&call.arguments);
+    if run.denied_actions.contains(&args_hash) {
+        let result = json!({ "content": "使用者已拒絕此操作；沒有再次詢問，也沒有執行。", "toolEvent": { "name": call.name, "status": "先前已拒絕，未執行" } });
+        apply_tool_result(store, run, &call, &result, channel)?;
+        run.tools_stopped = true;
+        return Ok(true);
+    }
+    let capability = tool_capability(&call.name);
+    let mut capability_authorized = capability.is_none();
+    if let Some(capability) = capability {
+        if capability == "web" && !run.tavily_configured {
+            let result = json!({ "content": "尚未設定並測試 Tavily Key；沒有執行網路搜尋。", "toolEvent": { "name": call.name, "status": "網路憑證未設定" } });
+            apply_tool_result(store, run, &call, &result, channel)?;
+            run.tools_stopped = true;
+            return Ok(true);
+        }
+        if run
+            .denied_capabilities
+            .iter()
+            .any(|denied| denied == capability)
+        {
+            let result = json!({ "content": "使用者已拒絕此能力；沒有存取資料，也沒有再次詢問。", "toolEvent": { "name": call.name, "status": "本輪能力已拒絕" } });
+            apply_tool_result(store, run, &call, &result, channel)?;
+            run.tools_stopped = true;
+            return Ok(true);
+        }
+        let conversation = store
+            .request(
+                &format!("/api/conversations/{}", run.conversation_id),
+                "GET",
+                None,
+            )
+            .body["conversation"]
+            .clone();
+        let enabled = if capability == "notes" {
+            conversation["notes_enabled"].as_i64() == Some(1)
+        } else {
+            conversation["web_enabled"].as_i64() == Some(1)
+        };
+        let approved = run
+            .approved_capabilities
+            .iter()
+            .any(|value| value == capability);
+        capability_authorized = enabled || approved;
+        if !enabled && !approved {
+            let purpose = if capability == "notes" {
+                "依你的要求存取目前對話範圍內的私人筆記"
+            } else {
+                "依你的要求搜尋公開網頁"
+            };
+            let target = if capability == "web" {
+                serde_json::from_str::<Value>(&call.arguments)
+                    .ok()
+                    .and_then(|args| args["query"].as_str().map(str::to_string))
+                    .unwrap_or_else(|| run.user_content.clone())
+            } else {
+                run.user_content.clone()
+            };
+            let pause = json!({ "pause": { "kind": "capability", "capability": capability,
+                "payload": { "capability": capability, "label": if capability == "notes" { "筆記" } else { "網路搜尋" },
+                    "purpose": purpose, "target": target.chars().take(300).collect::<String>(), "sequence": 1, "total": 1 } },
+                "toolEvent": { "name": call.name, "status": "等待本輪授權", "detail": target.chars().take(120).collect::<String>() } });
+            if handle_tool_pause(store, run, &call, &pause, channel)? {
+                return Ok(false);
+            }
+        }
+    }
+    let result = dispatch_tool_call(
+        run,
+        &call,
+        capability_authorized,
+        false,
+        cancellations,
+        cancellation,
+        channel,
+        store,
+        key,
+    )
+    .await?;
+    if handle_tool_pause(store, run, &call, &result, channel)? {
+        return Ok(false);
+    }
+    if is_write_tool(&call.name)
+        && result["toolEvent"]["status"]
+            .as_str()
+            .is_some_and(|status| {
+                ["已建立", "已更新", "已套用", "已重新命名"]
+                    .iter()
+                    .any(|word| status.contains(word))
+            })
+    {
+        return Err("原生工具預檢回傳成功但未提供確認卡；為避免未核准寫入已中止請求。".into());
+    }
+    count_dispatched_tool(run, &result);
+    apply_tool_result(store, run, &call, &result, channel)?;
+    Ok(true)
+}
