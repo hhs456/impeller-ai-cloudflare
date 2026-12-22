@@ -8,6 +8,12 @@
 
 [還原預檢](sync-backup.md)只在全新 SQLite 暫存庫載入白名單資料。[migration.rs](../../src-tauri/src/local_db/migration.rs) 的 `migrate_to_v11` 可供 schema 11 暫存庫先建立舊結構，填入資料後再由 `migrate` 補齊 v12。一般開庫仍以 `migrate` 升至 v12。預檢不取得 LocalStore 或現庫路徑。
 
+## 連線生命週期
+
+LocalStore::open 建立單一 Mutex<Connection>，configure 啟用 WAL，再執行 migrate。semantic_index 只限制索引工作。生成與索引在等待網路時可放開 SQLite 鎖，完成後仍會寫入。另有備份唯讀連線，換庫須先取得[程序內排他權](sync-backup.md)。
+
+B5-2 待處理顯式關閉、WAL checkpoint 忙碌與失敗重開。啟動復原須早於 setup 中的 LocalStore::open，避免缺檔時建立空庫。不得只搬移活動中的主檔或直接刪除 WAL。
+
 ## 寫入邊界
 
 - 先查下表指定模組，其餘符號查 [local_db.rs](../../src-tauri/src/local_db.rs)。沿既有連線追到交易提交位置，同時核對 [sync_outbox.rs](../../src-tauri/src/sync_outbox.rs) 的異動紀錄。跨領域寫入須一起成功或回滾。

@@ -8,6 +8,7 @@ use std::{
 pub(crate) static SOURCE: OnceLock<PathBuf> = OnceLock::new();
 
 fn stream(source: &Path, target: impl Write) -> io::Result<()> {
+    let _operation = crate::restore_gate::GATE.operation().map_err(io::Error::other)?;
     let mut writer = BufWriter::with_capacity(64 * 1024, target);
     let result = crate::local_db::write_archive(source, &mut writer).map_err(|error| {
         match error.downcast::<io::Error>() {

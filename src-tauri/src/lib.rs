@@ -1,6 +1,7 @@
 mod backup_export;
 mod local_db;
 mod native_ai;
+mod restore_gate;
 
 use local_db::{ApiReply, LocalStore};
 use native_ai::ModelCatalogCache;
@@ -46,6 +47,7 @@ async fn local_api_request(
     store: State<'_, LocalStore>,
     model_cache: State<'_, ModelCatalogCache>,
 ) -> Result<ApiReply, String> {
+    let _operation = restore_gate::GATE.operation()?;
     if path == "/api/settings/credentials" || path.starts_with("/api/settings/credentials/") {
         return Ok(native_ai::credential_request(&app, &path, &method, body, &model_cache).await);
     }
@@ -125,6 +127,7 @@ async fn native_chat_stream(
     store: State<'_, LocalStore>,
     cancellations: State<'_, native_ai::ChatCancellations>,
 ) -> Result<(), String> {
+    let _operation = restore_gate::GATE.operation()?;
     native_ai::chat_stream(&app, &store, &cancellations, &input, on_event).await;
     Ok(())
 }
@@ -153,6 +156,7 @@ async fn native_tavily_search(
     app: tauri::AppHandle,
     cancellations: State<'_, native_ai::ChatCancellations>,
 ) -> Result<serde_json::Value, String> {
+    let _operation = restore_gate::GATE.operation()?;
     native_ai::tavily_search(
         &app,
         &cancellations,
@@ -175,6 +179,7 @@ async fn native_note_proposal(
     store: State<'_, LocalStore>,
     cancellations: State<'_, native_ai::ChatCancellations>,
 ) -> Result<serde_json::Value, String> {
+    let _operation = restore_gate::GATE.operation()?;
     native_ai::note_proposal(
         &app,
         &store,

@@ -45,6 +45,12 @@
 - Preview 僅含來源資訊、摘要、大小及數量。legacyPending 是缺少固定批次紀錄的舊清單數，尚無法核對父游標及重試摘要，不能據此放行上傳。Staged 保有暫存連線，丟棄即關閉。來源 device_id 只供查驗，後續置換必須建立新身分。摘要無法認證來源，預覽也不構成置換授權。
 - [合成測試](../../src-tauri/src/local_db/backup/archive/preflight/tests.rs) 篩選 `local_db::backup::archive::preflight::`。同步核對升級時可另選 `upgrade_preserves_legacy_pending` 及 `upgrades_existing_v2_tag_database_to_note_name_index`。
 
+## B5-1 工作互斥
+
+[restore_gate.rs](../../src-tauri/src/restore_gate.rs) 的 GATE 限同一程序。[lib.rs](../../src-tauri/src/lib.rs) 一般 API（含索引）、聊天、提案與網搜從入口到返回持有共享權，涵蓋等待及結算。取消與工具回覆可繼續。兩平台在 [stream](../../src-tauri/src/backup_export.rs) 取得共享權，範圍從實際輸出開始，不含選檔。未來手動同步須涵蓋完整工作。
+
+原生置換流程尚未接入。begin_restore 遇既有工作回報 database_busy，待結束後重試，不強制取消。取得排他權後新工作立即失敗，避免排隊跨庫。須持有到重開或回滾成功，若兩者都失敗必須維持停用。此機制無法阻擋其他程序或置換後才送達的舊畫面操作。離線測試篩選 restore_gate::。
+
 ## 尚待實作
 
 - **B5～B6** 串接置換、回復、選檔讀取與操作介面。驗證損毀、空間不足、斷電與雙平台回復。內容匯出不具此保證。
