@@ -45,6 +45,10 @@ impl LiveConnection {
         self.slot.into_inner().map_err(|_| ())?.ok_or(())
     }
 
+    pub(super) fn path(&self) -> &Path {
+        &self.path
+    }
+
     pub(super) fn lock(&self) -> Result<LiveGuard<'_>, ()> {
         let guard = self.slot.lock().map_err(|_| ())?;
         guard.as_ref().ok_or(())?;

@@ -12,3 +12,7 @@
 | 語意索引 | [native_semantic.rs](../../src-tauri/src/native_semantic.rs) 以 local_db::semantic 載入。查 `index_request`、`settings_request`。一般搜尋另見[本機查詢](local-data.md)。 | `reuses_unchanged_chunks_and_rejects_index_write_after_edit`、`traditional_chinese_scope_direct_priority_and_offline_fallback` |
 
 [原生 AI 測試](../../src-tauri/src/native_ai/tests.rs)使用替身，憑證遮罩測試位於 credentials.rs。還原、刷新及同步不得重播工具、有效核准、生成、網搜或付費索引。
+
+## 還原後的離線限制
+
+[lib.rs](../../src-tauri/src/lib.rs) 取得共享權後先查 [restore_policy.rs](../../src-tauri/src/local_db/restore_policy.rs)。還原庫的一般請求走本機路由，僅讀取本機語意設定，不查系統鑰匙圈或模型目錄。串流聊天、網搜與工具提案在原生入口拒絕。保留業務偏好與對話歷史，偏好不能解除限制。未刪除目的裝置原有金鑰，尚無重新授權流程。

@@ -540,6 +540,9 @@ pub(crate) fn prepare(
             r.get::<_, String>(0)
         })
     };
+    if super::restore_offline(&tx)? {
+        return Err(Error::Unsupported);
+    }
     let dataset = meta("dataset_id")?;
     let device = meta("device_id")?;
     if dataset.trim().is_empty() || device.trim().is_empty() {

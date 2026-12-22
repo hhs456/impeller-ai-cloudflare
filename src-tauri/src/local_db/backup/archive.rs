@@ -28,7 +28,9 @@ fn encode_limited(db: &Connection, output: &mut impl Write, limit: u64, line_lim
     }
     let (dataset, device, timestamp): (String, String, String) = db.query_row(
         "SELECT (SELECT value FROM local_meta WHERE key='dataset_id'),
-                (SELECT value FROM local_meta WHERE key='device_id'),
+                COALESCE((SELECT value FROM local_meta WHERE key='restore_pending_device'
+                          AND EXISTS(SELECT 1 FROM local_meta WHERE key GLOB 'pending_upload:*')),
+                         (SELECT value FROM local_meta WHERE key='device_id')),
                 strftime('%Y-%m-%dT%H:%M:%fZ','now')",
         [],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),

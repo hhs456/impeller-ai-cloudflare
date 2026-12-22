@@ -51,6 +51,14 @@ async fn local_api_request(
     model_cache: State<'_, ModelCatalogCache>,
 ) -> Result<ApiReply, String> {
     let _operation = restore_gate::GATE.operation()?;
+    if store.restore_offline()? {
+        if method.eq_ignore_ascii_case("GET") {
+            if let Some(workspace) = path.strip_prefix("/api/settings/semantic/") {
+                return Ok(local_db::semantic::settings_request(&store, workspace, None));
+            }
+        }
+        return Ok(store.request(&path, &method, body.as_deref()));
+    }
     if path == "/api/settings/credentials" || path.starts_with("/api/settings/credentials/") {
         return Ok(native_ai::credential_request(&app, &path, &method, body, &model_cache).await);
     }
@@ -131,6 +139,7 @@ async fn native_chat_stream(
     cancellations: State<'_, native_ai::ChatCancellations>,
 ) -> Result<(), String> {
     let _operation = restore_gate::GATE.operation()?;
+    store.require_remote_access()?;
     native_ai::chat_stream(&app, &store, &cancellations, &input, on_event).await;
     Ok(())
 }
@@ -156,10 +165,12 @@ async fn native_tavily_search(
     request_id: String,
     tool_call_id: String,
     source_offset: usize,
+    store: State<'_, LocalStore>,
     app: tauri::AppHandle,
     cancellations: State<'_, native_ai::ChatCancellations>,
 ) -> Result<serde_json::Value, String> {
     let _operation = restore_gate::GATE.operation()?;
+    store.require_remote_access()?;
     native_ai::tavily_search(
         &app,
         &cancellations,
@@ -183,6 +194,7 @@ async fn native_note_proposal(
     cancellations: State<'_, native_ai::ChatCancellations>,
 ) -> Result<serde_json::Value, String> {
     let _operation = restore_gate::GATE.operation()?;
+    store.require_remote_access()?;
     native_ai::note_proposal(
         &app,
         &store,

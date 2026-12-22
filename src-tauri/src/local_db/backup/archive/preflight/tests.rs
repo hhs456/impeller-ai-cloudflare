@@ -218,3 +218,121 @@ fn writer_and_reader_share_inclusive_limits() {
         assert_eq!(read(&out[..], limit, line).is_ok(), ok);
     }
 }
+
+mod restore_tests {
+    use super::*;
+    use crate::local_db::LocalStore;
+    use std::fs;
+
+    fn identity(db: &Connection) -> String {
+        db.query_row(
+            "SELECT value FROM local_meta WHERE key='device_id'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    fn isolated(test: impl FnOnce(&std::path::Path)) {
+        let dir = std::env::temp_dir().join(format!("impeller-b56-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("impeller.sqlite");
+        test(&path);
+        let recovery = dir.join("recovery");
+        for entry in fs::read_dir(&recovery).unwrap() {
+            fs::remove_file(entry.unwrap().path()).unwrap();
+        }
+        fs::remove_dir(recovery).unwrap();
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn new_identity_offline_after_restart_and_pinned_bytes_survive_export() {
+        isolated(|path| {
+            let bytes = fixture();
+            let staged = inspect(&bytes[..]).unwrap();
+            let source = identity(&staged.db);
+            let expected = sync_bundle::prepare(&staged.db, "local", None)
+                .unwrap()
+                .unwrap();
+            let store = LocalStore::open_after_lock(path).unwrap();
+            let previous = identity(&store.connection.lock().unwrap());
+            assert!(store.require_remote_access().is_ok());
+            staged.install(&store).unwrap();
+            let device = identity(&store.connection.lock().unwrap());
+            assert_ne!(device, previous);
+            assert_ne!(device, source);
+            assert_eq!(store.require_remote_access(), Err("restore_offline"));
+            drop(store);
+            let store = LocalStore::open_after_lock(path).unwrap();
+            assert_eq!(identity(&store.connection.lock().unwrap()), device);
+            assert!(store.restore_offline().unwrap());
+            let bootstrap = store.request("/api/bootstrap", "GET", None);
+            assert_eq!(bootstrap.status, 200);
+            assert_eq!(
+                bootstrap.body["settings"]["credentials"]["openrouter"]["configured"],
+                false
+            );
+            assert!(matches!(
+                sync_bundle::prepare(&store.connection.lock().unwrap(), "local", None),
+                Err(sync_bundle::Error::Unsupported)
+            ));
+            assert_eq!(
+                store
+                    .request("/api/workspaces", "POST", Some(r#"{"name":"offline"}"#))
+                    .status,
+                200
+            );
+            let mut exported = vec![];
+            crate::local_db::write_archive(path, &mut exported).unwrap();
+            let checked = inspect(&exported[..]).unwrap();
+            assert_eq!(checked.preview.workspaces, 2);
+            assert_eq!(checked.preview.pending, 1);
+            let actual = sync_bundle::prepare(&checked.db, "local", None)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                expected.parts().collect::<Vec<_>>(),
+                actual.parts().collect::<Vec<_>>()
+            );
+        });
+    }
+
+    #[test]
+    fn no_pending_reexports_new_device_but_legacy_manifest_stays_blocked() {
+        for legacy in [false, true] {
+            isolated(|path| {
+                let db = Connection::open_in_memory().unwrap();
+                migration::migrate(&db).unwrap();
+                create_workspace(&db, Some(r#"{"name":"local"}"#)).unwrap();
+                if legacy {
+                    sync_bundle::prepare(&db, "legacy", None).unwrap().unwrap();
+                    db.execute_batch("DELETE FROM sync_pending").unwrap();
+                }
+                let mut bytes = vec![];
+                crate::local_db::backup::archive::encode(&db, &mut bytes).unwrap();
+                let store = LocalStore::open_after_lock(path).unwrap();
+                inspect(&bytes[..]).unwrap().install(&store).unwrap();
+                let live = store.connection.lock().unwrap();
+                assert_ne!(identity(&live), identity(&db));
+                assert!(matches!(
+                    sync_bundle::prepare(&live, "other", None),
+                    Err(sync_bundle::Error::Unsupported)
+                ));
+                bytes.clear();
+                crate::local_db::backup::archive::encode(&live, &mut bytes).unwrap();
+                let staged = inspect(&bytes[..]).unwrap();
+                assert_eq!(staged.preview.legacy_pending, u64::from(legacy));
+                assert_eq!(
+                    identity(&staged.db),
+                    if legacy {
+                        identity(&db)
+                    } else {
+                        identity(&live)
+                    }
+                );
+            });
+        }
+    }
+}

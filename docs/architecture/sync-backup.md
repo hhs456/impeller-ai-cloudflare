@@ -69,7 +69,7 @@
 
 ## B5-5 置換紀錄與啟動復原
 
-[journal.rs](../../src-tauri/src/local_db/recovery/journal.rs) 只處理原生端產生的同目錄 .candidate。install_sealed 尚未接入 B4 或 IPC。檔案完整性不代表身分或授權安全，後續必須由原生端完成資料重建及裝置隔離，不得讓 WebView 指定候選檔。
+[journal.rs](../../src-tauri/src/local_db/recovery/journal.rs) 只處理原生端產生的同目錄 .candidate。install_sealed 由 B5-6 的原生暫存庫產生候選檔，未接入 IPC。不得讓 WebView 指定候選檔。
 
 1. 在程序鎖、GATE 與關庫期間建立回復點。核對正本及回復點一致，驗證候選庫並同步落盤。將版本、回復點檔名及紀錄摘要寫入暫存檔，同步後更名為 restore.pending。未成功發布前不替換正本。
 2. 同目錄更名置換，重驗候選摘要、SQLite 完整性及外鍵。實際重開成功後將 pending 更名為唯一 .done 才放行工作。.done 可清理，殘留不觸發回復。置換操作回報錯誤且 pending 仍在時，先回滾再開庫。
@@ -77,9 +77,17 @@
 
 [隔離測試](../../src-tauri/src/local_db/recovery/journal/tests.rs) 篩選 local_db::recovery::journal::。透過合成檔案重建中斷階段，未驗證實際斷電、作業系統寫回順序或完整 App 啟動。完成界線為 SQLite 重開，後續 UI 初始化失敗不會自動撤銷已完成置換。
 
+## B5-6 新身分及待確認批次
+
+[Staged::install](../../src-tauri/src/local_db/backup/archive/preflight/restore.rs) 消耗 inspect 產生的私有暫存庫，交易內換發裝置 ID 並標記離線。使用 SQLite Backup API 產生同目錄唯一候選檔，再交 B5-5。失敗時嘗試清理候選檔，程序中斷仍可能留下私有暫存檔。
+
+- v1 固定批次摘要包含原 device_id。只要仍有 pending_upload 清單，還原庫再次備份時 sourceDeviceId 沿用批次來源，供預檢重建。無清單則輸出目前裝置 ID。來源不代表執行或上傳授權，舊清單也不補猜父游標。
+- [restore_policy.rs](../../src-tauri/src/local_db/restore_policy.rs) 依本機標記限制遠端操作。sync_bundle::prepare 拒絕離線還原庫的所有端點。後續同步須先處理原批次對帳與明確授權，未提供解除限制介面。
+- [隔離測試](../../src-tauri/src/local_db/backup/archive/preflight/tests.rs) 篩選 preflight::tests::restore_tests。真實 IPC、平台檔案讀取、畫面快取切換與重新授權尚未驗收。
+
 ## 尚待實作
 
-- **B5～B6** 串接置換、回復、選檔讀取與操作介面。驗證損毀、空間不足、斷電與雙平台回復。內容匯出不具此保證。
+- **B5～B6** 核對置換放行條件，後續串接回復點選取、選檔讀取與操作介面。驗證損毀、空間不足、斷電與雙平台回復。內容匯出不具此保證。
 - **S1～S6** 串接上述模組。測試遺失回應、同筆衝突、不同資料合併、舊備份重新接入及交易回滾。替身測試不代表引擎已放行。
 - **U1～U3、C1～C4** 僅手動連線，確認無背景請求，驗證授權、費用及限額。實際 R2 驗證另需授權。
 

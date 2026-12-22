@@ -9,6 +9,7 @@ use std::io::{BufRead, BufReader, Read};
 
 #[cfg(test)]
 mod tests;
+mod restore;
 mod validate;
 
 use super::{MAX_BYTES, MAX_LINE};
@@ -43,7 +44,7 @@ pub(crate) struct Preview {
 // Only Preview is serializable. The staging connection never leaves native code.
 pub(crate) struct Staged {
     pub(crate) preview: Preview,
-    pub(crate) db: Connection,
+    db: Connection,
 }
 
 pub(crate) fn inspect(input: impl Read) -> Result<Staged> {

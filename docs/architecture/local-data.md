@@ -21,6 +21,10 @@ LocalStore::open 建立單一 LiveConnection，configure 啟用 WAL，再執行 
 
 取得程序鎖後由 [open_after_lock](../../src-tauri/src/local_db/recovery/journal.rs) 檢查 restore.pending。無紀錄才執行一般 LocalStore::open。有紀錄時先回復原庫再用 reopen 開啟既有 v12 檔案。復原失敗時停止啟動，避免缺檔時建立空庫。不得只搬移活動中的主檔或直接刪除 WAL。
 
+## 還原裝置身分
+
+[Staged::install](../../src-tauri/src/local_db/backup/archive/preflight/restore.rs) 在暫存庫同一交易替換 device_id 並新增 local_meta.restore_offline。dataset_id、revision、outbox、cursor 與待確認紀錄不變。存在待確認清單時另存 restore_pending_device 供備份重建。兩個本機鍵均不接受外部備份直接指定。詳見[同步與備份](sync-backup.md)。
+
 ## 寫入邊界
 
 - 先查下表指定模組，其餘符號查 [local_db.rs](../../src-tauri/src/local_db.rs)。沿既有連線追到交易提交位置，同時核對 [sync_outbox.rs](../../src-tauri/src/sync_outbox.rs) 的異動紀錄。跨領域寫入須一起成功或回滾。

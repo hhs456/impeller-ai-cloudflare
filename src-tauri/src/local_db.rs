@@ -6,6 +6,8 @@ use std::path::Path;
 use uuid::Uuid;
 
 mod backup;
+mod restore_policy;
+use restore_policy::restore_offline;
 pub(crate) use backup::archive::write_archive;
 mod lifecycle;
 mod migration;
