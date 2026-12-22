@@ -2,6 +2,9 @@ use super::*;
 use crate::local_db::{create_note, create_workspace};
 use std::io::Write;
 
+#[cfg(windows)]
+mod process_restart;
+
 fn fixture() -> Vec<u8> {
     let db = Connection::open_in_memory().unwrap();
     migration::migrate(&db).unwrap();

@@ -12,6 +12,8 @@
 
 [database_owner.rs](../../src-tauri/src/database_owner.rs) 的 open 在開庫前以 File::try_lock 排他鎖定同目錄 impeller.sqlite.lock。鎖忙時第二個 App 請求退出，其他鎖定錯誤中止初始化。成功後由靜態 OWNER 持有檔案與路徑，直到程序結束，涵蓋關庫、重開及背景備份。鎖檔可以留存，不依存在與否判斷忙碌，不刪除也不隨正本置換。僅約束使用同一鎖的程序。離線測試篩選 database_owner::tests::excludes 及 database_owner::tests::lock_open。
 
+Windows 跨程序還原測試篩選 windows_process_restart_preserves_restore_and_recovery_point。測試組態下，database_owner 持有的正本使用程序全域 GATE，其餘暫存庫保留各自的 test_gate。回復點檢查沿用 immutable=1 唯讀開啟，避免產生 WAL 或 SHM。詳見[程序重啟](sync-backup.md#b6-3c-2-前端與程序重啟)。
+
 ## 連線生命週期
 
 LocalStore::open 建立單一 LiveConnection，configure 啟用 WAL，再執行 migrate。semantic_index 只限制索引工作。生成與索引在等待網路時可放開 SQLite 鎖，完成後仍會寫入。另有備份唯讀連線，換庫須先取得[程序內排他權](sync-backup.md)。

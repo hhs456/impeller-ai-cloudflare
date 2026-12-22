@@ -96,7 +96,11 @@ impl LocalStore {
         let gate = &crate::restore_gate::GATE;
         // Independent temporary stores in parallel tests do not share a production database.
         #[cfg(test)]
-        let gate = &self.connection.test_gate;
+        let gate = if crate::database_owner::source() == Some(self.connection.path()) {
+            &crate::restore_gate::GATE
+        } else {
+            &self.connection.test_gate
+        };
         self.connection.run_closed(gate, action)
     }
 }

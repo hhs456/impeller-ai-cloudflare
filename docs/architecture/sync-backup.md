@@ -135,7 +135,9 @@ journal::resume 在有 pending、操作成功、重開及完成標記成功時�
 2a 已完成[草稿提示](frontend.md)，2b 已加入[工作追蹤與準備檢查](frontend.md#還原準備)。尚未提供觸發置換的按鈕或 IPC，不傳送草稿、憑證或核准布林值。
 
 - 接入時先呼叫 prepareRestore，繁忙或有草稿就返回，不自動送出。取得的暫停權僅限目前 WebView，不能證明原生端閒置。原生端仍須自行確認、一次取用並取得 GATE 排他權。取消或確認安全回滾才恢復操作，結果不明保持封鎖。
-- 2c Windows 優先驗證完整退出後手動重開，避免新程序搶先取得 database_owner 啟動鎖。Android MainActivity.onCreate 只設定畫面，返回桌面、重建 Activity 或移除工作卡片均不可當作程序已結束。先在隔離裝置驗證完成置換後從系統設定強制停止再手動開啟，未確認可靠流程前維持停用。
+- 2c-1 [Windows Rust 子程序測試](../../src-tauri/src/local_db/backup/archive/preflight/tests/process_restart.rs) 以合成備份進行置換。第一個程序釋放 LocalStore 後仍持有啟動鎖並拒絕工作，競爭程序無法開庫。退出後新程序取得鎖，驗證 bootstrap、筆記、遠端存取封鎖及原庫回復點雜湊與內容。未經 Tauri 視窗或實際 WebView。
+- 2c-2 Windows 應用層仍須驗證完整退出後手動重開，避免新程序搶先取得 database_owner 啟動鎖。
+- 2c-3 Android MainActivity.onCreate 只設定畫面，返回桌面、重建 Activity 或移除工作卡片均不可當作程序已結束。先在隔離裝置驗證完成置換後從系統設定強制停止再手動開啟，未確認可靠流程前維持停用。
 - 兩平台均須確認舊程序結束、新程序重新進入 setup、啟動復原與鎖定成功，舊工作區狀態不回寫，B5 回復點可用且維持 restore_offline。不得以頁面重載或解鎖命令解除 RestartRequired。
 
 ## 尚待實作
