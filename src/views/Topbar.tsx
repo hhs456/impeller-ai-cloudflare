@@ -1,4 +1,5 @@
-import { CloudOff, FolderPlus, LogIn, Moon, RefreshCw, Search, Settings, Sun } from "lucide-react";
+import type { useBackupRestore } from "../lib/useBackupRestore";
+import { Archive, CloudOff, FolderPlus, LogIn, Moon, RefreshCw, Search, Settings, Sun } from "lucide-react";
 import { Badge, IconButton, Kbd } from "../ui/primitives";
 import { LogoMark } from "../ui/Logo";
 import { Menu, MenuItem, MenuLabel, MenuSeparator, Select } from "../ui/overlay";
@@ -6,7 +7,7 @@ import { restartAccessSession } from "../lib/api";
 import { initialsOf, modKeyLabel } from "../lib/utils";
 import type { AppController } from "../lib/useApp";
 
-export function Topbar({ app }: { app: AppController }) {
+export function Topbar({ app, backup }: { app: AppController; backup: ReturnType<typeof useBackupRestore> }) {
   const isNative = import.meta.env.MODE === "native";
   const workspaces = app.bootstrap?.workspaces ?? [];
   const options = workspaces.map((workspace) => ({
@@ -85,6 +86,13 @@ export function Topbar({ app }: { app: AppController }) {
             <MenuLabel>{isNative ? "本機資料集" : "已登入"}</MenuLabel>
             <span className="menu-email">{app.bootstrap?.identity.email}</span>
             <MenuSeparator />
+            {isNative && <MenuItem
+              icon={<Archive size={15} strokeWidth={1.9} aria-hidden="true" />}
+              disabled={backup.busy}
+              onClick={() => { close(); void backup.exportBackup(); }}
+            >
+              {backup.busy ? "備份處理中…" : "備份全部資料"}
+            </MenuItem>}
             {!isNative && <MenuItem
               icon={<LogIn size={15} strokeWidth={1.9} aria-hidden="true" />}
               onClick={() => { close(); restartAccessSession(); }}

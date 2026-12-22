@@ -20,6 +20,7 @@
 | WAL 與連線關閉、重開 | [lifecycle.rs](../../src-tauri/src/local_db/lifecycle.rs) 的 with_closed_database → run_closed → reopen | [資料](local-data.md) |
 | 還原期間的工作互斥 | [restore_gate.rs](../../src-tauri/src/restore_gate.rs) → [lib.rs](../../src-tauri/src/lib.rs)、[backup_export.rs](../../src-tauri/src/backup_export.rs) | [同步與備份](sync-backup.md) |
 | 還原預檢與預覽 | [preflight.rs](../../src-tauri/src/local_db/backup/archive/preflight.rs) 的 `inspect` → [validate.rs](../../src-tauri/src/local_db/backup/archive/preflight/validate.rs) → [invalid.sql](../../src-tauri/src/local_db/backup/archive/preflight/invalid.sql) | [同步與備份](sync-backup.md) |
+| App 備份入口 | [Topbar.tsx](../../src/views/Topbar.tsx) → [useBackupRestore.ts](../../src/lib/useBackupRestore.ts) → export_backup | [前端](frontend.md)、[同步與備份](sync-backup.md) |
 | 原生備份輸出 | [backup_export.rs](../../src-tauri/src/backup_export.rs) 的 `export_backup` → [Windows](../../src-tauri/src/backup_export/windows.rs) 或 [Android](../../src-tauri/src/backup_export/android.rs) | [同步與備份](sync-backup.md) |
 | 備份格式與欄位 | [archive.rs](../../src-tauri/src/local_db/backup/archive.rs) 的 `write_archive`、`TABLES` → [sync_bundle.rs](../../src-tauri/src/sync_bundle.rs) 的 `project` | [同步與備份](sync-backup.md) |
 | SQLite 一致快照 | [backup.rs](../../src-tauri/src/local_db/backup.rs) 的 `snapshot` | [同步與備份](sync-backup.md) |

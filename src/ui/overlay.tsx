@@ -473,9 +473,9 @@ function ConfirmDialog({ request, settle }: { request: ConfirmRequest; settle: (
       </>}
     >
       <p className="dialog-note">
-        {request.tone === "danger"
+        {request.note ?? (request.tone === "danger"
           ? "此動作會移除資料且無法復原，建議先完成匯出備份。"
-          : "確認後才會套用到此工作區。"}
+          : "確認後才會套用到此工作區。")}
       </p>
     </Dialog>
   );

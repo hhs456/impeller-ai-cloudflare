@@ -16,6 +16,7 @@ export type ConfirmRequest = {
   kind: "confirm";
   title: string;
   description?: string;
+  note?: string;
   confirmLabel?: string;
   cancelLabel?: string;
   tone?: "neutral" | "danger";

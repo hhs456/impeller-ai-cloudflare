@@ -3,6 +3,7 @@ import { Suspense, lazy } from "react";
 import { ToastProvider } from "./ui/toast";
 import { DialogHost } from "./ui/overlay";
 import { useDialogs } from "./lib/useDialogs";
+import { useBackupRestore } from "./lib/useBackupRestore";
 import { useApp } from "./lib/useApp";
 import { AuthScreen, LoadingScreen } from "./views/Screens";
 import { SearchPalette } from "./views/SearchPalette";
@@ -44,6 +45,7 @@ function OfflineBar({ app }: { app: AppController }) {
 function Shell() {
   const dialogs = useDialogs();
   const app = useApp(dialogs);
+  const backup = useBackupRestore(dialogs.confirm);
 
   if (app.loading) return <LoadingScreen />;
   if (app.accessBlocked) return <AuthScreen />;
@@ -56,7 +58,7 @@ function Shell() {
 
   return (
     <div className="shell">
-      <Topbar app={app} />
+      <Topbar app={app} backup={backup} />
       <OfflineBar app={app} />
       {screen}
       <SearchPalette app={app} />
