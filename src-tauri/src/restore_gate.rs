@@ -2,18 +2,22 @@ use tokio::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 // One live database per process, including the separate export reader.
 // Fail fast so an old request can never queue behind a database replacement.
-pub(crate) static GATE: Gate = Gate(RwLock::const_new(()));
+pub(crate) static GATE: Gate = Gate(RwLock::const_new(false));
 
-pub(crate) struct Gate(RwLock<()>);
+#[derive(Default)]
+pub(crate) struct Gate(RwLock<bool>);
 
 impl Gate {
-    pub(crate) fn operation(&self) -> Result<RwLockReadGuard<'_, ()>, &'static str> {
-        self.0.try_read().map_err(|_| "restore_in_progress")
+    pub(crate) fn operation(&self) -> Result<RwLockReadGuard<'_, bool>, &'static str> {
+        let offline = self.0.try_read().map_err(|_| "restore_in_progress")?;
+        if *offline {
+            return Err("database_offline");
+        }
+        Ok(offline)
     }
 
     // The replacement coordinator must keep this guard through reopen or rollback.
-    #[allow(dead_code)]
-    pub(crate) fn begin_restore(&self) -> Result<RwLockWriteGuard<'_, ()>, &'static str> {
+    pub(crate) fn begin_restore(&self) -> Result<RwLockWriteGuard<'_, bool>, &'static str> {
         self.0.try_write().map_err(|_| "database_busy")
     }
 }
@@ -23,7 +27,7 @@ mod tests {
 
     #[tokio::test]
     async fn exclusive_until_release() {
-        let gate = Gate(RwLock::new(()));
+        let gate = Gate::default();
         let first = gate.operation().unwrap();
         let second = gate.operation().unwrap();
         drop(first);

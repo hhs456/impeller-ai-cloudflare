@@ -2,7 +2,7 @@
 
 ## 交接摘要
 
-- **下一步 B5-2** B5-1 已建立程序內工作互斥。接續處理 LocalStore 關閉、WAL 與失敗重開。先讀[同步與備份導引](../architecture/sync-backup.md)及[資料導引](../architecture/local-data.md)，規劃回復點、置換與啟動復原。B3 仍待 Windows 選檔與 Android SAF 驗收。B6、S1 尚未開始。
+- **下一步 B5-3** B5-2 已完成程序內連線關閉與重開。接續建立、驗證完整回復點，新份驗證成功後才輪替，預設保留三份。先讀[同步與備份導引](../architecture/sync-backup.md)及[資料導引](../architecture/local-data.md)，規劃回復點、置換與啟動復原。B3 仍待 Windows 選檔與 Android SAF 驗收。B6、S1 尚未開始。
 - M1～M4 正式放行，不重新驗收。M5 4C、4D、R1 及 5A 已完成。R1 提交 `9e75c8d`，5A 提交 `04c217a`，SQLite schema v12。
 - P0 已核對 5A 六檔。提交時的 Roadmap 完整保留於 [v1.0 封存](local-first-roadmap-v1.md)。
 - 本文件為主要進度依據。舊版封存含 4C～5A 驗證證據，舊順序與下一步已失效。[產品原案](../../.kilo/plans/1797739480875-local-first-product.md)及[救援計畫](../../.kilo/plans/1797761617917-recover-local-first-m4-m6.md)保留作歷史參照。未調整的產品能力及安全門檻繼續有效。舊行為基準為 `a5bfda1dec016a1909100bf71b6570e0cd16bafa`。
@@ -138,3 +138,4 @@
 - B4｜獨立暫存庫、摘要與大小限制、schema 11 邏輯資料升級至 12、完整性與關聯檢查、原生預覽。Windows 離線 Rust 7 項通過（新增 5、升級回歸 2），另有讀寫共用上限及輸出回歸 2 項通過。含重算摘要後的錯誤引用、版本鏈、固定批次逐位元組重建及現庫隔離。上限暫定 512 MiB／行 64 MiB。尚未驗證 Android 記憶體峰值、實體大檔及平台讀取。
 
 - B5-1｜原生工作與還原互斥。Windows 離線 Rust restore_gate:: 1 項通過，涵蓋多工作、跨 await、排他衝突及釋放。尚無置換呼叫端，未驗證實際 IPC 競爭、跨程序鎖、回復點、故障復原及新身分。
+- B5-2｜LocalStore 可關閉及重開。Windows 離線 Rust 5 項通過（WAL 讀者阻擋與重試、操作失敗重開、缺檔停用、互斥與工作區查詢）。尚未接入置換，未涵蓋跨程序排他、實際磁碟滿、斷電、啟動復原與 Android。

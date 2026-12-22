@@ -10,9 +10,10 @@
 
 ## 連線生命週期
 
-LocalStore::open 建立單一 Mutex<Connection>，configure 啟用 WAL，再執行 migrate。semantic_index 只限制索引工作。生成與索引在等待網路時可放開 SQLite 鎖，完成後仍會寫入。另有備份唯讀連線，換庫須先取得[程序內排他權](sync-backup.md)。
+LocalStore::open 建立單一 LiveConnection，configure 啟用 WAL，再執行 migrate。semantic_index 只限制索引工作。生成與索引在等待網路時可放開 SQLite 鎖，完成後仍會寫入。另有備份唯讀連線，換庫須先取得[程序內排他權](sync-backup.md)。
 
-B5-2 待處理顯式關閉、WAL checkpoint 忙碌與失敗重開。啟動復原須早於 setup 中的 LocalStore::open，避免缺檔時建立空庫。不得只搬移活動中的主檔或直接刪除 WAL。
+[lifecycle.rs](../../src-tauri/src/local_db/lifecycle.rs) 的 with_closed_database 先取得程序內排他權，再嘗試鎖定連線。交易未結束、wal_checkpoint(TRUNCATE) 未回傳三個零或 close 失敗均不得進入維護操作。操作期間持有鎖，不得回呼 LocalStore。操作成功或失敗都須留下完整可開啟的正本。reopen 僅讀寫既有 v12 庫，重設外鍵與 WAL，不建立或遷移。重開失敗時連線保持空缺，GATE 拒絕一般請求及備份。測試篩選 local_db::lifecycle::。
+啟動復原須早於 setup 中的 LocalStore::open，避免缺檔時建立空庫。不得只搬移活動中的主檔或直接刪除 WAL。
 
 ## 寫入邊界
 

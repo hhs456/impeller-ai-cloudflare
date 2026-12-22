@@ -7,6 +7,7 @@ use uuid::Uuid;
 
 mod backup;
 pub(crate) use backup::archive::write_archive;
+mod lifecycle;
 mod migration;
 mod notes;
 mod search;
@@ -70,7 +71,7 @@ pub struct ApiReply {
 }
 
 pub struct LocalStore {
-    connection: std::sync::Mutex<Connection>,
+    connection: lifecycle::LiveConnection,
     semantic_index: tokio::sync::Mutex<()>,
 }
 
@@ -133,7 +134,7 @@ impl LocalStore {
         configure(&connection)?;
         migrate(&connection)?;
         Ok(Self {
-            connection: std::sync::Mutex::new(connection),
+            connection: lifecycle::LiveConnection::new(path, connection),
             semantic_index: tokio::sync::Mutex::new(()),
         })
     }
