@@ -10,7 +10,7 @@ import { initialsOf, modKeyLabel } from "../lib/utils";
 import type { AppController } from "../lib/useApp";
 
 export function Topbar({ app, backup }: { app: AppController; backup: ReturnType<typeof useBackupRestore> }) {
-  const [syncOpen, setSyncOpen] = useState(false);
+  const [syncOpen, setSyncOpen] = useState(() => !!sessionStorage.getItem("impeller.sync.summary"));
   const isNative = import.meta.env.MODE === "native";
   const workspaces = app.bootstrap?.workspaces ?? [];
   const options = workspaces.map((workspace) => ({

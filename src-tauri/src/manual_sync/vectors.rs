@@ -1,0 +1,140 @@
+use super::{LocalStore, worker::Worker};
+use crate::local_db::semantic::cache;
+
+trait Remote {
+    fn check(&self, dataset: &str, keys: &[&str]) -> Result<Option<Vec<bool>>, ()>;
+    fn object(&self, dataset: &str, key: &str, bytes: Option<&[u8]>) -> Result<Vec<u8>, ()>;
+}
+impl Remote for Worker {
+    fn check(&self, dataset: &str, keys: &[&str]) -> Result<Option<Vec<bool>>, ()> {
+        let body = serde_json::to_vec(keys).map_err(|_| ())?;
+        self.request("vectors/check", dataset, None, Some((&body, None)))?
+            .map(|data| serde_json::from_slice(&data).map_err(|_| ()))
+            .transpose()
+    }
+    fn object(&self, dataset: &str, key: &str, bytes: Option<&[u8]>) -> Result<Vec<u8>, ()> {
+        self.request(
+            "vectors/object",
+            dataset,
+            Some(key),
+            bytes.map(|b| (b, None)),
+        )?
+        .ok_or(())
+    }
+}
+
+pub(super) fn exchange(store: &LocalStore, worker: &Worker, dataset: &str, upload: bool) -> String {
+    run(store, worker, dataset, upload)
+}
+
+fn run(store: &LocalStore, remote: &impl Remote, dataset: &str, upload: bool) -> String {
+    let Ok(items) = cache::candidates(store, upload) else {
+        return "向量清單讀取失敗。".into();
+    };
+    let (mut done, mut skipped, mut failed) = (0, 0, 0);
+    let mut warning = "";
+    'batches: for batch in items.chunks(32) {
+        let keys: Vec<_> = batch.iter().map(|item| item.key.as_str()).collect();
+        let exists = match remote.check(dataset, &keys) {
+            Ok(Some(flags)) if flags.len() == batch.len() => flags,
+            Ok(None) => {
+                warning = "伺服器尚未支援向量共享。";
+                break;
+            }
+            _ => {
+                warning = "向量查詢失敗，可再次同步。";
+                break;
+            }
+        };
+        for (item, exists) in batch.iter().zip(exists) {
+            if exists == upload {
+                skipped += 1;
+                continue;
+            }
+            let bytes = if upload {
+                match cache::export(store, item) {
+                    Ok(bytes) => Some(bytes),
+                    Err(_) => {
+                        failed += 1;
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
+            let Ok(data) = remote.object(dataset, &item.key, bytes.as_deref()) else {
+                failed += 1;
+                warning = "向量傳輸中斷，可再次同步。";
+                break 'batches;
+            };
+            if upload {
+                done += 1
+            } else {
+                match cache::import(store, item, &data) {
+                    Ok(true) => done += 1,
+                    Ok(false) => skipped += 1,
+                    Err(_) => failed += 1,
+                }
+            }
+        }
+    }
+    let action = if upload { "上傳" } else { "重用" };
+    let remaining = items.len() - done - skipped - failed;
+    let pending = cache::pending(store)
+        .map(|n| n.to_string())
+        .unwrap_or_else(|_| "未知".into());
+    format!(
+        "向量{action} {done} 篇，略過 {skipped} 篇，失敗 {failed} 篇，未處理 {remaining} 篇，待建立 {pending} 篇。{warning}"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+
+    #[derive(Default)]
+    struct Fake {
+        object: RefCell<Option<(String, Vec<u8>)>>,
+        interrupt: Cell<bool>,
+    }
+
+    impl Remote for Fake {
+        fn check(&self, _: &str, keys: &[&str]) -> Result<Option<Vec<bool>>, ()> {
+            Ok(Some(
+                keys.iter()
+                    .map(|key| self.object.borrow().as_ref().is_some_and(|(k, _)| k == key))
+                    .collect(),
+            ))
+        }
+        fn object(&self, _: &str, key: &str, bytes: Option<&[u8]>) -> Result<Vec<u8>, ()> {
+            if self.interrupt.replace(false) {
+                return Err(());
+            }
+            if let Some(bytes) = bytes {
+                assert!(
+                    self.object
+                        .replace(Some((key.into(), bytes.to_vec())))
+                        .is_none()
+                );
+                Ok(vec![])
+            } else {
+                Ok(self.object.borrow().as_ref().unwrap().1.clone())
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn vector_cache_resume() {
+        let (a, b, _) = cache::tests::pair().await;
+        let remote = Fake::default();
+        let dataset = a.sync_identity().unwrap();
+        assert!(run(&a, &remote, &dataset, true).contains("上傳 1 篇"));
+        assert!(run(&a, &remote, &dataset, true).contains("略過 1 篇"));
+        remote.interrupt.set(true);
+        assert!(run(&b, &remote, &dataset, false).contains("中斷"));
+        assert_eq!(cache::pending(&b).unwrap(), 1);
+        assert!(run(&b, &remote, &dataset, false).contains("重用 1 篇"));
+        assert_eq!(cache::pending(&b).unwrap(), 0);
+    }
+}

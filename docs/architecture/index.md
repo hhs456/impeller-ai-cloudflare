@@ -18,7 +18,8 @@
 | 編輯、切換、草稿 | [useApp.ts](../../src/lib/useApp.ts) → [editor-history.ts](../../src/lib/editor-history.ts) → [api.ts](../../src/lib/api.ts) | [前端](frontend.md) |
 | 筆記改名、別名、Wiki | [native-wiki-preview.ts](../../src/lib/native-wiki-preview.ts) → [notes.rs](../../src-tauri/src/local_db/notes.rs) → [wiki.rs](../../src-tauri/src/local_db/wiki.rs) → [wiki-impact.ts](../../shared/wiki-impact.ts) → [sync_outbox.rs](../../src-tauri/src/sync_outbox.rs) | [資料](local-data.md) |
 | 離線索引與反向連結 | [啟動與異動](../../src/lib/useApp.ts) → [索引管理](../../src-tauri/src/local_db/indexes.rs) → [原生解析](../../src-tauri/wiki-check.ts) → [標籤投影](../../shared/local-tags.ts) | GET /api/workspaces/{id}/indexes 補齊、POST 強制重建。local_wiki_sources 為可丟棄快取，不參與同步與可攜備份。 |
-| 向量模型目錄與選擇 | [EmbeddingModelPicker](../../src/views/EmbeddingModelPicker.tsx) → [原生模型目錄](../../src-tauri/src/embedding_models.rs) | GET 讀本機、POST 更新公開目錄。semantic_preferences 為裝置設定。note_embedding_chunks 保存切塊文字與向量，不進 R2 或可攜備份。 |
+| 向量模型目錄與選擇 | [EmbeddingModelPicker](../../src/views/EmbeddingModelPicker.tsx) → [原生模型目錄](../../src-tauri/src/embedding_models.rs) | GET 讀本機、POST 更新公開目錄。semantic_preferences 為裝置設定。note_embedding_chunks 保存切塊文字與向量，可攜備份不含此表。啟用共享後只交換向量與驗證資料。 |
+| 手動向量共享 | [交換流程](../../src-tauri/src/manual_sync/vectors.rs) → [原生快取](../../src-tauri/src/semantic_cache.rs) → [Worker](../../worker/vector-cache.ts) | 見[向量共享](sync-backup.md#語意向量共享)。 |
 | 索引管理與語意批次 | [設定](../../src/views/IndexSettings.tsx) → [批次](../../src/lib/semantic-batch.ts) → [原生向量](../../src-tauri/src/native_semantic.rs) | 手動逐篇呼叫，原生端以模型、切塊版本及筆記修訂判定進度。 |
 | 標籤與索引 | [native-tags.ts](../../src/lib/native-tags.ts) → [tags.rs](../../src-tauri/src/local_db/tags.rs) → [sync_outbox.rs](../../src-tauri/src/sync_outbox.rs) | [資料](local-data.md) |
 | 工作區移轉 | [native-agent.ts](../../src/lib/native-agent.ts) → [local_db.rs](../../src-tauri/src/local_db.rs) → [sync_outbox.rs](../../src-tauri/src/sync_outbox.rs) | [資料](local-data.md) |

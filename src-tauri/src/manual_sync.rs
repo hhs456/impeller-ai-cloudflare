@@ -11,6 +11,7 @@ use std::time::Duration;
 use tauri::{Manager, WebviewWindow};
 use tauri_plugin_keyring_store::KeyringExt;
 mod worker;
+mod vectors;
 static REVIEW: std::sync::Mutex<Option<(String, String, String, Vec<String>)>> =
     std::sync::Mutex::new(None);
 
@@ -97,8 +98,9 @@ pub(crate) async fn manual_sync(
     } else {
         "下載並套用雲端變更"
     };
+    let sharing = if config.vectors { "包含所有工作區目前模型的語意向量。\n" } else { "" };
     let message = format!(
-        "{action}\n{details}伺服器 {origin}\n資料集 {dataset}\n服務端可讀取同步內容。僅確認您信任的伺服器。"
+        "{action}\n{sharing}{details}伺服器 {origin}\n資料集 {dataset}\n服務端可讀取同步內容。僅確認您信任的伺服器。"
     );
     if !backup_preview::confirm_sync(window.clone(), message).await? {
         return Ok("cancelled".into());
@@ -154,6 +156,10 @@ pub(crate) async fn manual_sync(
             };
             format!("downloaded:{n}")
         };
+        let result = if config.vectors {
+            let summary = vectors::exchange(&store, &provider, &dataset, upload);
+            format!("{result}|{summary}")
+        } else { result };
         config.last_sync = Some(std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64);
         if store.put_sync_settings(&config).is_err() {

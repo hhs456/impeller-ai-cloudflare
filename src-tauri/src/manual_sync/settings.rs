@@ -17,6 +17,7 @@ pub(crate) async fn save_sync_settings(
     origin: String,
     dataset: String,
     token: String,
+    vectors: Option<bool>,
 ) -> Result<(), &'static str> {
     validate(&origin, &dataset, &token)?;
     tauri::async_runtime::spawn_blocking(move || {
@@ -48,6 +49,7 @@ pub(crate) async fn save_sync_settings(
         store.put_sync_settings(&SyncSettings {
             origin,
             dataset,
+            vectors: vectors.unwrap_or(false),
             last_sync,
         })
     })

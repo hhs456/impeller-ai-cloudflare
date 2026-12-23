@@ -9,7 +9,7 @@ pub(super) struct Worker {
 }
 
 impl Worker {
-    fn request(
+    pub(super) fn request(
         &self,
         path: &str,
         dataset: &str,
@@ -22,7 +22,9 @@ impl Worker {
         if let Some(id) = id {
             url.query_pairs_mut().append_pair("id", id);
         }
-        let request = if let Some((data, parent)) = body {
+        let request = if path == "vectors/object" && body.is_some() {
+            self.client.put(url).body(body.unwrap().0.to_vec())
+        } else if let Some((data, parent)) = body {
             if let Some(p) = parent {
                 url.query_pairs_mut().append_pair("parent", p);
             }
@@ -36,13 +38,18 @@ impl Worker {
                 .send()
                 .await
                 .map_err(|_| ())?;
+            if path == "vectors/check" && matches!(response.status().as_u16(), 400 | 404) {
+                return Ok(None);
+            }
             if response.status().as_u16() == 409 && path == "commit" {
                 return Ok(None);
             }
             if response.status().as_u16() != 200 {
                 return Err(());
             }
-            let max = if path == "fetch" {
+            let max = if path == "vectors/object" {
+                1024 * 1024
+            } else if path == "fetch" {
                 64 * 1024 * 1024
             } else {
                 1024

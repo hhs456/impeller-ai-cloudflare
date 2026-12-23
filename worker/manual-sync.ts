@@ -1,3 +1,5 @@
+import { vectors } from "./vector-cache";
+
 // Dedicated private Worker. The bucket is never exposed to the WebView.
 interface Env {
   SYNC: R2Bucket;
@@ -17,6 +19,9 @@ export default {
     const url = new URL(request.url);
     if (!env.DATASET || url.searchParams.get("dataset") !== env.DATASET) return deny(403);
     const prefix = "v1/" + encodeURIComponent(env.DATASET) + "/";
+    if (url.pathname.startsWith("/vectors/")) {
+      return vectors(request, url, env.SYNC, prefix + "vectors/v1/");
+    }
     const key = prefix + "chain";
     const index = await env.SYNC.get(key);
     const chain = index ? await index.json<Entry[]>() : [];

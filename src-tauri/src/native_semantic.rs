@@ -15,6 +15,9 @@ pub(crate) mod similarity;
 #[path = "embedding_models.rs"]
 pub(crate) mod models;
 
+#[path = "semantic_cache.rs"]
+pub(crate) mod cache;
+
 const TOP_CHUNKS: usize = 10;
 const CHUNK_SIZE: usize = 1200;
 const MAX_CHUNKS: usize = 32;
@@ -381,28 +384,29 @@ async fn index_next(
         tx.execute("UPDATE semantic_preferences SET dimensions=?1 WHERE id=1", [width]).map_err(db_error)?;
         s.dimensions = width;
     }
+    let vectors: Vec<Vec<u8>> = chunks.iter().map(|text| previous[text].iter().flat_map(|v| v.to_le_bytes()).collect()).collect();
+    write_chunks(&tx, &note, &s, &chunks, &vectors).map_err(db_error)?;
+    tx.commit().map_err(db_error)?;
+    status(&db, workspace, &s).map_err(db_error)
+}
+
+fn write_chunks(tx: &rusqlite::Transaction<'_>, note: &SemanticNote, s: &Settings, chunks: &[String], vectors: &[Vec<u8>]) -> rusqlite::Result<()> {
     tx.execute(
         "DELETE FROM note_embedding_chunks WHERE note_id=?1 AND provider=?2 AND model_id=?3",
         params![note.id,s.provider,s.model],
-    )
-    .map_err(db_error)?;
+    )?;
     for (index, text) in chunks.iter().enumerate() {
-        let bytes = previous[text]
-            .iter()
-            .flat_map(|v| v.to_le_bytes())
-            .collect::<Vec<_>>();
+        let bytes = &vectors[index];
         tx.execute("INSERT INTO note_embedding_chunks(id, workspace_id, note_id, note_version, revision_id, provider, model_id,
             dimensions, chunker_version, chunk_index, chunk_text, vector) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
             params![Uuid::new_v4().to_string(), note.workspace_id, note.id, note.version, note.revision_id, s.provider, s.model,
-                s.dimensions, s.chunker, index, text, bytes]).map_err(db_error)?;
+                s.dimensions, s.chunker, index, text, bytes])?;
     }
     tx.execute(
         "UPDATE notes SET embedding_status = 'ready' WHERE id = ?1",
         [&note.id],
-    )
-    .map_err(db_error)?;
-    tx.commit().map_err(db_error)?;
-    status(&db, workspace, &s).map_err(db_error)
+    )?;
+    Ok(())
 }
 
 #[derive(PartialEq, Eq)]

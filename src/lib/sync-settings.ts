@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 
-export type SyncConfig = { origin: string; dataset: string; lastSync: number | null };
+export type SyncConfig = { origin: string; dataset: string; vectors: boolean; lastSync: number | null };
 export const loadSyncSettings = () => invoke<SyncConfig | null>("load_sync_settings");
 
 export const errors: Record<string, string> = {

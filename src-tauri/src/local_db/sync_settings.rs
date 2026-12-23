@@ -6,6 +6,8 @@ use rusqlite::OptionalExtension;
 pub(crate) struct SyncSettings {
     pub origin: String,
     pub dataset: String,
+    #[serde(default)]
+    pub vectors: bool,
     pub last_sync: Option<u64>,
 }
 
@@ -47,6 +49,7 @@ fn sync_settings_survive_reopen() {
             .put_sync_settings(&SyncSettings {
                 origin: "https://sync.invalid".into(),
                 dataset: "demo".into(),
+                vectors: true,
                 last_sync: Some(123),
             })
             .unwrap();
@@ -56,6 +59,7 @@ fn sync_settings_survive_reopen() {
         .sync_settings()
         .unwrap()
         .unwrap();
+    assert!(config.vectors);
     assert_eq!(config.origin, "https://sync.invalid");
     assert_eq!(config.dataset, "demo");
     assert_eq!(config.last_sync, Some(123));

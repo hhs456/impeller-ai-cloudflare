@@ -6,6 +6,7 @@ import { errors, loadSyncSettings } from "../lib/sync-settings";
 export function SyncSettings({ datasetId }: { datasetId: string }) {
   const [origin, setOrigin] = useState("");
   const [dataset, setDataset] = useState(datasetId);
+  const [vectors, setVectors] = useState(false);
   const [token, setToken] = useState("");
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(true);
@@ -14,6 +15,7 @@ export function SyncSettings({ datasetId }: { datasetId: string }) {
     void loadSyncSettings().then(config => {
       setOrigin(config?.origin ?? localStorage.getItem("impeller.sync.origin") ?? "");
       setDataset(config?.dataset ?? datasetId);
+      setVectors(config?.vectors ?? false);
       setBusy(false);
     }).catch(() => setMessage(errors.storage));
   }, [datasetId]);
@@ -23,7 +25,7 @@ export function SyncSettings({ datasetId }: { datasetId: string }) {
     setMessage("");
     const server = origin.trim().replace(/\/+$/, "");
     try {
-      await invoke("save_sync_settings", { origin: server, dataset: dataset.trim(), token: token.trim() });
+      await invoke("save_sync_settings", { origin: server, dataset: dataset.trim(), token: token.trim(), vectors });
       setOrigin(server);
       setDataset(dataset.trim());
       setToken("");
@@ -44,6 +46,8 @@ export function SyncSettings({ datasetId }: { datasetId: string }) {
       <label>資料集 ID<input style={{ width: "100%" }} value={dataset} disabled={busy} onChange={e => { setDataset(e.target.value); setToken(""); }} /></label>
       <label>裝置權杖<input style={{ width: "100%" }} type="password" autoComplete="off" placeholder="已儲存可留空" value={token} disabled={busy} onChange={e => setToken(e.target.value)} /></label>
       <p className="card-desc">權杖只存入系統憑證庫。相同伺服器與資料集已存有權杖時可留空。</p>
+      <label><input type="checkbox" checked={vectors} disabled={busy} onChange={e => setVectors(e.target.checked)} /> 同步語意向量</label>
+      <p className="card-desc">手動同步時交換所有工作區目前模型的向量，減少重複建立索引的費用。服務端可讀取向量，關閉後仍會保留已上傳的快取。</p>
       <Button variant="primary" disabled={busy || !origin.trim() || !dataset.trim()} onClick={() => void save()}>儲存同步設定</Button>
       <span role="status">{message}</span>
     </section>

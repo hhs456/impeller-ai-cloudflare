@@ -15,7 +15,8 @@ export function ManualSync({ app, close }: { app: AppController; close: () => vo
   useEffect(() => {
     void loadSyncSettings().then(setConfig).catch(() => setMessage(errors.storage));
   }, []);
-  const [message, setMessage] = useState("");
+  const [message, setMessage] = useState(() => sessionStorage.getItem("impeller.sync.summary") ?? "");
+  useEffect(() => { sessionStorage.removeItem("impeller.sync.summary"); }, []);
   const [busy, setBusy] = useState(false);
 
   const [review, setReview] = useState("");
@@ -30,16 +31,22 @@ export function ManualSync({ app, close }: { app: AppController; close: () => vo
       if (result === "cancelled") { setMessage("已取消。"); return; }
       if (result.startsWith("review:")) { setReview(result.slice(7)); setMessage("筆記有雙方修改。請選擇下列筆記要採用的版本。"); return; }
       await loadSyncSettings().then(setConfig).catch(() => setConfig(undefined));
-      const [action, count] = result.split(":");
+      const [base, summary] = result.replace(/:unsaved$/, "").split("|");
+      const [action, count] = base.split(":");
       const warning = result.endsWith(":unsaved") ? " 同步時間未儲存。" : "";
-      if (action === "downloaded" && Number(count) > 0) {
+      const details = (summary ? " " + summary : "") + warning;
+      if (action === "downloaded" && (Number(count) > 0 || summary)) {
+        if (summary) {
+          try { sessionStorage.setItem("impeller.sync.summary", "已下載 " + count + " 項變更。" + details); }
+          catch { /* The database has already changed. Always reload. */ }
+        }
         const scope = app.bootstrap?.identity.cacheScope;
         if (scope) await invalidateNoteSnapshots(scope, undefined, true).catch(() => {});
         window.location.reload();
         return;
       }
       setMessage((action === "uploaded" ? `已上傳一批，共 ${count} 項變更。可再次上傳剩餘批次。`
-        : upload ? "沒有待送變更。" : "沒有新的雲端變更。") + warning);
+        : upload ? "沒有待送變更。" : "沒有新的雲端變更。") + details);
     } catch (cause) {
       setMessage(errors[String(cause)] ?? "同步未完成，請確認資料及連線後重試。");
     } finally {
