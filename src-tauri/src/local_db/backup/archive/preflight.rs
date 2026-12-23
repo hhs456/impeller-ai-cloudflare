@@ -11,6 +11,8 @@ use std::io::{BufRead, BufReader, Read};
 mod tests;
 mod restore;
 mod validate;
+#[cfg(feature = "d1-import")]
+pub(crate) mod d1;
 
 use super::{MAX_BYTES, MAX_LINE};
 

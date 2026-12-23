@@ -131,7 +131,7 @@ export function ChatPanel({ app }: { app: AppController }) {
           description={<>對話會記住自己使用的模型與檢索開關，不會被全域預設覆寫。</>}
           action={<>
             <Button variant="primary" icon={<MessageSquarePlus />} onClick={() => void app.newConversation()}>新對話</Button>
-            {!app.openrouterReady && <small className="chat-warn">尚未設定 OpenRouter 憑證，請先到 AI 設定輸入並測試 Key。</small>}
+            {!app.openrouterReady && <small className="chat-warn">尚未設定 OpenRouter 憑證，請先到「設定」輸入並測試 Key。</small>}
             {app.workspaceConversations.length > 0 && (
               <Select
                 value=""
@@ -349,8 +349,8 @@ function Composer({ app }: { app: AppController }) {
               label="網路"
               active={conversation ? Boolean(conversation.web_enabled) : app.preWebEnabled}
               disabled={webDisabled}
-              disabledReason={webDisabled ? "需先在 AI 設定完成 Tavily 憑證" : undefined}
-              title={!tavilyReady ? "需先在 AI 設定完成 Tavily 憑證" : conversation?.web_enabled ? "本對話允許公開網路搜尋；點擊停用" : app.preWebEnabled ? "新對話預設啟用網路搜尋；點擊停用" : "網路搜尋關閉；明確要求時需逐次同意"}
+              disabledReason={webDisabled ? "需先在「設定」完成 Tavily 憑證" : undefined}
+              title={!tavilyReady ? "需先在「設定」完成 Tavily 憑證" : conversation?.web_enabled ? "本對話允許公開網路搜尋；點擊停用" : app.preWebEnabled ? "新對話預設啟用網路搜尋；點擊停用" : "網路搜尋關閉；明確要求時需逐次同意"}
               onClick={() => conversation
                 ? void app.updateConversation({ webEnabled: !conversation.web_enabled })
                 : app.setPreWebEnabled((value) => !value)}

@@ -6,6 +6,8 @@ use std::path::Path;
 use uuid::Uuid;
 
 mod backup;
+#[cfg(feature = "d1-import")]
+pub use backup::archive::preflight::d1::run_d1_import;
 mod restore_policy;
 use restore_policy::restore_offline;
 pub(crate) use backup::archive::{preflight, write_archive};
@@ -16,6 +18,8 @@ mod notes;
 mod recovery;
 mod search;
 mod settings;
+mod sync_settings;
+pub(crate) use sync_settings::SyncSettings;
 mod tags;
 mod wiki;
 mod workspace;

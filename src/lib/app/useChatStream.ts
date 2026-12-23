@@ -168,7 +168,7 @@ export function useChatStream(appState: Pick<ReturnType<typeof useAppState>,
         layout: isMobileLayout ? "mobile" : "desktop",
         page: settingsOpen ? "settings" : workspaceId ? "workspace" : "welcome",
         ...(isMobileLayout ? { panel: mobilePanel } : {}),
-        ...(settingsOpen ? { settingsTab } : {}),
+        ...(settingsOpen && settingsTab !== "sync" ? { settingsTab } : {}),
         ...(selectedWorkspace ? { workspaceName: selectedWorkspace.name } : {}),
         ...(selectedNote ? { noteTitle: selectedNote.title, hasUnsavedChanges: hasDirtyDraft() } : {}),
         ...(targetConversation ? {

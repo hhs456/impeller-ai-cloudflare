@@ -1092,7 +1092,8 @@
   .note-chat-anchor span { width: 100%; margin-left: 0; }
   .chat-foot { align-items: flex-start; font-size: 10px; line-height: 1.5; }
   .settings-hero { padding: var(--sp-4) var(--sp-3); }
-  .settings-hero .segmented { width: 100%; }
+  .settings-hero .segmented { width: 100%; flex-wrap: wrap; }
+  .settings-hero .segmented svg { display: none; }
   .settings-hero .segmented button { flex: 1; padding: 5px 4px; font-size: var(--fs-2xs); }
   .settings-body, .settings-alert { padding-inline: 0; margin-inline: 0; }
   .settings-body { padding: var(--sp-3) var(--sp-3) var(--sp-5); }

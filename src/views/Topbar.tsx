@@ -66,7 +66,7 @@ export function Topbar({ app, backup }: { app: AppController; backup: ReturnType
         />
 
         <IconButton
-          label="AI 設定"
+          label="設定"
           icon={<Settings />}
           variant="secondary"
           onClick={() => {
@@ -126,7 +126,7 @@ export function Topbar({ app, backup }: { app: AppController; backup: ReturnType
                 app.setSettingsOpen(true);
               }}
             >
-              AI 設定
+              設定
             </MenuItem>
             <MenuSeparator />
             <MenuItem

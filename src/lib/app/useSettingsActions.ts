@@ -1,4 +1,5 @@
 import { useCallback } from "react";
+import { verifyCredential } from "../verify-credential";
 import { api } from "../api";
 import type { Provider, SettingsPayload } from "../types";
 import type { useAppState } from "./useAppState";
@@ -28,21 +29,20 @@ export function useSettingsActions(appState: Pick<ReturnType<typeof useAppState>
     if (!key) { toast({ tone: "warning", title: "請先輸入要儲存的 Key" }); return; }
     const label = provider === "openrouter" ? "OpenRouter" : "Tavily";
     setCredentialBusy(provider);
+    setCredentialKeys((current) => ({ ...current, [provider]: "" }));
     try {
-      await api<{ ok: true }>(`/api/settings/credentials/${provider}`, { method: "POST", body: JSON.stringify({ key }) });
-      setCredentialKeys((current) => ({ ...current, [provider]: "" }));
-      await api<{ ok: true }>(`/api/settings/credentials/${provider}/test`, { method: "POST", body: "{}" });
-      const result = await api<SettingsPayload>("/api/settings");
-      setBootstrap((current) => (current ? { ...current, settings: result } : current));
+      const credential = await verifyCredential(provider, key, import.meta.env.MODE === "native");
+      setBootstrap((current) => current && ({
+        ...current,
+        settings: {
+          ...current.settings,
+          credentials: { ...current.settings.credentials, [provider]: credential }
+        }
+      }));
       toast({ tone: "success", title: `${label} Key 已驗證並啟用` });
       if (provider === "openrouter") void refreshModelCatalog();
     } catch (cause) {
-      setCredentialKeys((current) => ({ ...current, [provider]: "" }));
-      toast({ tone: "error", title: `${label} Key 驗證失敗`, detail: `${cause instanceof Error ? cause.message : "未知錯誤"} 原本有效的 Key 未變更。` });
-      try {
-        const result = await api<SettingsPayload>("/api/settings");
-        setBootstrap((current) => (current ? { ...current, settings: result } : current));
-      } catch { /* keep current status when refresh fails */ }
+      toast({ tone: "error", title: `${label} Key 設定未完成`, detail: cause instanceof Error ? cause.message : "無法確認儲存狀態。" });
     } finally { setCredentialBusy(""); }
   }, [credentialKeys, refreshModelCatalog, toast]);
 

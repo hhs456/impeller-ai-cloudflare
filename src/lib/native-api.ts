@@ -113,11 +113,26 @@ function chatStreamRequest(init?: RequestInit) {
 
 async function localRequest(path: string, init?: RequestInit) {
   try {
-    const reply = await invoke<NativeReply>("local_api_request", {
+    const request = invoke<NativeReply>("local_api_request", {
       path,
       method: init?.method ?? "GET",
       body: typeof init?.body === "string" ? init.body : null
     });
+    // End the tracked credential wait if Android loses its IPC callback.
+    // The native GATE still guards any unfinished operation.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let reply: NativeReply;
+    try {
+      reply = path.startsWith("/api/settings/credentials/") && path.endsWith("/test")
+        ? await Promise.race([request, new Promise<NativeReply>(resolve => {
+          timer = setTimeout(() => resolve({
+            status: 504, body: { error: "原生服務回應逾時，請重新啟動 App 確認憑證狀態。" }
+          }), 30_000);
+        })])
+        : await request;
+    } finally {
+      clearTimeout(timer);
+    }
     return Response.json(reply.body, { status: reply.status, headers: { "cache-control": "no-store" } });
   } catch (cause) {
     const isCredentialRequest = path.startsWith("/api/settings/credentials");

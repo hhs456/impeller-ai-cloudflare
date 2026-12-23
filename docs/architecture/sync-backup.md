@@ -2,7 +2,7 @@
 
 ## 手動同步
 
-頭像 → 手動同步。前端入口為 `ManualSync.tsx`。原生 `manual_sync.rs` 驗證 HTTPS 來源、資料集及裝置權杖，經原生確認後執行。權杖以來源與資料集區分，成功後存入系統憑證庫。還原後的離線隔離仍有效。
+頭像 → 設定 → 同步（`SyncSettings.tsx`）。`manual_sync/settings.rs` 離線驗證格式，依 HTTPS 來源與資料集將權杖存入系統憑證庫，留空沿用同一組憑證。舊版使用者需儲存一次。來源、資料集與上次成功時間存於 `local_meta.sync_settings`（鍵名 sync_settings），不隨邏輯備份匯出。頭像 → 手動同步（`ManualSync.tsx`）選上傳或下載。`manual_sync.rs` 讀取已存設定並經原生確認後連線。每次成功操作含無變更都更新時間，單批成功仍可能有待送變更。還原後的離線隔離仍有效。
 
 - 伺服器需另外設定，未隨 App 部署。專用 [Worker](../../worker/manual-sync.ts) 使用 [Wrangler 範例](../../wrangler.sync.example.jsonc)。將 DATASET 設為來源裝置的資料集 ID，SYNC 綁定專用私有 R2 bucket。以 Worker secret DEVICE_TOKENS 設定每台裝置各自的高熵隨機權杖，至少 32 個隨機位元組以無填充 base64url 編碼，多組用逗號隔開。移除該權杖即可撤銷。不得使用 Cloudflare 管理金鑰當裝置權杖。
 - 兩端輸入相同 HTTPS 來源（不含路徑）及資料集 ID，各用自己的權杖。來源端按上傳，若有多批則再按直到沒有待送。新裝置在空白庫按下載，成功後一起寫入資料集 ID 和進度。已綁定的庫拒絕切換端點。上傳發現遠端領先會提示先下載。下載不順帶上傳。

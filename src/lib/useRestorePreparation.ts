@@ -22,6 +22,15 @@ export function useRestorePreparation(app: AppController, preview: object | null
   return {
     frozen,
     workPending: hasActiveWork(app),
+    blockedReason: () => {
+      if (app.credentialBusy) return "正在驗證 API Key，請稍後再試。";
+      const drafts = restoreDraftBlockers(app, app.bootstrap?.settings.preferences);
+      if (drafts.length) return `請先儲存或清除未完成的內容（${drafts.join("、")}）。`;
+      if (app.hasPendingEdits()) return "請先完成筆記或標籤的儲存。";
+      if (app.modelLoading) return "正在載入模型清單，請稍後再試。";
+      if (restoreWork.busy()) return "本機請求仍在進行，請稍後再試。";
+      return "其他工作尚未完成，請稍後再試。";
+    },
     // Never release
     // after success or an unknown outcome, even if the preview unmounts.
     prepareRestore: () => restoreWork.prepare(() =>

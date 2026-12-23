@@ -7,7 +7,12 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 
 class MainActivity : TauriActivity() {
+  private external fun initTls(context: android.content.Context)
+
   override fun onCreate(savedInstanceState: Bundle?) {
+    // Load the same library as Wry before its startup callbacks can issue HTTPS requests.
+    System.loadLibrary("impeller_ai_lib")
+    initTls(applicationContext)
     enableEdgeToEdge()
     super.onCreate(savedInstanceState)
 

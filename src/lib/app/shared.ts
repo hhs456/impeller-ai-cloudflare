@@ -2,7 +2,7 @@ import { ApiError } from "../api";
 import type { Message, Note } from "../types";
 import type { useDialogs } from "../useDialogs";
 
-export type SettingsTab = "providers" | "models" | "generation";
+export type SettingsTab = "providers" | "models" | "generation" | "sync";
 export type DialogActions = Pick<ReturnType<typeof useDialogs>, "prompt" | "confirm" | "choose">;
 export type Backlink = Pick<Note, "id" | "path" | "title">;
 export type WikiImpact = { status: "checking" | "clear" } | { status: "blocked"; error: ApiError };

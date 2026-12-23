@@ -60,12 +60,8 @@ pub async fn credential_configured(app: &AppHandle, provider: &str) -> bool {
         .is_ok_and(|credential| credential.is_some())
 }
 
-async fn write_credential(app: AppHandle, account: String, value: String) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || app.keyring().store.set_password(&account, &value))
-        .await
-        .map_err(|_| "無法將憑證寫入作業系統安全儲存區。".to_string())?
-        .map_err(|_| "無法將憑證寫入作業系統安全儲存區。".to_string())
-}
+// Keep the mutation lock until the OS write actually finishes, even after a timeout.
+static MUTATION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 async fn delete_credential(app: AppHandle, account: String) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || app.keyring().store.delete(&account))
@@ -99,9 +95,11 @@ pub async fn credential_request(
         return failure(400, "不支援的憑證供應商。");
     }
     let active_account = format!("{provider}.active");
-    let pending_account = format!("{provider}.pending");
+    let Ok(guard) = MUTATION.try_lock() else {
+        return failure(409, "正在處理憑證，請稍後再試。");
+    };
 
-    if method == "POST" && !is_test {
+    if method == "POST" && is_test {
         let Some(body) = body else {
             return failure(400, "Key 不可空白且不得超過 4,096 字元。");
         };
@@ -118,47 +116,33 @@ pub async fn credential_request(
         if key.is_empty() || key.len() > 4096 || key.chars().any(char::is_control) {
             return failure(400, "Key 不可空白且不得超過 4,096 字元。");
         }
-        return match write_credential(app.clone(), pending_account, key.to_string()).await {
-            Ok(()) => ApiReply {
-                status: 200,
-                body: json!({ "ok": true }),
-            },
-            Err(message) => failure(503, &message),
-        };
-    }
-
-    if method == "POST" && is_test {
-        let candidate = match read_credential(app.clone(), pending_account.clone()).await {
-            Ok(Some(candidate)) => candidate,
-            Ok(None) => return failure(409, "沒有待測試的候選 Key。"),
-            Err(message) => return failure(503, &message),
-        };
-        if !validate_credential(provider, &candidate).await {
-            let _ = delete_credential(app.clone(), pending_account.clone()).await;
-            return failure(
-                422,
-                "供應商未接受此 Key 或目前無法連線。原本有效的 Key 未變更，請檢查後重新輸入。",
-            );
+        // A failed validation never touches the active credential.
+        match tokio::time::timeout(Duration::from_secs(16), validate_credential(provider, key)).await {
+            Ok(Ok(())) => (),
+            Ok(Err(message)) => return failure(422, message),
+            Err(_) => return failure(504, "供應商驗證逾時，請檢查網路後重試。"),
         }
-        let pending = match read_credential(app.clone(), pending_account.clone()).await {
-            Ok(pending) => pending,
-            Err(message) => return failure(503, &message),
-        };
-        if pending.as_deref() != Some(candidate.as_str()) {
-            return failure(409, "候選 Key 已更新，請重新執行測試。");
-        }
-        if let Err(message) = write_credential(app.clone(), active_account, candidate).await {
-            return failure(503, &message);
-        }
-        let _ = delete_credential(app.clone(), pending_account).await;
+        let status = credential_status(Some(key));
+        let app = app.clone();
+        let candidate = key.to_owned();
+        let write = tauri::async_runtime::spawn_blocking(move || {
+            let _guard = guard;
+            app.keyring().store.set_password(&active_account, &candidate).is_ok()
+        });
+        let result = tokio::time::timeout(Duration::from_secs(8), write).await;
         model_cache.clear();
-        return ApiReply {
-            status: 200,
-            body: json!({ "ok": true, "credentials": credential_statuses(app).await }),
+        return match result {
+            Ok(Ok(true)) => ApiReply {
+                status: 200,
+                body: json!({ "ok": true, "credential": status }),
+            },
+            Err(_) => failure(504, "系統憑證庫寫入逾時，請重新啟動 App 確認儲存狀態。"),
+            _ => failure(503, "驗證已通過，但無法寫入系統憑證庫。"),
         };
     }
 
     if method == "DELETE" && !is_test {
+        let pending_account = format!("{provider}.pending");
         for account in [&pending_account, &active_account] {
             if let Err(message) = delete_credential(app.clone(), account.clone()).await {
                 return failure(503, &message);
@@ -174,13 +158,14 @@ pub async fn credential_request(
     failure(404, "找不到憑證路由。")
 }
 
-async fn validate_credential(provider: &str, candidate: &str) -> bool {
+async fn validate_credential(provider: &str, candidate: &str) -> Result<(), &'static str> {
     let client = match reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(6))
         .timeout(Duration::from_secs(15))
         .build()
     {
         Ok(client) => client,
-        Err(_) => return false,
+        Err(_) => return Err("無法初始化驗證連線。"),
     };
     let response = if provider == "openrouter" {
         client
@@ -200,7 +185,13 @@ async fn validate_credential(provider: &str, candidate: &str) -> bool {
             .send()
             .await
     };
-    response.is_ok_and(|response| response.status().is_success())
+    match response {
+        Ok(r) if r.status().is_success() => Ok(()),
+        Ok(r) if matches!(r.status().as_u16(), 401 | 403) => Err("供應商拒絕存取，請確認 Key 和權限。"),
+        Ok(_) => Err("供應商暫時無法完成驗證，請稍後重試。"),
+        Err(e) if e.is_timeout() => Err("供應商驗證逾時，請檢查網路後重試。"),
+        Err(_) => Err("無法連線至供應商，請檢查網路。"),
+    }
 }
 
 #[cfg(test)]

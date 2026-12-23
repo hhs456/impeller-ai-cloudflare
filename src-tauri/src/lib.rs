@@ -1,3 +1,8 @@
+#[cfg(feature = "d1-import")]
+pub use local_db::run_d1_import;
+
+#[cfg(target_os = "android")]
+mod android_tls;
 mod backup_export;
 mod backup_preview;
 mod database_owner;
@@ -32,6 +37,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             manual_sync::manual_sync,
+            manual_sync::settings::load_sync_settings,
+            manual_sync::settings::save_sync_settings,
             backup_export::export_backup,
             backup_preview::preview_backup,
             backup_preview::discard_backup_preview,

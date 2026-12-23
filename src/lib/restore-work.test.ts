@@ -73,3 +73,23 @@ it("waits for the tool reply even when the stream has already closed", async () 
   finish();
   await vi.waitFor(() => expect(restoreWork.busy()).toBe(false));
 });
+
+it("releases the sync blocker after a lost credential callback without clearing other work", async () => {
+  vi.useFakeTimers();
+  let finish!: () => void;
+  const other = restoreWork.run(() => new Promise<void>(resolve => { finish = resolve; }));
+  try {
+    invoke.mockReset().mockImplementationOnce(() => new Promise(() => {}));
+    const response = apiResponse("/api/settings/credentials/openrouter/test", { method: "POST", body: "{}" });
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect((await response).status).toBe(504);
+    expect(restoreWork.busy()).toBe(true);
+  } finally {
+    finish();
+    await other;
+    vi.useRealTimers();
+  }
+  const lease = await restoreWork.prepare(() => false);
+  expect(lease).not.toBeNull();
+  lease?.release();
+});

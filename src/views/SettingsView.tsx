@@ -10,6 +10,8 @@ import { formatCount, formatPrice } from "../lib/utils";
 import type { AppController } from "../lib/useApp";
 import type { CredentialState, Provider } from "../lib/types";
 
+import { SyncSettings } from "./SyncSettings";
+
 const TABS = [
   { value: "providers" as const, label: <><KeyRound size={14} strokeWidth={2} aria-hidden="true" />供應商憑證</> },
   { value: "models" as const, label: <><ServerCog size={14} strokeWidth={2} aria-hidden="true" />模型與預設</> },
@@ -39,14 +41,14 @@ export function SettingsView({ app }: { app: AppController }) {
             {app.openrouterReady ? "OpenRouter 已啟用" : "尚未設定 OpenRouter"}
           </Badge>
         </div>
-        <h1>AI 設定</h1>
+        <h1>設定</h1>
         <p>
           {nativeBuild
             ? "供應商憑證僅存放在此裝置的作業系統安全憑證儲存區，不會寫入 SQLite 或同步至伺服器。"
             : "憑證以 AES-GCM 加密後存放在你的私人 D1，跨裝置同步但不以明文落地。"}
           {" "}生成偏好儲存後立即生效，既有對話的模型與檢索開關不會被覆寫。
         </p>
-        <Segmented ariaLabel="設定分頁" value={app.settingsTab} options={TABS} onChange={app.setSettingsTab} />
+        <Segmented ariaLabel="設定分頁" value={app.settingsTab} options={nativeBuild ? [...TABS, { value: "sync" as const, label: <>同步</> }] : TABS} onChange={app.setSettingsTab} />
       </div>
 
       {!settings?.encryptionConfigured && (
@@ -60,12 +62,13 @@ export function SettingsView({ app }: { app: AppController }) {
       )}
 
       <div className="settings-body">
+        {nativeBuild && app.settingsTab === "sync" && <SyncSettings datasetId={app.bootstrap?.identity.datasetId ?? ""} />}
         {app.settingsTab === "providers" && <ProvidersTab app={app} nativeBuild={nativeBuild} />}
         {app.settingsTab === "models" && <ModelsTab app={app} />}
         {app.settingsTab === "generation" && draft && <GenerationTab app={app} />}
       </div>
 
-      {draft && (
+      {draft && app.settingsTab !== "sync" && (
         <div className="settings-savebar">
           <span className="savebar-state">
             {dirty ? <><span className="dot dot-warning" />有未儲存的變更</> : <><span className="dot dot-ok" />{nativeBuild ? "已儲存於本機" : "已與伺服器同步"}</>}
@@ -186,6 +189,7 @@ function ProviderCard({
         <div className="key-row">
           <input
             type="password"
+            disabled={app.credentialBusy !== ""}
             autoComplete="new-password"
             spellCheck={false}
             value={value}
@@ -204,7 +208,7 @@ function ProviderCard({
         </div>
       </Field>
       {state?.configured && (
-        <button type="button" className="danger-link" onClick={() => void app.deleteCredential(provider)}>
+        <button type="button" className="danger-link" disabled={app.credentialBusy !== ""} onClick={() => void app.deleteCredential(provider)}>
           <Trash2 size={13} strokeWidth={2} aria-hidden="true" />刪除已儲存的 {label} Key
         </button>
       )}
@@ -291,7 +295,7 @@ function ModelsTab({ app }: { app: AppController }) {
         {app.visibleModels.length > 150 && <p className="card-note">僅顯示前 150 個符合結果，請用搜尋縮小範圍。</p>}
       </section>
 
-      {draft && (
+      {draft && app.settingsTab !== "sync" && (
         <section className="card">
           <header className="card-head"><div><span className="card-kicker">檢索預設</span><h2>新對話的開關</h2></div></header>
           <Toggle

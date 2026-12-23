@@ -1814,9 +1814,11 @@ dependencies = [
 name = "impeller-ai"
 version = "0.1.0"
 dependencies = [
+ "jni 0.22.5",
  "reqwest",
  "rquickjs",
  "rusqlite",
+ "rustls-platform-verifier",
  "serde",
  "serde_json",
  "sha2 0.10.9",

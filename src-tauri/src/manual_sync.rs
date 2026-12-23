@@ -30,19 +30,11 @@ fn status(error: Error) -> &'static str {
     }
 }
 
-#[tauri::command]
-pub(crate) async fn manual_sync(
-    window: WebviewWindow,
-    origin: String,
-    dataset: String,
-    token: String,
-    upload: bool,
-    local: Option<bool>,
-) -> Result<String, &'static str> {
-    static ACTIVE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    let _active = ACTIVE.try_lock().map_err(|_| "busy")?;
-    let _gate = GATE.operation()?;
-    let url = reqwest::Url::parse(&origin).map_err(|_| "configuration")?;
+pub(crate) mod settings;
+static ACTIVE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn validate(origin: &str, dataset: &str, token: &str) -> Result<reqwest::Url, &'static str> {
+    let url = reqwest::Url::parse(origin).map_err(|_| "configuration")?;
     if url.scheme() != "https"
         || url.origin().ascii_serialization() != origin
         || !url.has_host()
@@ -58,6 +50,25 @@ pub(crate) async fn manual_sync(
     {
         return Err("configuration");
     }
+    Ok(url)
+}
+
+fn account(origin: &str, dataset: &str) -> String {
+    format!("sync.{:x}", Sha256::digest(format!("{origin}/{dataset}")))
+}
+
+#[tauri::command]
+pub(crate) async fn manual_sync(
+    window: WebviewWindow,
+    upload: bool,
+    local: Option<bool>,
+) -> Result<String, &'static str> {
+    let _active = ACTIVE.try_lock().map_err(|_| "busy")?;
+    let _gate = GATE.operation()?;
+    let mut config = window.state::<LocalStore>().sync_settings()?.ok_or("configuration")?;
+    let origin = config.origin.clone();
+    let dataset = config.dataset.clone();
+    let url = validate(&origin, &dataset, "")?;
     let store = window.state::<LocalStore>();
     store.require_remote_access()?;
     let current = store.sync_identity()?;
@@ -92,7 +103,7 @@ pub(crate) async fn manual_sync(
     if !backup_preview::confirm_sync(window.clone(), message).await? {
         return Ok("cancelled".into());
     }
-    let account = format!("sync.{:x}", Sha256::digest(format!("{origin}/{dataset}")));
+    let account = account(&origin, &dataset);
     let app = window.app_handle().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let store = app.state::<LocalStore>();
@@ -101,15 +112,8 @@ pub(crate) async fn manual_sync(
             return Err("scope");
         }
         let keyring = app.keyring();
-        let credential = if token.is_empty() {
-            keyring
-                .store
-                .get_password(&account)
-                .map_err(|_| "credential")?
-                .ok_or("credential")?
-        } else {
-            token.clone()
-        };
+        let credential = keyring.store.get_password(&account)
+            .map_err(|_| "credential")?.ok_or("credential")?;
         let client = reqwest::Client::builder()
             .https_only(true)
             .redirect(reqwest::redirect::Policy::none())
@@ -150,7 +154,9 @@ pub(crate) async fn manual_sync(
             };
             format!("downloaded:{n}")
         };
-        if !token.is_empty() && keyring.store.set_password(&account, &token).is_err() {
+        config.last_sync = Some(std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64);
+        if store.put_sync_settings(&config).is_err() {
             return Ok(format!("{result}:unsaved"));
         }
         Ok(result)

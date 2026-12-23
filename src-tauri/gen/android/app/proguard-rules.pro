@@ -20,3 +20,5 @@
 # hide the original source file name.
 #-renamesourcefileattribute SourceFile
 -keep class com.impellerai.localfirst.BackupPlugin { *; }
+-keep class com.impellerai.localfirst.MainActivity { native <methods>; }
+-keep,includedescriptorclasses class org.rustls.platformverifier.** { *; }

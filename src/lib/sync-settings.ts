@@ -1,0 +1,18 @@
+import { invoke } from "@tauri-apps/api/core";
+
+export type SyncConfig = { origin: string; dataset: string; lastSync: number | null };
+export const loadSyncSettings = () => invoke<SyncConfig | null>("load_sync_settings");
+
+export const errors: Record<string, string> = {
+  storage: "無法讀寫本機同步設定。",
+  configuration: "請填入 HTTPS 伺服器來源、資料集 ID 及有效的裝置權杖。",
+  scope: "資料集或伺服器不符。只有空白裝置可下載另一個資料集。",
+  credential: "無法存取裝置權杖，請到設定重新輸入。",
+  transport: "連線或驗證失敗。請確認網址、權杖及資料集設定。",
+  pending: "尚未取得上傳確認。請再按上傳以對帳。",
+  download: "雲端有新版本。請先下載再上傳。",
+  conflict: "版本或相依資料衝突，已停止套用。兩端資料均保留。",
+  restore_offline: "還原後的資料集保持離線，目前無法同步。",
+  limit: "變更超過單次接收上限，已停止套用。",
+  busy: "其他工作正在執行，請稍後再試。"
+};
