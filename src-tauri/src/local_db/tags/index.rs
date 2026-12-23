@@ -168,7 +168,21 @@ pub(in crate::local_db) fn update_tag_index(
     body: Option<&str>,
 ) -> Result<Value, (u16, Value)> {
     workspace_exists(connection, workspace_id)?;
-    let input = parse_body(body)?;
+    write_index(connection, workspace_id, parse_body(body)?, IndexMode::EditTags)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(in crate::local_db) enum IndexMode<'a> {
+    Repair,
+    Rebuild,
+    EditNote(&'a str),
+    EditTags,
+}
+
+pub(in crate::local_db) fn write_index(
+    connection: &Connection, workspace_id: &str, input: Value, mode: IndexMode<'_>,
+) -> Result<Value, (u16, Value)> {
+    let force = mode == IndexMode::Rebuild;
     let incoming = input
         .get("notes")
         .and_then(Value::as_array)
@@ -313,7 +327,7 @@ pub(in crate::local_db) fn update_tag_index(
             )
             .optional()
             .map_err(database_error)?;
-        if previous == Some(version) {
+        if !force && previous == Some(version) {
             continue;
         }
         transaction
@@ -342,7 +356,7 @@ pub(in crate::local_db) fn update_tag_index(
                 )
                 .optional()
                 .map_err(database_error)?;
-            if existing.is_none() {
+            if existing.is_none() && (mode == IndexMode::EditTags || mode == IndexMode::EditNote(&note_id)) {
                 let tag_id = Uuid::new_v4().to_string();
                 transaction
                     .execute(
@@ -379,7 +393,7 @@ pub(in crate::local_db) fn update_tag_index(
                 "SELECT EXISTS(SELECT 1 FROM tag_names n JOIN tag_pages p ON p.workspace_id = n.workspace_id AND p.id = n.tag_id AND p.status = 'active' WHERE n.workspace_id = ?1 AND n.key = ?2)",
                 params![workspace_id, key], |row| row.get(0)
             ).map_err(database_error)?;
-            if !exists {
+            if mode == IndexMode::EditTags && !exists {
                 let id = Uuid::new_v4().to_string();
                 transaction
                     .execute(
@@ -412,7 +426,7 @@ pub(in crate::local_db) fn update_tag_index(
             "SELECT indexed_version FROM tag_page_tag_index WHERE workspace_id = ?1 AND source_tag_id = ?2",
             params![workspace_id, source_id], |row| row.get(0)
         ).optional().map_err(database_error)?;
-        if indexed_version == Some(version) {
+        if !force && indexed_version == Some(version) {
             continue;
         }
         transaction
@@ -422,11 +436,12 @@ pub(in crate::local_db) fn update_tag_index(
             )
             .map_err(database_error)?;
         for (key, label, occurrences) in tags {
-            let target_id: String = transaction.query_row(
+            let target_id: Option<String> = transaction.query_row(
                 "SELECT names.tag_id FROM tag_names names JOIN tag_pages p ON p.workspace_id = names.workspace_id AND p.id = names.tag_id AND p.status = 'active'
                  WHERE names.workspace_id = ?1 AND names.key = ?2",
                 params![workspace_id, key], |row| row.get(0)
-            ).map_err(database_error)?;
+            ).optional().map_err(database_error)?;
+            let Some(target_id) = target_id else { continue };
             transaction.execute("INSERT INTO tag_page_tag_tokens(workspace_id, source_tag_id, target_tag_id, key, label, occurrences)
                 VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
                 params![workspace_id, source_id, target_id, key, label, occurrences]).map_err(database_error)?;

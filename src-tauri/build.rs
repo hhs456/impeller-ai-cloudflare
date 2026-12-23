@@ -3,6 +3,7 @@ use std::{env, path::PathBuf, process::Command};
 fn main() {
     for file in [
         "wiki-check.ts",
+        "../shared/local-tags.ts",
         "../shared/wiki-impact.ts",
         "../shared/note-markdown.ts",
         "../package-lock.json",

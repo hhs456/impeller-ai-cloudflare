@@ -207,6 +207,11 @@ mod tests {
             download::download(&other, "test", &remote, &dataset, None).unwrap(),
             count
         );
+        let scope: String = other.connection.lock().unwrap()
+            .query_row("SELECT workspace_id FROM notes LIMIT 1", [], |r| r.get(0)).unwrap();
+        let state = other.request(&format!("/api/workspaces/{scope}/indexes"), "GET", None);
+        assert_eq!(state.body["status"], "ready");
+        assert_eq!(state.body["wiki"], state.body["noteTotal"]);
         assert_eq!(upload(&other, "test", &remote).unwrap(), Outcome::Empty);
         let note: String = store
             .connection

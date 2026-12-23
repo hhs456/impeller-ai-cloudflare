@@ -99,7 +99,9 @@ fn rejects_damage_limits_and_resigned_invalid_records() {
 fn upgrades_logical_v11_in_isolation() {
     let db = Connection::open_in_memory().unwrap();
     migration::migrate(&db).unwrap();
-    create_workspace(&db, Some(r#"{"name":"legacy"}"#)).unwrap();
+    let ws = create_workspace(&db, Some(r#"{"name":"legacy"}"#)).unwrap();
+    let scope = ws["workspace"]["id"].as_str().unwrap();
+    create_note(&db, Some(&json!({"workspaceId":scope,"path":"legacy.md","body":"[[future]]"}).to_string())).unwrap();
     let mut bytes = vec![];
     super::super::encode(&db, &mut bytes).unwrap();
     let older = changed(&bytes, |r| {
@@ -116,6 +118,7 @@ fn upgrades_logical_v11_in_isolation() {
             .unwrap(),
         12
     );
+    assert_eq!(crate::local_db::indexes::maintain(&staged.db, scope, false).unwrap()["wiki"], 1);
     staged.db.execute("DELETE FROM workspaces", []).unwrap();
     assert_eq!(
         db.query_row("SELECT count(*) FROM workspaces", [], |r| r
@@ -273,6 +276,10 @@ mod restore_tests {
             assert!(store.restore_offline().unwrap());
             let bootstrap = store.request("/api/bootstrap", "GET", None);
             assert_eq!(bootstrap.status, 200);
+            let scope = bootstrap.body["workspaces"][0]["id"].as_str().unwrap();
+            let state = store.request(&format!("/api/workspaces/{scope}/indexes"), "GET", None);
+            assert_eq!(state.body["wiki"], 1);
+            assert_eq!(state.body["notes"], 1);
             assert_eq!(
                 bootstrap.body["settings"]["credentials"]["openrouter"]["configured"],
                 false

@@ -2,10 +2,10 @@ import {
   AlertTriangle, ArrowLeft, Check, KeyRound, Loader2, RefreshCw,
   Search, ServerCog, SlidersHorizontal, Trash2, Wand2
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { IndexSettings } from "./IndexSettings";
 import { Badge, Button, Field, IconButton, Segmented, Toggle } from "../ui/primitives";
 import { preferencesChanged } from "../lib/restore-drafts";
-import { api } from "../lib/api";
+
 import { formatCount, formatPrice } from "../lib/utils";
 import type { AppController } from "../lib/useApp";
 import type { CredentialState, Provider } from "../lib/types";
@@ -48,7 +48,7 @@ export function SettingsView({ app }: { app: AppController }) {
             : "憑證以 AES-GCM 加密後存放在你的私人 D1，跨裝置同步但不以明文落地。"}
           {" "}生成偏好儲存後立即生效，既有對話的模型與檢索開關不會被覆寫。
         </p>
-        <Segmented ariaLabel="設定分頁" value={app.settingsTab} options={nativeBuild ? [...TABS, { value: "sync" as const, label: <>同步</> }] : TABS} onChange={app.setSettingsTab} />
+        <Segmented ariaLabel="設定分頁" value={app.settingsTab} options={nativeBuild ? [...TABS, { value: "indexes" as const, label: <>索引管理</> }, { value: "sync" as const, label: <>同步</> }] : TABS} onChange={app.setSettingsTab} />
       </div>
 
       {!settings?.encryptionConfigured && (
@@ -62,13 +62,16 @@ export function SettingsView({ app }: { app: AppController }) {
       )}
 
       <div className="settings-body">
+        {nativeBuild && app.settingsTab === "indexes" && (app.selectedWorkspace
+          ? <IndexSettings key={app.workspaceId} workspaceId={app.workspaceId} workspaceName={app.selectedWorkspace.name} credentialReady={app.openrouterReady} />
+          : <p>請先選擇工作區。</p>)}
         {nativeBuild && app.settingsTab === "sync" && <SyncSettings datasetId={app.bootstrap?.identity.datasetId ?? ""} />}
         {app.settingsTab === "providers" && <ProvidersTab app={app} nativeBuild={nativeBuild} />}
         {app.settingsTab === "models" && <ModelsTab app={app} />}
         {app.settingsTab === "generation" && draft && <GenerationTab app={app} />}
       </div>
 
-      {draft && app.settingsTab !== "sync" && (
+      {draft && app.settingsTab !== "indexes" && app.settingsTab !== "sync" && (
         <div className="settings-savebar">
           <span className="savebar-state">
             {dirty ? <><span className="dot dot-warning" />有未儲存的變更</> : <><span className="dot dot-ok" />{nativeBuild ? "已儲存於本機" : "已與伺服器同步"}</>}
@@ -97,55 +100,8 @@ function ProvidersTab({ app, nativeBuild }: { app: AppController; nativeBuild: b
           encryptionReady={Boolean(app.bootstrap?.settings.encryptionConfigured)}
         />
       ))}
-      {nativeBuild && app.selectedWorkspace && <SemanticSearchCard key={app.workspaceId}
-        workspaceId={app.workspaceId} workspaceName={app.selectedWorkspace.name} credentialReady={app.openrouterReady} />}
     </div>
   );
-}
-
-function SemanticSearchCard({ workspaceId, workspaceName, credentialReady }: {
-  workspaceId: string; workspaceName: string; credentialReady: boolean;
-}) {
-  type Status = { enabled: boolean; model: string; total: number; indexed: number };
-  const path = `/api/settings/semantic/${encodeURIComponent(workspaceId)}`;
-  const [status, setStatus] = useState<Status | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
-
-  useEffect(() => {
-    let active = true;
-    void api<Status>(path).then((value) => { if (active) setStatus(value); }, (cause: Error) => {
-      if (active) setError(cause.message);
-    });
-    return () => { active = false; };
-  }, [path]);
-
-  const update = async (index: boolean) => {
-    if (!status || busy) return;
-    setBusy(true);
-    setError("");
-    try {
-      setStatus(await api<Status>(index ? `${path}/index` : path, index
-        ? { method: "POST" }
-        : { method: "PUT", body: JSON.stringify({ enabled: !status.enabled }) }));
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "語意搜尋操作失敗。");
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  return <section className="card">
-    <header className="card-head"><div><span className="card-kicker">原生選配</span><h2>筆記語意搜尋</h2></div></header>
-    <p className="card-desc">啟用後，聊天中的筆記語意查詢會將查詢文字傳送至 OpenRouter（{status?.model ?? "openai/text-embedding-3-small"}）。手動建立索引每次處理一篇筆記，只傳送尚無向量的切塊；可能產生費用，不會在啟動、儲存或重開時自動建立。</p>
-    {status && <p className="card-desc">目前工作區「{workspaceName}」：{status.indexed} / {status.total} 篇已建索引。</p>}
-    {error && <p className="card-desc" role="alert">{error}</p>}
-    <div className="key-row">
-      <Button disabled={busy || !status} onClick={() => void update(false)}>{status?.enabled ? "關閉語意搜尋" : "啟用語意搜尋"}</Button>
-      <Button disabled={busy || !credentialReady || !status?.enabled || status.indexed >= status.total}
-        onClick={() => void update(true)}>建立下一篇索引</Button>
-    </div>
-  </section>;
 }
 
 function ProviderCard({

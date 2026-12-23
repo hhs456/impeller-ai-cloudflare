@@ -36,3 +36,28 @@ export function validate(payload: string, byteLength: (text: string) => number) 
       affectedLinks: impact.affectedLinks, hasMore: impact.hasMore });
   }
 }
+
+import { buildNoteIndex, parseNoteMarkdown } from "../shared/note-markdown";
+import { buildNativeTagIndexPayload, type NativeTagNote, type NativeTagPage } from "../shared/local-tags";
+
+export function localIndexes(payload: string) {
+  type Document = Pick<ReturnType<typeof parseNoteMarkdown>, "aliases" | "links" | "hashtagOccurrences">;
+  const { notes, tagPages, cached }: {
+    notes: NativeTagNote[]; tagPages: NativeTagPage[];
+    cached: Record<string, Document>;
+  } = JSON.parse(payload);
+  const graph = buildNoteIndex(notes, note => {
+    const { aliases, links, hashtagOccurrences } = Object.hasOwn(cached, note.id) ? cached[note.id]! : parseNoteMarkdown(note.body);
+    return { aliases, links, hashtagOccurrences } as ReturnType<typeof parseNoteMarkdown>;
+  });
+  const wiki = notes.map(note => {
+    const document = graph.documents.get(note.id)!;
+    const targets = new Set<string>();
+    for (const link of document.links) {
+      const result = graph.resolve(link.target);
+      if (result.status === "resolved") targets.add(result.note.id);
+    }
+    return { id: note.id, document, targets: [...targets] };
+  });
+  return JSON.stringify({ wiki, ...buildNativeTagIndexPayload(notes, tagPages, note => graph.documents.get(note.id)!) });
+}

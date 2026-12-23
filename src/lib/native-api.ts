@@ -144,6 +144,10 @@ async function localRequest(path: string, init?: RequestInit) {
 }
 
 async function loadBacklinks(path: string) {
+  if (/^\/api\/notes\/[^/?]+\/backlinks(?:\?.*)?$/.test(path)) {
+    const indexed = await localRequest(path);
+    if (indexed.ok) return indexed;
+  }
   const match = path.match(/^\/api\/notes\/([^/?]+)\/backlinks(?:\?.*)?$/);
   if (!match) return null;
 
@@ -179,7 +183,7 @@ async function loadWorkspaceTags(path: string) {
   } catch {
     return Response.json({ error: "找不到工作區。" }, { status: 404 });
   }
-  const indexed = await syncNativeTagIndex(workspaceId, localRequest);
+  const indexed = await localRequest(`/api/workspaces/${encodeURIComponent(workspaceId)}/indexes`);
   if (!indexed.ok) return indexed;
   return null;
 }

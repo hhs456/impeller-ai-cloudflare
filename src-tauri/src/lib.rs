@@ -65,16 +65,22 @@ async fn local_api_request(
     model_cache: State<'_, ModelCatalogCache>,
 ) -> Result<ApiReply, String> {
     let _operation = restore_gate::GATE.operation()?;
+    if path == "/api/settings/embedding-models" && method == "GET" {
+        return Ok(local_db::semantic::models::catalog(&store, false).await);
+    }
     if store.restore_offline()? {
         if method.eq_ignore_ascii_case("GET") {
             if let Some(workspace) = path.strip_prefix("/api/settings/semantic/") {
                 return Ok(local_db::semantic::settings_request(&store, workspace, None));
             }
         }
-        return Ok(store.request(&path, &method, body.as_deref()));
+        return Ok(store.ui_request(&path, &method, body.as_deref(), false));
     }
     if path == "/api/settings/credentials" || path.starts_with("/api/settings/credentials/") {
         return Ok(native_ai::credential_request(&app, &path, &method, body, &model_cache).await);
+    }
+    if path == "/api/settings/embedding-models" && method == "POST" {
+        return Ok(local_db::semantic::models::catalog(&store, true).await);
     }
     if path == "/api/settings/models" && method.eq_ignore_ascii_case("GET") {
         return Ok(native_ai::model_catalog_request(&app, &model_cache).await);
@@ -94,6 +100,9 @@ async fn local_api_request(
             let input: serde_json::Value =
                 serde_json::from_str(body.as_deref().unwrap_or_default())
                     .map_err(|_| "語意搜尋設定格式無效。".to_string())?;
+            if let Some(model) = input["model"].as_str() {
+                return Ok(local_db::semantic::models::select(&store, workspace, model));
+            }
             let enabled = input["enabled"]
                 .as_bool()
                 .ok_or_else(|| "語意搜尋設定格式無效。".to_string())?;
@@ -133,7 +142,7 @@ async fn local_api_request(
         || (path.starts_with("/api/conversations") && method.eq_ignore_ascii_case("PATCH"))
         || (path == "/api/conversations" && method.eq_ignore_ascii_case("POST"));
     let web_available = may_enable_web && native_ai::credential_configured(&app, "tavily").await;
-    let mut reply = store.request_with_web(&path, &method, body.as_deref(), web_available);
+    let mut reply = store.ui_request(&path, &method, body.as_deref(), web_available);
     if reply.status == 200 && method.eq_ignore_ascii_case("GET") {
         if path == "/api/settings" {
             native_ai::decorate_settings(&mut reply.body, &app, false).await;

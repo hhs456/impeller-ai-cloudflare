@@ -12,6 +12,7 @@ mod restore_policy;
 use restore_policy::restore_offline;
 pub(crate) use backup::archive::{preflight, write_archive};
 mod lifecycle;
+mod indexes;
 mod migration;
 mod notes;
 #[allow(dead_code)] // B5 replacement coordinator will consume this entry point.
@@ -171,12 +172,29 @@ impl LocalStore {
         body: Option<&str>,
         web_available: bool,
     ) -> ApiReply {
+        self.dispatch(path, method, body, web_available, false)
+    }
+
+    pub(crate) fn ui_request(&self, path: &str, method: &str, body: Option<&str>, web: bool) -> ApiReply {
+        self.dispatch(path, method, body, web, true)
+    }
+
+    fn dispatch(&self, path: &str, method: &str, body: Option<&str>, web_available: bool, ui: bool) -> ApiReply {
         let connection = match self.connection.lock() {
             Ok(connection) => connection,
             Err(_) => return failure(500, "本機資料庫目前無法使用。"),
         };
         match route(&connection, path, method, body, web_available) {
-            Ok(body) => ApiReply { status: 200, body },
+            Ok(body) => {
+                // Only explicit local edits can materialize new hashtag definitions.
+                // The note is committed already, so a cache failure must not fail the save.
+                if ui && path.starts_with("/api/notes") && matches!(method, "POST" | "PUT")
+                    && let (Some(scope), Some(id)) = (body["note"]["workspace_id"].as_str(), body["note"]["id"].as_str())
+                {
+                    let _ = indexes::update(&connection, scope, tags::IndexMode::EditNote(id));
+                }
+                ApiReply { status: 200, body }
+            },
             Err((status, body)) => ApiReply { status, body },
         }
     }
@@ -704,6 +722,9 @@ fn route(
         if method == "GET" && segments[3] == "notes" {
             return list_notes(connection, workspace_id);
         }
+        if segments[3] == "indexes" && matches!(method, "GET" | "POST") {
+            return indexes::maintain(connection, workspace_id, method == "POST");
+        }
         if method == "GET" && segments[3] == "wiki-snapshot" {
             return wiki_snapshot(connection, workspace_id);
         }
@@ -835,6 +856,7 @@ fn route(
     }
     if segments.len() == 4 && segments[0] == "api" && segments[1] == "notes" && method == "GET" {
         return match segments[3] {
+            "backlinks" => indexes::backlinks(connection, segments[2]),
             "conversation" => get_note_conversation(connection, segments[2]),
             _ => Err(unsupported()),
         };

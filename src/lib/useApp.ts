@@ -1,3 +1,5 @@
+import { useEffect } from "react";
+import { api } from "./api";
 import { useAppState } from "./app/useAppState";
 import { useWorkspaceEffects } from "./app/useWorkspaceEffects";
 import { useNoteIndex } from "./app/useNoteIndex";
@@ -23,6 +25,27 @@ export type { SettingsTab } from "./app/shared";
 export function useApp(dialogs: DialogActions) {
   const appState = useAppState(dialogs);
   useWorkspaceEffects(appState);
+  // Sync downloads and restores restart the UI. Repair all workspaces in
+  // sequence without blocking bootstrap or the editor on a failed cache.
+  const workspaces = appState.bootstrap?.workspaces;
+  useEffect(() => {
+    if (import.meta.env.MODE !== "native" || !workspaces) return;
+    let cancelled = false;
+    void (async () => {
+      for (const { id } of workspaces) {
+        if (cancelled) break;
+        await api("/api/workspaces/" + encodeURIComponent(id) + "/indexes").catch(() => {});
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [workspaces]);
+  useEffect(() => {
+    if (import.meta.env.MODE !== "native" || !appState.workspaceId) return;
+    const timer = setTimeout(() => {
+      void api("/api/workspaces/" + encodeURIComponent(appState.workspaceId) + "/indexes").catch(() => {});
+    }, 350);
+    return () => clearTimeout(timer);
+  }, [appState.workspaceId, appState.notes]);
   const noteIndex = useNoteIndex(appState);
   const chatHistory = useChatHistory(appState);
   const noteCache = useNoteCache(appState);

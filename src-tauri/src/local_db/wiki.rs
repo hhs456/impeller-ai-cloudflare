@@ -64,27 +64,11 @@ pub(super) fn validate_wiki_change(
     candidate: &Value,
     deleting: bool,
 ) -> Result<(), (u16, Value)> {
-    use rquickjs::{Context, Function, Runtime};
     let mut snapshot = wiki_snapshot(transaction, workspace_id)?;
     snapshot["deleting"] = json!(deleting);
     snapshot["candidate"] = candidate.clone();
+    let result = run_rules("wiki.validate", &snapshot)?;
     let unavailable = || failure_value(503, "無法完整檢查 Wiki 連結，請稍後再試。");
-    // Only bundled code runs here. Note contents are passed as data, never evaluated.
-    let runtime = Runtime::new().map_err(|_| unavailable())?;
-    runtime.set_memory_limit(128 * 1024 * 1024);
-    let start = std::time::Instant::now();
-    runtime.set_interrupt_handler(Some(Box::new(move || start.elapsed().as_secs() >= 5)));
-    let context = Context::full(&runtime).map_err(|_| unavailable())?;
-    let result = context.with(|ctx| -> rquickjs::Result<String> {
-        ctx.eval::<(), _>(include_str!(concat!(env!("OUT_DIR"), "/wiki-check.js")))?;
-        #[cfg(test)]
-        if let Some(workload) = WIKI_WORKLOAD.take() {
-            ctx.eval::<(), _>(workload)?;
-        }
-        let check: Function = ctx.eval("wiki.validate")?;
-        let bytes = Function::new(ctx.clone(), |text: String| text.len())?;
-        check.call((snapshot.to_string(), bytes))
-    }).map_err(|_| unavailable())?;
     if result == "clear" {
         return Ok(());
     }
@@ -160,4 +144,26 @@ pub(super) fn extract_transfer_wiki_links(markdown: &str) -> Vec<String> {
         remaining = &candidate[end + 2..];
     }
     links
+}
+
+pub(super) fn run_rules(entry: &str, snapshot: &Value) -> Result<String, (u16, Value)> {
+    use rquickjs::{Context, Function, Runtime};
+    let unavailable = || failure_value(503, "無法完整檢查 Wiki 連結，請稍後再試。");
+    // Only bundled code runs here. Note contents are passed as data, never evaluated.
+    let runtime = Runtime::new().map_err(|_| unavailable())?;
+    runtime.set_memory_limit(128 * 1024 * 1024);
+    let start = std::time::Instant::now();
+    runtime.set_interrupt_handler(Some(Box::new(move || start.elapsed().as_secs() >= 5)));
+    let context = Context::full(&runtime).map_err(|_| unavailable())?;
+    let result = context.with(|ctx| -> rquickjs::Result<String> {
+        ctx.eval::<(), _>(include_str!(concat!(env!("OUT_DIR"), "/wiki-check.js")))?;
+        #[cfg(test)]
+        if entry == "wiki.validate" && let Some(workload) = WIKI_WORKLOAD.take() {
+            ctx.eval::<(), _>(workload)?;
+        }
+        let check: Function = ctx.eval(entry)?;
+        let bytes = Function::new(ctx.clone(), |text: String| text.len())?;
+        check.call((snapshot.to_string(), bytes))
+    }).map_err(|_| unavailable())?;
+    Ok(result)
 }

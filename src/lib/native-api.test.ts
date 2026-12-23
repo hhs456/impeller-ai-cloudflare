@@ -117,10 +117,12 @@ it.each([false, true])("loads offline backlinks from a flat IPC note (linked: %s
   const target = { id: "target", workspace_id: "w", path: "Target.md", title: "Target", body: "" };
   const source = { id: "source", path: "Source.md", title: "Source" };
   invokeMock.mockReset()
+    .mockResolvedValueOnce({ status: 503, body: {} })
     .mockResolvedValueOnce({ status: 200, body: target })
     .mockResolvedValueOnce({ status: 200, body: { notes: [target, { ...source, body: linked ? "[[Target]]" : "" }] } });
   await expect(api("/api/notes/target/backlinks")).resolves.toEqual({ backlinks: linked ? [source] : [] });
   expect(invokeMock.mock.calls).toEqual([
+    ["local_api_request", { path: "/api/notes/target/backlinks", method: "GET", body: null }],
     ["local_api_request", { path: "/api/notes/target", method: "GET", body: null }],
     ["local_api_request", { path: "/api/workspaces/w/wiki-snapshot", method: "GET", body: null }]
   ]);
@@ -212,7 +214,7 @@ describe("native ZIP import transport", () => {
     invokeMock.mockImplementation(async (command, { path, method, body }) => {
       if (command !== "local_api_request") throw new Error(`Unexpected command: ${command}`);
       if (path === `${workspace}/notes` && method === "GET") return { status: 200, body: { notes } };
-      if (path === `${workspace}/tag-index-status` && method === "GET") return { status: 200, body: { status: "ready" } };
+      if ((path === `${workspace}/tag-index-status` || path === `${workspace}/indexes`) && method === "GET") return { status: 200, body: { status: "ready" } };
       if (path === `${workspace}/tags` && method === "GET") return { status: 200, body: { tags: [] } };
       if (path === "/api/notes" && method === "POST") {
         const item = JSON.parse(body);
@@ -274,7 +276,7 @@ describe("native ZIP import transport", () => {
     invokeMock.mockImplementation(async (command, { path, method, body }) => {
       if (command !== "local_api_request") throw new Error(`Unexpected command: ${command}`);
       if (method === "GET" && path === `${workspace}/notes`) return { status: 200, body: { notes: [] } };
-      if (method === "GET" && path === `${workspace}/tag-index-status`) return { status: 200, body: { status: "ready" } };
+      if (method === "GET" && (path === `${workspace}/tag-index-status` || path === `${workspace}/indexes`)) return { status: 200, body: { status: "ready" } };
       if (method === "GET" && path === `${workspace}/tags`) return { status: 200, body: { tags: [tag] } };
       if (method === "POST" && path === `${workspace}/tags/${id}/rename-preview`) {
         expect(JSON.parse(body)).toMatchObject({ name });
@@ -333,7 +335,7 @@ describe("native ZIP import transport", () => {
     const writes: string[] = [];
     invokeMock.mockImplementation(async (command, { path, method, body }) => {
       if (command !== "local_api_request") throw new Error(`Unexpected command: ${command}`);
-      if (method === "GET" && path.endsWith("/tag-index-status")) return { status: 200, body: { status: "ready" } };
+      if (method === "GET" && (path.endsWith("/tag-index-status") || path.endsWith("/indexes"))) return { status: 200, body: { status: "ready" } };
       if (method === "GET" && path === "/api/workspaces/source/notes") return { status: 200, body: { notes: [{ path: "New.md", body: "#team" }] } };
       if (method === "GET" && path === "/api/workspaces/source/tags") return { status: 200, body: { tags: [sourceTag] } };
       if (method === "GET" && path === `${workspace}/notes`) return { status: 200, body: { notes: [] } };

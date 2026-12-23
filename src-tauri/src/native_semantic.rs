@@ -12,6 +12,9 @@ pub(crate) mod chat;
 #[path = "native_similarity.rs"]
 pub(crate) mod similarity;
 
+#[path = "embedding_models.rs"]
+pub(crate) mod models;
+
 const TOP_CHUNKS: usize = 10;
 const CHUNK_SIZE: usize = 1200;
 const MAX_CHUNKS: usize = 32;
@@ -32,69 +35,127 @@ struct Embeddings {
 }
 
 trait EmbeddingProvider {
-    async fn embed(&self, settings: &Settings, input: &[String]) -> Result<Embeddings, ()>;
+    async fn embed(&self, settings: &Settings, input: &[String]) -> Result<Embeddings, String>;
 }
 
 struct OpenRouter<'a>(Option<&'a str>);
 
+// Do not forward provider bodies, request headers or notes to the UI.
+fn embedding_http_error(code: u16) -> &'static str {
+    match code {
+        400 => "Embedding HTTP 400：請求參數或輸入內容不被接受。",
+        401 => "Embedding HTTP 401：OpenRouter 未接受此金鑰。",
+        402 => "Embedding HTTP 402：請檢查帳戶餘額或金鑰額度。",
+        403 => "Embedding HTTP 403：請檢查模型權限與供應商政策。",
+        404 => "Embedding HTTP 404：找不到可用的模型或端點。",
+        408 => "Embedding HTTP 408：上游請求逾時。",
+        413 => "Embedding HTTP 413：請求內容過大。",
+        422 => "Embedding HTTP 422：無法處理輸入格式。",
+        429 => "Embedding HTTP 429：已達請求限制，請稍後再試。",
+        500 => "Embedding HTTP 500：服務內部錯誤。",
+        502 => "Embedding HTTP 502：上游服務回應異常。",
+        503 => "Embedding HTTP 503：服務暫時無法使用。",
+        504 => "Embedding HTTP 504：上游服務逾時。",
+        _ => "Embedding 端點未成功處理請求。",
+    }
+}
+
+fn embedding_transport_error(error: reqwest::Error) -> &'static str {
+    if error.is_timeout() {
+        "Embedding 請求超過 15 秒。"
+    } else if error.is_connect() {
+        "Embedding 連線失敗，請檢查網路或 HTTPS 憑證。"
+    } else {
+        "Embedding 請求傳輸失敗或回應中斷。"
+    }
+}
+
 impl EmbeddingProvider for OpenRouter<'_> {
-    async fn embed(&self, settings: &Settings, input: &[String]) -> Result<Embeddings, ()> {
-        let key = self.0.ok_or(())?;
+    async fn embed(&self, settings: &Settings, input: &[String]) -> Result<Embeddings, String> {
+        let key = self.0.filter(|k| !k.trim().is_empty()).ok_or("Embedding 找不到已儲存的 OpenRouter 金鑰。")?;
         let mut response = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(15))
             .build()
-            .map_err(|_| ())?
+            .map_err(|_| "無法初始化 Embedding 連線。")?
             .post(format!("{}/embeddings", crate::native_ai::OPENROUTER_URL))
             .bearer_auth(key)
             .header("X-OpenRouter-Title", "Impeller AI")
             .json(&json!({ "model": settings.model, "input": input, "encoding_format": "float" }))
             .send()
             .await
-            .map_err(|_| ())?
-            .error_for_status()
-            .map_err(|_| ())?;
+            .map_err(embedding_transport_error)?;
+        if !response.status().is_success() {
+            return Err(embedding_http_error(response.status().as_u16()).into());
+        }
         let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|_| ())? {
+        while let Some(chunk) = response.chunk().await.map_err(embedding_transport_error)? {
             if body.len() + chunk.len() > 4 * 1024 * 1024 {
-                return Err(());
+                return Err("Embedding 回應超過 4 MiB。".into());
             }
             body.extend_from_slice(&chunk);
         }
         parse_embeddings(
-            &serde_json::from_slice(&body).map_err(|_| ())?,
+            &serde_json::from_slice(&body).map_err(|_| "Embedding 回應不是有效的 JSON。")?,
             settings,
             input.len(),
         )
     }
 }
 
-fn parse_embeddings(payload: &Value, settings: &Settings, count: usize) -> Result<Embeddings, ()> {
-    if payload["model"].as_str() != Some(&settings.model) {
-        return Err(());
+fn parse_embeddings(payload: &Value, settings: &Settings, count: usize) -> Result<Embeddings, String> {
+    if !payload["error"].is_null() {
+        return Err(payload["error"]["code"].as_u64()
+            .and_then(|code| u16::try_from(code).ok())
+            .map(embedding_http_error)
+            .unwrap_or("Embedding 回應含供應商錯誤。").into());
+    }
+    let model = payload["model"].as_str().ok_or("Embedding 回應缺少模型名稱。")?;
+    // OpenRouter request ID and the underlying OpenAI model ID. Keep the
+    // configured ID as the storage key, never strip arbitrary provider prefixes.
+    let short_id = settings.provider == "openrouter"
+        && matches!((settings.model.as_str(),model),
+            ("openai/text-embedding-3-small","text-embedding-3-small") |
+            ("openai/text-embedding-3-large","text-embedding-3-large") |
+            ("openai/text-embedding-ada-002","text-embedding-ada-002"));
+    if model != settings.model && !short_id {
+        let safe_id = if !model.is_empty() && model.len() <= 96
+            && !model.starts_with("sk-")
+            && model.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_./:".contains(&b))
+        {
+            model
+        } else {
+            "無法顯示"
+        };
+        return Err(format!("Embedding 回傳的模型名稱與設定不符（預期 {}，收到 {}），未寫入向量。", settings.model, safe_id));
     }
     let rows = payload["data"]
         .as_array()
         .filter(|rows| rows.len() == count)
-        .ok_or(())?;
+        .ok_or("Embedding 回傳的向量筆數與輸入不符。")?;
+    let width = if settings.dimensions == models::UNKNOWN {
+        rows.first().and_then(|r| r["embedding"].as_array()).map(Vec::len)
+            .filter(|n| (2..=4096).contains(n)).ok_or("此模型的向量維度不在支援範圍（2–4096）。")?
+    } else { settings.dimensions };
     let mut vectors = vec![Vec::new(); count];
     for row in rows {
-        let index = usize::try_from(row["index"].as_u64().ok_or(())?).map_err(|_| ())?;
+        let index = usize::try_from(row["index"].as_u64().ok_or("Embedding 缺少向量序號。")?)
+            .map_err(|_| "Embedding 向量序號超出範圍。")?;
         let slot = vectors
             .get_mut(index)
             .filter(|slot| slot.is_empty())
-            .ok_or(())?;
+            .ok_or("Embedding 向量序號重複或超出範圍。")?;
         let vector = row["embedding"]
             .as_array()
-            .filter(|v| v.len() == settings.dimensions)
-            .ok_or(())?;
+            .filter(|v| v.len() == width)
+            .ok_or("Embedding 向量格式或維度不符合設定。")?;
         *slot = vector
             .iter()
-            .map(|v| v.as_f64().map(|v| v as f32).ok_or(()))
+            .map(|v| v.as_f64().map(|v| v as f32).ok_or("Embedding 向量含非數值資料。"))
             .collect::<Result<_, _>>()?;
     }
-    if !valid_vectors(&vectors, count, settings.dimensions) {
-        return Err(());
+    if !valid_vectors(&vectors, count, width) {
+        return Err("Embedding 向量無效或長度為零。".into());
     }
     Ok(Embeddings {
         vectors,
@@ -140,7 +201,7 @@ fn coverage(db: &Connection, workspace: &str, s: &Settings) -> rusqlite::Result<
 
 fn status(db: &Connection, workspace: &str, s: &Settings) -> rusqlite::Result<Value> {
     let (total, indexed) = coverage(db, workspace, s)?;
-    Ok(json!({ "enabled": s.enabled, "model": s.model, "total": total, "indexed": indexed }))
+    Ok(json!({ "enabled": s.enabled, "model": s.model, "dimensions": (s.dimensions != models::UNKNOWN).then_some(s.dimensions), "total": total, "indexed": indexed }))
 }
 
 pub(super) fn note_index_status(
@@ -234,13 +295,13 @@ async fn index_next(
     store: &LocalStore,
     workspace: &str,
     provider: &impl EmbeddingProvider,
-) -> Result<Value, &'static str> {
+) -> Result<Value, String> {
     let _flight = store
         .semantic_index
         .try_lock()
         .map_err(|_| "已有索引批次正在執行。")?;
-    let db_error = |_| "無法讀寫本機語意索引。";
-    let (s, note, mut previous) = {
+    let db_error = |_| "無法讀寫本機語意索引。".to_owned();
+    let (mut s, note, mut previous) = {
         let db = store
             .connection
             .lock()
@@ -248,7 +309,7 @@ async fn index_next(
         workspace_exists(&db, workspace).map_err(|_| "找不到指定的工作區。")?;
         let s = settings(&db).map_err(db_error)?;
         if !s.enabled || s.chunker != CURRENT_CHUNKER {
-            return Err("語意搜尋尚未啟用或切塊版本不相容。");
+            return Err("語意搜尋尚未啟用或切塊版本不相容。".into());
         }
         let note = db.query_row(&format!("SELECT n.id, n.workspace_id, n.path, n.title, n.body, n.version, n.revision_id
             FROM notes n WHERE n.workspace_id = ?1 AND NOT EXISTS(SELECT 1 FROM note_embedding_chunks c WHERE {CURRENT_VECTOR})
@@ -290,16 +351,18 @@ async fn index_next(
             missing.push(text.clone());
         }
     }
+    let mut width = s.dimensions;
     if !missing.is_empty() {
-        let embeddings = provider
-            .embed(&s, &missing)
-            .await
-            .map_err(|_| "無法取得 embedding；索引仍未就緒，可稍後重試。")?;
+        let embeddings = provider.embed(&s, &missing).await?;
         store
             .record_openrouter_usage(None, &s.model, "embedding", &embeddings.usage)
             .map_err(|_| "無法保存 embedding 用量。")?;
-        if !valid_vectors(&embeddings.vectors, missing.len(), s.dimensions) {
-            return Err("向量維度或內容不相容。");
+        if width == models::UNKNOWN {
+            width = embeddings.vectors.first().map(Vec::len).filter(|n| (2..=4096).contains(n))
+                .ok_or("模型向量維度不受支援。")?;
+        }
+        if !valid_vectors(&embeddings.vectors, missing.len(), width) {
+            return Err("向量維度或內容不相容。".into());
         }
         previous.extend(missing.into_iter().zip(embeddings.vectors));
     }
@@ -312,11 +375,15 @@ async fn index_next(
     let current = tx.query_row("SELECT EXISTS(SELECT 1 FROM notes WHERE id = ?1 AND workspace_id = ?2 AND version = ?3 AND revision_id = ?4)",
         params![note.id, note.workspace_id, note.version, note.revision_id], |r| r.get::<_, bool>(0)).map_err(db_error)?;
     if !current || settings(&tx).map_err(db_error)? != s {
-        return Err("筆記版本或語意設定已變更；未寫入過期索引。");
+        return Err("筆記版本或語意設定已變更；未寫入過期索引。".into());
+    }
+    if s.dimensions != width {
+        tx.execute("UPDATE semantic_preferences SET dimensions=?1 WHERE id=1", [width]).map_err(db_error)?;
+        s.dimensions = width;
     }
     tx.execute(
-        "DELETE FROM note_embedding_chunks WHERE note_id = ?1",
-        [&note.id],
+        "DELETE FROM note_embedding_chunks WHERE note_id=?1 AND provider=?2 AND model_id=?3",
+        params![note.id,s.provider,s.model],
     )
     .map_err(db_error)?;
     for (index, text) in chunks.iter().enumerate() {
@@ -650,7 +717,7 @@ pub(crate) async fn index_request(
 ) -> ApiReply {
     match index_next(store, workspace, &OpenRouter(key)).await {
         Ok(body) => ApiReply { status: 200, body },
-        Err(message) => failure(409, message),
+        Err(message) => failure(409, &message),
     }
 }
 
@@ -689,19 +756,19 @@ mod tests {
     }
 
     impl EmbeddingProvider for Fixed<'_> {
-        async fn embed(&self, s: &Settings, input: &[String]) -> Result<Embeddings, ()> {
+        async fn embed(&self, s: &Settings, input: &[String]) -> Result<Embeddings, String> {
             self.calls.borrow_mut().push(input.to_vec());
             if let Some(change) = self.before_return {
                 change();
             }
             if self.offline {
-                return Err(());
+                return Err("offline".into());
             }
             let data = input
                 .iter()
                 .enumerate()
                 .map(|(index, text)| {
-                    let mut vector = vec![0.0; s.dimensions];
+                    let mut vector = vec![0.0; s.dimensions.max(3)];
                     if text.contains("太陽能")
                         || (text.contains("再生電力") && !text.contains("原文"))
                     {
@@ -1019,8 +1086,18 @@ mod tests {
             result(&s.model, data.clone()).unwrap().vectors,
             vec![vec![1.0, 0.0], vec![0.0, 1.0]]
         );
-        assert!(result("other/model", data.clone()).is_err());
+        assert!(result("text-embedding-3-small", data.clone()).is_ok());
+        for wrong in ["other/text-embedding-3-small", "text-embedding-3-large", "openai/text-embedding-3-small-extra"] {
+            let error = result(wrong, data.clone()).err().unwrap();
+            assert!(error.contains(wrong) && error.contains("名稱與設定不符"));
+        }
+        assert!(!result("sk-private", data.clone()).err().unwrap().contains("sk-private"));
+        let error = parse_embeddings(&json!({"error":{"code":429,"message":"private"}}), &s, 2)
+            .err().unwrap();
+        assert!(error.contains("429") && !error.contains("private"));
+        assert!(parse_embeddings(&json!({"data":[]}), &s, 2).err().unwrap().contains("缺少模型"));
         data[1]["embedding"] = json!([1]);
+        assert!(result("text-embedding-3-small", data.clone()).is_err());
         assert!(result(&s.model, data.clone()).is_err());
         data[1] = json!({ "index": 1, "embedding": [1, 0] });
         assert!(result(&s.model, data).is_err());

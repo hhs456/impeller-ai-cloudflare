@@ -6,7 +6,7 @@ mod merge;
 use super::{database_error, failure_value, query_parameter, workspace_exists};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
-pub(super) use index::{commit_tag_rewrite, tag_pages_snapshot, update_tag_index};
+pub(super) use index::{IndexMode, write_index, commit_tag_rewrite, tag_pages_snapshot, update_tag_index};
 pub(super) use edit::{
     add_workspace_tag_alias, create_workspace_tag, preview_tag_alias_removal,
     preview_workspace_tag_rename, remove_tag_alias, rename_workspace_tag, update_workspace_tag,
@@ -36,7 +36,7 @@ pub(super) fn tag_index_state(connection: &Connection, workspace_id: &str) -> Re
     let total = note_total + page_total;
     let indexed = note_indexed + page_indexed;
     Ok(
-        json!({ "status": if indexed == total { "ready" } else { "pending" }, "indexed": indexed, "total": total }),
+        json!({ "status": if indexed == total { "ready" } else { "pending" }, "indexed": indexed, "total": total, "notes": note_indexed, "noteTotal": note_total, "pages": page_indexed, "pageTotal": page_total }),
     )
 }
 
