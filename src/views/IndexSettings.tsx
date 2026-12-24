@@ -6,7 +6,7 @@ import { Button } from "../ui/primitives";
 
 type LocalStatus = { notes: number; noteTotal: number; pages: number; pageTotal: number; wiki: number };
 
-function LocalCard({ id }: { id: string }) {
+function LocalCard({ id, onBusy }: { id: string; onBusy: (busy: boolean) => void }) {
   const path = `/api/workspaces/${id}/indexes`;
   const [status, setStatus] = useState<LocalStatus>();
   const [error, setError] = useState("");
@@ -19,11 +19,12 @@ function LocalCard({ id }: { id: string }) {
   }, [path]);
 
   async function rebuild() {
+    onBusy(true);
     setBusy(true);
     setError("");
     try { setStatus(await api<LocalStatus>(path, { method: "POST" })); }
     catch (e) { setError(e instanceof Error ? e.message : "重建失敗"); }
-    finally { setBusy(false); }
+    finally { setBusy(false); onBusy(false); }
   }
   return <section className="card">
     <header className="card-head"><div><span className="card-kicker">完全離線</span><h2>本機索引</h2></div></header>
@@ -38,10 +39,23 @@ function LocalCard({ id }: { id: string }) {
   </section>;
 }
 
-export function IndexSettings({ workspaceId, workspaceName, credentialReady }: {
-  workspaceId: string; workspaceName: string; credentialReady: boolean;
+type Workspace = { id: string; name: string };
+
+export function IndexSettings({ workspaces, initialId, credentialReady }: {
+  workspaces: Workspace[]; initialId: string; credentialReady: boolean;
 }) {
-  const id = encodeURIComponent(workspaceId);
+  const [selected, setSelected] = useState(initialId);
+  const workspace = workspaces.find(w => w.id === selected) ?? workspaces[0];
+  if (!workspace) return <p>請先回首頁建立工作區，再管理索引。</p>;
+  return <WorkspaceIndexes key={workspace.id} workspace={workspace} workspaces={workspaces}
+    select={setSelected} credentialReady={credentialReady} />;
+}
+
+function WorkspaceIndexes({ workspace, workspaces, select, credentialReady }: {
+  workspace: Workspace; workspaces: Workspace[]; select: (id: string) => void; credentialReady: boolean;
+}) {
+  const [rebuilding, setRebuilding] = useState(false);
+  const id = encodeURIComponent(workspace.id);
   const path = `/api/settings/semantic/${id}`;
   const [status, setStatus] = useState<SemanticStatus>();
   const [busy, setBusy] = useState(false);
@@ -85,12 +99,16 @@ export function IndexSettings({ workspaceId, workspaceName, credentialReady }: {
   }
 
   return <>
-    <h2>{workspaceName}</h2>
+    <label className="field">工作區
+      <select value={workspace.id} disabled={busy || rebuilding} onChange={event => select(event.target.value)}>
+        {workspaces.map(w => <option key={w.id} value={w.id}>{w.name}</option>)}
+      </select>
+    </label>
     <div className="settings-cols">
-      <LocalCard id={id} />
+      <LocalCard id={id} onBusy={setRebuilding} />
       <section className="card">
         <header className="card-head"><div><span className="card-kicker">選配 · 可能產生費用</span><h2>語意向量索引</h2></div></header>
-        <p className="card-desc">啟用後，聊天語意查詢會將查詢文字傳送至 OpenRouter。手動開始後，會逐篇傳送缺少向量的筆記片段。暫停或離開分頁時會完成當前請求。</p>
+        <p className="card-desc">語意搜尋開關及模型適用所有工作區，索引進度與建立操作只針對所選工作區。啟用後，聊天語意查詢會將查詢文字傳送至 OpenRouter。手動開始後，會逐篇傳送缺少向量的筆記片段。暫停或離開分頁時會完成當前請求。</p>
         {status && <>
           <EmbeddingModelPicker key={status.model} status={status} disabled={busy} onDraft={setDraftModel}
             apply={model => void update(false, model)} />

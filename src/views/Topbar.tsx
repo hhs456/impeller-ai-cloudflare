@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { ManualSync } from "./ManualSync";
 import type { useBackupRestore } from "../lib/useBackupRestore";
-import { Archive, FileSearch, CloudOff, FolderPlus, LogIn, Moon, RefreshCw, Search, Settings, Sun } from "lucide-react";
+import { ArrowUpFromLine, ArrowDownToLine, Archive, FileSearch, CloudOff, FolderPlus, LogIn, Moon, RefreshCw, Search, Settings, Sun } from "lucide-react";
 import { Badge, IconButton, Kbd } from "../ui/primitives";
 import { LogoMark } from "../ui/Logo";
 import { Menu, MenuItem, MenuLabel, MenuSeparator, Select } from "../ui/overlay";
@@ -10,7 +10,8 @@ import { initialsOf, modKeyLabel } from "../lib/utils";
 import type { AppController } from "../lib/useApp";
 
 export function Topbar({ app, backup }: { app: AppController; backup: ReturnType<typeof useBackupRestore> }) {
-  const [syncOpen, setSyncOpen] = useState(() => !!sessionStorage.getItem("impeller.sync.summary"));
+  const [syncMode, setSyncMode] = useState<"upload" | "download" | null>(() =>
+    sessionStorage.getItem("impeller.sync.summary") ? "download" : null);
   const isNative = import.meta.env.MODE === "native";
   const workspaces = app.bootstrap?.workspaces ?? [];
   const options = workspaces.map((workspace) => ({
@@ -89,8 +90,14 @@ export function Topbar({ app, backup }: { app: AppController; backup: ReturnType
             <MenuLabel>{isNative ? "本機資料集" : "已登入"}</MenuLabel>
             <span className="menu-email">{app.bootstrap?.identity.email}</span>
             <MenuSeparator />
-            {isNative && <MenuItem icon={<RefreshCw size={15} />} disabled={backup.busy}
-              onClick={() => { close(); setSyncOpen(true); }}>手動同步</MenuItem>}
+            {isNative && <>
+              <MenuItem icon={<ArrowUpFromLine size={15} />} disabled={backup.busy}
+                onClick={() => { close(); setSyncMode("upload"); }}>手動上傳</MenuItem>
+              <MenuItem icon={<ArrowDownToLine size={15} />} disabled={backup.busy}
+                onClick={() => { close(); setSyncMode("download"); }}>手動下載</MenuItem>
+              <MenuItem icon={<Settings size={15} />} disabled={backup.busy}
+                onClick={() => { close(); app.setSettingsTab("sync"); app.setSettingsOpen(true); }}>同步設定</MenuItem>
+            </>}
             {isNative && <MenuItem
               icon={<Archive size={15} strokeWidth={1.9} aria-hidden="true" />}
               disabled={backup.busy}
@@ -138,7 +145,7 @@ export function Topbar({ app, backup }: { app: AppController; backup: ReturnType
           </>}
         </Menu>
       </div>
-      {syncOpen && <ManualSync app={app} close={() => setSyncOpen(false)} />}
+      {syncMode && <ManualSync app={app} upload={syncMode === "upload"} close={() => setSyncMode(null)} />}
     </header>
   );
 }

@@ -1,3 +1,4 @@
+import { SyncHistory } from "./SyncReview";
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Button } from "../ui/primitives";
@@ -29,7 +30,7 @@ export function SyncSettings({ datasetId }: { datasetId: string }) {
       setOrigin(server);
       setDataset(dataset.trim());
       setToken("");
-      setMessage("已儲存於此裝置，尚未連線驗證。請從頭像選單開啟手動同步。");
+      setMessage("已儲存於此裝置，尚未連線驗證。請從頭像選單選擇手動上傳或手動下載。");
     } catch (cause) {
       setMessage(errors[String(cause)] ?? errors.storage);
     } finally {
@@ -50,6 +51,7 @@ export function SyncSettings({ datasetId }: { datasetId: string }) {
       <p className="card-desc">手動同步時交換所有工作區目前模型的向量，減少重複建立索引的費用。服務端可讀取向量，關閉後仍會保留已上傳的快取。</p>
       <Button variant="primary" disabled={busy || !origin.trim() || !dataset.trim()} onClick={() => void save()}>儲存同步設定</Button>
       <span role="status">{message}</span>
+      <SyncHistory />
     </section>
   );
 }

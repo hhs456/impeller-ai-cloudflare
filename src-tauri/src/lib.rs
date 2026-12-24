@@ -37,6 +37,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             manual_sync::manual_sync,
+            local_db::sync_bundle::conflicts::sync_history,
             manual_sync::settings::load_sync_settings,
             manual_sync::settings::save_sync_settings,
             backup_export::export_backup,
@@ -90,7 +91,8 @@ async fn local_api_request(
             if method.eq_ignore_ascii_case("POST") {
                 let key = native_ai::read_credential(app.clone(), "openrouter.active".to_string())
                     .await?;
-                return Ok(local_db::semantic::index_request(&store, id, key.as_deref()).await);
+                let target = body.as_deref().map(|s|serde_json::from_str::<local_db::semantic::IndexTarget>(s)).transpose().map_err(|_|"無效的索引目標".to_string())?;
+                return Ok(local_db::semantic::index_request(&store, id, key.as_deref(), target).await);
             }
         } else if method.eq_ignore_ascii_case("GET") {
             return Ok(local_db::semantic::settings_request(

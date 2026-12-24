@@ -207,8 +207,12 @@ mod tests {
             download::download(&other, "test", &remote, &dataset, None).unwrap(),
             count
         );
-        let scope: String = other.connection.lock().unwrap()
-            .query_row("SELECT workspace_id FROM notes LIMIT 1", [], |r| r.get(0)).unwrap();
+        let scope: String = other
+            .connection
+            .lock()
+            .unwrap()
+            .query_row("SELECT workspace_id FROM notes LIMIT 1", [], |r| r.get(0))
+            .unwrap();
         let state = other.request(&format!("/api/workspaces/{scope}/indexes"), "GET", None);
         assert_eq!(state.body["status"], "ready");
         assert_eq!(state.body["wiki"], state.body["noteTotal"]);
@@ -236,7 +240,14 @@ mod tests {
         else {
             panic!("expected note conflict")
         };
-        download::download(&other, "test", &remote, &dataset, Some((&token, true))).unwrap();
+        download::download(
+            &other,
+            "test",
+            &remote,
+            &dataset,
+            Some((&token, &[super::super::conflicts::Choice::Local])),
+        )
+        .unwrap();
         assert_eq!(
             upload(&other, "test", &remote).unwrap(),
             Outcome::Uploaded(1)
@@ -249,5 +260,310 @@ mod tests {
             .query_row("SELECT body FROM notes WHERE id=?1", [note], |r| r.get(0))
             .unwrap();
         assert_eq!(body, "local");
+        deletion_review();
+        preference_review();
+        mixed_review(&store, &other, &remote, &dataset, &scope);
+    }
+
+    fn deletion_review() {
+        use super::super::conflicts::Choice;
+        let (db, cid) = super::super::tests::history_fixture();
+        let a = LocalStore {
+            connection: crate::local_db::lifecycle::LiveConnection::new(
+                std::path::Path::new(":memory:"),
+                db,
+            ),
+            semantic_index: tokio::sync::Mutex::new(()),
+        };
+        let b = LocalStore::open(std::path::Path::new(":memory:")).unwrap();
+        let dataset = a.sync_identity().unwrap();
+        let remote = Remote::new(&dataset);
+        let pull = |decision: Option<(&str, &[Choice])>| {
+            download::download(&b, "test", &remote, &dataset, decision)
+        };
+        upload(&a, "test", &remote).unwrap();
+        pull(None).unwrap();
+        crate::local_db::rollback_user_message(&a.connection.lock().unwrap(), &cid, "u").unwrap();
+        upload(&a, "test", &remote).unwrap();
+        let Err(Error::NoteConflict(token, items)) = pull(None) else {
+            panic!("missing deletion preview")
+        };
+        assert_eq!(items[0]["deletion"], true);
+        assert!(items[0]["body"].as_str().unwrap().contains("answer"));
+        assert!(items[0]["body"].as_str().unwrap().contains("test/model"));
+        assert!(matches!(
+            pull(Some((&token, &[Choice::Both]))),
+            Err(Error::Conflict)
+        ));
+        pull(Some((&token, &[Choice::Local]))).unwrap();
+        assert_eq!(upload(&b, "test", &remote).unwrap(), Outcome::Uploaded(4));
+        download::download(&a, "test", &remote, &dataset, None).unwrap();
+        for device in [&a, &b] {
+            let db = device.connection.lock().unwrap();
+            assert_eq!(
+                db.query_row(
+                    "SELECT count(*) FROM messages WHERE conversation_id<>?1",
+                    [&cid],
+                    |r| r.get::<_, i64>(0)
+                )
+                .unwrap(),
+                3
+            );
+            assert!(
+                db.prepare("SELECT 1 FROM ai_calls WHERE id='evt' AND message_id IS NULL")
+                    .unwrap()
+                    .exists([])
+                    .unwrap()
+            );
+        }
+        let copy: String = a
+            .connection
+            .lock()
+            .unwrap()
+            .query_row("SELECT id FROM conversations WHERE id<>?1", [&cid], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        crate::local_db::delete_conversation(&a.connection.lock().unwrap(), &copy).unwrap();
+        upload(&a, "test", &remote).unwrap();
+        let Err(Error::NoteConflict(token, _)) = pull(None) else {
+            panic!("missing chat deletion preview")
+        };
+        pull(Some((&token, &[Choice::Remote]))).unwrap();
+        assert_eq!(upload(&b, "test", &remote).unwrap(), Outcome::Empty);
+        assert!(
+            !b.connection
+                .lock()
+                .unwrap()
+                .prepare("SELECT 1 FROM conversations WHERE id=?1")
+                .unwrap()
+                .exists([copy])
+                .unwrap()
+        );
+    }
+
+    fn preference_review() {
+        use super::super::conflicts::Choice;
+        let a = LocalStore::open(std::path::Path::new(":memory:")).unwrap();
+        let b = LocalStore::open(std::path::Path::new(":memory:")).unwrap();
+        let dataset = a.sync_identity().unwrap();
+        let remote = Remote::new(&dataset);
+        use crate::local_db::{create_workspace_tag, update_workspace, update_workspace_tag};
+        let workspace =
+            create_workspace(&a.connection.lock().unwrap(), Some(r#"{"name":"test"}"#)).unwrap();
+        let wid = workspace["workspace"]["id"].as_str().unwrap();
+        let tag = create_workspace_tag(
+            &a.connection.lock().unwrap(),
+            wid,
+            Some(r#"{"name":"test"}"#),
+        )
+        .unwrap();
+        let tid = tag["tag"]["id"].as_str().unwrap();
+        upload(&a, "test", &remote).unwrap();
+        let pull = |decision: Option<(&str, &[Choice])>| {
+            download::download(&b, "test", &remote, &dataset, decision)
+        };
+        pull(None).unwrap();
+        for (device, text) in [(&a, "cloud"), (&b, "local")] {
+            let db = device.connection.lock().unwrap();
+            let payload = json!({"description":text,"version":1}).to_string();
+            update_workspace(&db, wid, Some(&payload)).unwrap();
+            update_workspace_tag(&db, wid, tid, Some(&payload)).unwrap();
+        }
+        upload(&a, "test", &remote).unwrap();
+        let Err(Error::NoteConflict(token, items)) = pull(None) else {
+            panic!("expected metadata review")
+        };
+        assert_eq!(items[0]["metadata"], "workspace");
+        assert_eq!(items[1]["metadata"], "tag");
+        pull(Some((&token, &[Choice::Remote, Choice::Local]))).unwrap();
+        assert_eq!(upload(&b, "test", &remote).unwrap(), Outcome::Uploaded(1));
+        download::download(&a, "test", &remote, &dataset, None).unwrap();
+        for device in [&a, &b] {
+            let db = device.connection.lock().unwrap();
+            assert_eq!(
+                db.query_row(
+                    "SELECT description FROM workspaces WHERE id=?1",
+                    [wid],
+                    |r| r.get::<_, String>(0)
+                )
+                .unwrap(),
+                "cloud"
+            );
+            assert_eq!(
+                db.query_row(
+                    "SELECT description_md FROM tag_pages WHERE id=?1",
+                    [tid],
+                    |r| r.get::<_, String>(0)
+                )
+                .unwrap(),
+                "local"
+            );
+        }
+        let save = |device: &LocalStore, text: &str| {
+            let mut prefs =
+                crate::local_db::preferences_value(&device.connection.lock().unwrap()).unwrap();
+            prefs["systemInstructions"] = json!(text);
+            assert_eq!(
+                device
+                    .request("/api/settings", "PATCH", Some(&prefs.to_string()))
+                    .status,
+                200
+            );
+        };
+        save(&a, "same");
+        save(&b, "same");
+        upload(&a, "test", &remote).unwrap();
+        pull(None).unwrap();
+        assert_eq!(upload(&b, "test", &remote).unwrap(), Outcome::Empty);
+        for choice in [Choice::Local, Choice::Remote] {
+            save(&a, "intermediate");
+            save(&a, "cloud");
+            save(&b, "local");
+            upload(&a, "test", &remote).unwrap();
+            let Err(Error::NoteConflict(token, items)) = pull(None) else {
+                panic!("expected settings review")
+            };
+            assert_eq!(items[0]["metadata"], "ai_preferences");
+            assert!(matches!(
+                pull(Some((&token, &[Choice::Both]))),
+                Err(Error::Conflict)
+            ));
+            pull(Some((&token, &[choice]))).unwrap();
+            let expected = if choice == Choice::Local {
+                "local"
+            } else {
+                "cloud"
+            };
+            assert_eq!(
+                crate::local_db::preferences_value(&b.connection.lock().unwrap()).unwrap()["systemInstructions"],
+                expected
+            );
+            assert_eq!(
+                upload(&b, "test", &remote).unwrap(),
+                if choice == Choice::Local {
+                    Outcome::Uploaded(1)
+                } else {
+                    Outcome::Empty
+                }
+            );
+            download::download(&a, "test", &remote, &dataset, None).unwrap();
+            assert_eq!(
+                crate::local_db::preferences_value(&a.connection.lock().unwrap()).unwrap()["systemInstructions"],
+                expected
+            );
+        }
+    }
+
+    fn mixed_review(
+        store: &LocalStore,
+        other: &LocalStore,
+        remote: &Remote,
+        dataset: &str,
+        scope: &str,
+    ) {
+        use super::super::conflicts::Choice;
+        use crate::local_db::{create_conversation, create_note, update_conversation, update_note};
+        let mut ids = Vec::new();
+        for path in ["one.md", "two.md", "three.md", "three（本機副本）.md"] {
+            let row = create_note(
+                &store.connection.lock().unwrap(),
+                Some(&json!({"workspaceId":scope,"path":path,"body":"original"}).to_string()),
+            )
+            .unwrap();
+            ids.push(row["note"]["id"].as_str().unwrap().to_owned());
+        }
+        let chat = create_conversation(
+            &store.connection.lock().unwrap(),
+            Some(&json!({"workspaceId":scope,"title":"test"}).to_string()),
+            false,
+        )
+        .unwrap();
+        let cid = chat["conversation"]["id"].as_str().unwrap();
+        upload(store, "test", remote).unwrap();
+        download::download(other, "test", remote, dataset, None).unwrap();
+        for (device, text) in [(store, "cloud"), (other, "local")] {
+            let db = device.connection.lock().unwrap();
+            for id in &ids[..3] {
+                update_note(&db, id, Some(&json!({"version":1,"body":text}).to_string())).unwrap();
+            }
+            update_conversation(&db, cid, Some(&json!({"title":text}).to_string()), false).unwrap();
+        }
+        upload(store, "test", remote).unwrap();
+        // A grouped local change must block the whole download, including other notes.
+        {
+            let db = other.connection.lock().unwrap();
+            db.execute(
+                "UPDATE sync_outbox SET group_id='fixture' WHERE resource_id=?1",
+                [cid],
+            )
+            .unwrap();
+        }
+        assert!(
+            matches!(download::download(other,"test",remote,dataset,None),Err(Error::Blocked(reason)) if reason.contains("對話"))
+        );
+        other
+            .connection
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE sync_outbox SET group_id=NULL WHERE group_id='fixture'",
+                [],
+            )
+            .unwrap();
+        let review = |decision| download::download(other, "test", remote, dataset, decision);
+        let Err(Error::NoteConflict(proof, items)) = review(None) else {
+            panic!("missing preview")
+        };
+        assert_eq!(items.len(), 4);
+        assert_eq!(items[0]["remoteBody"], "cloud");
+        assert!(items[0]["workspaceName"].is_string());
+        assert!(items[0]["device"].is_string());
+        assert!(matches!(
+            review(Some((&proof, &[Choice::Local]))),
+            Err(Error::Conflict)
+        ));
+        let choices = [Choice::Local, Choice::Remote, Choice::Both, Choice::Local];
+        update_note(
+            &other.connection.lock().unwrap(),
+            &ids[0],
+            Some(r#"{"version":2,"body":"newer"}"#),
+        )
+        .unwrap();
+        let Err(Error::NoteConflict(current, _)) = review(Some((&proof, &choices))) else {
+            panic!("stale choice accepted")
+        };
+        let invalid = [Choice::Local, Choice::Remote, Choice::Both, Choice::Both];
+        assert!(matches!(
+            review(Some((&current, &invalid))),
+            Err(Error::Conflict)
+        ));
+        assert!(matches!(review(None), Err(Error::NoteConflict(_, _))));
+        review(Some((&current, &choices))).unwrap();
+        assert_eq!(upload(other, "test", remote).unwrap(), Outcome::Uploaded(3));
+        download::download(store, "test", remote, dataset, None).unwrap();
+        for device in [store, other] {
+            let db = device.connection.lock().unwrap();
+            for (path, expected) in [
+                ("one.md", "newer"),
+                ("two.md", "cloud"),
+                ("three.md", "cloud"),
+                ("three（本機副本） 2.md", "local"),
+            ] {
+                assert_eq!(
+                    db.query_row("SELECT body FROM notes WHERE path=?1", [path], |r| r
+                        .get::<_, String>(0))
+                        .unwrap(),
+                    expected
+                );
+            }
+            assert_eq!(
+                db.query_row("SELECT title FROM conversations WHERE id=?1", [cid], |r| {
+                    r.get::<_, String>(0)
+                })
+                .unwrap(),
+                "local"
+            );
+        }
     }
 }

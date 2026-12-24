@@ -6,7 +6,7 @@ pub(crate) mod download;
 #[path = "sync_bundle/apply.rs"]
 mod apply;
 #[path = "sync_bundle/conflicts.rs"]
-mod conflicts;
+pub(crate) mod conflicts;
 use super::{new_id, validate_snapshot_path};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -122,7 +122,8 @@ pub(super) struct Pending {
 #[derive(Debug)]
 pub(crate) enum Error {
     Conflict,
-    NoteConflict(String, Vec<String>),
+    NoteConflict(String, Vec<Value>),
+    Blocked(String),
     Busy,
     Transport,
     Storage(rusqlite::Error),

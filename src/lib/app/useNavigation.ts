@@ -12,7 +12,7 @@ export function useNavigation(appState: Pick<ReturnType<typeof useAppState>,
     "setConversationId" | "selectedConversation" | "hasDirtyDraft" | "loadNote" | "bootstrap" |
     "discardActiveChat" | "tagDirty" | "saveState" | "setMobilePanel" | "flushWorkspaceViewState" |
     "navigationSequenceRef" | "setQuery" | "setSettingsOpen" | "setPaletteOpen" |
-    "ignoreCorrectedPopstateRef">,
+    "ignoreCorrectedPopstateRef" | "setEditorMode">,
   noteCache: Pick<ReturnType<typeof useNoteCache>,
     "ensureNotesFresh">,
   noteSaving: Pick<ReturnType<typeof useNoteSaving>,
@@ -22,7 +22,7 @@ export function useNavigation(appState: Pick<ReturnType<typeof useAppState>,
     workspaceEntryRef, loginGenerationRef, conversations, setConversationId, selectedConversation,
     hasDirtyDraft, loadNote, bootstrap, discardActiveChat, tagDirty, saveState, setMobilePanel,
     flushWorkspaceViewState, navigationSequenceRef, setQuery, setSettingsOpen, setPaletteOpen,
-    ignoreCorrectedPopstateRef } = appState;
+    ignoreCorrectedPopstateRef, setEditorMode } = appState;
   const { ensureNotesFresh } = noteCache;
   const { guardDraft, guardTagDraft } = noteSaving;
 
@@ -35,6 +35,23 @@ export function useNavigation(appState: Pick<ReturnType<typeof useAppState>,
     window.addEventListener("beforeunload", guard);
     return () => window.removeEventListener("beforeunload", guard);
   }, [hasDirtyDraft, saveState, tagDirty]);
+
+  const openCreatedNote = useCallback((note: Note) => {
+    if (workspaceIdRef.current !== note.workspace_id) return;
+    restoredNoteAnchorRef.current = null;
+    setConversationId("");
+    setSelectedTagTarget(null);
+    loadNote(note, true);
+    setTagTab("notes");
+    setMobilePanel("edit");
+    setEditorMode("edit");
+    window.requestAnimationFrame?.(() => {
+      if (noteIdRef.current !== note.id || document.querySelector(".dialog-scrim")) return;
+      const editor = document.querySelector<HTMLTextAreaElement>("textarea.md-source");
+      editor?.focus();
+      editor?.setSelectionRange(editor.value.length, editor.value.length);
+    });
+  }, [loadNote, setConversationId]);
 
   const selectNote = useCallback(async (note: Note, draftAlreadyGuarded = false) => {
     if (note.id === noteIdRef.current) {
@@ -128,5 +145,5 @@ export function useNavigation(appState: Pick<ReturnType<typeof useAppState>,
     void navigateWorkspace("", "replace");
   }, [bootstrap?.workspaces, navigateWorkspace, workspaceId]);
 
-  return { navigateWorkspace, abortActiveChat, selectNote, switchWorkspace };
+  return { navigateWorkspace, abortActiveChat, selectNote, openCreatedNote, switchWorkspace };
 }

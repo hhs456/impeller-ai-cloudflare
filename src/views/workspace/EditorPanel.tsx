@@ -499,9 +499,9 @@ export function EditorPanel({ app, aliasManageRef, onManageAliases }: {
               <Button size="sm" variant="ghost" className="index-status-refresh" type="button"
                 icon={<RefreshCw className={app.indexStatusRefreshing ? "spin" : undefined} />}
                 loading={app.indexStatusRefreshing} disabled={app.indexStatusRefreshing}
-                title={import.meta.env.MODE === "native" ? "重新查詢本機索引狀態，不會建立索引" : "重新查詢伺服器上的索引狀態，不會重新執行索引"}
-                onClick={() => void app.refreshNoteIndexStatus()}>
-                更新狀態
+                title={import.meta.env.MODE === "native" ? "儲存後只建立目前筆記的語意索引，可能產生費用" : "重新查詢伺服器上的索引狀態，不會重新執行索引"}
+                onClick={() => void app.refreshNoteIndexStatus(import.meta.env.MODE === "native" ? app.saveNote : undefined)}>
+                {import.meta.env.MODE === "native" ? app.indexStatusRefreshing ? "處理中…" : "語意索引" : "更新狀態"}
               </Button>
             </span>
             <label className="proposal-web-toggle" title={!app.bootstrap?.settings.credentials.tavily.configured ? "需先設定 Tavily Key" : "只影響下一次手動提案，不會改動對話設定"}>

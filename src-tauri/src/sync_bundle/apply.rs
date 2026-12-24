@@ -148,46 +148,23 @@ pub(super) fn write(tx: &Transaction<'_>, op: &Operation) -> Result<(), Error> {
     let Change::Upsert(data) = &op.change else {
         return Err(Error::Invalid);
     };
-    let mut raw = json!({"id":id,"workspace_id":scope});
+    let raw = portable_raw(kind, id, scope, data)?;
     let mut values = vec![Sql::Text(key.into()), Sql::Text(op.new_revision_id.clone())];
     let mut names = vec!["id", "revision_id"];
     let mut updates = vec!["revision_id=excluded.revision_id".to_string()];
     for col in fields.split_whitespace() {
-        let k = wire_key(col);
-        let mut v = data[&k].clone();
-        if col == "source_workspace_ids" {
-            v = json!(v.to_string());
-        }
-        if matches!(col, "notes_enabled" | "web_enabled") {
-            v = json!(i64::from(v.as_bool().ok_or(Error::Invalid)?));
-        }
-        if kind == "tag" {
-            if col == "workspace_id" {
-                v = json!(scope)
-            }
-            if data["status"] == "merged" && matches!(col, "name" | "description_md") {
-                v = json!("")
-            }
-        }
-        raw[col.trim_end_matches("_json")] = v.clone();
-        values.push(sql(&v)?);
+        let v = &raw[col.trim_end_matches("_json")];
+        values.push(sql(v)?);
         names.push(col);
         updates.push(format!("{col}=excluded.{col}"));
-    }
-    if kind == "tag" {
-        raw["aliases"] = data["aliases"].clone();
-    }
-    let Change::Upsert(checked) = project(kind, id, scope, &raw.to_string())? else {
-        return Err(Error::Invalid);
-    };
-    if checked != *data {
-        return Err(Error::Invalid);
     }
     if kind == "note" {
         let mut candidate = data.clone();
         candidate["id"] = json!(id);
         if existing.is_some() {
-            validate_wiki_change(tx, scope, &candidate, false).map_err(|_| Error::Conflict)?;
+            crate::local_db::wiki::validate_sync_note(tx, scope, &candidate, false).map_err(
+                |(_, v)| Error::Blocked(v["error"].as_str().unwrap_or("Wiki 相依資料衝突").into()),
+            )?;
         }
         for name in [
             "note_tag_names",
@@ -220,4 +197,43 @@ pub(super) fn write(tx: &Transaction<'_>, op: &Operation) -> Result<(), Error> {
         invalidate_tag_page_index(tx, scope).map_err(|_| Error::Invalid)?;
     }
     Ok(())
+}
+
+pub(super) fn portable_raw(
+    kind: &str,
+    id: &str,
+    scope: &str,
+    data: &Value,
+) -> Result<Value, Error> {
+    let (_, fields) = columns(kind)?;
+    let mut raw = json!({"id":id,"workspace_id":scope});
+    for col in fields.split_whitespace() {
+        let k = wire_key(col);
+        let mut v = data[&k].clone();
+        if col == "source_workspace_ids" {
+            v = json!(v.to_string());
+        }
+        if matches!(col, "notes_enabled" | "web_enabled") {
+            v = json!(i64::from(v.as_bool().ok_or(Error::Invalid)?));
+        }
+        if kind == "tag" {
+            if col == "workspace_id" {
+                v = json!(scope)
+            }
+            if data["status"] == "merged" && matches!(col, "name" | "description_md") {
+                v = json!("")
+            }
+        }
+        raw[col.trim_end_matches("_json")] = v.clone();
+    }
+    if kind == "tag" {
+        raw["aliases"] = data["aliases"].clone();
+    }
+    let Change::Upsert(checked) = project(kind, id, scope, &raw.to_string())? else {
+        return Err(Error::Invalid);
+    };
+    if checked != *data {
+        return Err(Error::Invalid);
+    }
+    Ok(raw)
 }

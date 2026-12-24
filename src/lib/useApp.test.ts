@@ -50,6 +50,11 @@ describe("useApp explicit note saves", () => {
   const put = vi.fn<(body: { body: string; version: number; path?: string }) => Response | Promise<Response>>();
   const preflight = vi.fn<(body: { body: string; version: number }) => Response | Promise<Response>>();
   const fetchMock = vi.fn(async (path: string, init?: RequestInit): Promise<Response> => {
+    if (init?.method === "POST" && path === "/api/notes") {
+      const created = { ...first, id: "new", path: "New.md", body: "# New\n\n", title: "New", version: 1 };
+      list.mockImplementation(() => Response.json({ notes: [first, second, created] }));
+      return Response.json({ note: created });
+    }
     if (init?.method === "POST" && path === "/api/conversations") {
       if (chatConversationDeferred) return chatConversationDeferred.promise;
       const payload = JSON.parse(String(init.body)) as { workspaceId: string; noteId?: string };
@@ -433,6 +438,17 @@ describe("useApp explicit note saves", () => {
     expect(app.notes.find((note) => note.id === first.id)?.embedding_status).toBe("ready");
     await act(() => vi.advanceTimersByTimeAsync(120_000));
     expect(indexStatusRequests).toHaveLength(2);
+  });
+
+  it("creates only once and clears the previous conversation on the new note", async () => {
+    await act(() => app.setConversationId("old-chat"));
+    dialogs.prompt.mockResolvedValueOnce("New.md");
+    await act(async () => { await Promise.all([app.createNote(), app.createNote()]); });
+    expect(dialogs.prompt).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls.filter(([path]) => path === "/api/notes")).toHaveLength(1);
+    expect(app.selectedNote?.id).toBe("new");
+    expect(app.conversationId).toBe("");
+    expect(app.editorMode).toBe("edit");
   });
 
   it("manually refreshes the selected note index status without reindexing", async () => {

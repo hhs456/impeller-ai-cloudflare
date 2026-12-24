@@ -294,11 +294,18 @@ fn decode_vector(bytes: &[u8], dimensions: usize) -> Option<Vec<f32>> {
     Some(vector)
 }
 
-async fn index_next(
-    store: &LocalStore,
-    workspace: &str,
-    provider: &impl EmbeddingProvider,
-) -> Result<Value, String> {
+#[derive(serde::Deserialize)]
+#[serde(rename_all="camelCase", deny_unknown_fields)]
+pub(crate) struct IndexTarget { note_id:String, version:i64 }
+
+#[cfg(test)]
+async fn index_next(store:&LocalStore, workspace:&str, provider:&impl EmbeddingProvider)->Result<Value,String>{
+    index_selected(store,workspace,provider,None).await
+}
+
+async fn index_selected(
+    store: &LocalStore, workspace: &str, provider: &impl EmbeddingProvider, target:Option<IndexTarget>,
+) -> Result<Value,String> {
     let _flight = store
         .semantic_index
         .try_lock()
@@ -314,9 +321,14 @@ async fn index_next(
         if !s.enabled || s.chunker != CURRENT_CHUNKER {
             return Err("語意搜尋尚未啟用或切塊版本不相容。".into());
         }
+        if let Some(t)=&target {
+            if !db.prepare("SELECT 1 FROM notes WHERE workspace_id=?1 AND id=?2 AND version=?3").map_err(db_error)?.exists(params![workspace,t.note_id,t.version]).map_err(db_error)? {
+                return Err("筆記版本已變更，請重新載入。".into());
+            }
+        }
         let note = db.query_row(&format!("SELECT n.id, n.workspace_id, n.path, n.title, n.body, n.version, n.revision_id
             FROM notes n WHERE n.workspace_id = ?1 AND NOT EXISTS(SELECT 1 FROM note_embedding_chunks c WHERE {CURRENT_VECTOR})
-            ORDER BY n.id LIMIT 1"), params![workspace, s.provider, s.model, s.dimensions, s.chunker], |r| Ok(SemanticNote {
+            AND (?6 IS NULL OR n.id=?6) ORDER BY n.id LIMIT 1"), params![workspace, s.provider, s.model, s.dimensions, s.chunker,target.map(|t|t.note_id)], |r| Ok(SemanticNote {
                 id: r.get(0)?, workspace_id: r.get(1)?, path: r.get(2)?, title: r.get(3)?, body: r.get(4)?, version: r.get(5)?, revision_id: r.get(6)?,
             })).optional().map_err(db_error)?;
         let Some(note) = note else {
@@ -718,8 +730,9 @@ pub(crate) async fn index_request(
     store: &LocalStore,
     workspace: &str,
     key: Option<&str>,
+    target: Option<IndexTarget>,
 ) -> ApiReply {
-    match index_next(store, workspace, &OpenRouter(key)).await {
+    match index_selected(store, workspace, &OpenRouter(key),target).await {
         Ok(body) => ApiReply { status: 200, body },
         Err(message) => failure(409, &message),
     }
@@ -1022,6 +1035,23 @@ mod tests {
             .unwrap();
         assert_eq!(state, "scope-changed");
         assert!(results.is_empty());
+    }
+
+    #[tokio::test]
+    async fn indexes_only_the_requested_note() {
+        let store=LocalStore::open(Path::new(":memory:")).unwrap();
+        let workspace=create(&store,"workspace",json!({"name":"索引"}));
+        let ids=[note(&store,&workspace,"甲","第一篇"),note(&store,&workspace,"乙","第二篇")];
+        let id=ids.iter().max().unwrap();
+        let provider=fixed();
+        settings_request(&store,&workspace,Some(true));
+        let target=|version|Some(IndexTarget{note_id:id.clone(),version});
+        assert!(index_selected(&store,&workspace,&provider,target(9)).await.is_err());
+        for _ in 0..2{
+            assert_eq!(index_selected(&store,&workspace,&provider,target(1)).await.unwrap()["indexed"],1);
+        }
+        assert_eq!(provider.calls.borrow().len(),1);
+        assert_eq!(store.connection.lock().unwrap().query_row("SELECT DISTINCT note_id FROM note_embedding_chunks",[],|r|r.get::<_,String>(0)).unwrap(),*id);
     }
 
     #[tokio::test]

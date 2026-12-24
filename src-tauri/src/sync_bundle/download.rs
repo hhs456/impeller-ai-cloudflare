@@ -19,7 +19,7 @@ pub(crate) fn download(
     endpoint: &str,
     remote: &impl Provider,
     requested: &str,
-    choice: Option<(&str, bool)>,
+    choice: Option<(&str, &[super::conflicts::Choice])>,
 ) -> Result<usize, Error> {
     let _transfer = transfer::TRANSFER.try_lock().map_err(|_| Error::Busy)?;
     let _live = crate::restore_gate::GATE
@@ -43,7 +43,9 @@ pub(crate) fn download(
     let dataset = requested.to_owned();
     let join = current != dataset;
     if join && base.is_some() {
-        return Err(Error::Conflict);
+        return Err(Error::Blocked(
+            "已有其他資料集的同步紀錄，請檢查同步設定。".into(),
+        ));
     }
     let head = remote.head(&dataset).map_err(|_| Error::Transport)?;
     if join && head.is_none() {
@@ -56,6 +58,7 @@ pub(crate) fn download(
     let mut seen = HashSet::new();
     let mut bundles = HashSet::new();
     let mut chain = Vec::new();
+    let mut devices = HashMap::new();
     let mut remaining = HARD_BYTES;
     let mut count = 0;
     while next != base {
@@ -84,10 +87,21 @@ pub(crate) fn download(
         }
         next = bundle.parent_cursor;
         validate_references(&bundle.operations, next.is_none())?;
+        let device: std::sync::Arc<str> = bundle.device_id.into();
+        for op in &bundle.operations {
+            if matches!(
+                op.resource_type.as_str(),
+                "note" | "message" | "conversation" | "ai_preferences" | "workspace" | "tag"
+            ) {
+                devices.insert(op.new_revision_id.clone(), device.clone());
+            }
+        }
         chain.push(bundle.operations);
     }
     if remote.head(&dataset).map_err(|_| Error::Transport)? != head {
-        return Err(Error::Conflict);
+        return Err(Error::Blocked(
+            "下載期間雲端已有更新，請重新開始下載。".into(),
+        ));
     }
     let mut db = lock()?;
     let tx = db.transaction()?;
@@ -97,7 +111,9 @@ pub(crate) fn download(
             UNION ALL SELECT 1 FROM sync_processed UNION ALL SELECT 1 FROM ai_calls
             UNION ALL SELECT 1 FROM ai_preferences";
         if tx.prepare(occupied)?.exists([])? {
-            return Err(Error::Conflict);
+            return Err(Error::Blocked(
+                "裝置已有資料，請使用空白裝置加入其他資料集。".into(),
+            ));
         }
         if tx.execute(
             "UPDATE local_meta SET value=?1 WHERE key='dataset_id' AND value=?2",
@@ -128,8 +144,9 @@ pub(crate) fn download(
     }
     tx.execute_batch("PRAGMA defer_foreign_keys=ON")?;
     let mut applied = 0;
-    let ops: Vec<_> = chain.into_iter().rev().flatten().collect();
-    let edits = super::conflicts::Edits::prepare(&tx, &ops, choice)?;
+    let mut ops: Vec<_> = chain.into_iter().rev().flatten().collect();
+    let edits = super::conflicts::Edits::prepare(&tx, &ops, &devices, head.as_deref(), choice)?;
+    super::conflicts::deletions::order(&tx, &mut ops)?;
     for op in ops {
         let digest: [u8; 32] = Sha256::digest(
             serde_json::to_value(&op)
@@ -143,11 +160,32 @@ pub(crate) fn download(
             }
             continue;
         }
-        super::apply::write(&tx, &op)?;
+        if let Err(error) = super::apply::write(&tx, &op) {
+            return Err(match error {
+                Error::Conflict => super::conflicts::blocked(&tx, &op)?,
+                Error::Storage(rusqlite::Error::SqliteFailure(ref e, _))
+                    if e.code == rusqlite::ErrorCode::ConstraintViolation =>
+                {
+                    Error::Blocked(format!(
+                        "{} {} 名稱、路徑或關聯重複。請檢查同名資料並重新命名。",
+                        op.resource_type,
+                        match &op.change {
+                            Change::Upsert(v) => v["path"]
+                                .as_str()
+                                .or(v["name"].as_str())
+                                .or(v["title"].as_str())
+                                .unwrap_or(&op.resource_id),
+                            _ => &op.resource_id,
+                        }
+                    ))
+                }
+                other => other,
+            });
+        }
         scope.remember(&tx, &op.op_id, &digest)?;
         applied += 1;
     }
-    edits.finish(&tx, choice.is_some_and(|(_, local)| local))?;
+    edits.finish(&tx, choice.map_or(&[][..], |(_, choices)| choices))?;
     if tx.prepare("PRAGMA foreign_key_check")?.exists([])?
         || tx
             .prepare(include_str!(

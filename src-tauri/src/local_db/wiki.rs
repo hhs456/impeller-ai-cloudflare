@@ -64,7 +64,50 @@ pub(super) fn validate_wiki_change(
     candidate: &Value,
     deleting: bool,
 ) -> Result<(), (u16, Value)> {
-    let mut snapshot = wiki_snapshot(transaction, workspace_id)?;
+    validate_snapshot(wiki_snapshot(transaction, workspace_id)?, candidate, deleting)
+}
+
+pub(super) fn validate_sync_note(
+    transaction: &Transaction<'_>,
+    workspace_id: &str,
+    candidate: &Value,
+    created: bool,
+) -> Result<(), (u16, Value)> {
+    if created {
+        if wiki_frontmatter(candidate["body"].as_str().unwrap_or_default()).is_none() {
+            return Ok(());
+        }
+        let mut snapshot = wiki_snapshot(transaction, workspace_id)?;
+        let original = snapshot["notes"]
+            .as_array_mut()
+            .and_then(|notes| notes.iter_mut().find(|n| n["id"] == candidate["id"]))
+            .ok_or_else(|| failure_value(409, "找不到副本。"))?;
+        original["body"] = json!("");
+        return validate_snapshot(snapshot, candidate, false);
+    }
+    {
+        // Plain body edits cannot change the name or aliases of an existing target.
+        if let (Some(id), Some(path), Some(body)) = (
+            candidate["id"].as_str(),
+            candidate["path"].as_str(),
+            candidate["body"].as_str(),
+        ) {
+            let original = transaction.query_row(
+                "SELECT path,body FROM notes WHERE workspace_id=?1 AND id=?2",
+                rusqlite::params![workspace_id, id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            );
+            if let Ok((previous, text)) = original {
+                if previous == path && wiki_frontmatter(&text) == wiki_frontmatter(body) {
+                    return Ok(());
+                }
+            }
+        }
+    }
+    validate_wiki_change(transaction, workspace_id, candidate, false)
+}
+
+fn validate_snapshot(mut snapshot:Value,candidate:&Value,deleting:bool)->Result<(),(u16,Value)> {
     snapshot["deleting"] = json!(deleting);
     snapshot["candidate"] = candidate.clone();
     let result = run_rules("wiki.validate", &snapshot)?;

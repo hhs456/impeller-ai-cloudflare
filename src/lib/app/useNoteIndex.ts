@@ -7,6 +7,7 @@ import type { useAppState } from "./useAppState";
 import { type Backlink, INDEX_RETRY_MS } from "./shared";
 
 export function useNoteIndex(appState: Pick<ReturnType<typeof useAppState>,
+    "dialogs" | "setSettingsTab" | "setSettingsOpen" | "openrouterReady" | "versionRef" | "hasDirtyDraft" |
     "workspaceId" | "workspaceIdRef" | "tagRefresh" | "fail" | "setNotes" | "notesRef" |
     "canonicalNotesRef" | "setCanonicalNotes" | "activeCacheScopeRef" | "noteSyncedAtRef" | "noteIdRef" |
     "setIndexStatusRefreshing" | "loadCompleteNotesRef" | "hasPendingEmbeddings" | "lateEmbeddingChecks" |
@@ -36,7 +37,7 @@ export function useNoteIndex(appState: Pick<ReturnType<typeof useAppState>,
     }
   }, []);
 
-  const refreshNoteIndexStatus = useCallback(async () => {
+  const refreshNoteIndexStatus = useCallback(async (save?: () => Promise<boolean>) => {
     const targetWorkspaceId = workspaceIdRef.current;
     const targetNoteId = noteIdRef.current;
     const currentNote = (canonicalNotesRef.current ?? notesRef.current)
@@ -45,6 +46,23 @@ export function useNoteIndex(appState: Pick<ReturnType<typeof useAppState>,
 
     setIndexStatusRefreshing(true);
     try {
+      if (save && import.meta.env.MODE === "native") {
+        const path = "/api/settings/semantic/" + encodeURIComponent(targetWorkspaceId);
+        const config = await api<{ enabled: boolean; model: string }>(path);
+        const current = () => targetWorkspaceId === workspaceIdRef.current && targetNoteId === noteIdRef.current;
+        if (!current()) return;
+        if (!config.enabled || !appState.openrouterReady) {
+          appState.setSettingsTab(appState.openrouterReady ? "indexes" : "providers");
+          appState.setSettingsOpen(true);
+          return;
+        }
+        if (!await appState.dialogs.confirm({ title: "建立這篇筆記的語意索引",
+          description: "將先儲存「" + currentNote.path + "」，再將缺少向量的片段傳送至 OpenRouter（" + config.model + "），可能產生費用。已有向量會重用。",
+          confirmLabel: "建立索引" }) || !current()) return;
+        if (!await save() || !current() || appState.hasDirtyDraft()) return;
+        await api(path + "/index", { method: "POST", body: JSON.stringify({ noteId: targetNoteId, version: appState.versionRef.current }) });
+        if (!current()) return;
+      }
       const query = new URLSearchParams({ ids: currentNote.id });
       const result = await api<{ notes: Array<{ id: string; version: number; embedding_status: string }> }>(
         `/api/workspaces/${encodeURIComponent(targetWorkspaceId)}/notes/index-status?${query}`);
@@ -56,11 +74,11 @@ export function useNoteIndex(appState: Pick<ReturnType<typeof useAppState>,
       }
       await applyIndexStatuses(targetWorkspaceId, [status]);
     } catch (cause) {
-      fail(cause, "更新索引狀態失敗");
+      fail(cause, save ? "語意索引失敗" : "更新索引狀態失敗");
     } finally {
       setIndexStatusRefreshing(false);
     }
-  }, [applyIndexStatuses, fail]);
+  }, [applyIndexStatuses, fail, appState]);
 
   useEffect(() => {
     if (import.meta.env.MODE === "native" || !workspaceId || !hasPendingEmbeddings || document.visibilityState !== "visible") return;

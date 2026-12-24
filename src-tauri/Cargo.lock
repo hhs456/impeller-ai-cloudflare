@@ -1812,7 +1812,7 @@ dependencies = [
 
 [[package]]
 name = "impeller-ai"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "jni 0.22.5",
  "reqwest",

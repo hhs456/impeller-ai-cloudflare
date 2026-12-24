@@ -1,4 +1,4 @@
-import { useCallback } from "react";
+import { useCallback, useRef } from "react";
 import { ApiError, api } from "../api";
 import { titleFromPath } from "../utils";
 import type { Note } from "../types";
@@ -16,12 +16,12 @@ export function useWorkspaceActions(appState: Pick<ReturnType<typeof useAppState
   noteSaving: Pick<ReturnType<typeof useNoteSaving>,
     "guardDraft" | "guardTagDraft">,
   navigation: Pick<ReturnType<typeof useNavigation>,
-    "navigateWorkspace" | "abortActiveChat">) {
-  const { loadBootstrap, toast, workspaceId, workspaceIdRef, setTagTab, fail, setNotes, canonicalNotesRef,
-    notes, loadNote, invalidatedNoteWorkspacesRef, dialogs, setMobilePanel, selectedWorkspace } = appState;
+    "navigateWorkspace" | "abortActiveChat" | "openCreatedNote">) {
+  const { loadBootstrap, toast, workspaceId, workspaceIdRef, fail, setNotes, canonicalNotesRef,
+    notes, invalidatedNoteWorkspacesRef, dialogs, selectedWorkspace } = appState;
   const { updateStoredNote, loadCompleteNotes, mutateNotes } = noteCache;
   const { guardDraft, guardTagDraft } = noteSaving;
-  const { navigateWorkspace, abortActiveChat } = navigation;
+  const { navigateWorkspace, abortActiveChat, openCreatedNote } = navigation;
 
   const createWorkspaceWithName = useCallback(async (name: string) => {
     const trimmed = name.trim();
@@ -119,7 +119,7 @@ export function useWorkspaceActions(appState: Pick<ReturnType<typeof useAppState
     } catch (cause) { void fail(cause, "刪除工作區失敗"); }
   }, [abortActiveChat, dialogs, fail, guardDraft, guardTagDraft, loadBootstrap, loadCompleteNotes, mutateNotes, navigateWorkspace, notes.length, selectedWorkspace, toast]);
 
-  const createNote = useCallback(async () => {
+  const createOnce = useCallback(async () => {
     if (!workspaceId) return;
     const path = await dialogs.prompt({
       title: "建立筆記", label: "筆記路徑", initialValue: "新筆記.md",
@@ -138,10 +138,18 @@ export function useWorkspaceActions(appState: Pick<ReturnType<typeof useAppState
         setNotes((current) => [...current.filter((item) => item.id !== result.note.id), result.note].sort((a, b) => a.path.localeCompare(b.path)));
         updateStoredNote(result.note);
       }
-      if (proceed()) { loadNote(result.note, true); setTagTab("notes"); setMobilePanel("edit"); }
+      if (proceed()) openCreatedNote(result.note);
       toast({ tone: "success", title: "筆記已建立", detail: result.note.path });
     } catch (cause) { void fail(cause, "建立筆記失敗"); }
-  }, [dialogs, fail, guardDraft, guardTagDraft, loadNote, mutateNotes, toast, updateStoredNote, workspaceId]);
+  }, [dialogs, fail, guardDraft, guardTagDraft, openCreatedNote, mutateNotes, toast, updateStoredNote, workspaceId]);
+
+  const creating = useRef(false);
+  const createNote = useCallback(async () => {
+    if (creating.current) return;
+    creating.current = true;
+    try { await createOnce(); }
+    finally { creating.current = false; }
+  }, [createOnce]);
 
   return { createNote, createWorkspace, createWorkspaceWithName, renameWorkspace, editWorkspaceDescription,
     deleteWorkspace };

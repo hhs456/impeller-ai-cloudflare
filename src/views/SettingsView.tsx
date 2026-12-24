@@ -62,9 +62,8 @@ export function SettingsView({ app }: { app: AppController }) {
       )}
 
       <div className="settings-body">
-        {nativeBuild && app.settingsTab === "indexes" && (app.selectedWorkspace
-          ? <IndexSettings key={app.workspaceId} workspaceId={app.workspaceId} workspaceName={app.selectedWorkspace.name} credentialReady={app.openrouterReady} />
-          : <p>請先選擇工作區。</p>)}
+        {nativeBuild && app.settingsTab === "indexes" && <IndexSettings workspaces={app.bootstrap?.workspaces ?? []}
+          initialId={app.workspaceId} credentialReady={app.openrouterReady} />}
         {nativeBuild && app.settingsTab === "sync" && <SyncSettings datasetId={app.bootstrap?.identity.datasetId ?? ""} />}
         {app.settingsTab === "providers" && <ProvidersTab app={app} nativeBuild={nativeBuild} />}
         {app.settingsTab === "models" && <ModelsTab app={app} />}

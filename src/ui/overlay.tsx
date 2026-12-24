@@ -449,7 +449,10 @@ function PromptDialog({ request, settle }: { request: PromptRequest; settle: (va
               maxLength={request.maxLength}
               placeholder={request.placeholder}
               onChange={(event) => setValue(event.target.value)}
-              onKeyDown={(event) => { if (event.key === "Enter") submit(); }}
+              onKeyDown={(event) => { if (event.key !== "Enter" || event.nativeEvent.isComposing || event.keyCode === 229) return;
+                event.preventDefault();
+                event.stopPropagation();
+                if (!event.repeat) submit(); }}
             />}
         {request.hint && <p className="field-hint">{request.hint}</p>}
       </div>

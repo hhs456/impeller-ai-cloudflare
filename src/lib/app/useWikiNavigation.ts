@@ -16,12 +16,11 @@ export function useWikiNavigation(appState: Pick<ReturnType<typeof useAppState>,
   noteSaving: Pick<ReturnType<typeof useNoteSaving>,
     "guardDraft">,
   navigation: Pick<ReturnType<typeof useNavigation>,
-    "abortActiveChat" | "selectNote">) {
-  const { toast, workspaceId, workspaceIdRef, setTagTab, fail, setNotes, notes, selectedNoteRef, loadNote,
-    dialogs, setMobilePanel } = appState;
+    "openCreatedNote" | "selectNote">) {
+  const { toast, workspaceId, workspaceIdRef, fail, setNotes, notes, selectedNoteRef, dialogs } = appState;
   const { mutateNotes } = noteCache;
   const { guardDraft } = noteSaving;
-  const { abortActiveChat, selectNote } = navigation;
+  const { openCreatedNote, selectNote } = navigation;
 
   const openWikiTarget = useCallback(async (encodedTarget: string) => {
     if (!workspaceId || selectedNoteRef.current?.workspace_id !== workspaceId) return;
@@ -51,9 +50,9 @@ export function useWikiNavigation(appState: Pick<ReturnType<typeof useAppState>,
       }));
       if (workspaceIdRef.current !== workspaceId) return;
       setNotes((current) => [...current, created.note].sort((a, b) => a.path.localeCompare(b.path)));
-      if (proceed()) { loadNote(created.note, true); setTagTab("notes"); setMobilePanel("edit"); }
+      if (proceed()) openCreatedNote(created.note);
     } catch (cause) { void fail(cause, "建立頁面失敗"); }
-  }, [abortActiveChat, dialogs, fail, guardDraft, loadNote, mutateNotes, notes, selectNote, toast, workspaceId]);
+  }, [openCreatedNote, dialogs, fail, guardDraft, mutateNotes, notes, selectNote, toast, workspaceId]);
 
   return { openWikiTarget };
 }
