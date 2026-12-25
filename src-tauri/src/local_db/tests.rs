@@ -1704,3 +1704,36 @@ fn tag_page_description_links_are_indexed_and_protect_target_deletion() {
     let _ = fs::remove_file(path.with_extension("sqlite-wal"));
     let _ = fs::remove_file(path.with_extension("sqlite-shm"));
 }
+
+#[test]
+fn note_history_tracks_committed_changes_only() -> rusqlite::Result<()> {
+    let mut db = Connection::open_in_memory()?;
+    migration::migrate_to_v11(&db)?;
+    db.execute_batch(include_str!("../sync_store.sql"))?;
+    db.execute_batch(
+        "INSERT INTO workspaces(id,name,revision_id) VALUES('w','test','r');
+         INSERT INTO notes(id,workspace_id,path,title,body,version,revision_id)
+         VALUES('n','w','a','A','first',1,'r1');",
+    )?;
+    migrate(&db)?;
+    migrate(&db)?;
+    db.execute_batch(
+        "UPDATE notes SET body=body, embedding_status='ready' WHERE id='n';
+         UPDATE notes SET body='second',version=2,revision_id='r2' WHERE id='n';",
+    )?;
+    let tx = db.transaction()?;
+    tx.execute("UPDATE notes SET path='temporary' WHERE id='n'", [])?;
+    tx.rollback()?;
+    db.execute("DELETE FROM notes WHERE id='n'", [])?;
+    let mut stmt = db.prepare(
+        "SELECT action,body,revision_id FROM note_history WHERE note_id='n' ORDER BY id",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+    })?.collect::<rusqlite::Result<Vec<_>>>()?;
+    assert_eq!(rows, vec![
+        ("update".into(), "first".into(), "r1".into()),
+        ("delete".into(), "second".into(), "r2".into()),
+    ]);
+    Ok(())
+}

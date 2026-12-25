@@ -1121,6 +1121,19 @@ describe("useApp explicit note saves", () => {
     expect(state === "conflict" ? app.conflictMessage : app.saveError).not.toBe("");
   });
 
+  it("retries a linked rename with the old title as an alias in the same version", async () => {
+    dialogs.prompt.mockResolvedValueOnce("Renamed.md");
+    put.mockReturnValueOnce(Response.json({ error: "Broken link", code: "wiki_link_impact",
+      affectedLinks: [{ id: second.id, path: second.path, target: first.title, status: "missing" }]
+    }, { status: 409 }));
+    await act(async () => { await app.renameOrMoveNote(); });
+    expect(put).toHaveBeenCalledTimes(2);
+    expect(put).toHaveBeenLastCalledWith({ path: "Renamed.md", version: first.version,
+      body: expect.stringContaining(`aliases: ["${first.title}"]`) });
+    expect(app.draft.endsWith(first.body)).toBe(true);
+    expect(app.dirty).toBe(false);
+  });
+
   it("requires a saved version before renaming rather than writing the dirty body", async () => {
     dialogs.prompt.mockResolvedValueOnce("Renamed.md");
     await act(() => app.setDraft(draft));

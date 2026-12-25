@@ -24,7 +24,7 @@ export function useNoteActions(appState: Pick<ReturnType<typeof useAppState>,
     if (!selectedNote) return;
     const path = await dialogs.prompt({
       title: "重新命名或移動筆記", label: "新路徑", initialValue: selectedNote.path,
-      hint: "保留 .md 副檔名；使用 / 可移動到其他資料夾。", maxLength: 300
+      hint: "保留 .md 副檔名，使用 / 可移動到其他資料夾。若有連結需要舊標題，會嘗試自動保留為別名。", maxLength: 300
     });
     if (!path || path === selectedNote.path || noteIdRef.current !== selectedNote.id) return;
     if (!requireSaved()) return;

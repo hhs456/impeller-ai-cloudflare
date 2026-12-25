@@ -58,6 +58,43 @@ fn sql(v: &Value) -> Result<Sql, Error> {
 }
 
 pub(super) fn write(tx: &Transaction<'_>, op: &Operation) -> Result<(), Error> {
+    let Some(h) = &op.note_history else {
+        return write_resource(tx, op);
+    };
+    let base = op.base_revision_id.as_deref().ok_or(Error::Invalid)?;
+    if op.resource_type != "note" || h.version < 1 || h.workspace_id.trim().is_empty()
+        || h.recorded_at.len() != 24 || base.is_empty()
+        || !tx.query_row("SELECT julianday(?1) IS NOT NULL", [&h.recorded_at], |r| r.get::<_, bool>(0))?
+    {
+        return Err(Error::Invalid);
+    }
+    super::validate_snapshot_path(&h.path).map_err(|_| Error::Invalid)?;
+    let action = match op.change {
+        Change::Tombstone => "delete",
+        Change::Upsert(_) => "update",
+        _ => return Err(Error::Invalid),
+    };
+    let before: i64 = tx.query_row("SELECT coalesce(max(id),0) FROM note_history", [], |r| r.get(0))?;
+    write_resource(tx, op)?;
+    // Keep a divergent local preimage during conflict resolution.
+    let matched = tx.execute(
+        "UPDATE note_history SET recorded_at=?1 WHERE note_id=?2 AND action=?3 AND workspace_id=?4
+         AND path=?5 AND title=?6 AND body=?7 AND version=?8 AND revision_id=?9 AND id>?10",
+        params![h.recorded_at, op.resource_id, action, h.workspace_id, h.path, h.title,
+                h.body, h.version, base, before],
+    )?;
+    if matched == 0 {
+        tx.execute(
+            "INSERT INTO note_history(recorded_at,note_id,action,workspace_id,path,title,body,version,revision_id)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            params![h.recorded_at, op.resource_id, action, h.workspace_id, h.path, h.title,
+                    h.body, h.version, base],
+        )?;
+    }
+    Ok(())
+}
+
+fn write_resource(tx: &Transaction<'_>, op: &Operation) -> Result<(), Error> {
     let kind = op.resource_type.as_str();
     let (table, fields) = columns(kind)?;
     let id = op.resource_id.as_str();

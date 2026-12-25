@@ -175,6 +175,7 @@ pub(super) fn finish_metadata(
                 scope_id: scope.into(),
                 op_id: new_id("op"),
                 base_revision_id: Some(base.clone()),
+                note_history: None,
                 new_revision_id: rev.clone(),
                 group_id: None,
                 change: Change::Upsert(data),

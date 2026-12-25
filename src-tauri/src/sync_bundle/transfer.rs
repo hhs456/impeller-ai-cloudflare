@@ -141,6 +141,34 @@ mod tests {
         create_workspace,
         sync_provider::fake::{Fault, Remote},
     };
+    fn deleted_note_history_sync() {
+        let source = LocalStore::open(std::path::Path::new(":memory:")).unwrap();
+        let target = LocalStore::open(std::path::Path::new(":memory:")).unwrap();
+        let (dataset, id) = {
+            let db = source.connection.lock().unwrap();
+            create_workspace(&db, Some(r#"{"name":"test"}"#)).unwrap();
+            let dataset: String = db.query_row("SELECT value FROM local_meta WHERE key='dataset_id'", [], |r| r.get(0)).unwrap();
+            let scope: String = db.query_row("SELECT id FROM workspaces LIMIT 1", [], |r| r.get(0)).unwrap();
+            let row = crate::local_db::create_note(&db,
+                Some(&json!({"workspaceId":scope,"path":"deleted.md","body":"before"}).to_string()),
+            ).unwrap();
+            let id = row["note"]["id"].as_str().unwrap().to_owned();
+            crate::local_db::notes::delete_note(&db, &id).unwrap();
+            db.execute("UPDATE sync_outbox SET payload_json=json_set(payload_json,
+                '$.noteHistory.recordedAt','2025-01-01T00:00:00.000Z')
+                WHERE resource_id=?1 AND base_revision_id IS NOT NULL", [&id]).unwrap();
+            (dataset, id)
+        };
+        let remote = Remote::new(&dataset);
+        upload(&source, "test", &remote).unwrap();
+        download::download(&target, "test", &remote, &dataset, None).unwrap();
+        let db = target.connection.lock().unwrap();
+        let count: i64 = db.query_row("SELECT count(*) FROM note_history WHERE note_id=?1
+            AND action='delete' AND body='before' AND recorded_at='2025-01-01T00:00:00.000Z'",
+            [&id], |r| r.get(0)).unwrap();
+        assert_eq!(count, 1);
+    }
+
     #[test]
     fn lost_reply_and_later_edit() {
         let store = LocalStore::open(std::path::Path::new(":memory:")).unwrap();
@@ -235,6 +263,20 @@ mod tests {
             upload(&store, "test", &remote).unwrap(),
             Outcome::Uploaded(1)
         );
+        let history_time = |device: &LocalStore| -> String {
+            device.connection.lock().unwrap().query_row(
+                "SELECT recorded_at FROM note_history WHERE note_id=?1 ORDER BY id LIMIT 1",
+                [&note], |r| r.get(0),
+            ).unwrap()
+        };
+        let fresh = LocalStore::open(std::path::Path::new(":memory:")).unwrap();
+        download::download(&fresh, "test", &remote, &dataset, None).unwrap();
+        assert_eq!(download::download(&fresh, "test", &remote, &dataset, None).unwrap(), 0);
+        assert_eq!(history_time(&fresh), history_time(&store));
+        let count: i64 = fresh.connection.lock().unwrap().query_row(
+            "SELECT count(*) FROM note_history WHERE note_id=?1", [&note], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(count, 1);
         let Err(Error::NoteConflict(token, _)) =
             download::download(&other, "test", &remote, &dataset, None)
         else {
@@ -260,6 +302,7 @@ mod tests {
             .query_row("SELECT body FROM notes WHERE id=?1", [note], |r| r.get(0))
             .unwrap();
         assert_eq!(body, "local");
+        deleted_note_history_sync();
         deletion_review();
         preference_review();
         mixed_review(&store, &other, &remote, &dataset, &scope);

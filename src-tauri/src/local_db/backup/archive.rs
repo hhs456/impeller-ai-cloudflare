@@ -77,6 +77,13 @@ fn encode_limited(db: &Connection, output: &mut impl Write, limit: u64, line_lim
                     )
                     .map_err(|_| "unsupported outbox payload")?;
                     data["change"] = serde_json::to_value(change)?;
+                    // Pending bundles must reproduce their original digest after restore.
+                    if let Some(history) = sync_bundle::note_history(
+                        row.get_ref("resource_type")?.as_str()?,
+                        row.get_ref("payload_json")?.as_str()?,
+                    ).map_err(|_| "invalid note history")? {
+                        data["noteHistory"] = serde_json::to_value(history)?;
+                    }
                 }
                 "local_meta" => {
                     let key = row.get_ref("key")?.as_str()?;

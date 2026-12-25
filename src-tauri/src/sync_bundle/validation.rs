@@ -183,6 +183,7 @@ pub(in crate::local_db) fn validate_backup_references(db: &Connection) -> Result
             resource_id: id,
             scope_id: scope,
             base_revision_id: row.get(3)?,
+            note_history: None,
             new_revision_id: row.get(7)?,
             group_id: row.get(4)?,
             change,

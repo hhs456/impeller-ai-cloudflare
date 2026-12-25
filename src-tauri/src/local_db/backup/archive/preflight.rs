@@ -173,7 +173,18 @@ fn insert(
             *sequence = seq;
             fields.insert("rowid".into(), json!(seq));
             let change = fields.remove("change").ok_or("missing change")?;
-            data["payload_json"] = Value::String(payload(&data, change)?);
+            let history = fields.remove("noteHistory");
+            let mut raw = payload(&data, change)?;
+            if let Some(value) = history {
+                if data["resource_type"] != "note" || !data["base_revision_id"].is_string() {
+                    return Err("unexpected note history".into());
+                }
+                let history: sync_bundle::NoteHistory = serde_json::from_value(value)?;
+                let mut p: Value = serde_json::from_str(&raw)?;
+                p["noteHistory"] = serde_json::to_value(history)?;
+                raw = p.to_string();
+            }
+            data["payload_json"] = Value::String(raw);
         }
         "messages" => {
             let original = data.clone();

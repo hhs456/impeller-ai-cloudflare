@@ -99,7 +99,10 @@ pub(in crate::local_db) fn project(kind: &str, id: &str, scope: &str, raw: &str)
         _ => return Err(Error::Unsupported),
     }
     let p: Value = serde_json::from_str(raw).map_err(|_| Error::Invalid)?;
-    if p == json!({"deleted":true}) {
+    if p == json!({"deleted":true})
+        || (kind == "note" && p["deleted"] == true && p.get("noteHistory").is_some()
+            && p.as_object().is_some_and(|o| o.len() == 2))
+    {
         return if kind == "ai_preferences" {
             Err(Error::Invalid)
         } else {

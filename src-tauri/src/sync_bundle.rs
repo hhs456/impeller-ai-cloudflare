@@ -89,6 +89,26 @@ struct Bundle<'a> {
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct NoteHistory {
+    recorded_at: String,
+    workspace_id: String,
+    path: String,
+    title: String,
+    body: String,
+    version: i64,
+}
+
+pub(super) fn note_history(kind: &str, raw: &str) -> Result<Option<NoteHistory>, Error> {
+    if kind != "note" || !raw.contains("\"noteHistory\"") {
+        return Ok(None);
+    }
+    let mut payload: Value = serde_json::from_str(raw).map_err(|_| Error::Invalid)?;
+    payload.get_mut("noteHistory").map(|v| serde_json::from_value(v.take()))
+        .transpose().map_err(|_| Error::Invalid)
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Operation {
     op_id: String,
     resource_type: String,
@@ -97,6 +117,8 @@ struct Operation {
     base_revision_id: Option<String>,
     new_revision_id: String,
     group_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    note_history: Option<NoteHistory>,
     change: Change,
 }
 
@@ -302,7 +324,9 @@ pub(crate) fn prepare(
                 return Err(Error::Invalid);
             }
             group_end = group_end.max(r.get(9)?);
+            let note_history = note_history(&kind, raw)?;
             bundle.operations.push(Operation {
+                note_history,
                 op_id: op,
                 resource_type: kind,
                 resource_id: id,

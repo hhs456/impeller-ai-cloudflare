@@ -1,6 +1,6 @@
 import { useCallback } from "react";
 import { ApiError, api, saveNoteRequest } from "../api";
-import { readNoteAliasKeys } from "../../../shared/note-markdown";
+import { readNoteAliasDraft, readNoteAliasKeys, validateNoteAlias, writeNoteAliasDraft } from "../../../shared/note-markdown";
 import type { useAppState } from "./useAppState";
 import type { useNoteCache } from "./useNoteCache";
 import { type NoteCandidate } from "./shared";
@@ -77,7 +77,20 @@ export function useNoteSaving(appState: Pick<ReturnType<typeof useAppState>,
       }
       await invalidateNotes([workspace]);
       writing = true;
-      const { note } = await saveNoteRequest(id, candidate, selectedNoteRef.current?.id === id ? selectedNoteRef.current.path : "");
+      const current = selectedNoteRef.current?.id === id ? selectedNoteRef.current : null;
+      const { note } = await saveNoteRequest(id, candidate, current?.path ?? "").catch((error) => {
+        if (!current || !candidate.path || !unchanged() || !(error instanceof ApiError)
+          || error.code !== "wiki_link_impact") throw error;
+        const key = validateNoteAlias(current.title).key;
+        if (!key || !error.affectedLinks?.some(link =>
+          link.status === "missing" && validateNoteAlias(link.target).key === key)) throw error;
+        const aliases = readNoteAliasDraft(candidate.body);
+        if (aliases.status === "unsafe" || newKeys.has(key)) throw error;
+        const updated = writeNoteAliasDraft(candidate.body, [...aliases.rows.map(row => row.value), current.title]);
+        if (!updated.ok) throw error;
+        // Retry once with the same version. The write still validates all links atomically.
+        return saveNoteRequest(id, { ...candidate, body: updated.body }, current.path);
+      });
       if (workspaceIdRef.current === workspace) updateStoredNote(note);
       if (stillOpen()) {
         if (revision !== draftRevision.current && note.body !== submittedDraft) {
