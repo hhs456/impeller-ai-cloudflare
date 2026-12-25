@@ -1,5 +1,5 @@
 import {
-  AlertTriangle, Bold, Check, Code2, Columns2, Eye, FileCode2, Globe, Heading, Hash, IndentDecrease, IndentIncrease,
+  AlertTriangle, Bold, Check, Code2, Columns2, Eye, FileCode2, Globe, Heading, Hash, History, IndentDecrease, IndentIncrease,
   Italic, Link2, List, ListOrdered, ListTodo, Loader2, FolderInput, MoreHorizontal, PencilLine, Plus, Quote, Redo2,
   RefreshCw, Save, Sparkles, Strikethrough, Trash2, Undo2, Wand2
 } from "lucide-react";
@@ -18,6 +18,7 @@ import { toSourceOffset, toTextareaOffset, wikiMarkdownWithSourceOffsets } from 
 import { parseNoteMarkdown } from "../../../shared/note-markdown";
 import type { AppController } from "../../lib/useApp";
 import { AliasHeader } from "./AliasControls";
+import { NoteHistoryDialog } from "./NoteHistoryDialog";
 import { NoteSaveFeedback } from "./NoteSaveFeedback";
 
 const MODES = [
@@ -32,6 +33,7 @@ export function EditorPanel({ app, aliasManageRef, onManageAliases }: {
   onManageAliases: () => void;
 }) {
   const note = app.selectedNote;
+  const [historyId, setHistoryId] = useState<string | null>(null);
   const parsed = useMemo(() => parseNoteMarkdown(app.draft), [app.draft]);
   const tags = app.tagTargetsAvailable ? parsed.hashtags : parsed.tags;
   const noteTarget = app.tagTargetsAvailable && app.selectedTagTarget?.kind === "note"
@@ -316,6 +318,8 @@ export function EditorPanel({ app, aliasManageRef, onManageAliases }: {
           {note && (
             <Menu ariaLabel="筆記操作" icon={<MoreHorizontal size={16} strokeWidth={2} aria-hidden="true" />} width={210}>
               {(close) => <>
+                {import.meta.env.MODE === "native" && <MenuItem icon={<History size={15} aria-hidden="true" />}
+                  onClick={() => { close(); setHistoryId(note.id); }}>修改歷程</MenuItem>}
                 <MenuItem icon={<PencilLine size={15} strokeWidth={1.9} aria-hidden="true" />} onClick={() => { close(); void app.renameOrMoveNote(); }}>重新命名／移動</MenuItem>
                 <MenuItem icon={<FolderInput size={15} strokeWidth={1.9} aria-hidden="true" />} disabled={app.chatLoading || app.saveState === "conflict"}
                   onClick={() => { close(); void app.openManualMove("note", note.id); }}>移至其他工作區</MenuItem>
@@ -328,6 +332,7 @@ export function EditorPanel({ app, aliasManageRef, onManageAliases }: {
         </div>
       </div>
 
+      {note && historyId === note.id && <NoteHistoryDialog noteId={note.id} path={note.path} onClose={() => setHistoryId(null)} />}
       <NoteSaveFeedback app={app} />
 
       {note && app.editorMode !== "preview" && <div className="format-toolbar" role="toolbar" aria-label="Markdown 格式工具">

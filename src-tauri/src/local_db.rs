@@ -802,6 +802,13 @@ fn route(
             .map_err(database_error)?;
         return Ok(json!({ "notes": notes }));
     }
+    if let ("GET", ["api", "notes", id, "history"]) = (method, segments.as_slice()) {
+        let before = query_parameter(path, "before")
+            .map(|s| s.parse::<i64>().ok().filter(|n| *n > 0)
+                .ok_or_else(|| failure_value(400, "無效的歷程位置")))
+            .transpose()?.unwrap_or(i64::MAX);
+        return notes::history(connection, id, before).map_err(database_error);
+    }
     if let ("DELETE", ["api", "notes", id]) = (method, segments.as_slice()) {
         return delete_note(connection, id);
     }

@@ -1737,3 +1737,26 @@ fn note_history_tracks_committed_changes_only() -> rusqlite::Result<()> {
     ]);
     Ok(())
 }
+
+#[test]
+fn note_history_list_is_scoped_and_paginated() {
+    let store = LocalStore::open(std::path::Path::new(":memory:")).unwrap();
+    let get = |path| store.ui_request(path, "GET", None, false);
+    let path = "/api/notes/n/history";
+    assert_eq!(get(path).body["entries"], json!([]));
+    store.connection.lock().unwrap().execute_batch(
+        "WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<32)
+         INSERT INTO note_history(note_id,action,workspace_id,path,title,body,version,revision_id)
+         SELECT CASE WHEN n=32 THEN 'other' ELSE 'n' END,'update','w','a.md','A','private',n,'r' FROM seq;",
+    ).unwrap();
+    let page = get(path).body;
+    assert_eq!(page["entries"].as_array().unwrap().len(), 30);
+    assert_eq!(page["entries"][0]["version"], 31);
+    assert_eq!(page["hasMore"], true);
+    assert!(!page.to_string().contains("private"));
+    let last = get("/api/notes/n/history?before=2").body;
+    assert_eq!(last["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(last["entries"][0]["version"], 1);
+    assert_eq!(last["hasMore"], false);
+    assert_eq!(get("/api/notes/n/history?before=bad").status, 400);
+}

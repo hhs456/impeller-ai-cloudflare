@@ -333,3 +333,24 @@ pub(super) fn note_insert_error(error: rusqlite::Error) -> (u16, Value) {
 pub(super) fn note_update_error(error: rusqlite::Error) -> (u16, Value) {
     note_insert_error(error)
 }
+
+pub(super) fn history(db: &Connection, id: &str, before: i64) -> rusqlite::Result<Value> {
+    // Use the local sequence for stable pagination even when device clocks differ.
+    let mut stmt = db.prepare(
+        "SELECT id, action, recorded_at, version, title, path FROM note_history
+         WHERE note_id = ?1 AND id < ?2 ORDER BY id DESC LIMIT 31",
+    )?;
+    let mut entries = stmt.query_map(params![id, before], |row| {
+        Ok(json!({
+            "id": row.get::<_, i64>(0)?.to_string(),
+            "action": row.get::<_, String>(1)?,
+            "recordedAt": row.get::<_, String>(2)?,
+            "version": row.get::<_, i64>(3)?,
+            "title": row.get::<_, String>(4)?,
+            "path": row.get::<_, String>(5)?,
+        }))
+    })?.collect::<rusqlite::Result<Vec<_>>>()?;
+    let more = entries.len() > 30;
+    entries.truncate(30);
+    Ok(json!({ "entries": entries, "hasMore": more }))
+}
