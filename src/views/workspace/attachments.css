@@ -1,16 +1,35 @@
-.attachment-list { min-height:0; overflow:auto; padding:10px; font-size:13px }
-.attachment-row { display:flex; align-items:center; gap:8px; padding:6px 0 }
-.attachment-row label,.attachment-row input[type=search],.attachment-row select { flex:1; min-width:0; overflow-wrap:anywhere }
-.attachment-row input[type=search],.attachment-row select { background:transparent; border:1px solid currentColor; color:inherit; padding:6px; border-radius:6px }
-.attachment-row input[type=checkbox] { margin-right:6px }
-.attachment-row small { opacity:.7 }
-.attachment-row svg { flex-shrink:0 }
-.attachment-usage { position:sticky; bottom:0; padding:10px 4px; background:var(--surface-1); font-variant-numeric:tabular-nums }
-.attachment-usage progress { display:block; width:100%; margin:6px 0; accent-color:var(--accent) }
-.files-section-tabs { overflow-x:auto }
+.attachment-list { display: flex; flex-direction: column; flex: 1; min-height: 0; }
+.attachment-list .files-search select {
+  flex: none;
+  width: auto;
+  padding: 2px 4px;
+  border: 0;
+  border-left: 1px solid var(--line);
+  color: var(--text-2);
+  background: var(--surface-inset);
+  font-size: var(--fs-xs);
+}
+.attachment-list .file-tree { grid-template-columns: minmax(0, 1fr); }
+.attachment-list .tree-copy label {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--text-3);
+  font-size: var(--fs-2xs);
+  accent-color: var(--accent);
+}
+.attachment-row { display: flex; align-items: center; justify-content: space-between; gap: 4px; font-size: var(--fs-xs); }
+.attachment-usage {
+  padding: var(--sp-2) var(--sp-3);
+  border-top: 1px solid var(--line);
+  font-size: var(--fs-xs);
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+}
+.attachment-usage progress { display: block; width: 100%; margin: 6px 0; accent-color: var(--accent); }
+.files-section-tabs { overflow-x: auto; }
+.files-panel .files-section-tabs button { gap: 4px; padding-inline: 6px; }
 
-.file-info { flex: 1; min-width: 0; overflow-wrap: anywhere; }
-.file-info small, .file-info label { display: block; margin-top: 4px; }
 .source-menu.menu-panel { max-height: min(440px, 55dvh); overflow-y: auto; grid-template-columns: minmax(0, 1fr); }
 .source-menu input { position: sticky; top: 0; z-index: 1; width: 100%; padding: 8px; border: 1px solid var(--line); border-radius: var(--r-sm); background: var(--bg-elev); color: var(--text); }
 .source-menu section > small { padding: 0 10px; color: var(--text-3); }

@@ -211,7 +211,10 @@ fn query(db: &Connection, root: &Path, q: Query) -> Result<Value> {
     let scope = if file { "AND t.deleted_at IS NULL" } else { "" };
     if !c.is_empty() && !tx.prepare("SELECT 1 FROM conversations WHERE id=?1 AND workspace_id=?2").map_err(storage)?.exists([&c,&w]).map_err(storage)?{return Err("工作區不在對話來源範圍".into())}
     if q.action == "usage" {
-        let size:u64=tx.query_row("SELECT coalesce(sum(size_bytes),0) FROM workspace_files WHERE workspace_id=? AND deleted_at IS NULL",[&w],|r|r.get(0)).map_err(storage)?;
+        let (size, count): (u64, u64) = tx.query_row(
+            "SELECT coalesce(sum(size_bytes),0), count(*) FROM workspace_files WHERE workspace_id=? AND deleted_at IS NULL",
+            [&w], |r| Ok((r.get(0)?, r.get(1)?)),
+        ).map_err(storage)?;
         let cloud: String = tx
             .query_row(
                 "SELECT coalesce((SELECT value FROM local_meta WHERE key='storage_usage'),'null')",
@@ -220,7 +223,7 @@ fn query(db: &Connection, root: &Path, q: Query) -> Result<Value> {
             )
             .map_err(storage)?;
         return Ok(
-            json!({"local":size,"cloud":serde_json::from_str::<Value>(&cloud).unwrap_or_default()}),
+            json!({"local":size,"count":count,"cloud":serde_json::from_str::<Value>(&cloud).unwrap_or_default()}),
         );
     }
     if q.action == "selected" && !c.is_empty() {
@@ -228,7 +231,10 @@ fn query(db: &Connection, root: &Path, q: Query) -> Result<Value> {
         let rows=stmt.query_map([c,w],|r|Ok(json!({"id":r.get::<_,String>(0)?,"name":r.get::<_,String>(1)?,"workspace":r.get::<_,String>(2)?,"kind":r.get::<_,String>(3)?}))).map_err(storage)?.collect::<rusqlite::Result<Vec<_>>>().map_err(storage)?;
         return Ok(json!(rows));
     }
-    let picker = q.action == "picker" && !c.is_empty();
+    let picker = q.action == "picker";
+    if c.is_empty() && matches!(q.action.as_str(), "add" | "remove") {
+        return Err("請先建立對話".into());
+    }
     let allowed = if file && (picker || matches!(q.action.as_str(), "add" | "remove")) {
         "(t.workspace_id=?1 OR t.id IN (SELECT file_id FROM shared_files))"
     } else {
@@ -644,6 +650,12 @@ mod tests {
                 .unwrap(),
             )
         };
+        assert_eq!(q("w", "", "usage").unwrap()["count"], 1);
+        let available = q("w", "", "picker").unwrap();
+        assert_eq!(available[0]["id"], id);
+        assert_eq!(available[0]["selected"], false);
+        assert!(q("w", "", "add").is_err());
+        assert_eq!(q("x", "", "picker").unwrap(), json!([]));
         assert_eq!(q("w", "c", "list").unwrap()[0]["selected"], true);
         let rename = |name: &str| query(&db, &root, serde_json::from_value(json!({
             "workspace":"w","kind":"file","action":"rename","id":id,"name":name
@@ -659,6 +671,8 @@ mod tests {
         assert!(q("x", "e", "add").is_err());
         assert_eq!(q("x", "e", "picker").unwrap(), json!([]));
         share(true);
+        assert_eq!(q("x", "", "picker").unwrap()[0]["external"], true);
+        assert_eq!(q("x", "", "usage").unwrap()["count"], 0);
         assert_eq!(q("x", "e", "picker").unwrap()[0]["external"], true);
         assert_eq!(q("x", "e", "selected").unwrap(), json!([]));
         assert!(q("x", "e", "delete").is_err());
@@ -672,6 +686,7 @@ mod tests {
         q("w", "c", "remove").unwrap();
         assert_eq!(q("w", "c", "list").unwrap()[0]["references"], 1);
         q("w", "c", "delete").unwrap();
+        assert_eq!(q("w", "", "usage").unwrap()["count"], 0);
         assert_eq!(
             db.query_row("SELECT COUNT(*) FROM conversation_file_sources", [], |r| {
                 r.get::<_, i64>(0)

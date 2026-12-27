@@ -829,6 +829,28 @@ describe("useApp explicit note saves", () => {
     expect(app.conversationId).toBe("manual-selection");
   });
 
+  it("creates a note conversation once and waits for the first source before sending", async () => {
+    const pending = deferredResponse();
+    const attach = vi.fn(async (_id: string) => { await pending.promise; });
+    await act(() => app.setChatInput("first question"));
+    let saving: Promise<void> | undefined;
+    await act(async () => {
+      saving = app.withSourceConversation(attach);
+      await app.withSourceConversation(attach);
+    });
+    expect(attach).toHaveBeenCalledExactlyOnceWith("created-chat");
+    expect(app.selectedConversation?.note_id).toBe(first.id);
+    expect(app.sourceBusy).toBe(true);
+    await act(async () => { await app.sendMessage(); });
+    expect(fetchMock.mock.calls.some(([path]) => path === "/api/chat")).toBe(false);
+    pending.resolve(Response.json({}));
+    await act(async () => { await saving; });
+    expect(app.sourceBusy).toBe(false);
+    expect(app.chatInput).toBe("first question");
+    await act(async () => { await app.withSourceConversation(attach); });
+    expect(fetchMock.mock.calls.filter(([path, init]) => path === "/api/conversations" && init?.method === "POST")).toHaveLength(1);
+  });
+
   it("keeps a note chat attached to its original conversation across a note switch", async () => {
     const createResponse = deferredResponse();
     const streamResponse = deferredResponse();

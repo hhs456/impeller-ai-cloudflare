@@ -320,23 +320,32 @@ function Composer({ app }: { app: AppController }) {
           <button type="button" aria-label="移除 Agent 匯入 ZIP" onClick={app.clearAgentImportHandoff}><X size={14} aria-hidden="true" /></button>
         </div>
       )}
-      <textarea
-        ref={box}
-        value={app.chatInput}
-        rows={1}
-        placeholder="寫下你正在思考的事…"
-        aria-label="訊息內容"
-        onChange={(event) => app.setChatInput(event.target.value)}
-        onKeyDown={(event) => {
-          if (event.key === "Enter" && !event.shiftKey && !isAndroid && !mobileInput && !event.nativeEvent.isComposing) { event.preventDefault(); send(); }
-        }}
-      />
+      <div className="composer-input">
+        <textarea
+          ref={box}
+          value={app.chatInput}
+          rows={1}
+          placeholder="寫下你正在思考的事…"
+          aria-label="訊息內容"
+          onChange={(event) => app.setChatInput(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key === "Enter" && !event.shiftKey && !isAndroid && !mobileInput && !event.nativeEvent.isComposing) { event.preventDefault(); send(); }
+          }}
+        />
+        <div className="composer-placeholder">
+          <span aria-hidden="true">寫下你正在思考的事…</span>
+          <span className="composer-hint">{mobileInput || isAndroid
+            ? <><Kbd>Enter</Kbd> 換行 · 按箭頭送出</>
+            : <><Kbd>Enter</Kbd> 傳送 · <Kbd>Shift</Kbd>+<Kbd>Enter</Kbd> 換行</>}</span>
+        </div>
+      </div>
       <div className="composer-bar">
-        <div className="composer-chips">
+        <div className={mobileInput || isAndroid ? "composer-chips is-compact" : "composer-chips"}>
           {(conversation || app.selectedNote) && (
             <ChipToggle
               icon={<BookText size={13} strokeWidth={2} aria-hidden="true" />}
               label="筆記"
+              disabled={app.sourceBusy}
               active={conversation ? Boolean(conversation.notes_enabled) : app.preNotesEnabled}
               title={conversation?.notes_enabled ? "本對話允許筆記工具；點擊停用" : app.preNotesEnabled ? "新對話預設啟用筆記工具；點擊停用" : "筆記工具關閉；明確要求時需逐次同意"}
               onClick={() => conversation
@@ -349,7 +358,7 @@ function Composer({ app }: { app: AppController }) {
               icon={<Globe size={13} strokeWidth={2} aria-hidden="true" />}
               label="網路"
               active={conversation ? Boolean(conversation.web_enabled) : app.preWebEnabled}
-              disabled={webDisabled}
+              disabled={webDisabled || app.sourceBusy}
               disabledReason={webDisabled ? "需先在「設定」完成 Tavily 憑證" : undefined}
               title={conversation?.web_enabled ? "本對話允許公開網路搜尋；點擊停用" : !tavilyReady ? "需先在「設定」完成 Tavily 憑證" : !conversation && app.preWebEnabled ? "新對話預設啟用網路搜尋；點擊停用" : "網路搜尋關閉；明確要求時需逐次同意"}
               onClick={() => conversation
@@ -360,16 +369,13 @@ function Composer({ app }: { app: AppController }) {
           {import.meta.env.MODE === "native" && <Attachments app={app} />}
         </div>
         <div className="composer-actions">
-          <span className="composer-hint">{mobileInput || isAndroid
-            ? <><Kbd>Enter</Kbd> 換行 · 按箭頭送出</>
-            : <><Kbd>Enter</Kbd> 傳送 · <Kbd>Shift</Kbd>+<Kbd>Enter</Kbd> 換行</>}</span>
           {requestOwnsChat ? (
             <Button size="sm" variant="danger" className="composer-stop" aria-label="停止生成"
               icon={<Square size={12} strokeWidth={2.4} aria-hidden="true" />} onClick={() => void app.stopChat()}>停止</Button>
           ) : app.chatLoading ? (
             <span className="composer-status" role="status">另一則對話正在產生回答</span>
           ) : (
-            <button type="submit" className="send-btn" disabled={!app.chatInput.trim() || app.chatLoading} aria-label="傳送訊息">
+            <button type="submit" className="send-btn" disabled={!app.chatInput.trim() || app.chatLoading || app.sourceBusy} aria-label="傳送訊息">
               <ArrowUp size={16} strokeWidth={2.4} aria-hidden="true" />
             </button>
           )}

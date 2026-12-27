@@ -1,4 +1,4 @@
-import { useCallback } from "react";
+import { useCallback, useRef, useState } from "react";
 import { ApiError, api, apiResponse, isAccessFailure, redirectToAccess } from "../api";
 import { createFrameBatcher, loadAndSelectVariant, mergeInterruptedAssistant, mergeToolEvent,
     noteConversationPayload } from "../chat-state";
@@ -40,13 +40,51 @@ export function useChatStream(appState: Pick<ReturnType<typeof useAppState>,
   const { invalidateNotes, loadCompleteNotes } = noteCache;
   const { requireSaved } = noteSaving;
 
+  const sourceLock = useRef(false);
+  const [sourceBusy, setSourceBusy] = useState(false);
+
+  async function withSourceConversation(work: (id: string) => Promise<void>) {
+    if (sourceLock.current || activeChatRequest.current || !workspaceId) return;
+    const generation = loginGenerationRef.current;
+    const scope = activeCacheScopeRef.current;
+    const startingId = conversationIdRef.current;
+    const current = () => workspaceIdRef.current === workspaceId && loginGenerationRef.current === generation
+      && activeCacheScopeRef.current === scope && noteIdRef.current === (selectedNote?.id ?? "")
+      && conversationIdRef.current === startingId;
+    if (!current()) return;
+    sourceLock.current = true;
+    setSourceBusy(true);
+    try {
+      let target = selectedConversation;
+      if (!target) {
+        if (selectedNote && !requireSaved()) return;
+        const payload = selectedNote
+          ? noteConversationPayload(workspaceId, selectedNote.id, preNotesEnabled, preWebEnabled)
+          : { workspaceId };
+        const result = await api<{ conversation: Conversation }>("/api/conversations", {
+          method: "POST", body: JSON.stringify(payload)
+        });
+        if (!current()) return;
+        target = result.conversation;
+        setConversations(list => list.some(item => item.id === result.conversation.id)
+          ? list : [result.conversation, ...list]);
+        setConversationId(target.id);
+        setChatError("");
+      }
+      await work(target.id);
+    } finally {
+      sourceLock.current = false;
+      setSourceBusy(false);
+    }
+  }
+
   const sendMessage = useCallback(async (options?: { retry?: string; replyToMessageId?: string; approval?: {
     token: string; decision: "approved" | "denied"; requestId: string; targetMessageId: string; conversationId: string; agentFileHandoffId?: string;
   }; actionApproval?: {
     token: string; decision: "approved" | "denied"; requestId: string; targetMessageId: string; conversationId: string;
   } }) => {
     const content = (options?.retry ?? chatInput).trim();
-    if (!content || activeChatRequest.current) return;
+    if (!content || activeChatRequest.current || sourceLock.current) return;
     const isApprovalResume = Boolean(options?.approval || options?.actionApproval);
     const hasPendingApproval = messages.some((message) => message.pending_consent || message.pending_action_approval);
     const handoffForRequest = hasPendingApproval && !isApprovalResume ? null : agentImportHandoff;
@@ -560,5 +598,5 @@ export function useChatStream(appState: Pick<ReturnType<typeof useAppState>,
     finally { setSwitchingVariant((current) => current === parentId ? null : current); }
   }, [chatLoading, selectedConversation, switchingVariant]);
 
-  return { rollbackMessage, editMessage, selectAnswerVariant, sendMessage, stopChat };
+  return { sourceBusy, withSourceConversation, rollbackMessage, editMessage, selectAnswerVariant, sendMessage, stopChat };
 }

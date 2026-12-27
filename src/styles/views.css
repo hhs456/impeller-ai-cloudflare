@@ -683,7 +683,10 @@
 .agent-file-handoff { display: flex; align-items: center; gap: 8px; min-width: 0; padding: 7px 9px; border: 1px solid var(--line); border-radius: var(--r-sm); color: var(--text-2); background: var(--surface-2); font-size: var(--fs-2xs); }
 .agent-file-handoff span { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .agent-file-handoff button { display: grid; place-items: center; padding: 2px; border: 0; color: var(--text-3); background: transparent; cursor: pointer; }
+.composer-input { position: relative; min-width: 0; }
 .composer textarea {
+  display: block;
+  width: 100%;
   min-height: 40px;
   max-height: 180px;
   resize: none;
@@ -697,11 +700,37 @@
 .composer { container-type: inline-size; }
 .composer-bar { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-2); }
 .composer-chips { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; min-width: 0; }
+.composer-chips .chip { justify-content: center; height: 28px; min-width: 60px; padding: 0 10px; gap: 5px; }
+.composer-chips.is-compact { gap: 4px; }
+.composer-chips.is-compact :is(.chip-label, .menu-trigger-label) { display: none; }
+.composer-chips.is-compact .chip { width: 38px; min-width: 38px; height: 30px; padding: 0; }
+.composer-chips [role=status] { overflow-wrap: anywhere; }
 .composer-actions { display: flex; align-items: center; gap: var(--sp-2); }
 .composer-status { color: var(--text-3); font-size: var(--fs-xs); }
-.composer-hint { display: inline-flex; align-items: center; gap: 4px; color: var(--text-4); font-size: var(--fs-2xs); }
-@container (max-width: 510px) {
-  .composer-bar .composer-hint { display: none; }
+.composer-input textarea::placeholder { color: transparent; }
+.composer-placeholder { display: none; }
+.composer-input textarea:placeholder-shown + .composer-placeholder {
+  position: absolute;
+  inset: 4px 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--text-4);
+  font-size: var(--fs-md);
+  line-height: 1.6;
+  white-space: nowrap;
+  pointer-events: none;
+  user-select: none;
+}
+.composer-placeholder > [aria-hidden] { overflow: hidden; text-overflow: ellipsis; }
+.composer-hint { display: inline-flex; flex: none; align-items: center; gap: 4px; color: var(--text-3); font-size: var(--fs-2xs); }
+@container (max-width: 360px) {
+  .composer-hint { gap: 2px; }
+  .composer-hint .kbd { padding-inline: 2px; }
+}
+@container (max-width: 580px) {
+  .composer-bar { flex-wrap: wrap; }
+  .composer-chips { flex: 1; }
 }
 .send-btn {
   display: grid;
@@ -1020,7 +1049,6 @@
   .alias-manage-button { width: 44px; height: 44px; padding: 0; }
   .alias-manager :is(.btn, .alias-select, .alias-row-actions .icon-btn) { min-width: 44px; min-height: 44px; }
   .alias-field input { font-size: max(16px, var(--fs-base)); }
-  .composer-chips .chip-label, .composer-chips .menu-trigger-label { display: none; }
   .chat-panel .panel-head { min-width: 0; gap: var(--sp-2); padding-inline: var(--sp-3); }
   .chat-panel .panel-title { flex: 1 1 auto; gap: 6px; }
   .chat-panel .panel-title h2 { flex: 0 1 auto; min-width: 0; max-width: 40%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -1028,9 +1056,7 @@
   .chat-conversation-select-desktop { display: none; }
   .chat-conversation-select-mobile { display: block; flex: 1 1 80px; min-width: 0; }
   .composer-bar { gap: 4px; }
-  .composer-chips { flex: 0 0 auto; flex-wrap: nowrap; gap: 3px; }
   .composer-actions { flex: 0 0 auto; gap: 6px; }
-  .composer-hint { white-space: nowrap; }
   .composer-stop { width: 30px; padding-inline: 0; }
   .composer-stop .btn-label { display: none; }
   .workspace { display: block; position: relative; }

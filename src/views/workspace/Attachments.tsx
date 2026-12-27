@@ -1,25 +1,42 @@
 import { useEffect, useRef, useState } from "react";
 import { restoreWork } from "../../lib/restore-work";
 import { Channel, invoke } from "@tauri-apps/api/core";
-import { Check, Download, FileText, Image, Layers, Paperclip, Pencil, Trash2 } from "lucide-react";
+import { Check, Download, FileText, Image, Layers, Paperclip, Pencil, Search, X, Trash2 } from "lucide-react";
 import type { AppController } from "../../lib/useApp";
 import { Dialog, Menu, MenuItem, MenuLabel } from "../../ui/overlay";
 import { Button, IconButton } from "../../ui/primitives";
 import { defaults } from "../FileLimits";
 import "./attachments.css";
 
-type Usage = { local: number; cloud?: { used:number; at:number; percent:number } };
+type Usage = { count: number; local: number; cloud?: { used:number; at:number; percent:number } };
 type Selected = { workspace:string; id:string; name:string; kind:string };
 type Row = { shared: boolean; external: boolean; state:string; created:string; id: string; name: string; selected: boolean; mime: string; size: number; references: number };
 const notify = () => window.dispatchEvent(new Event("attachments-changed"));
 const request = <T,>(queryData: Record<string, unknown>) => restoreWork.run(() => invoke<T>("workspace_files", { queryData }));
 const size = (n: number) => n >= 1e9 ? (n / 1e9).toFixed(2) + " GB" : n >= 1e6 ? (n / 1e6).toFixed(2) + " MB" : Math.ceil(n / 1000) + " KB";
 
-export function AttachmentList({ app }: { app: AppController }) {
+export function useFileUsage(workspace: string) {
+  const [result, setResult] = useState<{ workspace: string; usage: Usage }>();
+  useEffect(() => {
+    if (import.meta.env.MODE !== "native" || !workspace) return;
+    let revision = 0;
+    const reload = () => {
+      const current = ++revision;
+      void request<Usage>({ workspace, kind: "file", action: "usage" })
+        .then(usage => { if (revision === current) setResult({ workspace, usage }); })
+        .catch(() => { if (revision === current) setResult(undefined); });
+    };
+    reload();
+    window.addEventListener("attachments-changed", reload);
+    return () => { revision++; window.removeEventListener("attachments-changed", reload); };
+  }, [workspace]);
+  return result?.workspace === workspace ? result.usage : undefined;
+}
+
+export function AttachmentList({ app, usage }: { app: AppController; usage?: Usage }) {
   const workspace = app.workspaceId;
   const kind = "file";
   const conversation = app.selectedConversation?.id;
-  const [usage, setUsage] = useState<Usage>();
   const [saving, setSaving] = useState("");
   const [rows, setRows] = useState<Row[]>([]);
   const [page, setPage] = useState(0);
@@ -40,10 +57,9 @@ export function AttachmentList({ app }: { app: AppController }) {
   }, []);
   useEffect(() => {
     let live = true;
-    void request<Usage>({workspace, kind, action: "usage"}).then(v => { if (live) setUsage(v); }).catch(() => {});
     const timer = setTimeout(() => {
       void request<Row[]>({ workspace, conversation, kind, action: "list", offset: page * 50, search, sort })
-        .then(data => { if (live) { setRows(data); setError(""); } })
+        .then(data => { if (live) { if (!data.length && page) setPage(page - 1); setRows(data); setError(""); } })
         .catch(e => { if (live) { setError(String(e)); setRows([]); } });
     }, search ? 180 : 0);
     return () => { live = false; clearTimeout(timer); };
@@ -73,21 +89,28 @@ export function AttachmentList({ app }: { app: AppController }) {
     finally { setSaving(""); setRemove(undefined); }
   }
   return <section className="attachment-list">
-    <div className="attachment-row">
-      <input type="search" placeholder="搜尋檔案" value={search}
+    <div className="files-search">
+      <Search size={14} aria-hidden="true" />
+      <input aria-label="篩選檔案" placeholder="篩選檔案" value={search}
         onChange={e => { setSearch(e.target.value); setPage(0); }} />
+      {search && <button type="button" aria-label="清除篩選" onClick={() => { setSearch(""); setPage(0); }}><X size={13} /></button>}
       <select aria-label="排序" value={sort} onChange={e => { setSort(e.target.value); setPage(0); }}>
         <option value="date">最新</option><option value="name">檔名</option><option value="size">最大</option>
       </select>
     </div>
+    <div className="file-tree" aria-label="檔案清單">
     {saving && <p role="status"><progress /> 正在另存 {saving}</p>}
     {error && <p role="alert">{error}</p>}
-    {!error && !rows.length && <p>沒有符合的檔案</p>}
-    {rows.slice(0, 50).map(row => <div className="attachment-row" key={row.id}>
-      {row.mime.startsWith("image/") ? <Image size={16} /> : <FileText size={16} />}
-      <div className="file-info" title={row.name}>
-        {row.name}
+    {!error && !rows.length && <div className="tree-empty">
+      <b>{search ? "沒有符合的檔案" : "尚無檔案"}</b>
+      <p>{search ? "請試試其他關鍵字。" : "從對話輸入框的附件按鈕匯入檔案。"}</p>
+    </div>}
+    {rows.slice(0, 50).map(row => <div className="tree-note" key={row.id}>
+      {row.mime.startsWith("image/") ? <Image className="tree-icon" size={16} /> : <FileText className="tree-icon" size={16} />}
+      <div className="tree-copy" title={row.name}>
+        <b>{row.name}</b>
         <small>{size(row.size)} · {row.created.slice(0, 10)} · {row.state === "missing" ? "待下載" : row.state === "local" ? "本機保存" : "可使用"}</small>
+        <small>{row.references} 個對話引用</small>
         <label><input type="checkbox" checked={row.shared} onChange={() => void act(row, "share")} />全域共享</label>
       </div>
       <IconButton label="重新命名檔案" icon={<Pencil size={15}/>} onClick={() => void act(row, "rename")} />
@@ -99,6 +122,7 @@ export function AttachmentList({ app }: { app: AppController }) {
       第 {page + 1} 頁
       <Button disabled={rows.length < 51} onClick={() => setPage(page + 1)}>下一頁</Button>
     </div>}
+    </div>
     {usage && <footer className="attachment-usage">
       本工作區檔案　{size(usage.local)}
       {usage.cloud && <><br/>雲端　{size(usage.cloud.used)} / {(usage.cloud.percent / 10).toFixed(1)} GB
@@ -122,9 +146,11 @@ export function Attachments({ app }: { app: AppController }) {
     setSelected([]);
     if (!cid) return;
     let live = true;
+    let revision = 0;
     const reload = () => {
+      const current = ++revision;
       void request<Selected[]>({workspace:app.workspaceId, conversation:cid, kind:"file", action:"selected"})
-        .then(data => { if (live) setSelected(data); }).catch(() => { if (live) setSelected([]); });
+        .then(data => { if (live && revision === current) setSelected(data); }).catch(() => { if (live && revision === current) setSelected([]); });
     };
     reload();
     window.addEventListener("attachments-changed",reload);
@@ -135,8 +161,9 @@ export function Attachments({ app }: { app: AppController }) {
   const current = app.workspaceId;
   async function choose() {
     if (!isAndroid) { input.current?.click(); return; }
-    const conversation = app.selectedConversation?.id ?? await app.newConversation();
-    if (!conversation) return;
+    await app.withSourceConversation(pickAndroid);
+  }
+  async function pickAndroid(conversation: string) {
     setProgress("選取並讀取檔案…");
     const channel = new Channel<string>();
     channel.onmessage = setProgress;
@@ -152,8 +179,9 @@ export function Attachments({ app }: { app: AppController }) {
   async function importFiles(files: File[]) {
     if (!files.length) return;
     if (files.length > limits.maxImportFiles) { app.toast({ tone: "warning", title: "每次最多 " + limits.maxImportFiles + " 個檔案" }); return; }
-    const conversation = app.selectedConversation?.id ?? await app.newConversation();
-    if (!conversation) return;
+    await app.withSourceConversation(conversation => importInto(files, conversation));
+  }
+  async function importInto(files: File[], conversation: string) {
     const failures: string[] = [];
     for (const [i, file] of files.entries()) {
       setProgress("匯入 " + (i + 1) + "/" + files.length + " · " + file.name);
@@ -182,19 +210,21 @@ export function Attachments({ app }: { app: AppController }) {
   return <>
     <input hidden type="file" multiple ref={input} accept=".txt,.md,.csv,.json,.jpg,.jpeg,.png,.webp"
       onChange={e => { const files=Array.from(e.target.files ?? []); e.target.value = ""; run(() => importFiles(files)); }} />
-    <button type="button" className="chip" aria-label="匯入並引用檔案" title="匯入並引用檔案" disabled={!!progress || app.chatLoading}
-      onClick={() => run(choose)}><Paperclip size={13}/></button>
+    <button type="button" className="chip" aria-label="匯入並引用檔案" title="匯入並引用檔案" disabled={app.sourceBusy || app.chatLoading}
+      onClick={() => run(choose)}><Paperclip size={13}/><span className="chip-label">附件</span></button>
     {progress && <small role="status">{progress}</small>}
-    {cid && <Menu key={cid} ariaLabel="來源" title="來源" icon={<Layers size={13} />}
-      label={isAndroid ? undefined : selected.length ? `來源 (${selected.length})` : "來源"}
+    <Menu key={JSON.stringify([current, cid ? app.selectedConversation?.note_id ?? cid : app.selectedNote?.id])}
+      ariaLabel={selected.length ? "來源 (" + selected.length + ")" : "來源"} title="來源" icon={<Layers size={13} />}
+      label={selected.length ? "來源 (" + selected.length + ")" : "來源"}
       align="start" placement="up" width={300} viewportBounded panelClassName="source-menu"
       triggerClassName={selected.length ? "chip is-on" : "chip"}>
-      {() => <SourcePicker workspace={current} conversation={cid} anchor={app.selectedConversation?.note_id} />}
-    </Menu>}
+      {() => <SourcePicker workspace={current} conversation={cid} anchor={cid ? app.selectedConversation?.note_id : app.selectedNote?.id}
+        busy={app.sourceBusy || app.chatLoading} withConversation={app.withSourceConversation} />}
+    </Menu>
   </>;
 }
 
-type PickerProps = { workspace: string; conversation: string; anchor?: string | null };
+type PickerProps = { busy: boolean; withConversation: AppController["withSourceConversation"]; workspace: string; conversation?: string; anchor?: string | null };
 
 function SourcePicker(props: PickerProps) {
   const [search, setSearch] = useState("");
@@ -206,14 +236,14 @@ function SourcePicker(props: PickerProps) {
   </>;
 }
 
-function SourceGroup({ workspace, conversation, anchor, kind, search }: PickerProps & {
+function SourceGroup({ busy, withConversation, workspace, conversation, anchor, kind, search }: PickerProps & {
   kind: "file" | "note"; search: string;
 }) {
   const [rows, setRows] = useState<Row[]>([]);
   const [page, setPage] = useState(0);
   const [version, refresh] = useState(0);
   const [error, setError] = useState("");
-  const [busy, setBusy] = useState(false);
+
   useEffect(() => {
     let live = true;
     const timer = setTimeout(() => {
@@ -224,15 +254,15 @@ function SourceGroup({ workspace, conversation, anchor, kind, search }: PickerPr
     return () => { live = false; clearTimeout(timer); };
   }, [workspace, conversation, kind, search, page, version]);
   async function toggle(row: Row) {
-    setBusy(true);
     try {
-      await request({ workspace, conversation, kind, id: row.id, action: row.selected ? "remove" : "add" });
-      setRows(list => list.map(item => item.id === row.id ? { ...item, selected: !row.selected } : item));
-      if (page > 0 || rows.length > 50) refresh(v => v + 1);
-      setError("");
-      notify();
+      await withConversation(async id => {
+        await request({ workspace, conversation: id, kind, id: row.id, action: row.selected ? "remove" : "add" });
+        setRows(list => list.map(item => item.id === row.id ? { ...item, selected: !row.selected } : item));
+        refresh(v => v + 1);
+        setError("");
+        notify();
+      });
     } catch (e) { setError(String(e)); }
-    finally { setBusy(false); }
   }
   return <section>
     <MenuLabel>{kind === "file" ? "檔案" : "筆記"}</MenuLabel>

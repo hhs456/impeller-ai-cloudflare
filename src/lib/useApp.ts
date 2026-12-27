@@ -142,6 +142,7 @@ export function useApp(dialogs: DialogActions) {
     selectedConversation, newConversation, selectConversation, renameConversation, editConversationSubtitle, deleteConversation, updateConversation,
     rollbackMessage, editMessage, selectAnswerVariant,
     messages, messagesReadyConversationId, chatInput, setChatInput, chatLoading, chatRequestOwner, chatError, setChatError,
+    sourceBusy: chatStream.sourceBusy, withSourceConversation: chatStream.withSourceConversation,
     sendMessage, stopChat, messagesEnd, messagesViewport, chatNearBottom, jumpToChatBottom,
     chatHasOverflow,
     conversationPage, loadingOlder, loadOlderMessages, reasoningState, loadMessageReasoning, switchingVariant,
