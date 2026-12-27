@@ -244,7 +244,17 @@ export type ImportSummary = {
   totalBytes?: number;
 };
 
+export type FileLimits = {
+  maxDocumentSizeMb: number;
+  maxImageSizeMb: number;
+  maxImportFiles: number;
+  maxSourceTokens: number;
+  maxSourceImages: number;
+  r2StorageLimitPercent: number;
+};
+
 export type Preferences = {
+  fileLimits?: FileLimits;
   defaultModel: string;
   notesEnabled: boolean;
   webEnabled: boolean;

@@ -30,6 +30,13 @@ impl Staged {
         )?;
         tx.commit()?;
 
+        for f in &self.attachments{
+            use sha2::{Digest,Sha256};
+            let bytes=fs::read(&f.path)?;
+            if format!("{:x}",Sha256::digest(&bytes))!=f.hash{return Err("staged attachment changed".into())}
+            let path=crate::local_db::files::path(candidate,&f.workspace,&f.id)?;
+            crate::local_db::files::install(&path,&bytes,&f.hash)?;
+        }
         self.db.backup("main", candidate, None)?;
         self.db.close().map_err(|(_, e)| e)?;
         Ok(())

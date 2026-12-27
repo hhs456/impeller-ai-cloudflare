@@ -280,7 +280,7 @@ pub(super) async fn run_chat_stream(
             .as_u64()
             .unwrap_or(2048)
             .clamp(1, 8192);
-        if context.scope[0] == true {
+        if context.scope.get(3).is_none() && context.scope[0] == true {
             let limit = catalog_model["contextLength"].as_u64().unwrap_or(32_000);
             context.fit(
                 &messages,
@@ -289,6 +289,8 @@ pub(super) async fn run_chat_stream(
                 max_tokens as usize,
             )?;
         }
+        let tools=super::references::configure(store,conversation_id,&mut context,&catalog_model,&messages,
+            &mut bounded_prompt,content,max_tokens,supports_tools,input)?;
         if !context.reference.is_empty() {
             messages.push(json!({"role":"system","content":context.reference}));
         }
@@ -313,7 +315,7 @@ pub(super) async fn run_chat_stream(
                 .clamp(0.0, 2.0),
             messages,
             pricing: catalog_model["pricing"].clone(),
-            tools: if supports_tools { allowed_tool_schemas(input) } else { vec![] },
+            tools,
             tool_labels: input.get("toolLabels").cloned().unwrap_or(Value::Null),
             answer: String::new(),
             tool_count: 0,

@@ -1,0 +1,11 @@
+.attachment-list,.attachment-scopes { min-height:0; overflow:auto; padding:10px; font-size:13px }
+.attachment-scopes { display:flex; gap:12px; flex-wrap:wrap; max-height:120px }
+.attachment-row { display:flex; align-items:center; gap:8px; padding:6px 0 }
+.attachment-row label,.attachment-row input[type=search],.attachment-row select { flex:1; min-width:0; overflow-wrap:anywhere }
+.attachment-row input[type=search],.attachment-row select { background:transparent; border:1px solid currentColor; color:inherit; padding:6px; border-radius:6px }
+.attachment-row input[type=checkbox],.attachment-scopes input { margin-right:6px }
+.attachment-row small { opacity:.7 }
+.attachment-row svg { flex-shrink:0 }
+.attachment-usage { position:sticky; bottom:0; padding:10px 4px; background:var(--surface-1); font-variant-numeric:tabular-nums }
+.attachment-usage progress { display:block; width:100%; margin:6px 0; accent-color:var(--accent) }
+.files-section-tabs { overflow-x:auto }

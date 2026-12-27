@@ -36,6 +36,7 @@ export function useConversationActions(appState: Pick<ReturnType<typeof useAppSt
       setConversationId(result.conversation.id);
       setChatError("");
       setSelectedSources(parseSourceIds(result.conversation.source_workspace_ids));
+      return result.conversation.id;
     } catch (cause) { void fail(cause, "建立對話失敗"); }
   }, [fail, toast, workspaceId]);
 
@@ -154,7 +155,7 @@ export function useConversationActions(appState: Pick<ReturnType<typeof useAppSt
     if (!selectedConversation) return;
     try {
       const result = await api<{ conversation: Conversation }>(`/api/conversations/${selectedConversation.id}`, {
-        method: "PATCH", body: JSON.stringify({ ...patch, sourceWorkspaceIds: selectedSources })
+        method: "PATCH", body: JSON.stringify({ sourceWorkspaceIds: selectedSources, ...patch })
       });
       setConversations((current) => current.map((conversation) => (conversation.id === result.conversation.id ? result.conversation : conversation)));
     } catch (cause) { void fail(cause, "更新對話設定失敗"); }

@@ -12,6 +12,8 @@ use sha2::{Digest, Sha256};
 use std::time::Duration;
 use tauri::{Manager, WebviewWindow};
 use tauri_plugin_keyring_store::KeyringExt;
+mod attachments;
+pub(crate) mod progress;
 mod vectors;
 mod worker;
 static REVIEW: std::sync::Mutex<Option<(String, String, String, Vec<(String, bool, bool)>)>> =
@@ -64,6 +66,7 @@ fn account(origin: &str, dataset: &str) -> String {
 pub(crate) async fn manual_sync(
     window: WebviewWindow,
     upload: bool,
+    operation_id: String,
     choices: Option<Vec<Choice>>,
     proof: Option<String>,
 ) -> Result<Value, &'static str> {
@@ -121,12 +124,40 @@ pub(crate) async fn manual_sync(
     } else {
         ""
     };
+    let limit = store.storage_limit()?;
+    let revision=store.policy_revision()?;
+    let pending_policy = store.policy_pending(limit)?;
+    let pending = store.pending_files()?;
+    let files = if upload {
+        let local = pending.iter().filter(|f| f.state == "local");
+        let bytes: u64 = local.clone().map(|f| f.size).sum();
+        let remove = pending
+            .iter()
+            .filter(|f| matches!(f.state.as_str(), "delete" | "orphan"))
+            .count();
+        format!(
+            "待上傳檔案 {} 個（{:.2} MB），待清除雲端副本 {remove} 個。\n",
+            local.count(),
+            bytes as f64 / 1e6
+        )
+    } else {
+        String::new()
+    };
+    let policy = if upload && pending_policy && limit > 100 {
+        format!(
+            "⚠ 容量上限 {limit}%（{:.1} GB），超過 R2 免費儲存額度。確認同步即同意套用此上限並承擔可能費用。實際帳單依 Cloudflare 計價。\n",
+            limit as f64 / 10.0
+        )
+    } else {
+        String::new()
+    };
     let message = format!(
-        "{action}\n{sharing}{details}伺服器 {origin}\n資料集 {dataset}\n服務端可讀取同步內容。僅確認您信任的伺服器。"
+        "{action}\n{files}{policy}{sharing}{details}伺服器 {origin}\n資料集 {dataset}\n服務端可讀取同步內容。僅確認您信任的伺服器。"
     );
     if !backup_preview::confirm_sync(window.clone(), message).await? {
         return Ok(json!({"kind":"cancelled"}));
     }
+    let progress = progress::Progress::start(operation_id);
     let account = account(&origin, &dataset);
     let app = window.app_handle().clone();
     tauri::async_runtime::spawn_blocking(move || {
@@ -144,20 +175,49 @@ pub(crate) async fn manual_sync(
         let client = reqwest::Client::builder()
             .https_only(true)
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(60))
+            .connect_timeout(Duration::from_secs(20))
+            .timeout(Duration::from_secs(1800))
             .build()
             .map_err(|_| "transport")?;
         let provider = worker::Worker {
+            revision,
             origin: url,
             token: credential,
             client,
+            progress: progress.clone(),
+            upload,
         };
+        let report = |e| if matches!(e,Error::Transport) {progress.error()} else {status(e)};
+        let mut file_summary=String::new();
+        let legacy=provider.legacy(&dataset)?;
+        if upload && !legacy{
+            if store.storage_limit()?!=limit{return Err("conflict")}
+            let initial=provider.usage(&dataset)?;
+            let current=initial["revision"].as_u64().ok_or("transport")?;
+            if pending_policy && initial["percent"]!=limit {
+            if current!=revision {store.cache_capacity(&initial)?;return Err("policy")}
+            let bytes=provider.request("policy",&dataset,Some(&limit.to_string()),None).map_err(|_|progress.error())?.ok_or("transport")?;
+            if serde_json::from_slice::<Value>(&bytes).map_err(|_|"transport")?["percent"]!=limit{return Err("transport")}
+            }
+            let usage=if pending_policy && initial["percent"]!=limit {provider.usage(&dataset)?} else {initial};
+            store.cache_capacity(&usage)?;
+            if usage["percent"]!=limit{return Err("policy")}
+            let pending=attachments::required(&store,&provider,&dataset)?;
+            if pending>0 && usage["used"].as_u64().ok_or("metrics")?.saturating_add(pending)>limit*100_000_000{
+                attachments::clean(&store,&provider,&dataset)?;
+                return Err("capacity")
+            }
+            let n=attachments::exchange(&store,&provider,&dataset,true)?;
+            if n>0{file_summary=format!("已處理 {n} 個檔案。");}
+        }
         let (action, count) = if upload {
-            match transfer::upload(&store, &origin, &provider).map_err(status)? {
+            match transfer::upload_mode(&store, &origin, &provider,legacy).map_err(report)? {
                 transfer::Outcome::Uploaded(n) => ("uploaded", n),
                 transfer::Outcome::Empty => ("empty", 0),
                 transfer::Outcome::DownloadRequired => return Err("download"),
-                transfer::Outcome::Unconfirmed => return Err("pending"),
+                transfer::Outcome::Unconfirmed => return Err(match progress.error() {
+                    "capacity"=>{if !legacy {attachments::clean(&store,&provider,&dataset)?;} "capacity"},"metrics"=>"metrics",_=>"pending"
+                }),
             }
         } else {
             let n = match download::download(
@@ -191,23 +251,43 @@ pub(crate) async fn manual_sync(
                 Err(Error::Blocked(message)) => {
                     return Ok(json!({"kind":"blocked","message":message}));
                 }
-                other => other.map_err(status)?,
+                other => other.map_err(report)?,
             };
             ("downloaded", n)
         };
-        let summary = if config.vectors {
+        if upload && !legacy {attachments::clean(&store,&provider,&dataset)?;}
+        let mut incomplete=legacy && upload;
+        if legacy {
+            file_summary="舊版同步服務僅支援一般資料。檔案與引用仍留在本機，服務更新後可再同步。".into();
+        } else if !upload{
+            match attachments::exchange(&store,&provider,&dataset,false){
+                Ok(n) if n>0=>file_summary=format!("已處理 {n} 個檔案。"),
+                Err(_)=>{incomplete=true;file_summary="已套用同步資料，檔案尚未完整下載，請再次手動下載。".into();},
+                _=>{}
+            }
+        }
+        let mut summary = if config.vectors && !progress.stopped() {
             vectors::exchange(&store, &provider, &dataset, upload)
         } else {
             String::new()
         };
-        config.last_sync = Some(
+        summary.push_str(&file_summary);
+        if !legacy && !progress.stopped() && (upload || count>0 || !summary.is_empty()) {
+            if let Ok(usage)=provider.usage(&dataset){
+                let _=store.cache_capacity(&usage);
+                summary.push_str(&format!(" 雲端 {:.2} / {:.2} GB。",usage["used"].as_f64().unwrap_or_default()/1e9,usage["percent"].as_f64().unwrap_or_default()/10.0));
+            }
+        }
+        if progress.stopped(){incomplete=true;summary.push_str(" 已停止後續傳輸，已完成的變更保留。");}
+        if !incomplete {config.last_sync = Some(
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_millis() as u64,
         );
-        let unsaved = store.put_sync_settings(&config).is_err();
-        Ok(json!({"kind":"done","action":action,"count":count,"summary":summary,"unsaved":unsaved}))
+        }
+        let unsaved = !incomplete && store.put_sync_settings(&config).is_err();
+        Ok(json!({"kind":"done","action":action,"count":count,"summary":summary,"unsaved":unsaved,"stats":progress.snapshot()}))
     })
     .await
     .map_err(|_| "unknown")?

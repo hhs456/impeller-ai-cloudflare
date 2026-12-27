@@ -18,6 +18,10 @@ pub(crate) fn upload(
     endpoint: &str,
     remote: &impl Provider,
 ) -> Result<Outcome, Error> {
+    upload_mode(store,endpoint,remote,false)
+}
+
+pub(crate) fn upload_mode(store:&LocalStore,endpoint:&str,remote:&impl Provider,legacy:bool)->Result<Outcome,Error>{
     let _transfer = TRANSFER.try_lock().map_err(|_| Error::Busy)?;
     let _live = crate::restore_gate::GATE
         .operation()
@@ -46,7 +50,7 @@ pub(crate) fn upload(
         if scope.progress(&db)?.cursor != parent {
             return Err(Error::PendingMismatch);
         }
-        let Some(batch) = prepare(&db, endpoint, parent.as_deref())? else {
+        let Some(batch) = prepare_mode(&db, endpoint, parent.as_deref(),legacy)? else {
             return Ok(Outcome::Empty);
         };
         batch
@@ -82,6 +86,7 @@ pub(crate) fn upload(
     {
         return Err(Error::PendingMismatch);
     }
+    remote.before_apply().map_err(|_| Error::Transport)?;
     let mut db = lock()?;
     let tx = db.transaction()?;
     let mut progress = scope.progress(&tx)?;

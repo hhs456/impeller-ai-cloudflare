@@ -29,7 +29,16 @@ impl LocalStore {
 
     pub(crate) fn put_sync_settings(&self, config: &SyncSettings) -> Result<(), &'static str> {
         let value = serde_json::to_string(config).map_err(|_| "storage")?;
+        let previous = self.sync_settings()?;
         let db = self.connection.lock().map_err(|_| "busy")?;
+        if previous.is_some_and(|old| old.origin != config.origin || old.dataset != config.dataset)
+        {
+            db.execute(
+                "DELETE FROM local_meta WHERE key IN ('storage_usage','storage_intent')",
+                [],
+            )
+            .map_err(|_| "storage")?;
+        }
         db.execute(
             "INSERT OR REPLACE INTO local_meta(key,value) VALUES('sync_settings',?1)",
             [value],

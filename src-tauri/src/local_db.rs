@@ -19,6 +19,8 @@ mod notes;
 mod recovery;
 mod search;
 mod settings;
+pub(crate) mod files;
+mod file_events;
 mod sync_settings;
 pub(crate) use sync_settings::SyncSettings;
 mod tags;

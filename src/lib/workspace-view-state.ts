@@ -9,7 +9,7 @@ export type WorkspaceViewState = {
   conversationId: string;
   mobilePanel: MobilePanel;
   editorMode: EditorMode;
-  tagTab: "notes" | "tags";
+  tagTab: "notes" | "tags" | "files";
   collapsedFolders: string[];
   scroll: Record<string, SavedScrollPosition>;
 };
@@ -51,7 +51,7 @@ export function readWorkspaceViewState(cacheScope: string, workspaceId: string):
       conversationId: typeof value.conversationId === "string" && value.conversationId.length <= 200 ? value.conversationId : "",
       mobilePanel: mobilePanels.has(value.mobilePanel as MobilePanel) ? value.mobilePanel as MobilePanel : fallback.mobilePanel,
       editorMode: editorModes.has(value.editorMode as EditorMode) ? value.editorMode as EditorMode : fallback.editorMode,
-      tagTab: value.tagTab === "tags" ? "tags" : "notes",
+      tagTab: value.tagTab === "files" || value.tagTab === "tags" ? value.tagTab : "notes",
       collapsedFolders: Array.isArray(value.collapsedFolders)
         ? value.collapsedFolders.filter((path): path is string => typeof path === "string" && path.length <= 300).slice(0, 300)
         : [],

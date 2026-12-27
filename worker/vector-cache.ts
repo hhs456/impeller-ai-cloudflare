@@ -2,7 +2,7 @@ const deny = (status: number) => new Response(null, { status });
 const limit = 1024 * 1024;
 const valid = (id: unknown): id is string => typeof id === "string" && /^[a-f0-9]{128}$/.test(id);
 
-export async function vectors(request: Request, url: URL, bucket: R2Bucket, prefix: string) {
+export async function vectors(request: Request, url: URL, bucket: R2Bucket, prefix: string, save?: (key: string, data: Uint8Array) => Promise<Response>) {
   const key = (id: string) => prefix + id.slice(0, 64) + "/" + id.slice(64) + ".bin";
   const length = Number(request.headers.get("content-length"));
   if (request.method === "POST" && url.pathname === "/vectors/check") {
@@ -29,6 +29,9 @@ export async function vectors(request: Request, url: URL, bucket: R2Bucket, pref
   if (width < 2 || width > 4096 || count < 1 || count > 32 || length !== 172 + count * (32 + width * 4)) return deny(400);
   const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", data.subarray(0, -32)));
   if (!hash.every((v, i) => v === data[length - 32 + i])) return deny(400);
-  await bucket.put(key(id), data, { onlyIf: { etagDoesNotMatch: "*" } });
+  if (save) {
+    const result = await save(key(id), data);
+    if (!result.ok && result.status !== 412) return result;
+  } else await bucket.put(key(id), data, { onlyIf: { etagDoesNotMatch: "*" } });
   return new Response(null, { status: 200 });
 }

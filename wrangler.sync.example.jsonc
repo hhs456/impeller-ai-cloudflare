@@ -3,5 +3,7 @@
   "main": "worker/manual-sync.ts",
   "compatibility_date": "2026-01-01",
   "vars": { "DATASET": "replace-with-source-dataset-id" },
+  "durable_objects": { "bindings": [{ "name": "CAPACITY", "class_name": "StorageBudget" }] },
+  "migrations": [{ "tag": "capacity-v1", "new_sqlite_classes": ["StorageBudget"] }],
   "r2_buckets": [{ "binding": "SYNC", "bucket_name": "replace-with-private-bucket" }]
 }

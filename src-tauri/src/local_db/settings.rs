@@ -2,6 +2,50 @@ use super::{database_error, failure_value, parse_body, sync_outbox};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
+pub(in crate::local_db) fn valid_limits(v: &Value) -> bool {
+    let limits = [
+        ("maxDocumentSizeMb", 1, 20),
+        ("maxImageSizeMb", 1, 30),
+        ("maxImportFiles", 1, 50),
+        ("maxSourceTokens", 1000, 64000),
+        ("maxSourceImages", 1, 10),
+        ("r2StorageLimitPercent", 1, 1000),
+    ];
+    v.as_object().is_some_and(|obj| obj.len() == limits.len())
+        && limits
+            .iter()
+            .all(|(k, min, max)| v[*k].as_i64().is_some_and(|n| (*min..=*max).contains(&n)))
+}
+pub(in crate::local_db) fn limits(db: &Connection) -> rusqlite::Result<Value> {
+    let stored: Option<String> = db
+        .query_row(
+            "SELECT value FROM local_meta WHERE key='file_limits'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match stored {
+        None => Ok(
+            json!({"maxDocumentSizeMb":2,"maxImageSizeMb":10,"maxImportFiles":10,
+            "maxSourceTokens":8000,"maxSourceImages":2,"r2StorageLimitPercent":80}),
+        ),
+        Some(s) => serde_json::from_str(&s)
+            .ok()
+            .filter(valid_limits)
+            .ok_or(rusqlite::Error::InvalidQuery),
+    }
+}
+pub(in crate::local_db) fn put_limits(db: &Connection, v: &Value) -> rusqlite::Result<()> {
+    if !valid_limits(v) {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    db.execute(
+        "INSERT OR REPLACE INTO local_meta(key,value) VALUES('file_limits',?1)",
+        [v.to_string()],
+    )?;
+    Ok(())
+}
+
 pub(super) fn preferences_value(connection: &Connection) -> Result<Value, (u16, Value)> {
     let preferences = connection.query_row(
         "SELECT default_model, notes_enabled, web_enabled, temperature, max_tokens, max_tool_calls, system_instructions
@@ -17,12 +61,20 @@ pub(super) fn preferences_value(connection: &Connection) -> Result<Value, (u16, 
             "systemInstructions": row.get::<_, String>(6)?
         })),
     ).optional().map_err(database_error)?;
-    Ok(preferences.unwrap_or_else(|| {
+    let mut result = preferences.unwrap_or_else(|| {
         json!({
             "defaultModel": "openai/gpt-4o-mini", "notesEnabled": false, "webEnabled": false,
             "temperature": 0.4, "maxTokens": 2048, "maxToolCalls": 7, "systemInstructions": ""
         })
-    }))
+    });
+    if connection
+        .prepare("SELECT 1 FROM local_meta WHERE key='file_limits'")
+        .and_then(|mut q| q.exists([]))
+        .map_err(database_error)?
+    {
+        result["fileLimits"] = limits(connection).map_err(database_error)?;
+    }
+    Ok(result)
 }
 
 pub(super) fn read_preferences(connection: &Connection) -> Result<Value, (u16, Value)> {
@@ -84,6 +136,26 @@ pub(super) fn update_settings(
         params![model, notes_enabled.unwrap(), web_enabled.unwrap(), temperature.unwrap(),
             max_tokens.unwrap(), max_tool_calls.unwrap(), system_instructions.unwrap()],
     ).map_err(database_error)?;
+    if let Some(v) = input.get("fileLimits") {
+        if !valid_limits(v) {
+            return Err(failure_value(400, "檔案或引用設定超出範圍。"));
+        }
+        let percent = v["r2StorageLimitPercent"].as_u64().unwrap();
+        let previous = limits(&tx).map_err(database_error)?["r2StorageLimitPercent"]
+            .as_u64()
+            .unwrap();
+        if percent != previous {
+            if percent > 100 && percent > previous && input["acceptedStoragePercent"] != percent {
+                return Err(failure_value(400, "請先確認超額儲存費用聲明。"));
+            }
+            tx.execute(
+                "INSERT OR REPLACE INTO local_meta(key,value) VALUES('storage_intent',?1)",
+                [percent.to_string()],
+            )
+            .map_err(database_error)?;
+        }
+        put_limits(&tx, v).map_err(database_error)?;
+    }
     sync_outbox::record_preferences(&tx)?;
     tx.commit().map_err(database_error)?;
     settings_payload(connection)

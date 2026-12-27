@@ -2,7 +2,9 @@ import type { AppController } from "./useApp";
 import type { Preferences } from "./types";
 
 export function preferencesChanged(draft: Preferences, saved: Preferences) {
-  return (Object.keys(draft) as (keyof Preferences)[]).some(key => draft[key] !== saved[key]);
+  return (Object.keys(draft) as (keyof Preferences)[]).some(key => key === "fileLimits"
+    ? JSON.stringify(draft.fileLimits) !== JSON.stringify(saved.fileLimits)
+    : draft[key] !== saved[key]);
 }
 
 type DraftState = Pick<AppController,

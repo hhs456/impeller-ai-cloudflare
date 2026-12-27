@@ -602,6 +602,18 @@ pub(super) async fn dispatch_queued(
         run.tools_stopped = true;
         return Ok(true);
     }
+    if matches!(call.name.as_str(),"read_referenced_source"|"list_referenced_sources"){
+        let result=super::references::dispatch(store,run,&call)?;
+        count_dispatched_tool(run,&result);
+        apply_tool_result(store,run,&call,&result,channel)?;
+        return Ok(true);
+    }
+    if call.name=="apply_note_edit"{
+        let args:Value=serde_json::from_str(&call.arguments).unwrap_or_default();
+        if !run.context_scope[1].is_string() || args["noteId"]!=run.context_scope[1]{
+            return Err("提案目標不在目前對話的主筆記範圍。".into())
+        }
+    }
     let args_hash = tool_arguments_hash(&call.arguments);
     if run.denied_actions.contains(&args_hash) {
         let result = json!({ "content": "使用者已拒絕此操作；沒有再次詢問，也沒有執行。", "toolEvent": { "name": call.name, "status": "先前已拒絕，未執行" } });

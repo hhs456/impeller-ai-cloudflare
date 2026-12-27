@@ -2,13 +2,21 @@
 
 ## 手動同步
 
-頭像 → 設定 → 同步（`SyncSettings.tsx`）。`manual_sync/settings.rs` 離線驗證格式，依 HTTPS 來源與資料集將權杖存入系統憑證庫，留空沿用同一組憑證。舊版使用者需儲存一次。來源、資料集與上次成功時間存於 `local_meta.sync_settings`（鍵名 sync_settings），不隨邏輯備份匯出。頭像 → 手動同步（`ManualSync.tsx`）選上傳或下載。`manual_sync.rs` 讀取已存設定並經原生確認後連線。每次成功操作含無變更都更新時間，單批成功仍可能有待送變更。還原後的離線隔離仍有效。
+頭像 → 設定 → 同步（`SyncSettings.tsx`）。`manual_sync/settings.rs` 離線驗證格式，依 HTTPS 來源與資料集將權杖存入系統憑證庫，留空沿用同一組憑證。舊版使用者需儲存一次。來源、資料集與上次成功時間存於 `local_meta.sync_settings`（鍵名 sync_settings），不隨邏輯備份匯出。頭像 → 手動同步（`ManualSync.tsx`）選上傳或下載。`manual_sync.rs` 讀取已存設定並經原生確認後連線。完整同步成功時更新時間，舊版服務的相容上傳保留原時間，單批成功仍可能有待送變更。還原後的離線隔離仍有效。
 
 - 伺服器需另外設定，未隨 App 部署。專用 [Worker](../../worker/manual-sync.ts) 使用 [Wrangler 範例](../../wrangler.sync.example.jsonc)。將 DATASET 設為來源裝置的資料集 ID，SYNC 綁定專用私有 R2 bucket。以 Worker secret DEVICE_TOKENS 設定每台裝置各自的高熵隨機權杖，至少 32 個隨機位元組以無填充 base64url 編碼，多組用逗號隔開。移除該權杖即可撤銷。不得使用 Cloudflare 管理金鑰當裝置權杖。
 - 兩端輸入相同 HTTPS 來源（不含路徑）及資料集 ID，各用自己的權杖。來源端按上傳，若有多批則再按直到沒有待送。新裝置在空白庫按下載，成功後一起寫入資料集 ID 和進度。已綁定的庫拒絕切換端點。上傳發現遠端領先會提示先下載。下載不順帶上傳。
-- [同步模組](../../src-tauri/src/sync_bundle/) 的 transfer 處理固定批次、條件提交與回執。download 取回固定鏈，apply 在單一交易內寫入七類投影、去重並推進進度。conflicts 以本機版本和下載內容重驗選版，僅處理同路徑、未分組的筆記雙改。一次至多十篇一起選版。雙方內容留在本機 local_meta 的 sync_conflict 記錄，尚無查閱介面，完整備份不含這些記錄。
-- 下載一次最多 256 包、16,384 操作、64 MiB。超限會停止，暫無分頁補齊。伺服器可讀內容。Worker 使用條件寫入更新鏈，限制已提交內容合計 8 GiB 及 16,384 包。孤立物件、請求及帳戶其他用量另計，沒有費用保證。未驗證真實服務、費用、實機憑證庫及雙平台互還。
+- [同步模組](../../src-tauri/src/sync_bundle/) 的 transfer 處理固定批次、條件提交與回執。download 取回固定鏈，apply 在單一交易內寫入一般資料與附件事件、去重並推進進度。conflicts 以本機版本和下載內容重驗選版，僅處理同路徑、未分組的筆記雙改。一次至多十篇一起選版。雙方內容留在本機 local_meta 的 sync_conflict 記錄，尚無查閱介面，完整備份不含這些記錄。
+- 下載一次最多 256 包、16,384 操作、64 MiB。超限會停止，暫無分頁補齊。伺服器可讀內容。Worker 使用條件寫入更新鏈，限制已提交內容合計 8 GiB 及 16,384 包。孤立物件、請求及帳戶其他用量另計，沒有費用保證。0.2.0 已用隔離資料驗證專用 Worker 與 R2。費用、實機憑證庫及雙平台互還仍待驗證。
 - Windows 和 Android 共用同一還原命令。下方為舊版實作紀錄，平台範圍以本節和 v3 為準。
+
+## 0.2.0 檔案與容量
+
+建議先備份並升級所有裝置。舊 App 無法解析附件事件或新增偏好。新版 App 先驗證 /head，協定 2 支援檔案。只有舊格式游標搭配 /usage 空白 400 或 404 才採相容模式。附件與引用事件留在本機，已固定批次沿用原篩選方式。服務更新後再次手動上傳。檔案本體與同步包分開傳送，中斷可能留下未引用物件，缺檔可再次下載。
+
+部署專用 Worker 時沿用 DATASET、DEVICE_TOKENS、SYNC 與私有 bucket，加入範例中的 CAPACITY 綁定和 SQLite migration。容量預設為 8,000,000,000 bytes。使用 R2_ACCOUNT_ID 與 Worker secret R2_METRICS_TOKEN 查詢[帳號用量](https://developers.cloudflare.com/api/r2/buckets/metrics/methods/list/)。僅在帳號 R2 由本專案獨占且所有寫入經此 Worker 時，才可省略兩者並設 R2_EXCLUSIVE=true。增加其他 bucket 或寫入來源前先切換到帳號用量模式。盤點依物件大小，無法保證[每月費用](https://developers.cloudflare.com/r2/pricing/)。容量政策更新會比對版本，衝突時先下載並重新設定。
+
+所有完整裝置權杖均須受信任，可讀寫整個資料集與政策。選配 FILE_ACCESS 為 JSON，鍵是權杖 SHA-256 小寫十六進位，值為工作區 ID 陣列。含星號代表完整存取。受限權杖只能查詢和下載指定工作區的檔案，無法操作一般同步包、向量或容量政策。
 
 ## 語意向量共享
 

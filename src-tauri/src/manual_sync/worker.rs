@@ -2,13 +2,83 @@ use crate::local_db::sync_provider::{Commit, Provider, Receipt};
 use reqwest::{Client, Url};
 use sha2::{Digest, Sha256};
 
+use super::progress::Progress;
+use std::{
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll},
+    time::Duration,
+};
+
+struct Upload {
+    data: Vec<u8>,
+    offset: usize,
+    progress: Arc<Progress>,
+}
+impl futures_core::Stream for Upload {
+    type Item = Result<Vec<u8>, std::io::Error>;
+    fn poll_next(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if self.offset == self.data.len() {
+            return Poll::Ready(None);
+        }
+        if self.progress.stopped() {
+            return Poll::Ready(Some(Err(std::io::ErrorKind::Interrupted.into())));
+        }
+        let end = (self.offset + 65536).min(self.data.len());
+        let chunk = self.data[self.offset..end].to_vec();
+        self.offset = end;
+        self.progress.add(chunk.len());
+        if end == self.data.len() {
+            self.progress.finish_request();
+        }
+        Poll::Ready(Some(Ok(chunk)))
+    }
+}
 pub(super) struct Worker {
+    pub progress: Arc<Progress>,
+    pub upload: bool,
+    pub revision: u64,
     pub origin: Url,
     pub token: String,
     pub client: Client,
 }
 
 impl Worker {
+    pub(super) fn legacy(&self, dataset: &str) -> Result<bool, &'static str> {
+        let bytes = self
+            .request("head", dataset, None, None)
+            .map_err(|_| self.progress.error())?
+            .ok_or("transport")?;
+        let head: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| "transport")?;
+        match head.get("cursor") {
+            Some(serde_json::Value::Null) => {}
+            Some(serde_json::Value::String(s))
+                if (1..=100).contains(&s.len())
+                    && s.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') => {}
+            _ => return Err("transport"),
+        }
+        if head["protocol"] == 2 {
+            return Ok(false);
+        }
+        if head.as_object().map(|o| o.len()) != Some(1) {
+            return Err("transport");
+        }
+        match self
+            .request("usage", dataset, None, None)
+            .map_err(|_| self.progress.error())?
+        {
+            None => Ok(true),
+            Some(_) => Err("transport"),
+        }
+    }
+    pub(super) fn usage(&self, dataset: &str) -> Result<serde_json::Value, &'static str> {
+        let bytes = self
+            .request("usage", dataset, None, None)
+            .map_err(|_| self.progress.error())?
+            .ok_or("transport")?;
+        serde_json::from_slice(&bytes).map_err(|_| "transport")
+    }
     pub(super) fn request(
         &self,
         path: &str,
@@ -16,61 +86,160 @@ impl Worker {
         id: Option<&str>,
         body: Option<(&[u8], Option<&str>)>,
     ) -> Result<Option<Vec<u8>>, ()> {
+        let p = &self.progress;
+        let vector = path == "vectors/object";
+        let attachment = path == "files/object";
+        let payload = attachment || vector || path == "fetch" || path == "commit";
+        let can_cancel = path != "receipt" && !(self.upload && path == "fetch");
+        let phase = match path {
+            "files/check" => "核對已上傳檔案",
+            "files/object" if body.is_some() => "上傳工作區檔案",
+            "files/object" => "下載工作區檔案",
+            "files/delete" => "清理雲端檔案",
+            "policy" => "確認雲端容量政策",
+            "usage" => "查詢雲端容量",
+            "head" => "檢查雲端版本",
+            "receipt" => "核對上傳回執",
+            "commit" => "上傳同步包",
+            "fetch" if self.upload => "回讀上傳資料",
+            "fetch" => "下載同步包",
+            "vectors/check" => "檢查向量快取",
+            _ if body.is_some() => "上傳向量快取",
+            _ => "下載向量快取",
+        };
+        p.phase(
+            phase,
+            body.filter(|_| payload).map(|(b, _)| b.len() as u64),
+            can_cancel,
+        )?;
+        let stream = |data: &[u8]| {
+            reqwest::Body::wrap_stream(Upload {
+                data: data.to_vec(),
+                offset: 0,
+                progress: p.clone(),
+            })
+        };
         let mut url = self.origin.clone();
-        url.set_path(path);
+        url.set_path(if path == "files/delete" {
+            "files/object"
+        } else {
+            path
+        });
         url.query_pairs_mut().append_pair("dataset", dataset);
         if let Some(id) = id {
             url.query_pairs_mut().append_pair("id", id);
         }
-        let request = if path == "vectors/object" && body.is_some() {
-            self.client.put(url).body(body.unwrap().0.to_vec())
+        let request = if path == "files/delete" {
+            self.client.delete(url)
+        } else if path == "policy" {
+            self.client
+                .post(url)
+                .header("x-policy-version", self.revision)
+                .header("x-confirm-policy", format!("v1:{}", id.ok_or(())?))
+        } else if (attachment || vector) && body.is_some() {
+            let data = body.unwrap().0;
+            self.client
+                .put(url)
+                .header("Content-Length", data.len())
+                .body(stream(data))
         } else if let Some((data, parent)) = body {
             if let Some(p) = parent {
                 url.query_pairs_mut().append_pair("parent", p);
             }
-            self.client.post(url).body(data.to_vec())
+            let post = self.client.post(url);
+            if payload {
+                post.header("Content-Length", data.len()).body(stream(data))
+            } else {
+                post.body(data.to_vec())
+            }
         } else {
             self.client.get(url)
         };
         tauri::async_runtime::block_on(async {
-            let mut response = request
-                .bearer_auth(&self.token)
-                .send()
-                .await
-                .map_err(|_| ())?;
-            if path == "vectors/check" && matches!(response.status().as_u16(), 400 | 404) {
-                return Ok(None);
-            }
-            if response.status().as_u16() == 409 && path == "commit" {
-                return Ok(None);
-            }
-            if response.status().as_u16() != 200 {
-                return Err(());
-            }
-            let max = if path == "vectors/object" {
-                1024 * 1024
-            } else if path == "fetch" {
-                64 * 1024 * 1024
-            } else {
-                1024
-            };
-            let mut out = Vec::new();
-            while let Some(chunk) = response.chunk().await.map_err(|_| ())? {
-                if out.len() + chunk.len() > max {
+            let work = async {
+                let mut response = request
+                    .bearer_auth(&self.token)
+                    .send()
+                    .await
+                    .map_err(|_| ())?;
+                if path == "vectors/check" && matches!(response.status().as_u16(), 400 | 404) {
+                    return Ok(None);
+                }
+                if response.status().as_u16() == 409 && path == "commit" {
+                    return Ok(None);
+                }
+                if path == "files/delete" && response.status().as_u16() == 204 {
+                    return Ok(Some(vec![]));
+                }
+                if response.status().as_u16() == 507 {
+                    p.fail("capacity");
                     return Err(());
                 }
-                out.extend_from_slice(&chunk);
+                if response.status().as_u16() == 503 {
+                    p.fail("metrics");
+                    return Err(());
+                }
+                if path == "usage" && matches!(response.status().as_u16(), 400 | 404) {
+                    if response.content_length() == Some(0)
+                        || response.chunk().await.map_err(|_| ())?.is_none()
+                    {
+                        return Ok(None);
+                    }
+                    return Err(());
+                }
+                if response.status().as_u16() != 200 {
+                    return Err(());
+                }
+                let max = if attachment {
+                    30_000_000
+                } else if path == "vectors/object" {
+                    1024 * 1024
+                } else if path == "fetch" {
+                    64 * 1024 * 1024
+                } else {
+                    1024
+                };
+                if payload && body.is_none() {
+                    p.phase(phase, response.content_length(), can_cancel)?;
+                }
+                let mut out = Vec::new();
+                while let Some(chunk) = response.chunk().await.map_err(|_| ())? {
+                    if out.len() + chunk.len() > max {
+                        return Err(());
+                    }
+                    if payload && body.is_none() {
+                        p.add(chunk.len());
+                    }
+                    out.extend_from_slice(&chunk);
+                }
+                if payload {
+                    p.phase("驗證傳輸結果", None, can_cancel)?;
+                }
+                if path == "fetch"
+                    && response
+                        .headers()
+                        .get("x-bundle-sha256")
+                        .and_then(|v| v.to_str().ok())
+                        != Some(format!("{:x}", Sha256::digest(&out)).as_str())
+                {
+                    return Err(());
+                }
+                if payload {
+                    p.completed();
+                }
+                p.phase("處理同步資料", None, can_cancel)?;
+                Ok(Some(out))
+            };
+            tokio::select! {
+                result=work=>result,
+                _=async {
+                    loop{
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                        if p.stopped(){break}
+                        if p.idle()>=60 {p.fail("timeout"); break}
+                    }
+                }=>Err(())
             }
-            if path == "fetch"
-                && response
-                    .headers()
-                    .get("x-bundle-sha256")
-                    .and_then(|v| v.to_str().ok())
-                    != Some(format!("{:x}", Sha256::digest(&out)).as_str())
-            {
-                return Err(());
-            }
-            Ok(Some(out))
         })
     }
     fn cursor(&self, path: &str, dataset: &str, id: Option<&str>) -> Result<Option<String>, ()> {
@@ -87,6 +256,9 @@ impl Worker {
 }
 impl Provider for Worker {
     type Error = ();
+    fn before_apply(&self) -> Result<(), ()> {
+        self.progress.phase("套用本機資料", None, false)
+    }
     fn head(&self, dataset: &str) -> Result<Option<String>, ()> {
         self.cursor("head", dataset, None)
     }
@@ -116,5 +288,55 @@ impl Provider for Worker {
             None => Ok(Receipt::Unconfirmed),
             _ => Err(()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+
+    fn probe(head: &'static str, usage: u16, body: &'static str) -> Result<bool, &'static str> {
+        let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = Url::parse(&format!("http://{}", socket.local_addr().unwrap())).unwrap();
+        std::thread::spawn(move || {
+            for (status, data) in [(200, head), (usage, body)] {
+                let (mut stream, _) = socket.accept().unwrap();
+                let mut buf = [0; 2048];
+                let n = stream.read(&mut buf).unwrap();
+                assert!(String::from_utf8_lossy(&buf[..n]).contains("Bearer synthetic"));
+                write!(stream,"HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{data}",data.len()).unwrap();
+                if head != r#"{"cursor":null}"# {
+                    break;
+                }
+            }
+        });
+        Worker {
+            origin,
+            token: "synthetic".into(),
+            upload: true,
+            revision: 0,
+            progress: Progress::start("test".into()),
+            client: Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(3))
+                .build()
+                .unwrap(),
+        }
+        .legacy("test")
+    }
+
+    #[test]
+    fn legacy_requires_valid_head_and_absent_usage() {
+        let old = r#"{"cursor":null}"#;
+        for code in [400, 404] {
+            assert_eq!(probe(old, code, ""), Ok(true));
+        }
+        for code in [401, 403, 503, 200] {
+            assert!(probe(old, code, "").is_err());
+        }
+        assert!(probe(old, 404, "gateway error").is_err());
+        assert!(probe("{}", 404, "").is_err());
+        assert_eq!(probe(r#"{"cursor":null,"protocol":2}"#, 404, ""), Ok(false));
     }
 }

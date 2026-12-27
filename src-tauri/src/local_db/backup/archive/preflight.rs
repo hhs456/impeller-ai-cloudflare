@@ -47,6 +47,34 @@ pub(crate) struct Preview {
 pub(crate) struct Staged {
     pub(crate) preview: Preview,
     db: Connection,
+    attachments:Vec<TemporaryFile>,
+}
+struct TemporaryFile{
+    path:std::path::PathBuf,workspace:String,id:String,hash:String
+}
+impl Drop for TemporaryFile{
+    fn drop(&mut self){let _=std::fs::remove_file(&self.path);}
+}
+fn stage_file(data:&mut Value)->Result<Option<TemporaryFile>>{
+    use base64::{Engine,engine::general_purpose::STANDARD};
+    use std::io::Write;
+    let id=text(data,"id")?.to_string();
+    let hash=text(data,"sha256")?.to_string();
+    let workspace=text(data,"workspace_id")?.to_string();
+    if uuid::Uuid::parse_str(&id)?.to_string()!=id || hash.len()!=64 || !hash.bytes().all(|c|c.is_ascii_hexdigit()){return Err("invalid attachment identity".into())}
+    if !data["deleted_at"].is_null(){return Ok(None)}
+    let encoded=data.as_object_mut().ok_or("invalid attachment")?.remove("content").ok_or("missing attachment")?;
+    let bytes=STANDARD.decode(encoded.as_str().ok_or("invalid attachment")?)?;
+    if bytes.len()>30_000_000 || data["size_bytes"]!=bytes.len() || format!("{:x}",Sha256::digest(&bytes))!=hash ||
+        crate::local_db::files::format(text(data,"display_name")?,&bytes,&json!({"maxDocumentSizeMb":20,"maxImageSizeMb":30}))?!=text(data,"mime_type")?{
+        return Err("invalid attachment content".into())
+    }
+    let root=crate::database_owner::source().and_then(|p|p.parent()).map(|p|p.to_owned()).unwrap_or_else(std::env::temp_dir);
+    let path=root.join(format!("{}.restore-file",uuid::Uuid::new_v4()));
+    let mut file=std::fs::File::create_new(&path)?;
+    let temp=TemporaryFile{path,workspace,id,hash};
+    file.write_all(&bytes)?;
+    Ok(Some(temp))
 }
 
 pub(crate) fn inspect(input: impl Read) -> Result<Staged> {
@@ -103,6 +131,7 @@ fn read(input: impl Read, limit: u64, line_limit: u64) -> Result<Staged> {
         [&header.source_device_id],
     )?;
     let mut sequence = 0;
+    let mut attachments=Vec::new();
     let digest = loop {
         next(&mut input, &mut line, &mut bytes)?;
         let mut record: Value = serde_json::from_slice(&line)?;
@@ -117,8 +146,11 @@ fn read(input: impl Read, limit: u64, line_limit: u64) -> Result<Staged> {
         if record.as_object().map(|m| m.len()) != Some(2) {
             return Err("invalid record".into());
         }
-        let data = record["data"].take();
+        let mut data = record["data"].take();
         let table = record["table"].as_str().ok_or("missing table")?;
+        if table=="workspace_files" {
+            if let Some(temp)=stage_file(&mut data)?{attachments.push(temp)}
+        }
         insert(&tx, table, data, &header, &mut sequence)?;
     };
     tx.commit()?;
@@ -138,7 +170,7 @@ fn read(input: impl Read, limit: u64, line_limit: u64) -> Result<Staged> {
         pending: count("sync_pending")?,
         legacy_pending,
     };
-    Ok(Staged { preview, db })
+    Ok(Staged { preview, db, attachments })
 }
 
 fn insert(
@@ -227,6 +259,10 @@ fn insert(
                 data["op_ids"] = Value::String(serde_json::to_string(&ids)?);
             }
         }
+        "local_meta" if data["key"]=="file_limits" => {
+            let v:Value=serde_json::from_str(text(&data,"value")?)?;
+            if !crate::local_db::settings::valid_limits(&v){return Err("invalid limits".into())}
+        }
         "local_meta" => {
             let prefix = format!("pending_upload:{}:{}:", h.dataset_id.len(), h.dataset_id);
             if text(&data, "key")?
@@ -251,7 +287,7 @@ fn insert(
             return Err("invalid identifier".into());
         }
         let valid = match name {
-            "rowid" | "version" | "notes_enabled" | "web_enabled" | "is_primary" | "max_tokens"
+            "size_bytes" | "rowid" | "version" | "notes_enabled" | "web_enabled" | "is_primary" | "max_tokens"
             | "max_tool_calls" => value.is_i64(),
             "input_tokens" | "output_tokens" | "cached_tokens" => {
                 value.is_null() || value.as_i64().is_some_and(|n| n >= 0)
@@ -295,7 +331,7 @@ fn payload(row: &Value, change: Value) -> Result<String> {
     let kind = text(row, "resource_type")?;
     let id = text(row, "resource_id")?;
     let scope = text(row, "scope_id")?;
-    let raw = if change == "tombstone" {
+    let raw = if kind=="attachment_event" {change["upsert"].clone()} else if change == "tombstone" {
         json!({"deleted":true})
     } else if let Some(v) = change.get("tagTombstone") {
         json!({"id":id,"status":"deleted","version":v["version"]})
@@ -313,6 +349,7 @@ fn payload(row: &Value, change: Value) -> Result<String> {
                 name.push(ch.to_ascii_lowercase());
             }
             raw[&name] = match key.as_str() {
+                "fileLimits" => { raw["fileLimits"]=v.clone(); continue; }
                 "sourceWorkspaceIds" => Value::String(v.to_string()),
                 "notesEnabled" | "webEnabled" => json!(v.as_bool().ok_or("invalid flag")? as i64),
                 _ => v.clone(),

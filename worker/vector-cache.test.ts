@@ -6,6 +6,14 @@ it("isolates vector objects, validates envelopes and preserves the first upload"
   const token = "a".repeat(43);
   const env = {
     DEVICE_TOKENS: token, DATASET: "test",
+    CAPACITY: { idFromName: () => "test", get: () => ({
+      async fetch(url: string, init: RequestInit) {
+        const key = new URL(url).searchParams.get("key")!;
+        if (objects.has(key)) return new Response(null,{status:412});
+        objects.set(key,new Uint8Array(await new Request(url,init).arrayBuffer()));
+        return new Response(null,{status:201});
+      }
+    }) } as unknown as DurableObjectNamespace,
     SYNC: {
       head: async (key: string) => objects.has(key) || null,
       get: async (key: string) => {

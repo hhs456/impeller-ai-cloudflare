@@ -522,6 +522,18 @@ fn sync_delete_workspace_rolls_back_cascade_and_groups_revisions() {
 }
 
 #[test]
+fn file_migration_from_v12() {
+    let db=Connection::open_in_memory().unwrap();
+    super::migration::migrate_to_v11(&db).unwrap();
+    db.execute_batch(include_str!("../sync_store.sql")).unwrap();
+    db.execute_batch(include_str!("note_history.sql")).unwrap();
+    db.execute("INSERT INTO workspaces(id,name,revision_id) VALUES('w','Before','r')",[]).unwrap();
+    migrate(&db).unwrap();
+    migrate(&db).unwrap();
+    assert!(db.prepare("SELECT 1 FROM workspaces WHERE id='w' AND name='Before' AND NOT EXISTS(SELECT 1 FROM workspace_files)").unwrap().exists([]).unwrap());
+}
+
+#[test]
 fn sync_message_migration_preserves_links_and_excludes_control() {
     let db = Connection::open_in_memory().unwrap();
     db.execute_batch(
@@ -544,6 +556,8 @@ fn sync_message_migration_preserves_links_and_excludes_control() {
                 usage_status,cost_source,created_at);
              INSERT INTO ai_preferences(id,default_model) VALUES(1,'test/model');
              INSERT INTO ai_calls(id,conversation_id,message_id,cost_usd) VALUES('event','c','a',0.123);
+             CREATE TABLE notes(id TEXT PRIMARY KEY,workspace_id);
+             CREATE TABLE conversations(id TEXT PRIMARY KEY,workspace_id,source_workspace_ids);
              PRAGMA user_version=9;",
     ).unwrap();
     db.execute("UPDATE ai_calls SET conversation_id='wrong'", []).unwrap();

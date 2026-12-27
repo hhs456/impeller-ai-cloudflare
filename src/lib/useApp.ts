@@ -113,6 +113,7 @@ export function useApp(dialogs: DialogActions) {
     resizeSidebar, resizeChat } = appView;
 
   return {
+    toast: appState.toast,
     loading, accessBlocked, bootstrap, theme, toggleTheme, online, conflictMessage,
     workspaceId, switchWorkspace, selectedWorkspace, workspaceViewState, persistWorkspaceView, stageWorkspaceView, flushWorkspaceViewState,
     notes, visibleNotes, noteId, selectNote, createNote, selectedNote,

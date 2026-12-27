@@ -96,6 +96,11 @@ pub(super) fn write(tx: &Transaction<'_>, op: &Operation) -> Result<(), Error> {
 
 fn write_resource(tx: &Transaction<'_>, op: &Operation) -> Result<(), Error> {
     let kind = op.resource_type.as_str();
+    if kind=="attachment_event" {
+        let Change::Upsert(data)=&op.change else{return Err(Error::Invalid)};
+        if op.resource_id!=op.op_id || op.base_revision_id.is_some() || op.new_revision_id.is_empty(){return Err(Error::Invalid)}
+        return crate::local_db::file_events::apply(tx,&op.scope_id,&op.new_revision_id,data)
+    }
     let (table, fields) = columns(kind)?;
     let id = op.resource_id.as_str();
     let scope = op.scope_id.as_str();
@@ -186,6 +191,10 @@ fn write_resource(tx: &Transaction<'_>, op: &Operation) -> Result<(), Error> {
         return Err(Error::Invalid);
     };
     let raw = portable_raw(kind, id, scope, data)?;
+    if kind=="ai_preferences" {
+        if let Some(v)=data.get("fileLimits"){crate::local_db::settings::put_limits(tx,v)?;
+            tx.execute("DELETE FROM local_meta WHERE key='storage_intent'",[])?;}
+    }
     let mut values = vec![Sql::Text(key.into()), Sql::Text(op.new_revision_id.clone())];
     let mut names = vec!["id", "revision_id"];
     let mut updates = vec!["revision_id=excluded.revision_id".to_string()];
@@ -266,6 +275,7 @@ pub(super) fn portable_raw(
     if kind == "tag" {
         raw["aliases"] = data["aliases"].clone();
     }
+    if kind=="ai_preferences" && data.get("fileLimits").is_some(){raw["fileLimits"]=data["fileLimits"].clone();}
     let Change::Upsert(checked) = project(kind, id, scope, &raw.to_string())? else {
         return Err(Error::Invalid);
     };

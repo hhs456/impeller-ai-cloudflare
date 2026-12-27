@@ -2,6 +2,8 @@ import {
   AlertTriangle, ArrowLeft, Check, KeyRound, Loader2, RefreshCw,
   Search, ServerCog, SlidersHorizontal, Trash2, Wand2
 } from "lucide-react";
+import { useState } from "react";
+import { defaults, FileLimitsTab, invalidLimits } from "./FileLimits";
 import { IndexSettings } from "./IndexSettings";
 import { Badge, Button, Field, IconButton, Segmented, Toggle } from "../ui/primitives";
 import { preferencesChanged } from "../lib/restore-drafts";
@@ -25,6 +27,10 @@ export function SettingsView({ app }: { app: AppController }) {
   const saved = settings?.preferences;
   const dirty = Boolean(draft && saved && preferencesChanged(draft, saved));
 
+  const [approved, setApproved] = useState(0);
+  const limits = draft?.fileLimits ?? defaults;
+  const percent = limits.r2StorageLimitPercent;
+  const agreed = approved >= percent || (saved?.fileLimits?.r2StorageLimitPercent ?? 80) >= percent;
   const close = () => {
     app.setCredentialKeys({ openrouter: "", tavily: "" });
     app.setSettingsOpen(false);
@@ -48,7 +54,7 @@ export function SettingsView({ app }: { app: AppController }) {
             : "憑證以 AES-GCM 加密後存放在你的私人 D1，跨裝置同步但不以明文落地。"}
           {" "}生成偏好儲存後立即生效，既有對話的模型與檢索開關不會被覆寫。
         </p>
-        <Segmented ariaLabel="設定分頁" value={app.settingsTab} options={nativeBuild ? [...TABS, { value: "indexes" as const, label: <>索引管理</> }, { value: "sync" as const, label: <>同步</> }] : TABS} onChange={app.setSettingsTab} />
+        <Segmented ariaLabel="設定分頁" value={app.settingsTab} options={nativeBuild ? [...TABS, { value: "files" as const, label: <>檔案與引用</> }, { value: "indexes" as const, label: <>索引管理</> }, { value: "sync" as const, label: <>同步</> }] : TABS} onChange={app.setSettingsTab} />
       </div>
 
       {!settings?.encryptionConfigured && (
@@ -62,6 +68,12 @@ export function SettingsView({ app }: { app: AppController }) {
       )}
 
       <div className="settings-body">
+        {nativeBuild && draft && app.settingsTab === "files" && <FileLimitsTab value={limits}
+          agreed={agreed} agree={v => setApproved(v ? percent : 0)}
+          update={fileLimits => {
+            if (percent !== fileLimits.r2StorageLimitPercent) setApproved(0);
+            app.setSettingsDraft({ ...draft, fileLimits });
+          }} />}
         {nativeBuild && app.settingsTab === "indexes" && <IndexSettings workspaces={app.bootstrap?.workspaces ?? []}
           initialId={app.workspaceId} credentialReady={app.openrouterReady} />}
         {nativeBuild && app.settingsTab === "sync" && <SyncSettings datasetId={app.bootstrap?.identity.datasetId ?? ""} />}
@@ -77,7 +89,7 @@ export function SettingsView({ app }: { app: AppController }) {
           </span>
           <div>
             <Button variant="ghost" onClick={close}>關閉</Button>
-            <Button variant="primary" icon={<Check />} loading={app.settingsBusy} disabled={!dirty} onClick={() => void app.saveSettings()}>儲存偏好</Button>
+            <Button variant="primary" icon={<Check />} loading={app.settingsBusy} disabled={!dirty || invalidLimits(limits) || (percent > 100 && !agreed)} onClick={() => void app.saveSettings(approved || undefined)}>儲存偏好</Button>
           </div>
         </div>
       )}

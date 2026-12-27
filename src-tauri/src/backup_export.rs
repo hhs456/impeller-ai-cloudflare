@@ -4,7 +4,9 @@ use std::{
 };
 
 fn stream(source: &Path, target: impl Write) -> io::Result<()> {
-    let _operation = crate::restore_gate::GATE.operation().map_err(io::Error::other)?;
+    let _operation = crate::restore_gate::GATE
+        .operation()
+        .map_err(io::Error::other)?;
     let mut writer = BufWriter::with_capacity(64 * 1024, target);
     let result = crate::local_db::write_archive(source, &mut writer).map_err(|error| {
         match error.downcast::<io::Error>() {
@@ -21,6 +23,31 @@ fn stream(source: &Path, target: impl Write) -> io::Result<()> {
 pub(crate) mod android;
 #[cfg(windows)]
 mod windows;
+
+pub(crate) async fn save_attachment(
+    window: tauri::WebviewWindow,
+    name: String,
+    bytes: Vec<u8>,
+) -> Result<bool, String> {
+    #[cfg(windows)]
+    {
+        let owner = window.hwnd().map_err(|_| "window")?.0 as usize;
+        return tauri::async_runtime::spawn_blocking(move || {
+            windows::attachment(owner, &name, &bytes)
+        })
+        .await
+        .map_err(|_| "無法開啟儲存對話框")?
+        .map_err(|_| "無法另存，請選擇新的檔名。".into());
+    }
+    #[cfg(target_os = "android")]
+    {
+        return android::attachment(window, name, bytes).await;
+    }
+    #[cfg(not(any(windows, target_os = "android")))]
+    {
+        Err("此裝置不支援匯出".into())
+    }
+}
 
 #[tauri::command]
 pub(crate) async fn export_backup(window: tauri::WebviewWindow) -> Result<bool, String> {

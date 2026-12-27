@@ -135,6 +135,8 @@ pub(super) enum Change {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Pending {
+    #[serde(default)]
+    skip_files: bool,
     version: u32,
     id: String,
     count: usize,
@@ -173,6 +175,10 @@ pub(crate) fn prepare(
     endpoint_id: &str,
     parent: Option<&str>,
 ) -> Result<Option<Upload>, Error> {
+    prepare_mode(db, endpoint_id, parent, false)
+}
+
+fn prepare_mode(db:&Connection, endpoint_id:&str, parent:Option<&str>, legacy:bool) -> Result<Option<Upload>,Error> {
     if endpoint_id.trim().is_empty() || parent == Some("") {
         return Err(Error::Invalid);
     }
@@ -200,6 +206,7 @@ pub(crate) fn prepare(
     if pending.is_none() && scope.pending(&tx)?.is_some() {
         return Err(Error::PendingMismatch);
     }
+    let skip_files = pending.as_ref().map_or(legacy, |p| p.skip_files);
     let limit = pending.as_ref().map_or(HARD_OPS, |p| p.count);
     if !(1..=HARD_OPS).contains(&limit)
         || pending
@@ -235,9 +242,9 @@ pub(crate) fn prepare(
             base_revision_id,new_revision_id,group_id,payload_json,
             CASE WHEN group_id IS NOT NULL THEN
               (SELECT max(g.rowid) FROM sync_outbox g WHERE g.group_id=o.group_id)
-            ELSE o.rowid END FROM sync_outbox o ORDER BY o.rowid LIMIT ?1",
+            ELSE o.rowid END FROM sync_outbox o WHERE ?2=0 OR (o.resource_type<>'attachment_event' AND (o.group_id IS NULL OR NOT EXISTS (SELECT 1 FROM sync_outbox f WHERE f.group_id=o.group_id AND f.resource_type='attachment_event'))) ORDER BY o.rowid LIMIT ?1",
         )?;
-        let mut rows = stmt.query([limit as i64])?;
+        let mut rows = stmt.query(params![limit as i64,skip_files])?;
         while let Some(r) = rows.next()? {
             let seq: i64 = r.get(0)?;
             let raw = r.get_ref(8)?.as_str().map_err(|_| Error::Invalid)?;
@@ -366,6 +373,9 @@ pub(crate) fn prepare(
     if encoded.len() > HARD_BYTES {
         return Err(Error::Limit);
     }
+    if legacy && bundle.operations.iter().any(|op| op.resource_type=="attachment_event") {
+        return Err(Error::Unsupported);
+    }
     let hash = Sha256::digest(&encoded);
     let digest = format!("{hash:x}");
     let version = if complete > MAX_OPS || encoded.len() > MAX_BYTES {
@@ -379,6 +389,7 @@ pub(crate) fn prepare(
         }
     } else {
         let manifest = Pending {
+            skip_files,
             version,
             id: bundle.bundle_id.clone(),
             count: complete,

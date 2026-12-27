@@ -62,8 +62,77 @@ class BackupPlugin(private val host: Activity) : Plugin(host) {
     }
   }
 
+  private external fun writeAttachment(fd: Int): Int
   private external fun writeArchive(fd: Int): Int
   private external fun receiveBackup(fd: Int): Int
+
+  @Command
+  fun pickAttachments(invoke: Invoke) {
+    val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+      addCategory(Intent.CATEGORY_OPENABLE)
+      type = "*/*"
+      putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+      addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    }
+    try {
+      startActivityForResult(invoke, intent, "attachmentsChosen")
+    } catch (_: Exception) {
+      invoke.reject("無法開啟選檔器")
+    }
+  }
+
+  @ActivityCallback
+  fun attachmentsChosen(invoke: Invoke, result: ActivityResult) {
+    if (result.resultCode != Activity.RESULT_OK) {
+      invoke.resolveObject("[]")
+      return
+    }
+    val clip = result.data?.clipData
+    val count = clip?.itemCount ?: 1
+    val args = invoke.getArgs()
+    if (count > args.getInt("count").coerceIn(1, 50)) {
+      invoke.reject("超過匯入數量上限")
+      return
+    }
+    thread(name = "attachment-import") {
+      val records = org.json.JSONArray()
+      val resolver = host.contentResolver
+      for (i in 0 until count) {
+        val record = org.json.JSONObject()
+        val file = java.io.File(host.cacheDir, "impeller-" + UUID.randomUUID() + ".import")
+        try {
+          val uri = requireNotNull(clip?.getItemAt(i)?.uri ?: result.data?.data)
+          require(uri.scheme == "content" && uri.authority != host.packageName + ".fileprovider")
+          val name = resolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
+            if (it.moveToFirst()) it.getString(0) else null
+          } ?: error("missing name")
+          record.put("name", name)
+          val image = name.substringAfterLast('.').lowercase() in setOf("jpg","jpeg","webp","png")
+          val max = args.getInt(if (image) "image" else "document").coerceIn(1, 30) * 1000000
+          require(file.createNewFile())
+          requireNotNull(resolver.openInputStream(uri)).use { input ->
+            file.outputStream().use { out ->
+              val buffer = ByteArray(65536)
+              var copied = 0
+              while (true) {
+                val n = input.read(buffer)
+                if (n < 0) break
+                copied += n
+                require(copied <= max)
+                out.write(buffer, 0, n)
+              }
+            }
+          }
+          record.put("path", file.absolutePath)
+        } catch (_: Exception) {
+          file.delete()
+          record.put("error", "讀取失敗或超過單檔上限")
+        }
+        records.put(record)
+      }
+      invoke.resolveObject(records.toString())
+    }
+  }
 
   @Command
   fun openBackup(invoke: Invoke) {
@@ -114,7 +183,7 @@ class BackupPlugin(private val host: Activity) : Plugin(host) {
     val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
       addCategory(Intent.CATEGORY_OPENABLE)
       type = "application/octet-stream"
-      putExtra(Intent.EXTRA_TITLE, "Impeller-${UUID.randomUUID()}.jsonl")
+      putExtra(Intent.EXTRA_TITLE, invoke.getArgs().optString("attachment", "Impeller-${UUID.randomUUID()}.jsonl"))
     }
     try {
       startActivityForResult(invoke, intent, "documentChosen")
@@ -138,7 +207,7 @@ class BackupPlugin(private val host: Activity) : Plugin(host) {
     }
     thread(name = "backup-export") {
       val status = try {
-        writeDocument(uri)
+        writeDocument(uri, invoke.getArgs().has("attachment"))
       } catch (_: SecurityException) {
         "permission"
       } catch (e: ErrnoException) {
@@ -160,11 +229,12 @@ class BackupPlugin(private val host: Activity) : Plugin(host) {
     }
   }
 
-  private fun writeDocument(uri: Uri): String {
+  private fun writeDocument(uri: Uri, attachment: Boolean): String {
     val output = host.contentResolver.openFileDescriptor(uri, "wt") ?: return "backup_failed"
     output.use {
       val fd = it.fileDescriptor
-      val status = when (writeArchive(ParcelFileDescriptor.dup(fd).detachFd())) {
+      val duplicate = ParcelFileDescriptor.dup(fd).detachFd()
+      val status = when (if (attachment) writeAttachment(duplicate) else writeArchive(duplicate)) {
         0 -> "saved"
         2 -> "space"
         3 -> "permission"

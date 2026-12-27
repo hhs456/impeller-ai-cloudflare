@@ -9,6 +9,9 @@ pub(crate) enum Receipt {
 }
 pub(crate) trait Provider {
     type Error;
+    fn before_apply(&self) -> Result<(), Self::Error> {
+        Ok(())
+    }
     fn head(&self, dataset: &str) -> Result<Option<String>, Self::Error>;
     fn fetch(&self, dataset: &str, cursor: &str) -> Result<Vec<u8>, Self::Error>;
     // Atomically compare head and publish. A transport error requires receipt lookup.

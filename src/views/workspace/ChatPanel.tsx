@@ -2,6 +2,7 @@ import {
   ArrowDown, ArrowUp, BookText, Brain, Braces, Check, ChevronLeft, ChevronRight, Copy, FileArchive, FileText, Globe, Layers, MessageSquarePlus,
   FolderInput, MoreHorizontal, PencilLine, Quote, RefreshCw, RotateCcw, Square, Trash2, X
 } from "lucide-react";
+import { Attachments } from "./Attachments";
 import { memo, useCallback, useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { Badge, Button, EmptyState, IconButton, Kbd } from "../../ui/primitives";
@@ -356,7 +357,7 @@ function Composer({ app }: { app: AppController }) {
                 : app.setPreWebEnabled((value) => !value)}
             />
           )}
-          {conversation && Boolean(conversation.notes_enabled) && !conversation.note_id && sourceWorkspaces.length > 0 && (
+          {import.meta.env.MODE === "native" ? <Attachments app={app} /> : conversation && Boolean(conversation.notes_enabled) && !conversation.note_id && sourceWorkspaces.length > 0 && (
             <Menu
               ariaLabel="參照其他工作區"
               icon={<Layers size={13} strokeWidth={2} aria-hidden="true" />}

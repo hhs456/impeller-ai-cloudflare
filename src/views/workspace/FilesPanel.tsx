@@ -8,6 +8,7 @@ import { Menu, MenuItem, MenuLabel, MenuSeparator } from "../../ui/overlay";
 import { buildNoteTree, fileNameOf, relativeTime } from "../../lib/utils";
 import type { NoteTree } from "../../lib/utils";
 import type { AppController } from "../../lib/useApp";
+import { AttachmentList } from "./Attachments";
 import { TagPanel } from "./TagPanel";
 
 export function FilesPanel({ app }: { app: AppController }) {
@@ -38,11 +39,13 @@ export function FilesPanel({ app }: { app: AppController }) {
           <button type="button" role="tab" aria-selected={app.tagTab === "tags"} className={app.tagTab === "tags" ? "is-active" : ""}
             onClick={() => app.setTagTab("tags")}>標籤 <Badge tone="neutral">{!app.tagTargetsAvailable ? app.workspaceTags.length
               : app.tagTargetsStatus.status === "ready" ? app.tagTargets.length : "…"}</Badge></button>
+          {import.meta.env.MODE === "native" && <button type="button" role="tab" aria-selected={app.tagTab === "files"}
+            className={app.tagTab === "files" ? "is-active" : ""} onClick={() => app.setTagTab("files")}>檔案</button>}
         </div>
         {app.tagTab === "notes" && <IconButton label="建立筆記" icon={<Plus />} size="sm" variant="secondary" onClick={() => void app.createNote()} />}
       </div>
 
-      {app.tagTab === "tags" ? (
+      {app.tagTab === "files" && import.meta.env.MODE === "native" ? <AttachmentList key={app.workspaceId} app={app} /> : app.tagTab === "tags" ? (
         <TagPanel
           available={app.tagTargetsAvailable}
           tags={app.workspaceTags}

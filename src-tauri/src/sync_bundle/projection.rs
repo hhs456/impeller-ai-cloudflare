@@ -91,6 +91,11 @@ pub(super) fn project_history(kind: &str, id: &str, scope: &str, p: &Value) -> R
 }
 
 pub(in crate::local_db) fn project(kind: &str, id: &str, scope: &str, raw: &str) -> Result<Change, Error> {
+    if kind=="attachment_event"{
+        let v:Value=serde_json::from_str(raw).map_err(|_|Error::Invalid)?;
+        crate::local_db::file_events::check(&v)?;
+        return Ok(Change::Upsert(v))
+    }
     match kind {
         "workspace" if id != scope => return Err(Error::Invalid),
         "ai_preferences" if id != "default" || scope != "global" => return Err(Error::Invalid),
@@ -131,11 +136,14 @@ pub(in crate::local_db) fn project(kind: &str, id: &str, scope: &str, raw: &str)
         {
             return Err(Error::Invalid);
         }
-        return Ok(Change::Upsert(
-            json!({"defaultModel":model("default_model")?,
+        let mut prefs=json!({"defaultModel":model("default_model")?,
             "notesEnabled":flag("notes_enabled")?,"webEnabled":flag("web_enabled")?,
-            "temperature":temperature,"maxTokens":tokens,"maxToolCalls":calls,"systemInstructions":instructions}),
-        ));
+            "temperature":temperature,"maxTokens":tokens,"maxToolCalls":calls,"systemInstructions":instructions});
+        if let Some(limits)=p.get("fileLimits"){
+            if !crate::local_db::settings::valid_limits(limits){return Err(Error::Invalid)}
+            prefs["fileLimits"]=limits.clone();
+        }
+        return Ok(Change::Upsert(prefs));
     }
     if field("id")? != id || p.get("deleted").is_some() {
         return Err(Error::Invalid);

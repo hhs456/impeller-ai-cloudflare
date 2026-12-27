@@ -1,10 +1,13 @@
+import { budget, write, type BudgetEnv } from "./storage-budget";
+export { StorageBudget } from "./storage-budget";
 import { vectors } from "./vector-cache";
 
 // Dedicated private Worker. The bucket is never exposed to the WebView.
-interface Env {
+interface Env extends BudgetEnv {
   SYNC: R2Bucket;
   DATASET: string;
   DEVICE_TOKENS: string;
+  FILE_ACCESS?: string;
 }
 type Entry = { id: string; hash: string; size: number };
 const maxBytes = 64 * 1024 * 1024;
@@ -19,15 +22,59 @@ export default {
     const url = new URL(request.url);
     if (!env.DATASET || url.searchParams.get("dataset") !== env.DATASET) return deny(403);
     const prefix = "v1/" + encodeURIComponent(env.DATASET) + "/";
+    // Each deployment is one private dataset. Optional token scopes can restrict file access further.
+    let scopes: string[] = ["*"];
+    if (env.FILE_ACCESS) {
+      const fingerprint = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",new TextEncoder().encode(bearer.slice(7)))),
+        b => b.toString(16).padStart(2,"0")).join("");
+      const acl = JSON.parse(env.FILE_ACCESS);
+      scopes = Array.isArray(acl[fingerprint]) ? acl[fingerprint] : [];
+    }
+    // Bundles are opaque and dataset-wide. Scoped credentials are read-only file readers.
+    if (!scopes.includes("*") && !(request.method==="GET" && ["/files/check","/files/object"].includes(url.pathname))) return deny(403);
+    if (url.pathname === "/usage" && request.method === "GET") return budget(env).fetch("https://budget/usage");
+    if (url.pathname === "/policy" && request.method === "POST") {
+      if (!scopes.includes("*")) return deny(403);
+      const percent = url.searchParams.get("id") ?? "";
+      if (!/^\d{1,4}$/.test(percent)) return deny(400);
+      return budget(env).fetch("https://budget/policy?percent="+percent, {method:"POST",
+        headers:{"x-policy-version":request.headers.get("x-policy-version") ?? "", "x-confirm-policy":request.headers.get("x-confirm-policy") ?? ""}});
+    }
+    if (url.pathname === "/files/object" || url.pathname === "/files/check") {
+      const id = url.searchParams.get("id") ?? "";
+      if (!/^[a-zA-Z0-9_-]{1,100}\/[a-f0-9-]{36}\/[a-f0-9]{64}$/.test(id)) return deny(400);
+      if (!scopes.includes("*") && !scopes.includes(id.split("/")[0])) return deny(403);
+      const objectKey = prefix+"files/v1/"+id;
+      if (url.pathname === "/files/check") {
+        if (request.method !== "GET") return deny(405);
+        const existing = await env.SYNC.head(objectKey);
+        return Response.json({present: !!existing}, {headers:{"cache-control":"no-store"}});
+      }
+      if (request.method === "GET") {
+        const obj = await env.SYNC.get(objectKey);
+        return obj ? new Response(obj.body,{headers:{"cache-control":"no-store","content-length":String(obj.size)}}) : deny(404);
+      }
+      if (request.method === "DELETE") return budget(env).fetch("https://budget/write?key="+encodeURIComponent(objectKey),{method:"DELETE"});
+      if (request.method === "PUT") {
+        const n=Number(request.headers.get("content-length"));
+        if (!Number.isSafeInteger(n)||n<1||n>30000000) return deny(413);
+        const body=await request.arrayBuffer();
+        const digest=Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",body)),b=>b.toString(16).padStart(2,"0")).join("");
+        if (n!==body.byteLength || digest!==id.split("/")[2]) return deny(400);
+        const result=await write(env,objectKey,body);
+        return result.ok || result.status===412 ? deny(200):result;
+      }
+      return deny(405);
+    }
     if (url.pathname.startsWith("/vectors/")) {
-      return vectors(request, url, env.SYNC, prefix + "vectors/v1/");
+      return vectors(request, url, env.SYNC, prefix + "vectors/v1/", (key, body) => write(env,key,body));
     }
     const key = prefix + "chain";
     const index = await env.SYNC.get(key);
     const chain = index ? await index.json<Entry[]>() : [];
     const head = chain.at(-1)?.id ?? null;
     const id = url.searchParams.get("id");
-    if (request.method === "GET" && url.pathname === "/head") return reply(head);
+    if (request.method === "GET" && url.pathname === "/head") return Response.json({cursor:head,protocol:2},{headers:{"cache-control":"no-store"}});
     if (!id || !/^[A-Za-z0-9_-]{1,100}$/.test(id)) return deny(400);
     const entry = chain.find(item => item.id === id);
     if (request.method === "GET" && url.pathname === "/receipt") return reply(entry?.id ?? null);
@@ -35,7 +82,7 @@ export default {
       if (!entry) return deny(404);
       const data = await env.SYNC.get(prefix + entry.hash);
       if (!data || data.size !== entry.size) return deny(502);
-      return new Response(data.body, { headers: { "cache-control": "no-store", "x-bundle-sha256": entry.hash } });
+      return new Response(data.body, { headers: { "cache-control": "no-store", "x-bundle-sha256": entry.hash, "content-length":String(data.size) } });
     }
     if (request.method !== "POST" || url.pathname !== "/commit") return deny(404);
     if (url.searchParams.get("parent") !== head || entry) return deny(409);
@@ -46,11 +93,10 @@ export default {
     if (data.byteLength !== length) return deny(400);
     const digest = await crypto.subtle.digest("SHA-256", data);
     const hash = Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, "0")).join("");
-    await env.SYNC.put(prefix + hash, data, { sha256: digest, onlyIf: { etagDoesNotMatch: "*" } });
-    chain.push({ id, hash, size: length });
-    const saved = await env.SYNC.put(key, JSON.stringify(chain), {
-      onlyIf: index ? { etagMatches: index.etag } : { etagDoesNotMatch: "*" }
+    // The coordinator checks the index precondition and reserves both writes together.
+    const result = await budget(env).fetch("https://budget/commit?key="+encodeURIComponent(key)+"&id="+id+"&hash="+hash,{
+      method:"PUT", body:data, headers:{"x-length":String(length),...(index?{"if-match":index.etag}:{})}
     });
-    return saved ? reply(id) : deny(409);
+    return result.ok ? reply(id) : result.status===412 ? deny(409) : result;
   }
 };

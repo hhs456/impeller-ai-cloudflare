@@ -7,17 +7,27 @@ use std::{
 };
 use windows_sys::Win32::{Storage::FileSystem::MoveFileW, UI::Controls::Dialogs::*};
 
-fn choose(owner: usize) -> io::Result<Option<PathBuf>> {
+fn choose(owner: usize, attachment: Option<&str>) -> io::Result<Option<PathBuf>> {
     let mut name = vec![0u16; 32768];
-    let initial = format!("Impeller-{}.jsonl", uuid::Uuid::new_v4());
+    let initial = attachment
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("Impeller-{}.jsonl", uuid::Uuid::new_v4()));
     for (slot, c) in name.iter_mut().zip(initial.encode_utf16()) {
         *slot = c;
     }
     let mut dialog = OPENFILENAMEW {
         lStructSize: size_of::<OPENFILENAMEW>() as u32,
         hwndOwner: owner as _,
-        lpstrFilter: windows_sys::w!("Impeller backup (*.jsonl)\0*.jsonl\0"),
-        lpstrDefExt: windows_sys::w!("jsonl"),
+        lpstrFilter: if attachment.is_some() {
+            windows_sys::w!("All files\0*.*\0")
+        } else {
+            windows_sys::w!("Impeller backup (*.jsonl)\0*.jsonl\0")
+        },
+        lpstrDefExt: if attachment.is_some() {
+            std::ptr::null()
+        } else {
+            windows_sys::w!("jsonl")
+        },
         lpstrFile: name.as_mut_ptr(),
         nMaxFile: name.len() as u32,
         Flags: OFN_EXPLORER
@@ -43,9 +53,12 @@ fn choose(owner: usize) -> io::Result<Option<PathBuf>> {
 }
 
 pub(super) fn save(owner: usize, source: &Path) -> io::Result<bool> {
-    publish(choose(owner)?, |file| stream(source, file))
+    publish(choose(owner, None)?, |file| stream(source, file))
 }
 
+pub(super) fn attachment(owner: usize, name: &str, bytes: &[u8]) -> io::Result<bool> {
+    publish(choose(owner, Some(name))?, |file| file.write_all(bytes))
+}
 fn publish(
     destination: Option<PathBuf>,
     write: impl FnOnce(&mut File) -> io::Result<()>,

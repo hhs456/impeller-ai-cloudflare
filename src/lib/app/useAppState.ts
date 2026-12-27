@@ -46,7 +46,7 @@ export function useAppState(dialogs: DialogActions) {
   const [tagSearch, setTagSearch] = useState("");
   const [tagRefresh, setTagRefresh] = useState(0);
   const [tagDetailRefresh, setTagDetailRefresh] = useState(0);
-  const [tagTab, setTagTab] = useState<"notes" | "tags">("notes");
+  const [tagTab, setTagTab] = useState<"notes" | "tags" | "files">("notes");
   const [selectedTagId, setSelectedTagId] = useState("");
   const [tagNotes, setTagNotes] = useState<WorkspaceTagNote[]>([]);
   const [tagNotesLoading, setTagNotesLoading] = useState(false);

@@ -76,7 +76,8 @@ pub(super) fn normalize_model_catalog(payload: &Value) -> Vec<Value> {
                     "output": model_pricing_value(&pricing["completion"])
                 },
                 "maxCompletionTokens": model["top_provider"]["max_completion_tokens"].as_u64(),
-                "supportsTools": supports_tools
+                "supportsTools": supports_tools,
+                "supportsImages": model["architecture"]["input_modalities"].as_array().is_some_and(|a|a.iter().any(|v|v=="image"))
             }))
         })
         .collect()

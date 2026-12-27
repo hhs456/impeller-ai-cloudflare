@@ -12,11 +12,11 @@ export function useSettingsActions(appState: Pick<ReturnType<typeof useAppState>
     setSettingsDraft, credentialKeys, setCredentialBusy, setCredentialKeys, setModelCatalog,
     setModelError } = appState;
 
-  const saveSettings = useCallback(async () => {
+  const saveSettings = useCallback(async (acceptedStoragePercent?: number) => {
     if (!settingsDraft) return;
     setSettingsBusy(true);
     try {
-      const result = await api<SettingsPayload>("/api/settings", { method: "PATCH", body: JSON.stringify(settingsDraft) });
+      const result = await api<SettingsPayload>("/api/settings", { method: "PATCH", body: JSON.stringify({ ...settingsDraft, acceptedStoragePercent }) });
       setBootstrap((current) => (current ? { ...current, settings: result } : current));
       setSettingsDraft(result.preferences);
       toast({ tone: "success", title: "AI 偏好已儲存", detail: "聊天生成設定立即生效。" });

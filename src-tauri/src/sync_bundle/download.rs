@@ -103,6 +103,7 @@ pub(crate) fn download(
             "下載期間雲端已有更新，請重新開始下載。".into(),
         ));
     }
+    remote.before_apply().map_err(|_| Error::Transport)?;
     let mut db = lock()?;
     let tx = db.transaction()?;
     if join {

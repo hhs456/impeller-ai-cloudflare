@@ -423,7 +423,7 @@ impl ChatContinuation {
             .ok_or_else(|| "找不到仍有效的原生 Agent 暫停狀態；請重新提出問題。".to_string())?;
         let mut run: ChatContinuation = serde_json::from_value(stored)
             .map_err(|_| "原生 Agent 暫停狀態格式無效；請重新提出問題。".to_string())?;
-        if run.conversation_id != conversation_id
+        if run.context_scope.get(3).is_none() || run.conversation_id != conversation_id
             || run.request_id != request_id
             || run.target_message_id != target_message_id
             || run.agent_file_handoff_id.as_deref() != input["agentFileHandoffId"].as_str()
@@ -605,6 +605,7 @@ struct ChatContinuation {
     pending_approval_decision: Option<String>,
 }
 
+mod references;
 mod tool_dispatch;
 use tool_dispatch::*;
 

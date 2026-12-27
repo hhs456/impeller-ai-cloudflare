@@ -7,7 +7,12 @@ pub(super) fn migrate(connection: &Connection) -> Result<(), rusqlite::Error> {
         return Err(rusqlite::Error::InvalidQuery);
     }
     if version == 12 {
-        connection.execute_batch(include_str!("note_history.sql"))?;
+        let tx=connection.unchecked_transaction()?;
+        tx.execute_batch(include_str!("note_history.sql"))?;
+        if !tx.table_exists(None, "orphan_files")? {
+            tx.execute_batch(include_str!("files_v1.sql"))?;
+        }
+        tx.commit()?;
         return Ok(());
     }
     if version < 11 {
@@ -16,6 +21,7 @@ pub(super) fn migrate(connection: &Connection) -> Result<(), rusqlite::Error> {
     let tx = connection.unchecked_transaction()?;
     tx.execute_batch(include_str!("../sync_store.sql"))?;
     tx.execute_batch(include_str!("note_history.sql"))?;
+    tx.execute_batch(include_str!("files_v1.sql"))?;
     tx.commit()
 }
 

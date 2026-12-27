@@ -14,14 +14,21 @@ const MAX_LINE: u64 = 64 * 1024 * 1024;
 
 // Only logical records leave the private snapshot. Discard partial output on error.
 pub(crate) fn write_archive(path: &Path, output: &mut impl Write) -> Result<()> {
-    encode(&super::snapshot(path)?, output)
+    encode_files(&super::snapshot(path)?, output, MAX_BYTES, MAX_LINE, Some(path))
 }
 
+#[cfg(test)]
 fn encode(db: &Connection, output: &mut impl Write) -> Result<()> {
     encode_limited(db, output, MAX_BYTES, MAX_LINE)
 }
 
+#[cfg(test)]
 fn encode_limited(db: &Connection, output: &mut impl Write, limit: u64, line_limit: u64) -> Result<()> {
+    encode_files(db,output,limit,line_limit,None)
+}
+
+fn encode_files(db:&Connection,output:&mut impl Write,limit:u64,line_limit:u64,root:Option<&Path>)->Result<()> {
+    use base64::{Engine,engine::general_purpose::STANDARD};
     let schema: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
     if schema != 12 {
         return Err("unsupported snapshot schema".into());
@@ -66,6 +73,12 @@ fn encode_limited(db: &Connection, output: &mut impl Write, limit: u64, line_lim
         while let Some(row) = rows.next()? {
             let mut data = fields(row)?;
             match table {
+                "workspace_files" if data["deleted_at"].is_null()=>{
+                    let raw=crate::local_db::files::verified(root.ok_or("missing file root")?,
+                        row.get_ref("workspace_id")?.as_str()?,row.get_ref("id")?.as_str()?,
+                        row.get_ref("sha256")?.as_str()?,row.get("size_bytes")?)?;
+                    data["content"]=json!(STANDARD.encode(raw));
+                }
                 "messages" => clean_message(&mut data)?,
                 "sync_outbox" => {
                     // Project the historical revision, never the current row.
@@ -84,6 +97,10 @@ fn encode_limited(db: &Connection, output: &mut impl Write, limit: u64, line_lim
                     ).map_err(|_| "invalid note history")? {
                         data["noteHistory"] = serde_json::to_value(history)?;
                     }
+                }
+                "local_meta" if data["key"]=="file_limits" => {
+                    let value:Value=serde_json::from_str(row.get_ref("value")?.as_str()?)?;
+                    if !crate::local_db::settings::valid_limits(&value){return Err("invalid limits".into())}
                 }
                 "local_meta" => {
                     let key = row.get_ref("key")?.as_str()?;
@@ -160,6 +177,9 @@ const TABLES: &[(&str,&str,&str)] = &[
     ("tag_pages","id,workspace_id,name,description_md,version,status,merged_into,updated_at,revision_id",""),
     ("tag_names","workspace_id,key,tag_id,label,is_primary",""),
     ("conversations","id,workspace_id,note_id,title,subtitle,model,notes_enabled,web_enabled,source_workspace_ids,revision_id,created_at,updated_at",""),
+    ("workspace_files","id,workspace_id,display_name,mime_type,size_bytes,sha256,revision_id,created_at,deleted_at",""),
+    ("conversation_file_sources","conversation_id,file_id",""),
+    ("conversation_note_sources","conversation_id,note_id",""),
     ("messages","id,conversation_id,role,content,sources,proposal_json,tool_events_json,timeline_json,reasoning,reply_to_message_id,selected_reply_id,created_at,revision_id","WHERE is_control=0 ORDER BY rowid"),
     ("ai_calls","id,conversation_id,message_id,call_type,provider,model,input_tokens,output_tokens,cached_tokens,cost_usd,input_price_per_million,output_price_per_million,usage_status,cost_source,created_at,revision_id",""),
     ("ai_preferences","id,default_model,notes_enabled,web_enabled,temperature,max_tokens,max_tool_calls,system_instructions,updated_at,revision_id",""),
@@ -167,7 +187,7 @@ const TABLES: &[(&str,&str,&str)] = &[
     ("sync_progress","dataset_id,endpoint_id,cursor,uploaded_at,downloaded_at",""),
     ("sync_pending","dataset_id,endpoint_id,bundle_id,parent_cursor,op_ids",""),
     ("sync_processed","dataset_id,endpoint_id,op_id,hex(digest) AS digest",""),
-    ("local_meta","key,value","WHERE key GLOB 'pending_upload:*'"),
+    ("local_meta","key,value","WHERE key GLOB 'pending_upload:*' OR key='file_limits'"),
 ];
 
 #[cfg(test)]
