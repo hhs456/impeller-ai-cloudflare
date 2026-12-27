@@ -9,12 +9,14 @@ export type Item = {
   path: string; body: string; version: number; updated?: string;
   remoteBody: string; remoteVersion?: number; remoteRevision: string;
   metadata?: "ai_preferences" | "workspace" | "tag"; revision?: string;
-  deletion?: boolean; archiveOnly?: boolean;
+  deletion?: boolean; archiveOnly?: boolean; missingChat?: boolean;
+  chatRevision?: string; deleteBase?: string; pendingChat?: boolean;
   conversation?: boolean; workspaceName?: string; device?: string;
 };
 export type Review = { kind: "review"; proof: string; items: Item[] };
 const labels = { local: "保留本機", remote: "採用雲端", both: "兩份都保留" };
 function choiceLabel(item: Item, choice: Choice) {
+  if (item.missingChat) return choice === "local" ? "保留本機變更紀錄並完成同步" : "採用雲端刪除，不保留紀錄副本";
   if (!item.deletion) return labels[choice];
   if (choice === "remote") return "接受刪除，不留副本";
   return item.archiveOnly ? "保留訊息文字並套用刪除" : "另存整段對話並套用刪除";
@@ -48,8 +50,14 @@ function Compare({ item }: { item: Item }) {
   if (item.deletion) return <section style={{ minWidth: 0, overflowWrap: "anywhere" }}>
     <h3>{item.workspaceName} / {item.path}</h3>
     {item.device && <p className="card-desc">雲端來源裝置　{item.device}</p>}
-    <p>以下是本機將被刪除的訊息。</p>
-    <pre style={{ ...text, overflow: "auto", maxHeight: "40vh", padding: 12, border: "1px solid currentColor", borderRadius: 8 }}>{item.body}</pre>
+    <h4>雲端</h4>
+    <pre style={{ ...text, maxHeight: "24vh", overflow: "auto" }}>{item.remoteBody}</pre>
+    {item.deleteBase && <p className="card-desc">刪除基準　{item.deleteBase}</p>}
+    <h4>本機</h4>
+    {item.chatRevision && <p className="card-desc">目前版本　{item.chatRevision}</p>}
+    {item.deleteBase && item.chatRevision && item.deleteBase !== item.chatRevision &&
+      <p>本機版本與雲端刪除基準不同。</p>}
+    <pre style={{ ...text, overflow: "auto", maxHeight: "40vh", padding: 12, border: "1px solid currentColor", borderRadius: 8 }}>{item.body || "沒有可顯示的訊息"}</pre>
   </section>;
   const lines = !item.metadata && tab === "差異比較" && item.body !== item.remoteBody ? diffPreview(item.body, item.remoteBody) : [];
   const pageSize = 300;
@@ -80,21 +88,21 @@ function Compare({ item }: { item: Item }) {
   </div>;
 }
 
-export function SyncReview({ review, apply, busy, close, message }: {
-  review: Review; apply: (values: Choice[]) => void; busy: boolean; close: () => void; message: string;
+export function SyncReview({ upload, review, apply, busy, close, message }: {
+  upload?: boolean; review: Review; apply: (values: Choice[]) => void; busy: boolean; close: () => void; message: string;
 }) {
   const { items } = review;
   const [index, setIndex] = useState(0);
   const [values, setValues] = useState<(Choice | null)[]>(() => items.map(() => null));
   const item = items[index];
   const remaining = values.filter(c => !c).length;
-  return <Dialog size="xl" eyebrow="手動下載" title={item ? "同步衝突 " + (index + 1) + " / " + items.length : "確認處理方式"}
+  return <Dialog size="xl" eyebrow={upload ? "手動上傳" : "手動下載"} title={item ? "同步衝突 " + (index + 1) + " / " + items.length : "確認處理方式"}
     onClose={() => { if (!busy) close(); }} footer={<>
       <Button disabled={busy} onClick={close}>稍後處理</Button>
       {index > 0 && <Button disabled={busy} onClick={() => setIndex(index - 1)}>上一筆</Button>}
       {item ? <Button variant="primary" disabled={!values[index]} onClick={() => setIndex(index + 1)}>
         {index === items.length - 1 ? "檢視摘要" : "下一筆"}</Button> :
-        <Button variant="primary" disabled={busy || !!remaining} onClick={() => apply(values as Choice[])}>確認套用</Button>}
+        <Button variant="primary" disabled={busy || !!remaining} onClick={() => apply(values as Choice[])}>{upload ? "確認套用並繼續上傳" : "確認套用"}</Button>}
     </>}>
     {message && <p role="status">{message}</p>}
     {item ? <>
@@ -102,10 +110,12 @@ export function SyncReview({ review, apply, busy, close, message }: {
       <div style={row}>{choices.filter(c => c !== "both" || (!item.conversation && !item.metadata)).map(c =>
         <label key={c}><input type="radio" name="sync-choice" checked={values[index] === c}
           onChange={() => setValues(values.map((old, i) => i === index ? c : old))} /> {choiceLabel(item, c)}</label>)}</div>
-      {item.deletion ? <p className="card-desc">{item.archiveOnly
+      {item.missingChat ? <p className="card-desc">兩端都已刪除。兩種選擇都會結清所列待上傳紀錄。保留的差異可在「本機衝突紀錄」查閱，無法還原已刪除的對話。</p> :
+      item.deletion ? <p className="card-desc">{item.archiveOnly
         ? "兩種選擇都會刪除整個工作區。保留的文字只可在「本機衝突紀錄」查閱。"
-        : "兩種選擇都會套用雲端刪除。副本保留本機問答及回覆分支，不複製用量、工具紀錄或提案，之後可手動上傳。要維持現狀，請選「稍後處理」。"}</p> :
-      <p className="card-desc">{item.metadata ? "整筆採用所選版本。" : item.conversation ? "對話資料整組選擇，不自動合併。" : "保留兩份會在原路徑採用雲端版，將本機版另存副本。"}本機變更需稍後手動上傳。</p>}
+        : "兩種選擇都會套用雲端刪除。副本保留本機問答及回覆分支，不複製用量、工具紀錄或提案。要維持現狀，請選「稍後處理」。"}</p> :
+      <p className="card-desc">{item.metadata ? "整筆採用所選版本。" : item.conversation ? "對話資料整組選擇，不自動合併。" : "保留兩份會在原路徑採用雲端版，將本機版另存副本。"}</p>}
+      <p className="card-desc">{upload ? "確認後會繼續上傳一批本機變更。" : "保留的本機變更需稍後手動上傳。"}</p>
     </> : items.map((entry, i) => <div key={i} style={row}>
       <Button disabled={busy} onClick={() => setIndex(i)}>修改</Button>
       <span style={{ overflowWrap: "anywhere" }}>{entry.workspaceName && entry.workspaceName + " / "}{entry.path} · {choiceLabel(entry, values[i]!)}</span>

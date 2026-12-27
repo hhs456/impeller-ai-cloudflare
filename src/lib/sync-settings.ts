@@ -16,7 +16,7 @@ export const errors: Record<string, string> = {
   timeout: "連續 60 秒沒有傳輸進度。請確認網路後重試。",
   transport: "連線或驗證失敗。請確認網址、權杖及資料集設定。",
   pending: "尚未取得上傳確認。請再按上傳以對帳。",
-  download: "雲端有新版本。請先下載再上傳。",
+  download: "上傳期間雲端又有更新。請重試上傳以比較最新差異。",
   conflict: "版本或相依資料衝突，已停止套用。兩端資料均保留。",
   restore_offline: "還原後的資料集保持離線，目前無法同步。",
   limit: "變更超過單次接收上限，已停止套用。",

@@ -52,6 +52,7 @@ pub(crate) fn download(
         return Err(Error::Invalid);
     }
     if head == base {
+        if choice.is_some() { return Err(Error::Conflict); }
         return Ok(0);
     }
     let mut next = head.clone();
@@ -146,7 +147,6 @@ pub(crate) fn download(
     tx.execute_batch("PRAGMA defer_foreign_keys=ON")?;
     let mut applied = 0;
     let mut ops: Vec<_> = chain.into_iter().rev().flatten().collect();
-    let matched = super::conflicts::deletions::matching_deletes(&tx, &ops)?;
     let edits = super::conflicts::Edits::prepare(&tx, &ops, &devices, head.as_deref(), choice)?;
     super::conflicts::deletions::order(&tx, &mut ops)?;
     for op in ops {
@@ -162,7 +162,7 @@ pub(crate) fn download(
             }
             continue;
         }
-        if matched.contains(&op.op_id) {
+        if edits.matched.contains(&op.op_id) {
             scope.remember(&tx, &op.op_id, &digest)?;
             applied += 1;
             continue;

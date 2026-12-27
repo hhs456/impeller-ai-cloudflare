@@ -41,69 +41,158 @@ pub(in crate::local_db::sync_bundle) fn order(
     Ok(())
 }
 
-// Only acknowledge identical, complete chat deletions. A workspace cascade
-// or any pending edits outside the deletion group must still be reviewed.
-pub(in crate::local_db::sync_bundle) fn matching_deletes(
+// Compare absent chats without changing the outbox. Only a complete, isolated
+// deletion can be reconciled without replaying the now absent parent.
+pub(super) fn absent_chats(
     tx: &Transaction<'_>,
     ops: &[Operation],
-) -> Result<HashSet<String>, Error> {
+    rows: &mut Vec<Value>,
+) -> Result<(HashSet<String>, Vec<String>), Error> {
     let mut matched = HashSet::new();
+    let mut automatic = Vec::new();
     for op in ops
         .iter()
         .filter(|o| o.resource_type == "conversation" && matches!(o.change, Change::Tombstone))
     {
         let cid = &op.resource_id;
-        let Some(group) = &op.group_id else { continue };
-        let local: Option<String> = tx.query_row(
-            "SELECT group_id FROM sync_outbox WHERE resource_type='conversation' AND resource_id=?1
-             AND group_id IS NOT NULL AND json_extract(payload_json,'$.deleted')=1
-             AND NOT EXISTS(SELECT 1 FROM conversations WHERE id=?1)",
-            [cid], |r| r.get(0)).optional()?;
-        let Some(local) = local else { continue };
-        let mut stmt = tx.prepare(
-            "SELECT resource_type,resource_id,scope_id,base_revision_id,
-            group_id IS ?2 AND json_extract(payload_json,'$.deleted') IS 1 FROM sync_outbox
-            WHERE group_id=?2 OR (resource_type='conversation' AND resource_id=?1)
-            OR (resource_type IN ('message','ai_call') AND scope_id=?1)",
-        )?;
-        let mut keys = HashSet::new();
-        let mut rows = stmt.query(params![cid, local])?;
-        while let Some(row) = rows.next()? {
-            if !row.get::<_, bool>(4)? {
-                return Err(blocked(tx, op)?);
-            }
-            let key: (String, String, String, Option<String>) =
-                (row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?);
-            if !keys.insert(key) {
-                return Err(Error::Conflict);
-            }
+        if tx
+            .prepare("SELECT 1 FROM conversations WHERE id=?1")?
+            .exists([cid])?
+        {
+            continue;
         }
-        for o in ops.iter().filter(|o| o.group_id.as_ref() == Some(group)) {
+        let Some(group) = &op.group_id else { continue };
+        let mut remote = Vec::new();
+        let mut isolated = true;
+        for o in ops {
             let related = match o.resource_type.as_str() {
                 "conversation" => &o.resource_id == cid,
                 "message" | "ai_call" => &o.scope_id == cid,
                 _ => false,
             };
-            if !related
-                || !matches!(o.change, Change::Tombstone)
-                || o.base_revision_id.is_none()
-                || !keys.remove(&(
-                    o.resource_type.clone(),
-                    o.resource_id.clone(),
-                    o.scope_id.clone(),
-                    o.base_revision_id.clone(),
-                ))
-            {
-                return Err(blocked(tx, op)?);
+            if o.group_id.as_ref() == Some(group) {
+                if !related
+                    || !matches!(o.change, Change::Tombstone)
+                    || o.base_revision_id.is_none()
+                {
+                    isolated = false;
+                }
+                remote.push(o);
+            } else if related {
+                isolated = false;
             }
-            matched.insert(o.op_id.clone());
         }
-        if !keys.is_empty() {
+        if !isolated {
+            continue;
+        }
+        if remote
+            .iter()
+            .filter(|o| o.resource_type == "conversation")
+            .count()
+            != 1
+        {
+            return Err(Error::Invalid);
+        }
+        let mut stmt=tx.prepare("SELECT op_id,resource_type,resource_id,scope_id,base_revision_id,new_revision_id,
+            json_extract(payload_json,'$.deleted') IS 1,group_id,json_extract(payload_json,'$.title')
+            FROM sync_outbox WHERE (resource_type='conversation' AND resource_id=?1)
+            OR (resource_type IN ('message','ai_call') AND scope_id=?1) ORDER BY rowid")?;
+        let mut cursor = stmt.query([cid])?;
+        let mut pending = Vec::new();
+        let mut lines = vec!["本機已刪除，沒有可複製的對話。".to_string()];
+        let mut keys = HashSet::new();
+        let mut same = true;
+        let mut last_chat_deleted = false;
+        let mut groups = HashSet::new();
+        let label = |kind: &str| match kind {
+            "conversation" => "對話",
+            "message" => "訊息",
+            _ => "AI 用量",
+        };
+        while let Some(r) = cursor.next()? {
+            let kind: String = r.get(1)?;
+            let id: String = r.get(2)?;
+            let scope: String = r.get(3)?;
+            let base: Option<String> = r.get(4)?;
+            let rev: String = r.get(5)?;
+            let deleted: bool = r.get(6)?;
+            let gid: Option<String> = r.get(7)?;
+            let title: Option<String> = r.get(8)?;
+            if kind == "conversation" {
+                if scope != op.scope_id {
+                    return Err(blocked(tx, op)?);
+                }
+                last_chat_deleted = deleted;
+            }
+            if let Some(g) = &gid {
+                if groups.insert(g.clone())
+                    && tx
+                        .prepare(
+                            "SELECT 1 FROM sync_outbox WHERE group_id=?1
+                    AND NOT ((resource_type='conversation' AND resource_id=?2) OR
+                    (resource_type IN ('message','ai_call') AND scope_id=?2))",
+                        )?
+                        .exists(params![g, cid])?
+                {
+                    return Err(blocked(tx, op)?);
+                }
+            }
+            same &= deleted && gid.is_some();
+            lines.push(format!(
+                "{}{} {} {} · 基準 {} · 版本 {}",
+                if deleted { "刪除" } else { "變更" },
+                label(&kind),
+                title.unwrap_or_default(),
+                id,
+                base.as_deref().unwrap_or("新增"),
+                rev
+            ));
+            keys.insert((kind, id, base));
+            pending.push(r.get::<_, String>(0)?);
+        }
+        if !pending.is_empty() && !last_chat_deleted {
             return Err(blocked(tx, op)?);
         }
-        tx.execute("DELETE FROM sync_outbox WHERE group_id=?1", [local])?;
+        same &= groups.len() == 1
+            && pending.len() == remote.len()
+            && remote.iter().all(|o| {
+                keys.remove(&(
+                    o.resource_type.clone(),
+                    o.resource_id.clone(),
+                    o.base_revision_id.clone(),
+                ))
+            });
+        matched.extend(remote.iter().map(|o| o.op_id.clone()));
+        if same {
+            automatic.extend(pending);
+        } else {
+            let cloud = remote
+                .iter()
+                .map(|o| {
+                    format!(
+                        "刪除{} {} · 基準 {}",
+                        label(&o.resource_type),
+                        o.resource_id,
+                        o.base_revision_id.as_deref().unwrap_or_default()
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            rows.push(json!({"conversation":true,"deletion":true,"missingChat":true,"workspace_id":op.scope_id,
+                "id":cid,"path":format!("已刪除的對話 {cid} · 結清 {} 筆待上傳紀錄",pending.len()),
+                "body":lines.join("\n"),"remoteBody":cloud,"remoteRevision":op.new_revision_id,"outbox":pending}));
+        }
     }
-    Ok(matched)
+    Ok((matched, automatic))
+}
+
+pub(super) fn settle(tx: &Transaction<'_>, ids: &[String]) -> Result<(), Error> {
+    for id in ids {
+        if tx.execute("DELETE FROM sync_outbox WHERE op_id=?1", [id])? != 1 {
+            return Err(Error::Conflict);
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn review(
@@ -177,7 +266,18 @@ pub(super) fn review(
             lines.push(line);
         }
         let pending = whole && tx.prepare("SELECT 1 FROM sync_outbox WHERE resource_type='conversation' AND resource_id=?1")?.exists([cid])?;
-        if count == 0 && !pending {
+        let revision =
+            crate::local_db::conversation_revision(tx, cid).map_err(|_| Error::Invalid)?;
+        let single_delete = whole
+            && op.scope_id == workspace
+            && op.base_revision_id.is_some()
+            && ops
+                .iter()
+                .filter(|o| o.resource_type == "conversation" && &o.resource_id == cid)
+                .count()
+                == 1;
+        let different = single_delete && op.base_revision_id.as_ref() != Some(&revision);
+        if count == 0 && !pending && !different {
             continue;
         }
         let archive = workspaces.contains(workspace);
@@ -192,7 +292,7 @@ pub(super) fn review(
         if pending {
             lines.insert(0, format!("本機對話：{title}（有尚未上傳的設定變更）"));
         }
-        rows.push(json!({"pendingChat":pending,"chatRevision":crate::local_db::conversation_revision(tx,cid).map_err(|_|Error::Invalid)?,"conversation":true,"deletion":true,"archiveOnly":archive,"workspace_id":workspace,"id":cid,
+        rows.push(json!({"pendingChat":pending,"chatRevision":revision,"deleteBase":if single_delete {op.base_revision_id.clone()} else {None},"differentBase":different,"conversation":true,"deletion":true,"archiveOnly":archive,"workspace_id":workspace,"id":cid,
             "path":format!("{title} · {action}（本機 {count} 則）"),"body":lines.join("\n\n"),
             "remoteBody":action,"remoteRevision":op.new_revision_id,"revisions":revisions,"updated":chat["updated_at"]}));
     }
@@ -223,6 +323,17 @@ pub(super) fn resolve(
     token: &str,
 ) -> Result<(), Error> {
     let cid = row["id"].as_str().ok_or(Error::Invalid)?;
+    if row["missingChat"] == true {
+        if choice == Choice::Both {
+            return Err(Error::Conflict);
+        }
+        if choice == Choice::Local {
+            tx.execute("INSERT INTO local_meta(key,value) VALUES(?1,?2)",params![format!("sync_conflict:{token}:deleted:{cid}"),json!({"local":row,"remoteBody":row["remoteBody"],"remoteRevision":row["remoteRevision"]}).to_string()])?;
+        }
+        let ids: Vec<String> =
+            serde_json::from_value(row["outbox"].clone()).map_err(|_| Error::Invalid)?;
+        return settle(tx, &ids);
+    }
     match choice {
         Choice::Both => return Err(Error::Conflict),
         Choice::Remote => return Ok(()),

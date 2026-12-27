@@ -13,6 +13,7 @@ pub(crate) enum Choice {
 }
 
 pub(super) struct Edits {
+    pub(super) matched: HashSet<String>,
     originals: Vec<Value>,
     token: String,
 }
@@ -71,7 +72,8 @@ impl Edits {
             originals.push(row);
         }
         review_metadata(tx, ops, &mut originals)?;
-        review_conversations(tx, ops, &mut originals)?;
+        let (matched, automatic) = deletions::absent_chats(tx, ops, &mut originals)?;
+        review_conversations(tx, ops, &mut originals, &matched)?;
         deletions::review(tx, ops, &mut originals)?;
         for row in &mut originals {
             if row["metadata"] != "ai_preferences" {
@@ -103,7 +105,18 @@ impl Edits {
         for (row, decision) in originals.iter().zip(choice.map_or(&[][..], |(_, c)| c)) {
             if row["deletion"] == true {
                 deletions::resolve(tx, row, *decision, &token)?;
-                if row["pendingChat"] == true {
+                // resolve() has already copied the chat for Local or returned an error.
+                // Only align an otherwise clean parent, never discard pending changes here.
+                if row["differentBase"] == true && row["pendingChat"] == false {
+                    let id=row["id"].as_str().ok_or(Error::Invalid)?;
+                    let base=row["deleteBase"].as_str().ok_or(Error::Invalid)?;
+                    let revision=row["chatRevision"].as_str().ok_or(Error::Invalid)?;
+                    if tx.execute("UPDATE conversations SET revision_id=?2 WHERE id=?1 AND revision_id=?3
+                        AND NOT EXISTS(SELECT 1 FROM sync_outbox WHERE (resource_type='conversation' AND resource_id=?1)
+                        OR (resource_type IN ('message','ai_call') AND scope_id=?1))",params![id,base,revision])?!=1 {
+                        return Err(Error::Conflict);
+                    }
+                } else if row["pendingChat"] == true {
                     deletions::stage_chat(tx, row)?;
                 }
                 continue;
@@ -127,7 +140,8 @@ impl Edits {
                 [id],
             )?;
         }
-        Ok(Self { originals, token })
+        deletions::settle(tx, &automatic)?;
+        Ok(Self { originals, token, matched })
     }
 
     pub(super) fn finish(self, tx: &Transaction<'_>, choices: &[Choice]) -> Result<(), Error> {
@@ -212,12 +226,14 @@ fn review_conversations(
     tx: &Transaction<'_>,
     ops: &[Operation],
     rows: &mut Vec<Value>,
+    matched: &HashSet<String>,
 ) -> Result<(), Error> {
     let mut seen = HashSet::new();
     for op in ops
         .iter()
         .filter(|o| matches!(o.resource_type.as_str(), "conversation" | "message"))
     {
+        if matched.contains(&op.op_id) { continue; }
         let cid = if op.resource_type == "conversation" {
             &op.resource_id
         } else {

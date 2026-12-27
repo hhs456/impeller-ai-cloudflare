@@ -21,6 +21,28 @@ pub(crate) fn upload(
     upload_mode(store,endpoint,remote,false)
 }
 
+// A committed batch whose acknowledgement was lost must be verified by
+// upload_mode before fetching its contents as another device's changes.
+pub(crate) fn reconcile_before_upload(
+    store: &LocalStore, endpoint: &str, remote: &impl Provider, dataset: &str,
+    decision: Option<(&str, &[super::conflicts::Choice])>,
+) -> Result<usize, Error> {
+    if store.sync_identity().map_err(|_| Error::Busy)? != dataset {
+        return Err(Error::PendingMismatch);
+    }
+    let pending = {
+        let db = store.connection.lock().map_err(|_| Error::Busy)?;
+        Scope::open(&db, dataset, endpoint)?.pending(&db)?
+    };
+    if let Some(batch) = pending {
+        if matches!(remote.receipt(dataset, &batch.id).map_err(|_| Error::Transport)?,
+            Receipt::Committed { .. }) {
+            return if decision.is_some() { Err(Error::Conflict) } else { Ok(0) };
+        }
+    }
+    super::download::download(store, endpoint, remote, dataset, decision)
+}
+
 pub(crate) fn upload_mode(store:&LocalStore,endpoint:&str,remote:&impl Provider,legacy:bool)->Result<Outcome,Error>{
     let _transfer = TRANSFER.try_lock().map_err(|_| Error::Busy)?;
     let _live = crate::restore_gate::GATE
@@ -198,6 +220,7 @@ mod tests {
             Some(r#"{"name":"second"}"#),
         )
         .unwrap();
+        assert_eq!(reconcile_before_upload(&store, "test", &remote, &dataset, None).unwrap(), 0);
         remote.fail_once(Fault::LostReply);
         assert_eq!(
             upload(&store, "test", &remote).unwrap(),
@@ -283,11 +306,11 @@ mod tests {
         ).unwrap();
         assert_eq!(count, 1);
         let Err(Error::NoteConflict(token, _)) =
-            download::download(&other, "test", &remote, &dataset, None)
+            reconcile_before_upload(&other, "test", &remote, &dataset, None)
         else {
             panic!("expected note conflict")
         };
-        download::download(
+        reconcile_before_upload(
             &other,
             "test",
             &remote,
@@ -375,10 +398,16 @@ mod tests {
         crate::local_db::update_conversation(&b.connection.lock().unwrap(), &copy, Some(r#"{"title":"pending"}"#), false).unwrap();
         crate::local_db::delete_conversation(&a.connection.lock().unwrap(), &copy).unwrap();
         upload(&a, "test", &remote).unwrap();
-        let Err(Error::NoteConflict(token, _)) = pull(None) else {
-            panic!("missing chat deletion preview")
+        let before_upload = |decision: Option<(&str, &[Choice])>| {
+            reconcile_before_upload(&b, "test", &remote, &dataset, decision)
         };
-        pull(Some((&token, &[Choice::Remote]))).unwrap();
+        let Err(Error::NoteConflict(token, items)) = before_upload(None) else {
+            panic!("missing chat deletion preview before upload")
+        };
+        assert_eq!(items[0]["deletion"], true);
+        assert!(matches!(before_upload(Some(("stale", &[Choice::Remote]))),
+            Err(Error::NoteConflict(..))));
+        assert!(before_upload(Some((&token, &[Choice::Remote]))).unwrap() > 0);
         assert_eq!(upload(&b, "test", &remote).unwrap(), Outcome::Empty);
         assert!(
             !b.connection
@@ -414,6 +443,50 @@ mod tests {
         assert!(a.connection.lock().unwrap().prepare(
             "SELECT 1 FROM conversations WHERE title LIKE 'keep-empty%' AND id<>?1"
         ).unwrap().exists([empty]).unwrap());
+        // A clean chat with a divergent revision must still offer both choices.
+        for decision in [Choice::Local, Choice::Remote] {
+            let id = crate::local_db::create_conversation(
+                &a.connection.lock().unwrap(),
+                Some(&serde_json::json!({"workspaceId":workspace}).to_string()), false,
+            ).unwrap()["conversation"]["id"].as_str().unwrap().to_owned();
+            upload(&a, "test", &remote).unwrap();
+            pull(None).unwrap();
+            b.connection.lock().unwrap().execute(
+                "UPDATE conversations SET revision_id='rev_test_divergent' WHERE id=?1", [&id]
+            ).unwrap();
+            crate::local_db::delete_conversation(&a.connection.lock().unwrap(), &id).unwrap();
+            upload(&a, "test", &remote).unwrap();
+            let Err(Error::NoteConflict(token, items)) = pull(None) else {
+                panic!("missing different-base preview")
+            };
+            assert_eq!(items[0]["chatRevision"], "rev_test_divergent");
+            assert_ne!(items[0]["deleteBase"], items[0]["chatRevision"]);
+            pull(Some((&token, &[decision]))).unwrap();
+            assert!(!b.connection.lock().unwrap().prepare(
+                "SELECT 1 FROM conversations WHERE id=?1").unwrap().exists([&id]).unwrap());
+            if decision == Choice::Local {
+                assert_eq!(upload(&b,"test",&remote).unwrap(),Outcome::Uploaded(1));
+                download::download(&a,"test",&remote,&dataset,None).unwrap();
+            } else {
+                assert_eq!(upload(&b,"test",&remote).unwrap(),Outcome::Empty);
+            }
+        }
+        let retained:String=b.connection.lock().unwrap().query_row(
+            "SELECT id FROM conversations WHERE title LIKE 'keep-empty%'",[],|r|r.get(0)).unwrap();
+        crate::local_db::update_conversation(&b.connection.lock().unwrap(), &retained, Some(r#"{"title":"changed-before-delete"}"#), false).unwrap();
+        for device in [&a,&b] {
+            crate::local_db::delete_conversation(&device.connection.lock().unwrap(),&retained).unwrap();
+        }
+        upload(&a,"test",&remote).unwrap();
+        let Err(Error::NoteConflict(token,items))=pull(None) else {panic!("missing divergent deletion")};
+        assert_eq!(items[0]["missingChat"],true);
+        assert!(items[0]["body"].as_str().unwrap().contains("changed-before-delete"));
+        assert!(matches!(pull(Some(("stale",&[Choice::Remote]))),Err(Error::NoteConflict(..))));
+        assert!(matches!(pull(Some((&token,&[Choice::Both]))),Err(Error::Conflict)));
+        assert_eq!(b.connection.lock().unwrap().query_row("SELECT count(*) FROM sync_outbox WHERE resource_id=?1",[&retained],|r|r.get::<_,i64>(0)).unwrap(),2);
+        pull(Some((&token,&[Choice::Local]))).unwrap();
+        assert_eq!(upload(&b,"test",&remote).unwrap(),Outcome::Empty);
+        assert!(b.connection.lock().unwrap().prepare("SELECT 1 FROM local_meta WHERE key LIKE 'sync_conflict:%' AND value LIKE '%changed-before-delete%'").unwrap().exists([]).unwrap());
         for device in [&a, &b] {
             crate::local_db::delete_conversation(&device.connection.lock().unwrap(), &cid).unwrap();
         }

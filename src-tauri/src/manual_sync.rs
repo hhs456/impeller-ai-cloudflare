@@ -16,7 +16,7 @@ mod attachments;
 pub(crate) mod progress;
 mod vectors;
 mod worker;
-static REVIEW: std::sync::Mutex<Option<(String, String, String, Vec<(String, bool, bool)>)>> =
+static REVIEW: std::sync::Mutex<Option<(String, String, String, bool, Vec<(String, bool, bool, bool)>)>> =
     std::sync::Mutex::new(None);
 
 fn status(error: Error) -> &'static str {
@@ -89,8 +89,8 @@ pub(crate) async fn manual_sync(
     let mut decision = None;
     let mut details = String::new();
     if let Some(choices) = choices {
-        let (server, scope, token, paths) = review.ok_or("conflict")?;
-        if upload
+        let (server, scope, token, reviewed_upload, paths) = review.ok_or("conflict")?;
+        if upload != reviewed_upload
             || server != origin
             || scope != dataset
             || choices.len() != paths.len()
@@ -98,8 +98,10 @@ pub(crate) async fn manual_sync(
         {
             return Err("conflict");
         }
-        for ((path, deletion, archive), choice) in paths.iter().zip(&choices) {
+        for ((path, deletion, archive, missing), choice) in paths.iter().zip(&choices) {
             let label = match choice {
+                Choice::Local if *missing => "保存本機差異紀錄並結清同步",
+                Choice::Remote if *missing => "採用雲端刪除並結清同步，不保留差異紀錄",
                 Choice::Local if *archive => "保留訊息文字紀錄並套用工作區刪除",
                 Choice::Local if *deletion => "另存整段對話後套用刪除",
                 Choice::Remote if *deletion => "接受刪除，不留副本",
@@ -113,7 +115,7 @@ pub(crate) async fn manual_sync(
         decision = Some((token, choices));
     }
     let action = if upload {
-        "上傳本機變更"
+        "先下載並套用雲端資料，再上傳一批本機變更。若有衝突，會先列出差異供您選擇。"
     } else if current != dataset {
         "將空白裝置加入資料集並下載"
     } else {
@@ -179,17 +181,54 @@ pub(crate) async fn manual_sync(
             .timeout(Duration::from_secs(1800))
             .build()
             .map_err(|_| "transport")?;
-        let provider = worker::Worker {
+        let mut provider = worker::Worker {
             revision,
             origin: url,
             token: credential,
             client,
             progress: progress.clone(),
-            upload,
+            upload: false,
         };
         let report = |e| if matches!(e,Error::Transport) {progress.error()} else {status(e)};
         let mut file_summary=String::new();
         let legacy=provider.legacy(&dataset)?;
+        let choices = decision.as_ref().map(|(p,l)| (p.as_str(),l.as_slice()));
+        let received = match if upload {
+            transfer::reconcile_before_upload(&store,&origin,&provider,&dataset,choices)
+        } else {
+            download::download(&store,&origin,&provider,&dataset,choices)
+        } {
+                Err(Error::NoteConflict(token, items)) => {
+                    let paths = items
+                        .iter()
+                        .map(|row| {
+                            (
+                                format!(
+                                    "{} / {}",
+                                    row["workspaceName"].as_str().unwrap_or(""),
+                                    row["path"].as_str().unwrap_or("")
+                                )
+                                .escape_debug()
+                                .to_string(),
+                                row["deletion"] == true,
+                                row["archiveOnly"] == true,
+                                row["missingChat"] == true,
+                            )
+                        })
+                        .collect();
+                    *REVIEW.lock().map_err(|_| "busy")? =
+                        Some((origin, dataset, token.clone(), upload, paths));
+                    return Ok(json!({"kind":"review","proof":token,"items":items}));
+                }
+                Err(Error::Blocked(message)) => {
+                    return Ok(json!({"kind":"blocked","message":message}));
+                }
+                other => other.map_err(report)?,
+            };
+
+        provider.upload = upload;
+        // A later network failure must not leave the editor showing stale data.
+        let mut finish = || -> Result<Value, &'static str> {
         if upload && !legacy{
             if store.storage_limit()?!=limit{return Err("conflict")}
             let initial=provider.usage(&dataset)?;
@@ -220,42 +259,14 @@ pub(crate) async fn manual_sync(
                 }),
             }
         } else {
-            let n = match download::download(
-                &store,
-                &origin,
-                &provider,
-                &dataset,
-                decision.as_ref().map(|(p, l)| (p.as_str(), l.as_slice())),
-            ) {
-                Err(Error::NoteConflict(token, items)) => {
-                    let paths = items
-                        .iter()
-                        .map(|row| {
-                            (
-                                format!(
-                                    "{} / {}",
-                                    row["workspaceName"].as_str().unwrap_or(""),
-                                    row["path"].as_str().unwrap_or("")
-                                )
-                                .escape_debug()
-                                .to_string(),
-                                row["deletion"] == true,
-                                row["archiveOnly"] == true,
-                            )
-                        })
-                        .collect();
-                    *REVIEW.lock().map_err(|_| "busy")? =
-                        Some((origin, dataset, token.clone(), paths));
-                    return Ok(json!({"kind":"review","proof":token,"items":items}));
-                }
-                Err(Error::Blocked(message)) => {
-                    return Ok(json!({"kind":"blocked","message":message}));
-                }
-                other => other.map_err(report)?,
-            };
-            ("downloaded", n)
+            ("downloaded", received)
         };
-        if upload && !legacy {attachments::clean(&store,&provider,&dataset)?;}
+        if upload && !legacy {
+            attachments::clean(&store,&provider,&dataset)?;
+            if received > 0 && store.pending_files()?.iter().any(|f| f.state=="missing") {
+                file_summary.push_str("雲端附件尚未下載，請使用手動下載取得檔案。");
+            }
+        }
         let mut incomplete=legacy && upload;
         if legacy {
             file_summary="舊版同步服務僅支援一般資料。檔案與引用仍留在本機，服務更新後可再同步。".into();
@@ -287,7 +298,12 @@ pub(crate) async fn manual_sync(
         );
         }
         let unsaved = !incomplete && store.put_sync_settings(&config).is_err();
-        Ok(json!({"kind":"done","action":action,"count":count,"summary":summary,"unsaved":unsaved,"stats":progress.snapshot()}))
+        Ok(json!({"kind":"done","received":received,"action":action,"count":count,"summary":summary,"unsaved":unsaved,"stats":progress.snapshot()}))
+        };
+        match finish() {
+            Err(code) if upload && received > 0 => Ok(json!({"kind":"partial","received":received,"code":code})),
+            result => result,
+        }
     })
     .await
     .map_err(|_| "unknown")?
