@@ -176,13 +176,12 @@ export const TOOL_CATALOG: Record<string, ToolSchema & { capability: Capability 
   },
   update_conversation: {
     capability: "workspace", label: "更新對話", type: "function",
-    function: { name: "update_conversation", description: "只依明確指令更新指定自有對話標題、模型、工具開關或來源工作區；不可刪除對話；錨定筆記對話不可改主標題。",
+    function: { name: "update_conversation", description: "只依明確指令更新指定自有對話標題、模型、工具開關；不可刪除對話；錨定筆記對話不可改主標題。",
       parameters: { type: "object", properties: {
         conversationId: stringParameter("對話識別碼", 100), title: stringParameter("新對話標題", 100, 1),
         subtitle: stringParameter("錨定筆記對話副標題；可用空字串清除", 120, 0),
         model: stringParameter("模型 ID", 200, 1), notesEnabled: booleanParameter("是否在此對話啟用筆記工具"),
-        webEnabled: booleanParameter("是否在此對話啟用網路搜尋"),
-        sourceWorkspaceIds: stringArrayParameter("此對話可檢索的其他自有工作區識別碼", 20)
+        webEnabled: booleanParameter("是否在此對話啟用網路搜尋")
       }, required: ["conversationId"], additionalProperties: false } }
   },
   update_ai_preferences: {

@@ -45,7 +45,7 @@ pub(super) fn allowed_tool_schemas(input: &Value) -> Vec<Value> {
 
 pub(super) fn tool_capability(name: &str) -> Option<&'static str> {
     match name {
-        "search_notes" | "read_note" | "propose_note_edit" | "create_note" | "rename_note"
+        "search_notes" | "read_note" | "list_workspace_notes" | "propose_note_edit" | "create_note" | "rename_note"
         | "apply_note_edit" | "import_notes" | "preview_import" | "export_workspace"
         | "transfer_notes" => Some("notes"),
         "search_web" => Some("web"),
@@ -395,6 +395,12 @@ pub(super) async fn dispatch_tool_call(
     );
     if conversation_reply.status != 200 {
         return Err("找不到目前對話；未執行工具。".to_string());
+    }
+    if call.name == "list_workspace_notes" {
+        let args: Value = serde_json::from_str(&call.arguments).unwrap_or_default();
+        if args["workspaceId"] != conversation_reply.body["conversation"]["workspace_id"] {
+            return Err("僅可列出目前工作區的筆記".into());
+        }
     }
     let event = json!({
         "requestId": run.request_id,

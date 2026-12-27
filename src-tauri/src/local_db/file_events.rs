@@ -15,6 +15,8 @@ enum Event {
         created: String,
         conversation: String,
     },
+    Share { target: String, enabled: bool },
+    Rename { target: String, name: String },
     Delete {
         target: String,
         hash: String,
@@ -67,6 +69,12 @@ fn parse(data: &Value) -> Result<Event, Error> {
                         | "application/json"
                 )
         }
+        Event::Share { target, .. } => valid_id(target),
+        Event::Rename { target, name } => valid_id(target)
+            && name.trim() == name && name.chars().count() <= 255
+            && !name.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|'])
+            && !name.chars().any(char::is_control)
+            && name.rsplit_once('.').is_some_and(|(stem, ext)| !stem.trim().is_empty() && !ext.is_empty()),
         Event::Delete { target, hash } => valid_id(target) && valid_hash(hash),
         Event::Link {
             target,
@@ -116,6 +124,24 @@ pub(super) fn apply(db: &Connection, w: &str, rev: &str, v: &Value) -> Result<()
             )?;
             db.execute("INSERT INTO conversation_file_sources SELECT id,? FROM conversations WHERE id=? AND workspace_id=?",params![target,conversation,w])?;
         }
+        Event::Share { target, enabled } => {
+            if db.execute("UPDATE workspace_files SET revision_id=? WHERE id=? AND workspace_id=? AND deleted_at IS NULL", params![rev,target,w])? == 1 {
+                if enabled {
+                    db.execute("INSERT OR IGNORE INTO shared_files(file_id) VALUES(?)", [&target])?;
+                } else {
+                    db.execute("DELETE FROM shared_files WHERE file_id=?", [&target])?;
+                }
+            }
+        }
+        Event::Rename { target, name } => {
+            let extension = &name[name.rfind('.').ok_or(Error::Invalid)?..];
+            db.execute(
+                "UPDATE workspace_files SET display_name=?1, revision_id=?2
+                 WHERE id=?3 AND workspace_id=?4 AND deleted_at IS NULL
+                 AND substr(display_name,-length(?5))=?5",
+                params![name, rev, target, w, extension],
+            )?;
+        }
         Event::Delete { target, hash } => {
             db.execute("UPDATE workspace_files SET deleted_at=datetime('now'),revision_id=? WHERE id=? AND workspace_id=? AND sha256=?",params![rev,target,w,hash])?;
             db.execute("INSERT OR REPLACE INTO local_file_state(file_id,state) SELECT id,'cleanup' FROM workspace_files WHERE id=? AND workspace_id=? AND deleted_at IS NOT NULL",params![target,w])?;
@@ -145,7 +171,7 @@ pub(super) fn apply(db: &Connection, w: &str, rev: &str, v: &Value) -> Result<()
                 return Ok(());
             }
             if selected {
-                db.execute(&format!("INSERT OR IGNORE INTO {refs}(conversation_id,{col}) SELECT id,?1 FROM conversations WHERE id=?2 AND (workspace_id=?3 OR EXISTS(SELECT 1 FROM json_each(source_workspace_ids) WHERE value=?3))"),params![target,conversation,w])?;
+                db.execute(&format!("INSERT OR IGNORE INTO {refs}(conversation_id,{col}) SELECT id,?1 FROM conversations WHERE id=?2 AND (workspace_id=?3 OR (?4='file' AND EXISTS(SELECT 1 FROM shared_files WHERE file_id=?1)))"),params![target,conversation,w,kind])?;
             } else {
                 db.execute(
                     &format!("DELETE FROM {refs} WHERE conversation_id=? AND {col}=?"),

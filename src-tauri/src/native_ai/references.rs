@@ -24,7 +24,6 @@ pub(super) fn configure(
 ) -> Result<Vec<Value>, String> {
     let scope = &context.scope;
     let items = scope[3].as_array().ok_or("來源清單無效")?;
-    // Existing workspace-wide retrieval tools must not escape the conversation allowlist.
     let mut schemas = if tools {
         allowed_tool_schemas(input)
     } else {
@@ -34,10 +33,7 @@ pub(super) fn configure(
         !matches!(
             s["function"]["name"].as_str(),
             Some(
-                "search_notes"
-                    | "read_note"
-                    | "list_workspace_notes"
-                    | "transfer_notes"
+                "transfer_notes"
                     | "rename_note"
             )
         )

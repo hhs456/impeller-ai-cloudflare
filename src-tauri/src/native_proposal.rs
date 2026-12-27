@@ -331,7 +331,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn standalone_proposal_uses_target_one_layer_and_selected_sources() {
+    async fn standalone_proposal_uses_target_one_layer_and_local_sources() {
         let store = LocalStore::open(Path::new(":memory:")).unwrap();
         let home = create(&store, "workspace", json!({"name":"研究"}));
         let extra = create(&store, "workspace", json!({"name":"來源"}));
@@ -341,8 +341,8 @@ mod tests {
         note(&store, &home, "第二層", "不應出現的正文");
         let other = note(&store, &home, "其他", "非目標正文");
         let back = note(&store, &home, "回程", "[[目標]]");
-        let mentioned = note(&store, &extra, "計畫", "週會");
-        let solar = note(&store, &extra, "光電", "太陽能");
+        let mentioned = note(&store, &home, "計畫", "週會");
+        let solar = note(&store, &home, "光電", "太陽能");
         note(&store, &private, "私人計畫", "機密");
         let talk = create(
             &store,
@@ -368,7 +368,9 @@ mod tests {
         settings_request(&store, &home, Some(true));
         let ctx = d.context(&store, &p).await.unwrap();
         assert!(ctx.unavailable && p.calls.borrow().is_empty());
-        for w in [&extra, &extra, &private] {
+        note(&store, &extra, "私人計畫", "機密");
+        index_selected(&store, &home, &p, Some(IndexTarget { note_id: solar.clone(), version: 1 })).await.unwrap();
+        for w in [&extra, &private] {
             index_next(&store, w, &p).await.unwrap();
         }
         p.calls.borrow_mut().clear();
@@ -402,7 +404,7 @@ mod tests {
             "PATCH",
             json!({"sourceWorkspaceIds":[]}),
         );
-        assert!(d.context(&store, &p).await.is_none());
+        assert!(d.context(&store, &p).await.is_some());
     }
 
     #[tokio::test]

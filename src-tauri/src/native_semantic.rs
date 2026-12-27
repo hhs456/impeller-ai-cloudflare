@@ -1,5 +1,5 @@
 use super::{
-    ApiReply, ChatUsage, LocalStore, SemanticNote, conversation_by_id, failure, keyword_notes,
+    ApiReply, ChatUsage, LocalStore, SemanticNote, failure, keyword_notes,
     workspace_exists,
 };
 use rusqlite::{Connection, OptionalExtension, params};
@@ -429,28 +429,7 @@ struct SearchScope {
 }
 
 fn search_scope(db: &Connection, conversation_id: &str) -> Option<SearchScope> {
-    let conversation = conversation_by_id(db, conversation_id).ok()??;
-    let anchor = conversation["note_id"].as_str().map(str::to_string);
-    let mut workspaces = vec![conversation["workspace_id"].as_str()?.to_string()];
-    if anchor.is_none() {
-        let selected = serde_json::from_str::<Vec<String>>(
-            conversation["source_workspace_ids"]
-                .as_str()
-                .unwrap_or_default(),
-        )
-        .unwrap_or_default();
-        for workspace in selected {
-            if !workspaces.contains(&workspace) && workspace_exists(db, &workspace).is_ok() {
-                workspaces.push(workspace);
-                break; // Native search_notes previously searched at most two workspaces.
-            }
-        }
-    }
-    Some(SearchScope {
-        workspaces,
-        anchor,
-        notes_enabled: conversation["notes_enabled"].as_i64() == Some(1),
-    })
+    chat::scope(db, conversation_id)
 }
 
 fn source(id: &str, path: &str, title: &str, text: &str) -> Value {
@@ -909,7 +888,7 @@ mod tests {
         let (_, sources, _) = search(&store, &talk, false, "再生電力", &provider)
             .await
             .unwrap();
-        assert!(sources.iter().any(|source| source["noteId"] == secret));
+        assert!(!sources.iter().any(|source| source["noteId"] == secret));
         let anchored = create(
             &store,
             "conversation",
@@ -925,11 +904,8 @@ mod tests {
         let (_, sources, _) = search(&store, &anchored, false, "再生電力", &provider)
             .await
             .unwrap();
-        assert!(
-            !sources
-                .iter()
-                .any(|source| source["noteId"] == secret || source["noteId"] == direct)
-        );
+        assert!(!sources.iter().any(|source| source["noteId"] == secret));
+        assert!(!sources.iter().any(|source| source["noteId"] == direct));
 
         let offline = Fixed {
             offline: true,
@@ -954,6 +930,11 @@ mod tests {
         assert_eq!(state, "unavailable");
         assert_eq!(sources.len(), 1);
         assert_eq!(sources[0]["noteId"], relevant);
+        update(&store, &format!("/api/conversations/{anchored}"), "PATCH",
+            json!({"sourceWorkspaceIds":[]}));
+        let (_, sources, _) = search(&store, &anchored, false, "太陽能", &offline).await.unwrap();
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0]["noteId"], relevant);
 
         update(
             &store,
@@ -966,7 +947,7 @@ mod tests {
             .unwrap();
         assert_eq!(state, "unauthorized");
         assert!(sources.is_empty());
-        assert_eq!(offline.calls.borrow().len(), 2);
+        assert_eq!(offline.calls.borrow().len(), 3);
     }
 
     #[tokio::test]
@@ -1023,7 +1004,7 @@ mod tests {
                 &store,
                 &format!("/api/conversations/{talk}"),
                 "PATCH",
-                json!({ "sourceWorkspaceIds": [&private] }),
+                json!({ "notesEnabled": false }),
             )
         };
         let changing = Fixed {
@@ -1147,8 +1128,8 @@ mod tests {
         let out = note(&store, &home, "去程", "[[次層]]");
         note(&store, &home, "次層", "不帶入正文");
         let back = note(&store, &home, "回程", "[[主題]]");
-        let direct = note(&store, &other, "日誌", "明天會議");
-        let solar = note(&store, &other, "光電", "太陽能");
+        let direct = note(&store, &home, "日誌", "明天會議");
+        let solar = note(&store, &home, "光電", "太陽能");
         note(&store, &secret, "私人日誌", "不可讀");
         let talk = create(
             &store,
@@ -1171,7 +1152,9 @@ mod tests {
         first.fit(&[], &h, 32000, 2048).unwrap();
         assert!(first.reference.contains("未完成"));
         assert!(p.calls.borrow().is_empty());
-        for w in [&other, &other, &secret] {
+        note(&store, &other, "私人日誌", "不可讀");
+        index_selected(&store, &home, &p, Some(IndexTarget { note_id: solar.clone(), version: 1 })).await.unwrap();
+        for w in [&other, &secret] {
             index_next(&store, w, &p).await.unwrap();
         }
         p.calls.borrow_mut().clear();

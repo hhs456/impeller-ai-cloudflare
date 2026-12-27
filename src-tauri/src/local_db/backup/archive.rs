@@ -178,6 +178,7 @@ const TABLES: &[(&str,&str,&str)] = &[
     ("tag_names","workspace_id,key,tag_id,label,is_primary",""),
     ("conversations","id,workspace_id,note_id,title,subtitle,model,notes_enabled,web_enabled,source_workspace_ids,revision_id,created_at,updated_at",""),
     ("workspace_files","id,workspace_id,display_name,mime_type,size_bytes,sha256,revision_id,created_at,deleted_at",""),
+    ("shared_files","file_id",""),
     ("conversation_file_sources","conversation_id,file_id",""),
     ("conversation_note_sources","conversation_id,note_id",""),
     ("messages","id,conversation_id,role,content,sources,proposal_json,tool_events_json,timeline_json,reasoning,reply_to_message_id,selected_reply_id,created_at,revision_id","WHERE is_control=0 ORDER BY rowid"),

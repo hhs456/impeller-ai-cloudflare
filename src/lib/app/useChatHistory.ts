@@ -2,7 +2,6 @@ import { useCallback, useEffect } from "react";
 import { api } from "../api";
 import { mergeOlderMessages, resolveChatFollowState } from "../chat-state";
 import { attachMessageUsage } from "../chat-messages";
-import { parseSourceIds } from "../utils";
 import type { AiCallUsage, Conversation, ConversationPage, Message } from "../types";
 import type { useAppState } from "./useAppState";
 
@@ -10,14 +9,14 @@ export function useChatHistory(appState: Pick<ReturnType<typeof useAppState>,
     "conversationIdRef" | "conversationHistoryRequest" | "setLoadingOlder" | "setChatError" |
     "conversationId" | "setMessages" | "setConversationUsage" | "setConversationPage" |
     "setMessagesReadyConversationId" | "setReasoningState" | "mergeLoadedChatMessages" |
-    "setSelectedSources" | "messagesViewport" | "previousChatScrollTop" | "chatNearBottomRef" |
+    "messagesViewport" | "previousChatScrollTop" | "chatNearBottomRef" |
     "chatFollowPausedByUser" | "chatScrollIntent" | "setChatNearBottom" | "setChatHasOverflow" |
     "messages" | "suppressAutoScroll" | "chatRestorePendingRef" | "messagesReadyConversationId" |
     "messagesEnd" | "chatLoading" | "conversationPage" | "loadingOlder" | "reasoningState" |
     "selectedConversation">) {
   const { conversationIdRef, conversationHistoryRequest, setLoadingOlder, setChatError, conversationId,
     setMessages, setConversationUsage, setConversationPage, setMessagesReadyConversationId,
-    setReasoningState, mergeLoadedChatMessages, setSelectedSources, messagesViewport,
+    setReasoningState, mergeLoadedChatMessages, messagesViewport,
     previousChatScrollTop, chatNearBottomRef, chatFollowPausedByUser, chatScrollIntent,
     setChatNearBottom, setChatHasOverflow, messages, suppressAutoScroll, chatRestorePendingRef,
     messagesReadyConversationId, messagesEnd, chatLoading, conversationPage, loadingOlder,
@@ -35,7 +34,7 @@ export function useChatHistory(appState: Pick<ReturnType<typeof useAppState>,
     const currentConversationId = conversationId;
     let active = true;
     void api<{ conversation: Conversation; messages: Message[]; usage: AiCallUsage[]; page: ConversationPage }>(`/api/conversations/${conversationId}`)
-      .then(({ conversation, messages: result, usage, page }) => {
+      .then(({ messages: result, usage, page }) => {
         if (!active || conversationIdRef.current !== currentConversationId
           || conversationHistoryRequest.current !== historyRequest) return;
         const calls = (usage ?? []) as AiCallUsage[];
@@ -45,7 +44,6 @@ export function useChatHistory(appState: Pick<ReturnType<typeof useAppState>,
         setConversationUsage(calls);
         setConversationPage(page ?? { hasOlder: false, olderCursor: null });
         setReasoningState({});
-        setSelectedSources(parseSourceIds(conversation.source_workspace_ids));
       })
       .catch((cause: unknown) => {
         if (active && conversationIdRef.current === currentConversationId

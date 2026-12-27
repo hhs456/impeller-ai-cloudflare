@@ -60,9 +60,10 @@ UNION ALL SELECT 1 FROM history h LEFT JOIN live l ON l.kind=h.kind AND l.id=h.i
     (h.removed AND l.id IS NOT NULL) OR
     (NOT h.removed AND (l.rev IS NOT h.rev OR l.scope IS NOT h.scope)))
 UNION ALL SELECT 1 FROM conversation_file_sources s JOIN workspace_files f ON f.id=s.file_id JOIN conversations c ON c.id=s.conversation_id
- WHERE f.deleted_at IS NOT NULL OR (c.workspace_id<>f.workspace_id AND NOT EXISTS (SELECT 1 FROM json_each(c.source_workspace_ids) WHERE value=f.workspace_id))
+ WHERE f.deleted_at IS NOT NULL OR (c.workspace_id<>f.workspace_id AND NOT EXISTS (SELECT 1 FROM shared_files WHERE file_id=f.id))
 UNION ALL SELECT 1 FROM conversation_note_sources s JOIN notes n ON n.id=s.note_id JOIN conversations c ON c.id=s.conversation_id
- WHERE c.workspace_id<>n.workspace_id AND NOT EXISTS (SELECT 1 FROM json_each(c.source_workspace_ids) WHERE value=n.workspace_id)
+ WHERE c.workspace_id<>n.workspace_id
+UNION ALL SELECT 1 FROM shared_files s JOIN workspace_files f ON s.file_id=f.id WHERE f.deleted_at IS NOT NULL
 UNION ALL SELECT 1 FROM sync_processed WHERE trim(op_id)=''
 UNION ALL SELECT 1 FROM sync_progress WHERE trim(cursor)=''
 UNION ALL SELECT 1 FROM local_meta m WHERE m.key GLOB 'pending_upload:*' AND

@@ -1,6 +1,5 @@
 import { useCallback } from "react";
 import { ApiError, api } from "../api";
-import { parseSourceIds } from "../utils";
 import type { Bootstrap, Conversation, ManualMoveKind, ManualMovePreview, Note } from "../types";
 import type { useAppState } from "./useAppState";
 import type { useNoteCache } from "./useNoteCache";
@@ -10,9 +9,9 @@ import type { useNavigation } from "./useNavigation";
 export function useConversationActions(appState: Pick<ReturnType<typeof useAppState>,
     "loadBootstrap" | "toast" | "workspaceId" | "workspaceIdRef" | "fail" | "setNotes" | "noteIdRef" |
     "preferredMoveConversationId" | "conversations" | "setConversationId" | "notes" | "setChatError" |
-    "setSelectedSources" | "selectedConversation" | "versionRef" | "setSaveState" | "setEditorMode" |
+    "selectedConversation" | "versionRef" | "setSaveState" | "setEditorMode" |
     "setConflictMessage" | "setBootstrap" | "dialogs" | "selectedWorkspace" | "setConversations" |
-    "manualMoveRequest" | "setManualMove" | "manualMove" | "selectedSources" | "chatTransientMessages">,
+    "manualMoveRequest" | "setManualMove" | "manualMove" | "chatTransientMessages">,
   noteCache: Pick<ReturnType<typeof useNoteCache>,
     "loadCompleteNotes" | "mutateNotes">,
   noteSaving: Pick<ReturnType<typeof useNoteSaving>,
@@ -21,9 +20,9 @@ export function useConversationActions(appState: Pick<ReturnType<typeof useAppSt
     "navigateWorkspace" | "abortActiveChat" | "selectNote">) {
   const { loadBootstrap, toast, workspaceId, workspaceIdRef, fail, setNotes, noteIdRef,
     preferredMoveConversationId, conversations, setConversationId, notes, setChatError,
-    setSelectedSources, selectedConversation, versionRef, setSaveState, setEditorMode,
+    selectedConversation, versionRef, setSaveState, setEditorMode,
     setConflictMessage, setBootstrap, dialogs, selectedWorkspace, setConversations, manualMoveRequest,
-    setManualMove, manualMove, selectedSources, chatTransientMessages } = appState;
+    setManualMove, manualMove, chatTransientMessages } = appState;
   const { loadCompleteNotes, mutateNotes } = noteCache;
   const { guardDraft } = noteSaving;
   const { navigateWorkspace, abortActiveChat, selectNote } = navigation;
@@ -35,7 +34,6 @@ export function useConversationActions(appState: Pick<ReturnType<typeof useAppSt
       setConversations((current) => [result.conversation, ...current]);
       setConversationId(result.conversation.id);
       setChatError("");
-      setSelectedSources(parseSourceIds(result.conversation.source_workspace_ids));
       return result.conversation.id;
     } catch (cause) { void fail(cause, "建立對話失敗"); }
   }, [fail, toast, workspaceId]);
@@ -155,11 +153,11 @@ export function useConversationActions(appState: Pick<ReturnType<typeof useAppSt
     if (!selectedConversation) return;
     try {
       const result = await api<{ conversation: Conversation }>(`/api/conversations/${selectedConversation.id}`, {
-        method: "PATCH", body: JSON.stringify({ sourceWorkspaceIds: selectedSources, ...patch })
+        method: "PATCH", body: JSON.stringify(patch)
       });
       setConversations((current) => current.map((conversation) => (conversation.id === result.conversation.id ? result.conversation : conversation)));
     } catch (cause) { void fail(cause, "更新對話設定失敗"); }
-  }, [fail, selectedConversation, selectedSources]);
+  }, [fail, selectedConversation]);
 
   const renameConversation = useCallback(async () => {
     if (!selectedConversation || selectedConversation.note_id) return;

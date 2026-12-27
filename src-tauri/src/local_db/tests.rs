@@ -522,6 +522,28 @@ fn sync_delete_workspace_rolls_back_cascade_and_groups_revisions() {
 }
 
 #[test]
+fn legacy_file_sources_are_private_after_upgrade() {
+    let db = Connection::open_in_memory().unwrap();
+    super::migration::migrate_to_v11(&db).unwrap();
+    db.execute_batch(include_str!("../sync_store.sql")).unwrap();
+    db.execute_batch(include_str!("files_v1.sql")).unwrap();
+    db.execute_batch("INSERT INTO workspaces(id,name,revision_id) VALUES('w','Owner','a'),('x','Reader','b');
+        INSERT INTO conversations(id,workspace_id,model,revision_id,source_workspace_ids)
+        VALUES('c','w','t','a','[]'),('d','x','t','b','[\"w\"]');
+        INSERT INTO workspace_files(id,workspace_id,display_name,mime_type,size_bytes,sha256,revision_id)
+        VALUES('f','w','file.txt','text/plain',1,printf('%064d',0),'r');
+        INSERT INTO conversation_file_sources VALUES('c','f'),('d','f');
+        INSERT INTO notes(id,workspace_id,path,title,body,version,revision_id) VALUES('n','w','note.md','note','text',1,'z');
+        INSERT INTO conversation_note_sources VALUES('c','n'),('d','n');").unwrap();
+    migrate(&db).unwrap();
+    for table in ["conversation_file_sources", "conversation_note_sources"] {
+        let ids: String = db.query_row(&format!("SELECT group_concat(conversation_id) FROM {table}"), [], |r| r.get(0)).unwrap();
+        assert_eq!(ids, "c");
+    }
+    assert!(!db.prepare("SELECT 1 FROM shared_files").unwrap().exists([]).unwrap());
+}
+
+#[test]
 fn file_migration_from_v12() {
     let db=Connection::open_in_memory().unwrap();
     super::migration::migrate_to_v11(&db).unwrap();
@@ -812,6 +834,15 @@ fn native_chat_persists_selected_answers_and_checks_web_credentials() {
         None,
     );
     assert!(tool_history.body["messages"].as_array().unwrap().is_empty());
+    for enabled in [false, true] {
+        let patched = store.request_with_web(
+            &format!("/api/conversations/{tool_conversation_id}"),
+            "PATCH",
+            Some(&json!({"webEnabled":enabled}).to_string()),
+            enabled,
+        );
+        assert_eq!(patched.body["conversation"]["web_enabled"], i64::from(enabled));
+    }
     let ready = store.prepare_chat_with_web(
         tool_conversation_id, "request-tool", "search the web", None, true,
     );

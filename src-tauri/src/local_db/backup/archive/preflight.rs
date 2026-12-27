@@ -155,6 +155,7 @@ fn read(input: impl Read, limit: u64, line_limit: u64) -> Result<Staged> {
     };
     tx.commit()?;
     migration::migrate(&db)?;
+    db.execute_batch(include_str!("../../restrict_legacy_sources.sql"))?;
     let legacy_pending = validate::check(&db, &header.dataset_id)?;
     let count =
         |table: &str| db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0));

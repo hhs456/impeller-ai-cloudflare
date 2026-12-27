@@ -12,6 +12,10 @@ pub(super) fn migrate(connection: &Connection) -> Result<(), rusqlite::Error> {
         if !tx.table_exists(None, "orphan_files")? {
             tx.execute_batch(include_str!("files_v1.sql"))?;
         }
+        if !tx.table_exists(None, "shared_files")? {
+            tx.execute_batch(include_str!("sharing.sql"))?;
+            tx.execute_batch(include_str!("restrict_legacy_sources.sql"))?;
+        }
         tx.commit()?;
         return Ok(());
     }
@@ -22,6 +26,7 @@ pub(super) fn migrate(connection: &Connection) -> Result<(), rusqlite::Error> {
     tx.execute_batch(include_str!("../sync_store.sql"))?;
     tx.execute_batch(include_str!("note_history.sql"))?;
     tx.execute_batch(include_str!("files_v1.sql"))?;
+    tx.execute_batch(include_str!("sharing.sql"))?;
     tx.commit()
 }
 

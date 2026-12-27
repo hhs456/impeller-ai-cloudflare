@@ -67,13 +67,13 @@ export function useApp(dialogs: DialogActions) {
   const { refreshModelCatalog, workspaceId, workspaceIdRef, tagTargetsDisabledWorkspaceRef, tagTargetsEnabled,
     tagTargetsStatus, selectedTagTarget, setTagTab, workspaceTags, selectedTagId, selectedTag,
     tagDraftRef, tagSavedDescriptionRef, fail, tagIndexStatus, query, setTagRefresh, selectedNote,
-    conversations, setConversationId, noteId, notes, setChatError, conversationId, setSelectedSources,
+    conversations, setConversationId, noteId, notes, setChatError, conversationId,
     messagesViewport, messages, messagesReadyConversationId, messagesEnd, chatLoading, conversationPage,
     loadingOlder, reasoningState, selectedConversation, hasDirtyDraft, saveInFlight, setEditorMode,
     bootstrap, draftRevision, draftHistory, editorMode, tagDirty, tagSaving, saveState, setMobilePanel,
     flushWorkspaceViewState, setQuery, setSettingsOpen, setPaletteOpen, selectedWorkspace, setDraft,
     tagEditConflict, setTagSearch, tagTargets, tagNotesHasMore, tagNotesLoading, tagTargetNotesHasMore,
-    tagTargetNotesLoading, manualMove, selectedSources, chatInput, agentImportHandoff, setChatInput,
+    tagTargetNotesLoading, manualMove, chatInput, agentImportHandoff, setChatInput,
     preNotesEnabled, preWebEnabled, modelCatalog, settingsOpen, mobilePanel, settingsTab,
     switchingVariant, setImportPreview, setTagImportChoices, importPreview, tagImportPreview, importName,
     tagImportChoices, chatRequestOwner, setProposal, proposal, settingsDraft, setSettingsDraft,
@@ -113,7 +113,7 @@ export function useApp(dialogs: DialogActions) {
     resizeSidebar, resizeChat } = appView;
 
   return {
-    toast: appState.toast,
+    dialogs, toast: appState.toast,
     loading, accessBlocked, bootstrap, theme, toggleTheme, online, conflictMessage,
     workspaceId, switchWorkspace, selectedWorkspace, workspaceViewState, persistWorkspaceView, stageWorkspaceView, flushWorkspaceViewState,
     notes, visibleNotes, noteId, selectNote, createNote, selectedNote,
@@ -142,7 +142,7 @@ export function useApp(dialogs: DialogActions) {
     selectedConversation, newConversation, selectConversation, renameConversation, editConversationSubtitle, deleteConversation, updateConversation,
     rollbackMessage, editMessage, selectAnswerVariant,
     messages, messagesReadyConversationId, chatInput, setChatInput, chatLoading, chatRequestOwner, chatError, setChatError,
-    selectedSources, setSelectedSources, sendMessage, stopChat, messagesEnd, messagesViewport, chatNearBottom, jumpToChatBottom,
+    sendMessage, stopChat, messagesEnd, messagesViewport, chatNearBottom, jumpToChatBottom,
     chatHasOverflow,
     conversationPage, loadingOlder, loadOlderMessages, reasoningState, loadMessageReasoning, switchingVariant,
     preNotesEnabled, setPreNotesEnabled, preWebEnabled, setPreWebEnabled,

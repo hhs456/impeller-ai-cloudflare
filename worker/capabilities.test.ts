@@ -119,7 +119,7 @@ describe("Agent capability catalog", () => {
     expect(validateToolArguments("get_ui_guide", '{"query":"設定 API Key"}')).toEqual({ query: "設定 API Key" });
     expect(validateToolArguments("get_ui_guide", '{"query":"設定 API Key","uiContext":{"apiKey":"secret"}}')).toBeNull();
     expect(validateToolArguments("update_conversation", '{"conversationId":"c1","notesEnabled":true,"sourceWorkspaceIds":["w1","w2"]}'))
-      .toEqual({ conversationId: "c1", notesEnabled: true, sourceWorkspaceIds: ["w1", "w2"] });
+      .toBeNull();
     expect(validateToolArguments("update_conversation", '{"conversationId":"c1","notesEnabled":"true"}')).toBeNull();
     expect(validateToolArguments("update_conversation", '{"conversationId":"c1","sourceWorkspaceIds":["w1","w1"]}')).toBeNull();
     expect(validateToolArguments("update_ai_preferences", '{"temperature":1.5,"maxToolCalls":7}'))

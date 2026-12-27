@@ -497,40 +497,14 @@ pub(super) fn update_conversation(
         .and_then(Value::as_bool)
         .map(|enabled| if enabled { 1_i64 } else { 0_i64 })
         .unwrap_or_else(|| current["notes_enabled"].as_i64().unwrap_or(0));
-    if input.get("sourceWorkspaceIds").is_some() && !input["sourceWorkspaceIds"].is_array() {
-        return Err(failure_value(400, "來源工作區清單格式無效。"));
-    }
-    let sources = input
-        .get("sourceWorkspaceIds")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    if sources.len() > 20 || sources.iter().any(|value| !value.is_string()) {
-        return Err(failure_value(400, "來源工作區清單格式無效。"));
-    }
-    let mut source_ids = Vec::new();
-    for value in sources {
-        let source_id = value.as_str().unwrap_or("");
-        if source_id != workspace_id {
-            workspace_exists(&transaction, source_id)
-                .map_err(|_| failure_value(404, "找不到來源工作區。"))?;
-        }
-        if !source_ids
-            .iter()
-            .any(|current: &String| current == source_id)
-        {
-            source_ids.push(source_id.to_owned());
-        }
-    }
-    let sources_json = serde_json::to_string(&source_ids)
-        .map_err(|_| failure_value(400, "來源工作區清單格式無效。"))?;
+    let sources_json = "[]"; // Legacy field, never grants access.
     let revision = new_id("rev");
     let base_revision = conversation_revision(&transaction, id)?;
     transaction.execute(
         "UPDATE conversations SET title = ?1, subtitle = ?2, model = ?3, notes_enabled = ?4,
-         source_workspace_ids = ?5, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), revision_id = ?6
+         source_workspace_ids = ?5, web_enabled = COALESCE(?8, web_enabled), updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), revision_id = ?6
          WHERE id = ?7",
-        params![title, subtitle, model, notes_enabled, sources_json, revision, id],
+        params![title, subtitle, model, notes_enabled, sources_json, revision, id, input.get("webEnabled").and_then(Value::as_bool)],
     ).map_err(database_error)?;
     let updated =
         conversation_by_id(&transaction, id)?.ok_or_else(|| failure_value(404, "找不到對話。"))?;

@@ -93,7 +93,6 @@ export function useAppState(dialogs: DialogActions) {
   const [chatLoading, setChatLoading] = useState(false);
   const [chatRequestOwner, setChatRequestOwner] = useState<{ workspaceId: string; conversationId: string | null; noteId: string | null } | null>(null);
   const [chatError, setChatError] = useState("");
-  const [selectedSources, setSelectedSources] = useState<string[]>([]);
   const [preNotesEnabled, setPreNotesEnabled] = useState(true);
   const [preWebEnabled, setPreWebEnabled] = useState(false);
 
@@ -539,7 +538,7 @@ export function useAppState(dialogs: DialogActions) {
     conversations, setConversationId, noteId, notes, backlinkResult, setBacklinkResult,
     conversationHistoryRequest, setLoadingOlder, setChatError, conversationId, setMessages,
     setConversationUsage, setConversationPage, setMessagesReadyConversationId, setReasoningState,
-    mergeLoadedChatMessages, setSelectedSources, messagesViewport, previousChatScrollTop,
+    mergeLoadedChatMessages, messagesViewport, previousChatScrollTop,
     chatNearBottomRef, chatFollowPausedByUser, chatScrollIntent, setChatNearBottom, setChatHasOverflow,
     messages, suppressAutoScroll, chatRestorePendingRef, messagesReadyConversationId, messagesEnd,
     chatLoading, conversationPage, loadingOlder, reasoningState, selectedConversation, versionRef,
@@ -552,7 +551,7 @@ export function useAppState(dialogs: DialogActions) {
     setSettingsOpen, setPaletteOpen, ignoreCorrectedPopstateRef, selectedWorkspace, setDraft,
     tagEditConflict, setTagSaving, setTagSearch, tagTargets, tagNotesHasMore, tagNotesCursor,
     tagNotesLoading, tagTargetNotesHasMore, tagTargetNotesCursor, tagTargetNotesLoading,
-    setConversations, manualMoveRequest, setManualMove, manualMove, selectedSources,
+    setConversations, manualMoveRequest, setManualMove, manualMove,
     chatTransientMessages, chatInput, activeChatRequest, agentImportHandoff, setAgentImportHandoff,
     activeChatConversationId, activeChatContext, chatAbort, setChatInput, setChatLoading,
     setChatRequestOwner, preNotesEnabled, preWebEnabled, modelCatalog, pendingPreviousAnswers,

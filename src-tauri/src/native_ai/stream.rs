@@ -280,7 +280,7 @@ pub(super) async fn run_chat_stream(
             .as_u64()
             .unwrap_or(2048)
             .clamp(1, 8192);
-        if context.scope.get(3).is_none() && context.scope[0] == true {
+        if context.scope[0] == true {
             let limit = catalog_model["contextLength"].as_u64().unwrap_or(32_000);
             context.fit(
                 &messages,

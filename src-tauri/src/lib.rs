@@ -10,6 +10,8 @@ mod local_db;
 mod native_ai;
 mod manual_sync;
 mod restore_gate;
+#[cfg(windows)]
+mod window_size;
 
 use local_db::{ApiReply, LocalStore};
 use native_ai::ModelCatalogCache;
@@ -30,6 +32,10 @@ pub fn run() {
                 app.handle().exit(0);
                 return Ok(());
             };
+            #[cfg(windows)]
+            if let Some(window) = app.get_webview_window("main") {
+                window_size::install(window, data_dir.join("window-size.json"));
+            }
             app.manage(store);
             app.manage(ModelCatalogCache::default());
             app.manage(native_ai::ChatCancellations::default());

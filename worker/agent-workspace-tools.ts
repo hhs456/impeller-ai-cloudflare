@@ -162,24 +162,13 @@ export async function executeAgentWorkspaceTool(
       FROM conversations WHERE id = ? AND owner_id = ?`).bind(conversationId, ownerId)
       .first<{ id: string; workspace_id: string; note_id: string | null; title: string; subtitle: string; model: string; notes_enabled: number; web_enabled: number; source_workspace_ids: string }>();
     if (!existing) return { content: output({ error: "找不到此對話或無權存取。" }), status: "沒有找到", detail: "對話不可用", changed: false };
-    const fields = ["title", "subtitle", "model", "notesEnabled", "webEnabled", "sourceWorkspaceIds"];
+    const fields = ["title", "subtitle", "model", "notesEnabled", "webEnabled"];
     if (!fields.some((field) => field in args)) return { content: output({ error: "未指定要更新的對話欄位。" }), status: "參數無效", detail: existing.title, changed: false };
     if (existing.note_id && "title" in args) return { content: output({ error: "錨定筆記對話不可修改主標題；請使用筆記副標題操作。" }), status: "操作受限", detail: existing.title, changed: false };
     if (!existing.note_id && "subtitle" in args) return { content: output({ error: "只有錨定筆記對話可以設定副標題。" }), status: "操作受限", detail: existing.title, changed: false };
     if (typeof args.model === "string" && !isModelId(args.model)) return { content: output({ error: "模型 ID 格式無效。" }), status: "參數無效", detail: existing.title, changed: false };
     if (args.webEnabled === true && !tavilyConfigured) return { content: output({ error: "尚未設定並測試 Tavily Key，無法啟用網路搜尋。" }), status: "不可用", detail: existing.title, changed: false };
-    let sourceIds: string[];
-    if (Array.isArray(args.sourceWorkspaceIds)) {
-      const requested = [...new Set(args.sourceWorkspaceIds as string[])].filter((id) => id !== existing.workspace_id);
-      if (existing.note_id && requested.length) return { content: output({ error: "錨定筆記對話不可加入其他工作區來源。" }), status: "操作受限", detail: existing.title, changed: false };
-      const owned = await env.DB.prepare(`SELECT id FROM workspaces WHERE owner_id = ? AND id IN (${requested.map(() => "?").join(",") || "NULL"})`)
-        .bind(ownerId, ...requested).all<{ id: string }>();
-      if (owned.results.length !== requested.length) return { content: output({ error: "來源清單含有不存在或無權存取的工作區；沒有更新任何設定。" }), status: "來源無效", detail: existing.title, changed: false };
-      sourceIds = requested;
-    } else {
-      try { sourceIds = JSON.parse(existing.source_workspace_ids).filter((id: unknown) => typeof id === "string"); }
-      catch { sourceIds = []; }
-    }
+    const sourceIds: string[] = [];
     const title = typeof args.title === "string" ? args.title.trim() : existing.title;
     if (!title || title.length > 100) return { content: output({ error: "對話標題長度無效。" }), status: "參數無效", detail: existing.title, changed: false };
     const subtitle = typeof args.subtitle === "string" ? args.subtitle.trim() : existing.subtitle;

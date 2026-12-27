@@ -13,18 +13,9 @@ pub(crate) struct Context {
     unavailable: bool,
 }
 
-fn scope(db: &Connection, id: &str) -> Option<SearchScope> {
+pub(super) fn scope(db: &Connection, id: &str) -> Option<SearchScope> {
     let c = conversation_by_id(db, id).ok()??;
-    let mut workspaces = vec![c["workspace_id"].as_str()?.to_owned()];
-    let extra: Vec<String> = serde_json::from_str(c["source_workspace_ids"].as_str()?).ok()?;
-    if extra.len() > 20 {
-        return None;
-    }
-    for w in extra {
-        if !workspaces.contains(&w) && workspace_exists(db, &w).is_ok() {
-            workspaces.push(w)
-        }
-    }
+    let workspaces = vec![c["workspace_id"].as_str()?.to_owned()];
     Some(SearchScope {
         workspaces,
         anchor: c["note_id"].as_str().map(str::to_owned),
@@ -46,7 +37,7 @@ fn explicit(db: &Connection, id: &str) -> Option<Value> {
         ),
         (
             "file",
-            "SELECT id,display_name,mime_type,workspace_id,revision_id FROM workspace_files WHERE deleted_at IS NULL AND id IN (SELECT file_id FROM conversation_file_sources WHERE conversation_id=?1) ORDER BY id",
+            "SELECT id,display_name,mime_type,workspace_id,revision_id,EXISTS(SELECT 1 FROM shared_files WHERE file_id=workspace_files.id) FROM workspace_files WHERE deleted_at IS NULL AND id IN (SELECT file_id FROM conversation_file_sources WHERE conversation_id=?1) ORDER BY id",
         ),
     ] {
         let mut stmt = db.prepare(sql).ok()?;
@@ -57,7 +48,7 @@ fn explicit(db: &Connection, id: &str) -> Option<Value> {
         };
         while let Some(r) = rows.next().ok()? {
             let workspace: String = r.get(3).ok()?;
-            if s.workspaces.contains(&workspace) {
+            if s.workspaces.contains(&workspace) || (kind == "file" && r.get::<_,bool>(5).ok()?) {
                 refs.push(json!({"kind":kind,"id":r.get::<_,String>(0).ok()?,"name":r.get::<_,String>(1).ok()?,
                     "mime":r.get::<_,String>(2).ok()?,"workspace":workspace,"revision":r.get::<_,String>(4).ok()?}));
             }
@@ -133,7 +124,6 @@ pub(crate) fn permitted(store: &LocalStore, id: &str, expected: &Value) -> bool 
             .is_some_and(|s| identity(&s) == *expected)
 }
 
-#[cfg(test)]
 fn query(history: &[Value]) -> String {
     let text = history[history.len().saturating_sub(10)..]
         .iter()
@@ -352,10 +342,8 @@ fn anchor_context(
         links.push(item);
     }
     let first = neighbors(&notes, &[a]);
-    #[cfg(test)]
     let seeds = first.iter().take(16).map(|v| v.0).collect::<Vec<_>>();
     let second: Vec<_> = match mode {
-        #[cfg(test)]
         Mode::Chat => neighbors(&notes, &seeds),
         Mode::Proposal => Vec::new(),
     };
@@ -368,7 +356,6 @@ fn anchor_context(
             .collect::<Vec<_>>()
             .join("、"),
         match mode {
-            #[cfg(test)]
             Mode::Chat => "兩層",
             Mode::Proposal => "一層",
         }
@@ -416,14 +403,12 @@ fn anchor_context(
 pub(crate) mod proposal;
 #[derive(Clone, Copy)]
 enum Mode {
-    #[cfg(test)]
     Chat,
     Proposal,
 }
 impl Mode {
     fn limit(self) -> usize {
         match self {
-            #[cfg(test)]
             Self::Chat => 10,
             Self::Proposal => 5,
         }
@@ -473,9 +458,11 @@ pub(crate) async fn prepare(
     history: &[Value],
     key: &str,
 ) -> Option<Context> {
-    let _ = (history, key);
-    let db = store.connection.lock().ok()?;
-    let scope = explicit(&db, id)?;
+    let scope = explicit(&*store.connection.lock().ok()?, id)?;
+    let mut context = assemble(store, id, history, &OpenRouter(Some(key))).await?;
+    if context.scope.as_array()? != &scope.as_array()?[..3] || !permitted(store, id, &scope) {
+        return None;
+    }
     let items = scope[3].as_array()?;
     let reference = if items.is_empty() {
         String::new()
@@ -489,14 +476,11 @@ pub(crate) async fn prepare(
             json!(index)
         )
     };
-    Some(Context {
-        scope,
-        reference,
-        ..Default::default()
-    })
+    context.scope = scope;
+    context.reference = reference;
+    Some(context)
 }
 
-#[cfg(test)]
 pub(super) async fn assemble(
     store: &LocalStore,
     id: &str,
@@ -578,6 +562,7 @@ impl Context {
         if self.scope.is_null() {
             return Ok(());
         }
+        let additional = std::mem::take(&mut self.reference);
         let fixed: usize = system
             .iter()
             .chain(history)
@@ -612,6 +597,10 @@ impl Context {
                     parts.join("\n\n")
                 )
             };
+            if !additional.is_empty() {
+                self.reference.push_str("\n");
+                self.reference.push_str(&additional);
+            }
             let estimate = fixed
                 + if self.reference.is_empty() {
                     0

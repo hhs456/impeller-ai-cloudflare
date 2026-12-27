@@ -182,6 +182,8 @@ pub(crate) struct Query {
     conversation: Option<String>,
     kind: String,
     action: String,
+    name: Option<String>,
+    enabled: Option<bool>,
     #[serde(default)]
     id: String,
     #[serde(default)]
@@ -207,7 +209,7 @@ fn query(db: &Connection, root: &Path, q: Query) -> Result<Value> {
     };
     let tx = db.unchecked_transaction().map_err(storage)?;
     let scope = if file { "AND t.deleted_at IS NULL" } else { "" };
-    if !c.is_empty() && !tx.prepare("SELECT 1 FROM conversations WHERE id=?1 AND (workspace_id=?2 OR EXISTS(SELECT 1 FROM json_each(source_workspace_ids) WHERE value=?2))").map_err(storage)?.exists([&c,&w]).map_err(storage)?{return Err("工作區不在對話來源範圍".into())}
+    if !c.is_empty() && !tx.prepare("SELECT 1 FROM conversations WHERE id=?1 AND workspace_id=?2").map_err(storage)?.exists([&c,&w]).map_err(storage)?{return Err("工作區不在對話來源範圍".into())}
     if q.action == "usage" {
         let size:u64=tx.query_row("SELECT coalesce(sum(size_bytes),0) FROM workspace_files WHERE workspace_id=? AND deleted_at IS NULL",[&w],|r|r.get(0)).map_err(storage)?;
         let cloud: String = tx
@@ -222,11 +224,17 @@ fn query(db: &Connection, root: &Path, q: Query) -> Result<Value> {
         );
     }
     if q.action == "selected" && !c.is_empty() {
-        let mut stmt=tx.prepare("SELECT f.id,f.display_name,f.workspace_id,'file' FROM conversation_file_sources s JOIN workspace_files f ON s.file_id=f.id WHERE s.conversation_id=?1 AND f.deleted_at IS NULL UNION ALL SELECT n.id,n.path,n.workspace_id,'note' FROM conversation_note_sources s JOIN notes n ON n.id=s.note_id WHERE s.conversation_id=?1").map_err(storage)?;
-        let rows=stmt.query_map([c],|r|Ok(json!({"id":r.get::<_,String>(0)?,"name":r.get::<_,String>(1)?,"workspace":r.get::<_,String>(2)?,"kind":r.get::<_,String>(3)?}))).map_err(storage)?.collect::<rusqlite::Result<Vec<_>>>().map_err(storage)?;
+        let mut stmt=tx.prepare("SELECT f.id,f.display_name,f.workspace_id,'file' FROM conversation_file_sources s JOIN workspace_files f ON s.file_id=f.id WHERE s.conversation_id=?1 AND f.deleted_at IS NULL AND (f.workspace_id=?2 OR f.id IN (SELECT file_id FROM shared_files)) UNION ALL SELECT n.id,n.path,n.workspace_id,'note' FROM conversation_note_sources s JOIN notes n ON n.id=s.note_id WHERE s.conversation_id=?1 AND n.workspace_id=?2").map_err(storage)?;
+        let rows=stmt.query_map([c,w],|r|Ok(json!({"id":r.get::<_,String>(0)?,"name":r.get::<_,String>(1)?,"workspace":r.get::<_,String>(2)?,"kind":r.get::<_,String>(3)?}))).map_err(storage)?.collect::<rusqlite::Result<Vec<_>>>().map_err(storage)?;
         return Ok(json!(rows));
     }
-    if q.action == "list" {
+    let picker = q.action == "picker" && !c.is_empty();
+    let allowed = if file && (picker || matches!(q.action.as_str(), "add" | "remove")) {
+        "(t.workspace_id=?1 OR t.id IN (SELECT file_id FROM shared_files))"
+    } else {
+        "t.workspace_id=?1"
+    };
+    if q.action == "list" || picker {
         let order = match q.sort.as_str() {
             "size" if file => "t.size_bytes DESC",
             "name" => "label COLLATE NOCASE",
@@ -238,27 +246,49 @@ fn query(db: &Connection, root: &Path, q: Query) -> Result<Value> {
         } else {
             "0,'note','',''"
         };
+        let priority = if picker { "7 DESC," } else { "" };
         let sql = format!(
-            "SELECT t.id,t.{name} AS label,{info},EXISTS(SELECT 1 FROM {refs} WHERE {col}=t.id AND conversation_id=?2),(SELECT count(*) FROM {refs} WHERE {col}=t.id) FROM {table} t WHERE t.workspace_id=?1 {scope} AND instr(lower(t.{name}),lower(?3))>0 ORDER BY {order},t.id LIMIT 51 OFFSET ?4"
+            "SELECT t.id,t.{name} AS label,{info},EXISTS(SELECT 1 FROM {refs} WHERE {col}=t.id AND conversation_id=?2),(SELECT count(*) FROM {refs} WHERE {col}=t.id),EXISTS(SELECT 1 FROM shared_files WHERE file_id=t.id),t.workspace_id<>?1 FROM {table} t WHERE {allowed} {scope} AND instr(lower(t.{name}),lower(?3))>0 ORDER BY {priority}{order},t.id LIMIT 51 OFFSET ?4"
         );
         let mut stmt = tx.prepare(&sql).map_err(storage)?;
-        let items=stmt.query_map(params![w,c,q.search,q.offset],|r|Ok(json!({"id":r.get::<_,String>(0)?,"name":r.get::<_,String>(1)?,"size":r.get::<_,i64>(2)?,"mime":r.get::<_,String>(3)?,"state":r.get::<_,String>(4)?,"created":r.get::<_,String>(5)?,"selected":r.get::<_,bool>(6)?,"references":r.get::<_,i64>(7)?}))).map_err(storage)?.collect::<rusqlite::Result<Vec<_>>>().map_err(storage)?;
+        let items=stmt.query_map(params![w,c,q.search,q.offset],|r|Ok(json!({"id":r.get::<_,String>(0)?,"name":r.get::<_,String>(1)?,"size":r.get::<_,i64>(2)?,"mime":r.get::<_,String>(3)?,"state":r.get::<_,String>(4)?,"created":r.get::<_,String>(5)?,"selected":r.get::<_,bool>(6)?,"references":r.get::<_,i64>(7)?,"shared":r.get::<_,bool>(8)?,"external":r.get::<_,bool>(9)?}))).map_err(storage)?.collect::<rusqlite::Result<Vec<_>>>().map_err(storage)?;
         return Ok(json!(items));
     }
     if !tx
         .prepare(&format!(
-            "SELECT 1 FROM {table} t WHERE id=? AND workspace_id=? {scope}"
+            "SELECT 1 FROM {table} t WHERE t.id=?2 AND {allowed} {scope}"
         ))
         .map_err(storage)?
-        .exists([&q.id, &w])
+        .exists([&w, &q.id])
         .map_err(storage)?
     {
         return Err("來源不存在".into());
     }
     if matches!(q.action.as_str(), "add" | "remove") {
-        super::file_events::record(&tx,&w,json!({"action":"Link","target":q.id,"kind":q.kind,"conversation":c,"selected":q.action=="add"})).map_err(storage)?;
+        let owner: String = tx.query_row(&format!("SELECT workspace_id FROM {table} WHERE id=?"), [&q.id], |r| r.get(0)).map_err(storage)?;
+        super::file_events::record(&tx,&owner,json!({"action":"Link","target":q.id,"kind":q.kind,"conversation":c,"selected":q.action=="add"})).map_err(storage)?;
     }
     match q.action.as_str() {
+        "share" if file => {
+            let enabled = q.enabled.ok_or("缺少共享設定")?;
+            let event = json!({"action":"Share","target":q.id,"enabled":enabled});
+            super::file_events::apply(&tx, &w, &super::new_id("rev"), &event).map_err(|_| "無法更新共享設定")?;
+            super::file_events::record(&tx, &w, event).map_err(storage)?;
+            tx.commit().map_err(storage)?;
+            return Ok(Value::Null);
+        }
+        "rename" if file => {
+            let name = q.name.ok_or("請輸入檔名")?;
+            let old: String = tx.query_row("SELECT display_name FROM workspace_files WHERE id=?", [&q.id], |r| r.get(0)).map_err(storage)?;
+            if old.rsplit_once('.').map(|r| r.1) != name.rsplit_once('.').map(|r| r.1) {
+                return Err("請保留原副檔名".into());
+            }
+            let event = json!({"action":"Rename","target":q.id,"name":name});
+            super::file_events::apply(&tx, &w, &super::new_id("rev"), &event).map_err(|_| "檔名無效")?;
+            super::file_events::record(&tx, &w, event).map_err(storage)?;
+            tx.commit().map_err(storage)?;
+            return Ok(Value::Null);
+        }
         "delete" if file => {
             let f = path(root, &w, &q.id)?;
             tx.execute(
@@ -387,6 +417,9 @@ mod tests {
             b"abc",
         )
         .unwrap();
+        query(&store.connection.lock().unwrap(), &root, serde_json::from_value(json!({
+            "workspace":w,"kind":"file","action":"share","id":id,"enabled":true
+        })).unwrap()).unwrap();
         let dataset = store.sync_identity().unwrap();
         let remote = Remote::new(&dataset);
         let mut archive = Vec::new();
@@ -396,6 +429,7 @@ mod tests {
         fs::create_dir(&destination).unwrap();
         let candidate = destination.join("test.db");
         staged.write_candidate(&candidate).unwrap();
+        assert!(Connection::open(&candidate).unwrap().prepare("SELECT 1 FROM shared_files WHERE file_id=?").unwrap().exists([&id]).unwrap());
         assert_eq!(
             fs::read(path(&candidate, &w, &id).unwrap()).unwrap(),
             b"abc"
@@ -433,6 +467,7 @@ mod tests {
             4
         );
         let db = target.connection.lock().unwrap();
+        assert!(db.prepare("SELECT 1 FROM shared_files WHERE file_id=?").unwrap().exists([&id]).unwrap());
         assert_eq!(
             db.query_row("SELECT count(*) FROM conversation_file_sources", [], |r| {
                 r.get::<_, i64>(0)
@@ -465,6 +500,41 @@ mod tests {
         drop(store);
         fs::remove_dir_all(dir).unwrap();
     }
+    #[tokio::test]
+    async fn shared_file_requires_live_conversation_selection() {
+        use crate::local_db::semantic::chat;
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir(&dir).unwrap();
+        let root = dir.join("scope.db");
+        let store = LocalStore::open(&root).unwrap();
+        let id = {
+            let db = store.connection.lock().unwrap();
+            db.execute_batch("INSERT INTO workspaces(id,name,revision_id) VALUES('w','Owner','a'),('x','Reader','b');
+                INSERT INTO conversations(id,workspace_id,model,revision_id) VALUES('c','w','t','a'),('d','x','t','b');").unwrap();
+            insert(&db, &root, Import { workspace:"w".into(), conversation:"c".into(), name:"sample.txt".into(), count:1 }, b"private").unwrap()
+        };
+        let change = |action: &str, enabled: bool| {
+            let (workspace, conversation) = if action == "share" { ("w","c") } else { ("x","d") };
+            query(&store.connection.lock().unwrap(), &root, serde_json::from_value(json!({
+                "workspace":workspace,"conversation":conversation,"kind":"file","action":action,"id":id,"enabled":enabled
+            })).unwrap()).unwrap();
+        };
+        change("share", true);
+        let unselected = chat::prepare(&store, "d", &[], "").await.unwrap();
+        assert!(!unselected.reference.contains("sample.txt"));
+        assert!(chat::referenced_bytes(&store, "d", &unselected.scope, &id, "file").is_err());
+        change("add", true);
+        let selected = chat::prepare(&store, "d", &[], "").await.unwrap();
+        assert_eq!(chat::referenced_bytes(&store, "d", &selected.scope, &id, "file").unwrap(), b"private");
+        change("share", false);
+        assert!(!chat::permitted(&store, "d", &selected.scope));
+        assert!(chat::referenced_bytes(&store, "d", &selected.scope, &id, "file").is_err());
+        change("share", true);
+        assert!(chat::prepare(&store, "d", &[], "").await.unwrap().reference.is_empty());
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[tokio::test]
     async fn source_scope_is_live() {
         use crate::local_db::semantic::chat;
@@ -517,6 +587,8 @@ mod tests {
             b"Private"
         );
         update("remove");
+        let search = chat::prepare(&store, &c, &[json!({"role":"user","content":"secret"})], "").await.unwrap();
+        assert!(search.sources.iter().any(|s| s["noteId"] == note));
         assert!(!chat::permitted(&store, &c, &selected.scope));
         assert!(chat::referenced_bytes(&store, &c, &selected.scope, &note, "note").is_err());
     }
@@ -573,6 +645,28 @@ mod tests {
             )
         };
         assert_eq!(q("w", "c", "list").unwrap()[0]["selected"], true);
+        let rename = |name: &str| query(&db, &root, serde_json::from_value(json!({
+            "workspace":"w","kind":"file","action":"rename","id":id,"name":name
+        })).unwrap());
+        assert!(rename("../bad.txt").is_err());
+        assert!(rename("new.png").is_err());
+        rename("新名稱.txt").unwrap();
+        assert_eq!(q("w", "c", "selected").unwrap()[0]["name"], "新名稱.txt");
+        db.execute("INSERT INTO conversations(id,workspace_id,model,revision_id,source_workspace_ids) VALUES('e','x','t','e','[\"w\"]')", []).unwrap();
+        let share = |enabled: bool| query(&db, &root, serde_json::from_value(json!({
+            "workspace":"w","kind":"file","action":"share","id":id,"enabled":enabled
+        })).unwrap()).unwrap();
+        assert!(q("x", "e", "add").is_err());
+        assert_eq!(q("x", "e", "picker").unwrap(), json!([]));
+        share(true);
+        assert_eq!(q("x", "e", "picker").unwrap()[0]["external"], true);
+        assert_eq!(q("x", "e", "selected").unwrap(), json!([]));
+        assert!(q("x", "e", "delete").is_err());
+        q("x", "e", "add").unwrap();
+        assert_eq!(q("x", "e", "selected").unwrap()[0]["id"], id);
+        share(false);
+        assert_eq!(q("x", "e", "selected").unwrap(), json!([]));
+        assert_eq!(q("w", "c", "selected").unwrap()[0]["id"], id);
         assert!(q("x", "c", "delete").is_err());
         q("w", "d", "add").unwrap();
         q("w", "c", "remove").unwrap();

@@ -6,7 +6,7 @@ import { Attachments } from "./Attachments";
 import { memo, useCallback, useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { Badge, Button, EmptyState, IconButton, Kbd } from "../../ui/primitives";
-import { Menu, MenuItem, MenuLabel, MenuSeparator, Select } from "../../ui/overlay";
+import { Menu, MenuItem, MenuSeparator, Select } from "../../ui/overlay";
 import { MarkdownBody } from "../../ui/markdown";
 import { shouldLoadReasoning, sliceReasoningSegment, sortToolEvents } from "../../lib/chat-state";
 import { formatCount, formatMessageTime, modelShortName, parseSources } from "../../lib/utils";
@@ -288,7 +288,7 @@ function Composer({ app }: { app: AppController }) {
     && (app.chatRequestOwner.conversationId
       ? app.chatRequestOwner.conversationId === conversation?.id
       : Boolean(app.chatRequestOwner.noteId && app.chatRequestOwner.noteId === app.selectedNote?.id));
-  const sourceWorkspaces = (app.bootstrap?.workspaces ?? []).filter((workspace) => workspace.id !== app.workspaceId);
+
   const tavilyReady = Boolean(app.bootstrap?.settings.credentials.tavily.configured);
   const webDisabled = !tavilyReady && !(conversation ? conversation.web_enabled : app.preWebEnabled);
 
@@ -351,49 +351,13 @@ function Composer({ app }: { app: AppController }) {
               active={conversation ? Boolean(conversation.web_enabled) : app.preWebEnabled}
               disabled={webDisabled}
               disabledReason={webDisabled ? "需先在「設定」完成 Tavily 憑證" : undefined}
-              title={!tavilyReady ? "需先在「設定」完成 Tavily 憑證" : conversation?.web_enabled ? "本對話允許公開網路搜尋；點擊停用" : app.preWebEnabled ? "新對話預設啟用網路搜尋；點擊停用" : "網路搜尋關閉；明確要求時需逐次同意"}
+              title={conversation?.web_enabled ? "本對話允許公開網路搜尋；點擊停用" : !tavilyReady ? "需先在「設定」完成 Tavily 憑證" : !conversation && app.preWebEnabled ? "新對話預設啟用網路搜尋；點擊停用" : "網路搜尋關閉；明確要求時需逐次同意"}
               onClick={() => conversation
                 ? void app.updateConversation({ webEnabled: !conversation.web_enabled })
                 : app.setPreWebEnabled((value) => !value)}
             />
           )}
-          {import.meta.env.MODE === "native" ? <Attachments app={app} /> : conversation && Boolean(conversation.notes_enabled) && !conversation.note_id && sourceWorkspaces.length > 0 && (
-            <Menu
-              ariaLabel="參照其他工作區"
-              icon={<Layers size={13} strokeWidth={2} aria-hidden="true" />}
-              label="來源"
-              title="選擇要參照的其他工作區"
-              align="start"
-              placement="up"
-              width={224}
-              triggerClassName="chip menu-chip"
-              viewportBounded
-            >
-              {(close) => <>
-                <MenuLabel>參照其他工作區（{app.selectedSources.length}）</MenuLabel>
-                {sourceWorkspaces.map((workspace) => {
-                  const checked = app.selectedSources.includes(workspace.id);
-                  return (
-                    <MenuItem
-                      key={workspace.id}
-                      icon={checked ? <Check size={15} strokeWidth={2.4} aria-hidden="true" /> : undefined}
-                      onClick={() => {
-                        app.setSelectedSources((current) => (
-                          checked ? current.filter((id) => id !== workspace.id) : [...current, workspace.id]
-                        ));
-                        close();
-                        void app.updateConversation({});
-                      }}
-                    >
-                      {workspace.name}
-                    </MenuItem>
-                  );
-                })}
-                <MenuSeparator />
-                <MenuItem onClick={() => { close(); void app.updateConversation({}); }}>套用來源</MenuItem>
-              </>}
-            </Menu>
-          )}
+          {import.meta.env.MODE === "native" && <Attachments app={app} />}
         </div>
         <div className="composer-actions">
           <span className="composer-hint">{mobileInput || isAndroid

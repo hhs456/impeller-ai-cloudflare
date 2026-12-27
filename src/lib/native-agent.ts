@@ -610,16 +610,6 @@ async function getWorkspaceNotes(workspaceId: string) {
   return localApi<{ notes: Array<Record<string, unknown>> }>(`/api/workspaces/${encodeURIComponent(workspaceId)}/notes`);
 }
 
-function permittedWorkspaceIds(conversation: Record<string, unknown>) {
-  const value = conversation.source_workspace_ids ?? conversation.sourceWorkspaceIds;
-  let sources: unknown[] = [];
-  if (Array.isArray(value)) sources = value;
-  else if (typeof value === "string") {
-    try { const decoded = JSON.parse(value) as unknown; if (Array.isArray(decoded)) sources = decoded; } catch { /* Invalid local scope grants no extra workspace. */ }
-  }
-  return [...new Set([conversation.workspace_id, ...sources].filter((id): id is string => typeof id === "string" && id.length > 0))];
-}
-
 async function dispatchTool(payload: NativeToolCall): Promise<NativeToolResult> {
   const { toolCall, conversationId, userContent, conversation } = payload;
   let rawArgs: Record<string, unknown>;
@@ -725,25 +715,22 @@ async function dispatchTool(payload: NativeToolCall): Promise<NativeToolResult> 
         return { content: jsonResult({ conversations: rows.slice(0, 100), hasMore: rows.length > 100 }), toolEvent: { name: toolCall.name, status: "完成" } };
       }
       case "list_workspace_notes": {
+        if (args.workspaceId !== conversation.workspace_id) throw new Error("僅可列出目前工作區的筆記");
         const result = await getWorkspaceNotes(String(args.workspaceId));
         const rows = (result.notes ?? []).map(({ body: _body, ...note }) => note);
         return { content: jsonResult({ notes: rows.slice(0, 100), hasMore: rows.length > 100 }), toolEvent: { name: toolCall.name, status: "完成" } };
       }
       case "read_note": {
-        const allowed = permittedWorkspaceIds(conversation);
+        const workspaceId = conversation.workspace_id;
+        if (typeof workspaceId !== "string" || !workspaceId) throw new Error("找不到目前工作區");
         const target = String(args.note ?? "").trim();
-        const candidates: Array<Record<string, unknown>> = [];
-        for (const workspaceId of allowed.slice(0, 20)) {
-          const result = await getWorkspaceNotes(workspaceId);
-          candidates.push(...(result.notes ?? []).filter((note) => note.id === target || note.path === target || note.title === target));
-          if (candidates.length > 1) break;
-        }
+        const { notes } = await getWorkspaceNotes(workspaceId);
+        const candidates = notes.filter(note => note.workspace_id === workspaceId &&
+          (note.id === target || note.path === target || note.title === target));
         if (!candidates.length) return { content: `允許的工作區中找不到「${target}」。`, toolEvent: { name: toolCall.name, status: "沒有找到" } };
         if (candidates.length > 1) return { content: `筆記名稱不唯一，請先詢問選擇路徑：${candidates.map((note) => note.path).join("、")}`, toolEvent: { name: toolCall.name, status: "需要指定筆記" } };
         const note = candidates[0]!;
-        const current = await localApi<{ note: Record<string, unknown> }>(`/api/notes/${encodeURIComponent(String(note.id))}`);
-        if (current.note.version !== note.version) return { content: "筆記已變更，請重新搜尋後再讀取。", toolEvent: { name: toolCall.name, status: "筆記已變更" } };
-        const body = String(current.note.body ?? "");
+        const body = String(note.body ?? "");
         const offset = Math.max(0, Math.min(body.length, Number.isInteger(args.offset) ? Number(args.offset) : 0));
         const chunk = body.slice(offset, offset + 4000);
         const nextOffset = offset + chunk.length;

@@ -1,30 +1,30 @@
 import { useEffect, useRef, useState } from "react";
 import { restoreWork } from "../../lib/restore-work";
 import { Channel, invoke } from "@tauri-apps/api/core";
-import { Download, FileText, Image, Layers, Paperclip, Trash2 } from "lucide-react";
+import { Check, Download, FileText, Image, Layers, Paperclip, Pencil, Trash2 } from "lucide-react";
 import type { AppController } from "../../lib/useApp";
-import { Dialog } from "../../ui/overlay";
+import { Dialog, Menu, MenuItem, MenuLabel } from "../../ui/overlay";
 import { Button, IconButton } from "../../ui/primitives";
 import { defaults } from "../FileLimits";
 import "./attachments.css";
 
 type Usage = { local: number; cloud?: { used:number; at:number; percent:number } };
 type Selected = { workspace:string; id:string; name:string; kind:string };
-type Row = { state:string; created:string; id: string; name: string; selected: boolean; mime: string; size: number; references: number };
+type Row = { shared: boolean; external: boolean; state:string; created:string; id: string; name: string; selected: boolean; mime: string; size: number; references: number };
 const notify = () => window.dispatchEvent(new Event("attachments-changed"));
 const request = <T,>(queryData: Record<string, unknown>) => restoreWork.run(() => invoke<T>("workspace_files", { queryData }));
 const size = (n: number) => n >= 1e9 ? (n / 1e9).toFixed(2) + " GB" : n >= 1e6 ? (n / 1e6).toFixed(2) + " MB" : Math.ceil(n / 1000) + " KB";
 
-export function AttachmentList({ app, picker = false, workspace = app.workspaceId, kind = "file" }: {
-  app: AppController; picker?: boolean; workspace?: string; kind?: "file" | "note";
-}) {
+export function AttachmentList({ app }: { app: AppController }) {
+  const workspace = app.workspaceId;
+  const kind = "file";
   const conversation = app.selectedConversation?.id;
   const [usage, setUsage] = useState<Usage>();
   const [saving, setSaving] = useState("");
   const [rows, setRows] = useState<Row[]>([]);
   const [page, setPage] = useState(0);
   const [search, setSearch] = useState("");
-  const [sort, setSort] = useState(kind === "file" ? (picker ? "date" : "size") : "name");
+  const [sort, setSort] = useState("size");
   const [version, refresh] = useState(0);
   const [error, setError] = useState("");
   const [remove, setRemove] = useState<Row>();
@@ -40,7 +40,7 @@ export function AttachmentList({ app, picker = false, workspace = app.workspaceI
   }, []);
   useEffect(() => {
     let live = true;
-    if (!picker) void request<Usage>({workspace, kind, action: "usage"}).then(v => { if (live) setUsage(v); }).catch(() => {});
+    void request<Usage>({workspace, kind, action: "usage"}).then(v => { if (live) setUsage(v); }).catch(() => {});
     const timer = setTimeout(() => {
       void request<Row[]>({ workspace, conversation, kind, action: "list", offset: page * 50, search, sort })
         .then(data => { if (live) { setRows(data); setError(""); } })
@@ -54,34 +54,45 @@ export function AttachmentList({ app, picker = false, workspace = app.workspaceI
         setSaving(row.name);
         await restoreWork.run(() => invoke("export_file", { workspace, id: row.id }));
       }
-      else await request({ workspace, conversation, kind, action, id: row.id });
+      else if (action === "rename") {
+        const split = row.name.lastIndexOf(".");
+        const ext = row.name.slice(split);
+        const stem = await app.dialogs.prompt({
+          title: "重新命名檔案", label: "檔名（保留 " + ext + "）",
+          initialValue: row.name.slice(0, split), maxLength: 255 - ext.length
+        });
+        if (!stem?.trim() || stem.trim() + ext === row.name) return;
+        await request({ workspace, kind, action, id: row.id, name: stem.trim() + ext });
+      }
+      else if (action === "share") {
+        await request({ workspace, kind, action, id: row.id, enabled: !row.shared });
+        app.toast({ tone: "success", title: row.shared ? "已關閉共享並移除跨區引用" : "已開啟全域共享" });
+      } else await request({ workspace, conversation, kind, action, id: row.id });
       notify();
     } catch (cause) { setError(String(cause)); }
     finally { setSaving(""); setRemove(undefined); }
   }
   return <section className="attachment-list">
     <div className="attachment-row">
-      <input type="search" placeholder={kind === "file" ? "搜尋檔案" : "搜尋筆記"} value={search}
+      <input type="search" placeholder="搜尋檔案" value={search}
         onChange={e => { setSearch(e.target.value); setPage(0); }} />
-      {kind === "file" && <select aria-label="排序" value={sort} onChange={e => { setSort(e.target.value); setPage(0); }}>
+      <select aria-label="排序" value={sort} onChange={e => { setSort(e.target.value); setPage(0); }}>
         <option value="date">最新</option><option value="name">檔名</option><option value="size">最大</option>
-      </select>}
+      </select>
     </div>
     {saving && <p role="status"><progress /> 正在另存 {saving}</p>}
     {error && <p role="alert">{error}</p>}
-    {!error && !rows.length && <p>沒有符合的{kind === "file" ? "檔案" : "筆記"}</p>}
+    {!error && !rows.length && <p>沒有符合的檔案</p>}
     {rows.slice(0, 50).map(row => <div className="attachment-row" key={row.id}>
       {row.mime.startsWith("image/") ? <Image size={16} /> : <FileText size={16} />}
-      <label title={row.name}>
-        <input type="checkbox" disabled={!conversation || row.id === app.selectedConversation?.note_id}
-          checked={row.selected || row.id === app.selectedConversation?.note_id}
-          onChange={() => void act(row, row.selected ? "remove" : "add")} />
-        {row.name}{row.size > 0 && <small>　{size(row.size)}<br/>{row.created.slice(0, 10)} · {row.state === "missing" ? "待下載" : row.state === "local" ? "本機保存" : "可使用"}</small>}
-      </label>
-      {!picker && <>
-        <IconButton label="另存副本" icon={<Download size={15}/>} onClick={() => void act(row, "export")} />
-        <IconButton label="刪除檔案" icon={<Trash2 size={15}/>} onClick={() => setRemove(row)} />
-      </>}
+      <div className="file-info" title={row.name}>
+        {row.name}
+        <small>{size(row.size)} · {row.created.slice(0, 10)} · {row.state === "missing" ? "待下載" : row.state === "local" ? "本機保存" : "可使用"}</small>
+        <label><input type="checkbox" checked={row.shared} onChange={() => void act(row, "share")} />全域共享</label>
+      </div>
+      <IconButton label="重新命名檔案" icon={<Pencil size={15}/>} onClick={() => void act(row, "rename")} />
+      <IconButton label="另存副本" icon={<Download size={15}/>} onClick={() => void act(row, "export")} />
+      <IconButton label="刪除檔案" icon={<Trash2 size={15}/>} onClick={() => setRemove(row)} />
     </div>)}
     {(page > 0 || rows.length > 50) && <div className="attachment-row">
       <Button disabled={!page} onClick={() => setPage(page - 1)}>上一頁</Button>
@@ -106,6 +117,7 @@ export function Attachments({ app }: { app: AppController }) {
   const input = useRef<HTMLInputElement>(null);
   const [selected, setSelected] = useState<Selected[]>([]);
   const cid = app.selectedConversation?.id;
+  const isAndroid = /Android/i.test(navigator.userAgent);
   useEffect(() => {
     setSelected([]);
     if (!cid) return;
@@ -117,16 +129,12 @@ export function Attachments({ app }: { app: AppController }) {
     reload();
     window.addEventListener("attachments-changed",reload);
     return () => { live=false; window.removeEventListener("attachments-changed",reload); };
-  },[cid,app.workspaceId,app.selectedConversation?.source_workspace_ids]);
-  const [open, setOpen] = useState(false);
+  },[cid, app.workspaceId]);
   const [progress, setProgress] = useState("");
-  const [workspace, setWorkspace] = useState("");
-  const [kind, setKind] = useState<"file" | "note">("file");
   const limits = app.bootstrap?.settings.preferences.fileLimits ?? defaults;
   const current = app.workspaceId;
-  const active = workspace && app.selectedSources.includes(workspace) ? workspace : current;
   async function choose() {
-    if (!/Android/i.test(navigator.userAgent)) { input.current?.click(); return; }
+    if (!isAndroid) { input.current?.click(); return; }
     const conversation = app.selectedConversation?.id ?? await app.newConversation();
     if (!conversation) return;
     setProgress("選取並讀取檔案…");
@@ -174,41 +182,76 @@ export function Attachments({ app }: { app: AppController }) {
   return <>
     <input hidden type="file" multiple ref={input} accept=".txt,.md,.csv,.json,.jpg,.jpeg,.png,.webp"
       onChange={e => { const files=Array.from(e.target.files ?? []); e.target.value = ""; run(() => importFiles(files)); }} />
-    <IconButton label="匯入並引用檔案" icon={<Paperclip size={16}/>} disabled={!!progress || app.chatLoading}
-      onClick={() => run(choose)} />
+    <button type="button" className="chip" aria-label="匯入並引用檔案" title="匯入並引用檔案" disabled={!!progress || app.chatLoading}
+      onClick={() => run(choose)}><Paperclip size={13}/></button>
     {progress && <small role="status">{progress}</small>}
-    <button type="button" className="chip" disabled={!app.selectedConversation} onClick={() => setOpen(true)}>
-      <Layers size={13} />來源{selected.length > 0 && " (" + selected.length + ")"}
-    </button>
-    {open && <Dialog title="來源" onClose={() => setOpen(false)} footer={<Button onClick={() => setOpen(false)}>完成</Button>}>
-      <p>勾選後立即套用至目前對話。取消勾選會保留原始資料。</p>
-      <div className="attachment-scopes">
-        {selected.map(row => <Button key={row.kind + row.id} size="sm" onClick={() => {
-          void request({ ...row, conversation:cid, action:"remove" }).then(notify)
-            .catch(e => app.toast({tone:"warning", title:String(e)}));
-        }}>{row.name} ×</Button>)}
-      </div>
-      <p>工作區範圍 · 取消工作區會一併移除其中的引用</p>
-      <div className="attachment-scopes">
-        {app.bootstrap?.workspaces.map(w => <label key={w.id}>
-          <input type="checkbox" disabled={current === w.id} checked={current === w.id || app.selectedSources.includes(w.id)}
-            onChange={e => {
-              const ids = e.target.checked ? [...app.selectedSources, w.id] : app.selectedSources.filter(id => id !== w.id);
-              app.setSelectedSources(ids);
-              void app.updateConversation({ sourceWorkspaceIds: ids }).then(notify);
-              setWorkspace(e.target.checked ? w.id : current);
-            }} />{w.name}
-        </label>)}
-      </div>
-      <div className="attachment-row">
-        <select aria-label="工作區" value={active} onChange={e => setWorkspace(e.target.value)}>
-          {app.bootstrap?.workspaces.filter(w => current === w.id || app.selectedSources.includes(w.id)).map(w =>
-            <option key={w.id} value={w.id}>{w.name}</option>)}
-        </select>
-        <Button disabled={kind === "note"} onClick={() => setKind("note")}>筆記</Button>
-        <Button disabled={kind === "file"} onClick={() => setKind("file")}>檔案</Button>
-      </div>
-      <AttachmentList key={active + kind} app={app} picker workspace={active} kind={kind} />
-    </Dialog>}
+    {cid && <Menu key={cid} ariaLabel="來源" title="來源" icon={<Layers size={13} />}
+      label={isAndroid ? undefined : selected.length ? `來源 (${selected.length})` : "來源"}
+      align="start" placement="up" width={300} viewportBounded panelClassName="source-menu"
+      triggerClassName={selected.length ? "chip is-on" : "chip"}>
+      {() => <SourcePicker workspace={current} conversation={cid} anchor={app.selectedConversation?.note_id} />}
+    </Menu>}
   </>;
+}
+
+type PickerProps = { workspace: string; conversation: string; anchor?: string | null };
+
+function SourcePicker(props: PickerProps) {
+  const [search, setSearch] = useState("");
+  return <>
+    <input type="search" placeholder="搜尋來源…" aria-label="搜尋來源" value={search}
+      onChange={event => setSearch(event.target.value)} />
+    <SourceGroup {...props} key={"note" + search} kind="note" search={search} />
+    <SourceGroup {...props} key={"file" + search} kind="file" search={search} />
+  </>;
+}
+
+function SourceGroup({ workspace, conversation, anchor, kind, search }: PickerProps & {
+  kind: "file" | "note"; search: string;
+}) {
+  const [rows, setRows] = useState<Row[]>([]);
+  const [page, setPage] = useState(0);
+  const [version, refresh] = useState(0);
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    let live = true;
+    const timer = setTimeout(() => {
+      void request<Row[]>({ workspace, conversation, kind, action: "picker", search, sort: "name", offset: page * 50 })
+        .then(data => { if (live) { setRows(data); setError(""); } })
+        .catch(e => { if (live) { setError(String(e)); setRows([]); } });
+    }, search ? 150 : 0);
+    return () => { live = false; clearTimeout(timer); };
+  }, [workspace, conversation, kind, search, page, version]);
+  async function toggle(row: Row) {
+    setBusy(true);
+    try {
+      await request({ workspace, conversation, kind, id: row.id, action: row.selected ? "remove" : "add" });
+      setRows(list => list.map(item => item.id === row.id ? { ...item, selected: !row.selected } : item));
+      if (page > 0 || rows.length > 50) refresh(v => v + 1);
+      setError("");
+      notify();
+    } catch (e) { setError(String(e)); }
+    finally { setBusy(false); }
+  }
+  return <section>
+    <MenuLabel>{kind === "file" ? "檔案" : "筆記"}</MenuLabel>
+    {error && <button type="button" className="menu-item" onClick={() => refresh(v => v + 1)}>{error} · 重試</button>}
+    {!error && !rows.length && <small>無符合項目</small>}
+    <div className="source-results">
+      {rows.slice(0, 50).map(row => {
+        const fixed = kind === "note" && row.id === anchor;
+        const checked = fixed || row.selected;
+        return <button key={row.id} type="button" role="menuitemcheckbox" aria-checked={checked}
+          className="menu-item" disabled={busy || fixed} onClick={() => void toggle(row)}>
+          <Check size={14} aria-hidden style={{ visibility: checked ? "visible" : "hidden" }} />
+          <span>{row.name}</span>{row.external && <small>共享</small>}
+        </button>;
+      })}
+    </div>
+    {(page > 0 || rows.length > 50) && <div className="source-pages">
+      <MenuItem disabled={!page} onClick={() => setPage(page - 1)}>上一頁</MenuItem>
+      <MenuItem disabled={rows.length <= 50} onClick={() => setPage(page + 1)}>下一頁</MenuItem>
+    </div>}
+  </section>;
 }

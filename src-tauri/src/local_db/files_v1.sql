@@ -28,12 +28,6 @@ CREATE TABLE IF NOT EXISTS orphan_files(
 CREATE TRIGGER IF NOT EXISTS collect_workspace_files BEFORE DELETE ON workspace_files BEGIN
  INSERT OR IGNORE INTO orphan_files VALUES(OLD.workspace_id,OLD.id,OLD.sha256);
 END;
-CREATE TRIGGER IF NOT EXISTS restrict_sources AFTER UPDATE OF source_workspace_ids, workspace_id ON conversations BEGIN
- DELETE FROM conversation_note_sources WHERE conversation_id=NEW.id AND EXISTS
- (SELECT 1 FROM notes WHERE id=conversation_note_sources.note_id AND workspace_id<>NEW.workspace_id AND workspace_id NOT IN (SELECT value FROM json_each(NEW.source_workspace_ids)));
- DELETE FROM conversation_file_sources WHERE conversation_id=NEW.id AND EXISTS
- (SELECT 1 FROM workspace_files WHERE id=conversation_file_sources.file_id AND workspace_id<>NEW.workspace_id AND workspace_id NOT IN (SELECT value FROM json_each(NEW.source_workspace_ids)));
-END;
 CREATE TRIGGER IF NOT EXISTS invalidate_deleted_file AFTER UPDATE OF deleted_at ON workspace_files
  WHEN NEW.deleted_at IS NOT NULL BEGIN
  DELETE FROM conversation_file_sources WHERE file_id=NEW.id;

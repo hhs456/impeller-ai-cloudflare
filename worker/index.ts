@@ -1262,11 +1262,7 @@ async function handleChat(request: Request, env: Env, context: AppContext, ident
     }
     if (!anchor) return failBeforeStream(error("筆記對話已失去有效的錨定筆記，請重新選取筆記。", 409));
   }
-  let requested: unknown;
-  try { requested = JSON.parse(conversation.source_workspace_ids || "[]") as unknown; }
-  catch { return failBeforeStream(error("對話的來源工作區設定無效。", 409)); }
-  const requestedIds = Array.isArray(requested) ? requested.filter((value): value is string => typeof value === "string") : [];
-  const allowedIds = [...new Set([conversation.workspace_id, ...requestedIds])];
+  const allowedIds = [conversation.workspace_id];
   let permittedIds: string[] = [];
   if (allowedIds.length) {
     try {
@@ -1906,6 +1902,9 @@ async function handleChat(request: Request, env: Env, context: AppContext, ident
                     result = JSON.stringify({ selected: true, messageId, answerId });
                     emitTool(call.name, "已切換回答版本", answerId, traceId, order);
                   }
+                } else if (call.name === "list_workspace_notes" && args.workspaceId !== conversation.workspace_id) {
+                  result = "僅可列出目前工作區的筆記。";
+                  emitTool(call.name, "範圍受限", undefined, traceId, order);
                 } else if (["list_workspaces", "list_conversations", "create_workspace", "update_workspace",
                   "create_conversation", "update_conversation", "update_ai_preferences", "list_workspace_notes"].includes(call.name)) {
                   const managed = await executeAgentWorkspaceTool(env, identity.ownerId, call.name as AgentWorkspaceToolName, args, Boolean(tavilyKey));
@@ -3406,9 +3405,7 @@ async function routeApi(request: Request, env: Env, context: AppContext, identit
       const model = catalog.find((item) => item.id === proposalModel);
       if (!model?.contextLength) return error("模型目錄未提供可驗證的上下文上限，已停止此次提案。", 422);
       const maxTokens = Math.max(1, Math.min(4096, model.maxCompletionTokens ?? 4096));
-      const sourceIds = selectedConversation ? JSON.parse(selectedConversation.source_workspace_ids || "[]") as unknown : [];
-      const requestedIds = Array.isArray(sourceIds) ? sourceIds.filter((value): value is string => typeof value === "string") : [];
-      const allowedIds = [...new Set([note.workspace_id, ...requestedIds])];
+      const allowedIds = [note.workspace_id];
       const owned = await env.DB.prepare(`SELECT id FROM workspaces WHERE owner_id = ? AND id IN (${allowedIds.map(() => "?").join(",")})`)
         .bind(identity.ownerId, ...allowedIds).all<{ id: string }>();
       const permittedIds = owned.results.map((row) => row.id);
@@ -3889,11 +3886,8 @@ async function routeApi(request: Request, env: Env, context: AppContext, identit
       || input.sourceWorkspaceIds.some((id) => typeof id !== "string" || !id.trim())
       || new Set(input.sourceWorkspaceIds).size !== input.sourceWorkspaceIds.length)) return error("來源工作區清單格式無效。", 400);
     if (input?.webEnabled && !(await credentialStatuses(env, identity.ownerId)).tavily.configured) return error("尚未設定並測試 Tavily Key，無法啟用網路搜尋。");
-    const ids = [...new Set([...(input?.sourceWorkspaceIds ?? []), existing.workspace_id])].filter((value) => typeof value === "string");
-    const valid = await env.DB.prepare(`SELECT id FROM workspaces WHERE owner_id = ? AND id IN (${ids.map(() => "?").join(",")})`)
-      .bind(identity.ownerId, ...ids).all<{ id: string }>();
-    if (valid.results.length !== ids.length) return error("來源清單含有不存在或無權存取的工作區。", 400);
-    const safeSourceIds = valid.results.map((row) => row.id).filter((id) => id !== existing.workspace_id);
+    if (input?.sourceWorkspaceIds?.length) return error("僅能檢索目前工作區。", 400);
+    const safeSourceIds: string[] = [];
     await env.DB.prepare(`UPDATE conversations SET title = coalesce(?, title), subtitle = coalesce(?, subtitle), model = coalesce(?, model),
       notes_enabled = coalesce(?, notes_enabled), web_enabled = coalesce(?, web_enabled), source_workspace_ids = ?, updated_at = datetime('now')
       WHERE id = ? AND owner_id = ?`).bind(

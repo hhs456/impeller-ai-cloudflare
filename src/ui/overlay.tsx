@@ -135,7 +135,7 @@ export function Menu({
     if (!rect) return;
     const containerRect = wrap.current?.closest<HTMLElement>(".chat-panel")?.getBoundingClientRect();
     const rightEdge = Math.min(window.innerWidth - 8, containerRect?.right ?? window.innerWidth - 8);
-    const left = Math.min(rect.left, rightEdge - 1);
+    const left = Math.max(8, containerRect?.left ?? 8, Math.min(rect.left, rightEdge - width));
     const panelWidth = Math.max(1, Math.min(width, rightEdge - left));
     setBoundedPosition({
       position: "fixed",

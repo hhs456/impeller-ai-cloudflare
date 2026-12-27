@@ -39,15 +39,6 @@ export function formatMessageTime(value?: string) {
   return date.toLocaleString("zh-TW", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" });
 }
 
-export function parseSourceIds(value?: string) {
-  try {
-    const parsed = value ? (JSON.parse(value) as unknown) : [];
-    return Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === "string") : [];
-  } catch {
-    return [];
-  }
-}
-
 export function diffPreview(before: string, after: string): DiffLine[] {
   const oldLines = before.split("\n");
   const newLines = after.split("\n");
