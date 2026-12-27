@@ -103,6 +103,9 @@ impl Edits {
         for (row, decision) in originals.iter().zip(choice.map_or(&[][..], |(_, c)| c)) {
             if row["deletion"] == true {
                 deletions::resolve(tx, row, *decision, &token)?;
+                if row["pendingChat"] == true {
+                    deletions::stage_chat(tx, row)?;
+                }
                 continue;
             }
             let id = row["id"].as_str().ok_or(Error::Invalid)?;
@@ -248,6 +251,12 @@ fn review_conversations(
             })?
             .collect::<Result<Vec<_>, _>>()?
             .join("\n");
+        if local.is_some() && !unsafe_local && changes.iter().any(|o|
+            o.resource_type == "conversation" && matches!(o.change, Change::Tombstone))
+        {
+            // The deletion preview owns this choice, including empty conversations.
+            continue;
+        }
         if unsafe_local
             || local.is_none()
             || changes.iter().any(|o| {

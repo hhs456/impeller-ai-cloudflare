@@ -41,6 +41,71 @@ pub(in crate::local_db::sync_bundle) fn order(
     Ok(())
 }
 
+// Only acknowledge identical, complete chat deletions. A workspace cascade
+// or any pending edits outside the deletion group must still be reviewed.
+pub(in crate::local_db::sync_bundle) fn matching_deletes(
+    tx: &Transaction<'_>,
+    ops: &[Operation],
+) -> Result<HashSet<String>, Error> {
+    let mut matched = HashSet::new();
+    for op in ops
+        .iter()
+        .filter(|o| o.resource_type == "conversation" && matches!(o.change, Change::Tombstone))
+    {
+        let cid = &op.resource_id;
+        let Some(group) = &op.group_id else { continue };
+        let local: Option<String> = tx.query_row(
+            "SELECT group_id FROM sync_outbox WHERE resource_type='conversation' AND resource_id=?1
+             AND group_id IS NOT NULL AND json_extract(payload_json,'$.deleted')=1
+             AND NOT EXISTS(SELECT 1 FROM conversations WHERE id=?1)",
+            [cid], |r| r.get(0)).optional()?;
+        let Some(local) = local else { continue };
+        let mut stmt = tx.prepare(
+            "SELECT resource_type,resource_id,scope_id,base_revision_id,
+            group_id IS ?2 AND json_extract(payload_json,'$.deleted') IS 1 FROM sync_outbox
+            WHERE group_id=?2 OR (resource_type='conversation' AND resource_id=?1)
+            OR (resource_type IN ('message','ai_call') AND scope_id=?1)",
+        )?;
+        let mut keys = HashSet::new();
+        let mut rows = stmt.query(params![cid, local])?;
+        while let Some(row) = rows.next()? {
+            if !row.get::<_, bool>(4)? {
+                return Err(blocked(tx, op)?);
+            }
+            let key: (String, String, String, Option<String>) =
+                (row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?);
+            if !keys.insert(key) {
+                return Err(Error::Conflict);
+            }
+        }
+        for o in ops.iter().filter(|o| o.group_id.as_ref() == Some(group)) {
+            let related = match o.resource_type.as_str() {
+                "conversation" => &o.resource_id == cid,
+                "message" | "ai_call" => &o.scope_id == cid,
+                _ => false,
+            };
+            if !related
+                || !matches!(o.change, Change::Tombstone)
+                || o.base_revision_id.is_none()
+                || !keys.remove(&(
+                    o.resource_type.clone(),
+                    o.resource_id.clone(),
+                    o.scope_id.clone(),
+                    o.base_revision_id.clone(),
+                ))
+            {
+                return Err(blocked(tx, op)?);
+            }
+            matched.insert(o.op_id.clone());
+        }
+        if !keys.is_empty() {
+            return Err(blocked(tx, op)?);
+        }
+        tx.execute("DELETE FROM sync_outbox WHERE group_id=?1", [local])?;
+    }
+    Ok(matched)
+}
+
 pub(super) fn review(
     tx: &Transaction<'_>,
     ops: &[Operation],
@@ -66,14 +131,17 @@ pub(super) fn review(
             _ => (),
         }
     }
-    for op in ops
-        .iter()
-        .filter(|o| o.resource_type == "message" && matches!(o.change, Change::Tombstone))
-    {
-        let cid = &op.scope_id;
-        let Some(ids) = deleted.remove(cid.as_str()) else {
+    for op in ops.iter().filter(|o| {
+        matches!(o.change, Change::Tombstone)
+            && (o.resource_type == "conversation"
+                || (o.resource_type == "message" && !chats.contains(&o.scope_id)))
+    }) {
+        let whole = op.resource_type == "conversation";
+        let cid = if whole { &op.resource_id } else { &op.scope_id };
+        let ids = deleted.remove(cid.as_str()).unwrap_or_default();
+        if !whole && ids.is_empty() {
             continue;
-        };
+        }
         let Some(chat) = conversation_by_id(tx, cid).map_err(|_| Error::Invalid)? else {
             continue;
         };
@@ -108,7 +176,8 @@ pub(super) fn review(
             line.push_str(&format!("\n{}", m.get::<_, String>(2)?));
             lines.push(line);
         }
-        if count == 0 {
+        let pending = whole && tx.prepare("SELECT 1 FROM sync_outbox WHERE resource_type='conversation' AND resource_id=?1")?.exists([cid])?;
+        if count == 0 && !pending {
             continue;
         }
         let archive = workspaces.contains(workspace);
@@ -120,10 +189,30 @@ pub(super) fn review(
             "刪除以下訊息"
         };
         let title = chat["title"].as_str().ok_or(Error::Invalid)?;
-        rows.push(json!({"conversation":true,"deletion":true,"archiveOnly":archive,"workspace_id":workspace,"id":cid,
+        if pending {
+            lines.insert(0, format!("本機對話：{title}（有尚未上傳的設定變更）"));
+        }
+        rows.push(json!({"pendingChat":pending,"chatRevision":crate::local_db::conversation_revision(tx,cid).map_err(|_|Error::Invalid)?,"conversation":true,"deletion":true,"archiveOnly":archive,"workspace_id":workspace,"id":cid,
             "path":format!("{title} · {action}（本機 {count} 則）"),"body":lines.join("\n\n"),
             "remoteBody":action,"remoteRevision":op.new_revision_id,"revisions":revisions,"updated":chat["updated_at"]}));
     }
+    Ok(())
+}
+
+pub(super) fn stage_chat(tx: &Transaction<'_>, row: &Value) -> Result<(), Error> {
+    let cid = row["id"].as_str().ok_or(Error::Invalid)?;
+    let base: Option<String> = tx.query_row(
+        "SELECT base_revision_id FROM sync_outbox WHERE resource_type='conversation' AND resource_id=?1 ORDER BY rowid LIMIT 1",
+        [cid], |r| r.get(0))?;
+    let base = base.ok_or(Error::Conflict)?;
+    tx.execute(
+        "UPDATE conversations SET revision_id=?2 WHERE id=?1",
+        params![cid, base],
+    )?;
+    tx.execute(
+        "DELETE FROM sync_outbox WHERE resource_type='conversation' AND resource_id=?1",
+        [cid],
+    )?;
     Ok(())
 }
 

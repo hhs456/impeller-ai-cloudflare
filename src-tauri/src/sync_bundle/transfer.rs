@@ -372,6 +372,7 @@ mod tests {
                 r.get(0)
             })
             .unwrap();
+        crate::local_db::update_conversation(&b.connection.lock().unwrap(), &copy, Some(r#"{"title":"pending"}"#), false).unwrap();
         crate::local_db::delete_conversation(&a.connection.lock().unwrap(), &copy).unwrap();
         upload(&a, "test", &remote).unwrap();
         let Err(Error::NoteConflict(token, _)) = pull(None) else {
@@ -388,6 +389,37 @@ mod tests {
                 .exists([copy])
                 .unwrap()
         );
+        let workspace: String = a.connection.lock().unwrap().query_row(
+            "SELECT workspace_id FROM conversations WHERE id=?1", [&cid], |r| r.get(0)
+        ).unwrap();
+        let empty = crate::local_db::create_conversation(
+            &a.connection.lock().unwrap(),
+            Some(&serde_json::json!({"workspaceId":workspace}).to_string()), false,
+        ).unwrap()["conversation"]["id"].as_str().unwrap().to_owned();
+        upload(&a, "test", &remote).unwrap();
+        pull(None).unwrap();
+        crate::local_db::update_conversation(
+            &b.connection.lock().unwrap(), &empty, Some(r#"{"title":"keep-empty"}"#), false,
+        ).unwrap();
+        crate::local_db::delete_conversation(&a.connection.lock().unwrap(), &empty).unwrap();
+        upload(&a, "test", &remote).unwrap();
+        let Err(Error::NoteConflict(token, items)) = pull(None) else {
+            panic!("missing empty chat deletion preview")
+        };
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["pendingChat"], true);
+        pull(Some((&token, &[Choice::Local]))).unwrap();
+        assert_eq!(upload(&b, "test", &remote).unwrap(), Outcome::Uploaded(1));
+        download::download(&a, "test", &remote, &dataset, None).unwrap();
+        assert!(a.connection.lock().unwrap().prepare(
+            "SELECT 1 FROM conversations WHERE title LIKE 'keep-empty%' AND id<>?1"
+        ).unwrap().exists([empty]).unwrap());
+        for device in [&a, &b] {
+            crate::local_db::delete_conversation(&device.connection.lock().unwrap(), &cid).unwrap();
+        }
+        upload(&a, "test", &remote).unwrap();
+        pull(None).unwrap();
+        assert_eq!(upload(&b, "test", &remote).unwrap(), Outcome::Empty);
     }
 
     fn preference_review() {
