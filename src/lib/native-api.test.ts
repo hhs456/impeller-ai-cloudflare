@@ -193,8 +193,12 @@ describe("native chat stream transport", () => {
     await Promise.resolve();
     await Promise.resolve();
     const input = JSON.parse(invokeMock.mock.calls.find(([command]) => command === "native_chat_stream")![1].input);
-    expect(input.tools).toHaveLength(23);
-    for (const name of ["rename_note", "transfer_notes"]) {
+    expect(input.tools).toHaveLength(32);
+    for (const name of ["search_notes_keyword", "search_notes_by_tag", "get_note_outline", "read_note_section", "list_note_history", "read_note_history", "get_local_status"]) {
+      expect(input.tools).toContainEqual(expect.objectContaining({ function: expect.objectContaining({ name }) }));
+      expect(input.toolPolicies[name]).toMatchObject({ write: false, capability: "notes" });
+    }
+    for (const name of ["rename_note", "transfer_notes", "batch_move_notes", "manage_folder"]) {
       expect(input.toolPolicies[name]).toMatchObject({ write: true, capability: "notes" });
     }
     expect(body).not.toContain("native_tool_call");

@@ -1,15 +1,22 @@
 import { AGENT_OPERATION_CATALOG, findAgentOperations, sanitizeAgentUIContext, type AgentOperation } from "../../worker/agent-operations";
-import { TOOL_CATALOG } from "../../worker/capabilities";
-import { isAgentWriteTool } from "../../worker/agent-actions";
+import { nativeTools, isNativeWriteTool } from "./native-tools";
 
 const entries = [
+  ["files.move", "批次移動筆記", "檔案", "筆記 → 管理 → 勾選筆記 → 移動 → 選目的地，預覽並確認。AI 限 20 篇，同名衝突整批取消。", "batch_move_notes"],
+  ["history.list", "查詢筆記歷程", "編輯", "筆記操作 → 修改歷程，核對版本與日期。AI 每頁最多 30 筆。", "list_note_history"],
+  ["history.read", "閱讀歷史版本", "編輯", "筆記操作 → 修改歷程 → 選版本預覽。AI 只讀舊版，還原須自行確認。", "read_note_history"],
+  ["settings.status", "查詢向量索引、模型、用量與同步紀錄", "對話", "詢問本機狀態。可從頂欄設定 → 索引管理核對向量，展開訊息用量核對費用。上次同步紀錄不能代表雲端現況。", "get_local_status"],
+  ["notes.keyword", "關鍵字搜尋筆記", "對話", "輸入要查的關鍵字，最多五篇，不需向量。也可用頂欄搜尋。", "search_notes_keyword"],
+  ["notes.tag", "依標籤搜尋筆記", "對話", "指定標籤正名或別名，最多五篇。可在檔案 → 標籤核對，索引未就緒先到設定重建。", "search_notes_by_tag"],
+  ["notes.outline", "取得筆記大綱", "對話", "指定筆記路徑，請 AI 列出前 100 個 Markdown # 標題、行號與版本。無標題可從檔案開啟正文。", "get_note_outline"],
+  ["notes.section", "讀取筆記章節", "對話", "先取得大綱，再指定標題行號，含子節最多 8000 字。版本變動重取大綱，也可從檔案開啟正文。", "read_note_section"],
   ["notes.rename", "重新命名、移動路徑", "編輯", "筆記操作 → 重新命名或移動路徑。先儲存，若 Wiki 指向衝突請改用其他名稱。", "rename_note"],
   ["notes.transfer", "跨工作區移轉筆記", "編輯", "筆記操作 → 移至其他工作區 → 選目標 → 確認並移動。檢查錨定對話與連結影響，衝突時取消。跨區複製可在支援工具的對話中提出。", "transfer_notes"],
   ["notes.copy", "另存筆記副本", "編輯", "筆記操作 → 另存草稿副本，使用未占用的路徑。"],
   ["notes.format", "Markdown 格式、復原、重做及預覽", "編輯", "選取正文，用工具列套用標題、粗斜體、引用、程式碼或清單，使用復原、重做與縮排。按儲存或儲存並檢視。衝突先另存草稿副本。"],
   ["notes.wiki", "Wiki 連結、別名、反向連結與標籤", "編輯", "輸入 [[筆記名稱]]，儲存並檢視後點連結。同名請選路徑。展開連結與標籤查看反向連結或新增標籤。"],
-  ["notes.history", "修改歷程與還原版本", "編輯", "先儲存，再開筆記操作 → 修改歷程，選版本核對內容後確認還原。過期時重新開啟歷程。"],
-  ["files.folder", "新增資料夾與路徑", "檔案", "筆記 → 新增路徑，可用 / 分層。路徑重複請改名。"],
+  ["notes.history", "修改歷程與還原版本", "編輯", "先儲存，再開筆記操作 → 修改歷程，選版本核對內容後確認還原。AI 可查詢與閱讀，不能代為還原。過期時重新開啟歷程。"],
+  ["files.folder", "管理資料夾與路徑", "檔案", "筆記 → 新增路徑，可用 / 分層。管理 → 勾選資料夾 → 移動、改名或刪除。手動刪除會刪除內含筆記，AI 只可刪空目錄。", "manage_folder"],
   ["files.batch", "批次移動、改名、匯出、標籤、索引、刪除", "檔案", "筆記 → 管理，勾選筆記或資料夾。移動先預覽再確認移動。匯出保留路徑，標籤可新增或移除，索引可選本機或付費向量。先儲存並核對隱藏選項，刪除無法復原。"],
   ["files.tags", "搜尋標籤、管理別名與合併", "檔案", "標籤 → 搜尋正名或別名 → 選取查看引用。依目前標籤頁可用選單操作，索引異常先重建。"],
   ["files.search", "搜尋筆記與動作、篩選", "頂欄", "搜尋 → 輸入關鍵字 → 選結果。也可在檔案面板輸入 #標籤 篩選，無結果先核對工作區。"],
@@ -37,9 +44,13 @@ const entries = [
 
 const positions: Record<string, string> = { 檔案: "左側", 編輯: "中央", 對話: "右側", 頂欄: "" };
 const local: AgentOperation[] = entries.map(([id, action, area, steps, toolName]) => ({
-  id, area, action, toolName, intent: action, target: area, mode: toolName ? (isAgentWriteTool(toolName) ? "confirm" : "agent") : "ui-guide",
+  id, area, action, toolName, intent: action, target: area, mode: toolName ? (isNativeWriteTool(toolName) ? "confirm" : "agent") : "ui-guide",
   status: toolName ? "available" : "excluded", scope: "本機", result: steps,
-  preconditions: id === "notes.rename" ? "限目前工作區唯一、未錨定筆記。逐次確認版本與路徑，不能改變 Wiki 指向。"
+  preconditions: toolName === "manage_folder" || toolName === "batch_move_notes"
+    ? "限目前工作區，需筆記授權，逐次核對預覽並確認。最多 20 篇，資料夾最多 50 個明確目錄。"
+    : ["history.list", "history.read", "settings.status", "notes.keyword", "notes.tag", "notes.outline", "notes.section"].includes(id)
+    ? "限目前工作區，模型須支援工具並有筆記授權。"
+    : id === "notes.rename" ? "限目前工作區唯一、未錨定筆記。逐次確認版本與路徑，不能改變 Wiki 指向。"
     : id === "notes.transfer" ? "從目前工作區選 1 至 20 篇，確認目的、版本、衝突及連結影響。衝突略過，移動會帶走錨定對話，複製只複製筆記。"
     : "請先核對操作目標。", desktop: positions[area] + area + " → " + steps,
   android: (area === "頂欄" ? "" : "底部") + area + " → " + steps
@@ -105,13 +116,13 @@ export function availability(op: AgentOperation, state: GuideState) {
   if (!state.availableTools?.includes(name)) return "目前不可用";
   if (["apply_note_edit", "propose_note_edit"].includes(name) && !state.conversation.note_id) return "目前不可用";
   if (["import_notes", "preview_import"].includes(name) && !state.fileHandoffId) return "目前不可用";
-  const cap = name === "list_workspace_notes" ? "notes" : TOOL_CATALOG[name]?.capability;
+  const cap = name === "list_workspace_notes" ? "notes" : nativeTools[name]?.capability;
   if (cap === "web" && !state.tavilyConfigured) return "目前不可用";
   if (cap === "notes" || cap === "web") {
     if (state.denied?.includes(cap)) return "目前不可用";
     if (!state.approved?.includes(cap) && !state.conversation[cap + "_enabled"]) return "需確認後執行";
   }
-  return isAgentWriteTool(name) ? "需確認後執行" : "可直接執行";
+  return isNativeWriteTool(name) ? "需確認後執行" : "可直接執行";
 }
 
 export function nativeGuide(query: string, state: GuideState) {

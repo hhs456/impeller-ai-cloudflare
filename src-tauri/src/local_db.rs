@@ -17,11 +17,13 @@ mod migration;
 mod notes;
 mod history;
 mod batch_move;
+pub(crate) mod agent_local;
 mod batch_notes;
 mod folders;
 #[allow(dead_code)] // B5 replacement coordinator will consume this entry point.
 mod recovery;
 mod search;
+pub(crate) mod retrieval;
 mod settings;
 pub(crate) mod files;
 mod file_events;

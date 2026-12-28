@@ -359,12 +359,16 @@ pub(super) fn note_update_error(error: rusqlite::Error) -> (u16, Value) {
 }
 
 pub(super) fn history(db: &Connection, id: &str, before: i64) -> rusqlite::Result<Value> {
+    scoped_history(db, id, before, None)
+}
+
+pub(super) fn scoped_history(db: &Connection, id: &str, before: i64, workspace: Option<&str>) -> rusqlite::Result<Value> {
     // Use the local sequence for stable pagination even when device clocks differ.
     let mut stmt = db.prepare(
         "SELECT id, action, recorded_at, version, title, path, coalesce(pinned,0), important FROM note_history LEFT JOIN history_meta ON entry=id
-         WHERE note_id = ?1 AND id < ?2 ORDER BY id DESC LIMIT 31",
+         WHERE note_id = ?1 AND id < ?2 AND (?3 IS NULL OR workspace_id = ?3) ORDER BY id DESC LIMIT 31",
     )?;
-    let mut entries = stmt.query_map(params![id, before], |row| {
+    let mut entries = stmt.query_map(params![id, before, workspace], |row| {
         Ok(json!({
             "id": row.get::<_, i64>(0)?.to_string(),
             "action": row.get::<_, String>(1)?,

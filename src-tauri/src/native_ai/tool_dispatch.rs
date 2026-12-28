@@ -41,7 +41,16 @@ pub(super) fn append_source(sources: &mut Vec<Value>, mut source: Value) {
     sources.push(source);
 }
 
-pub(super) const NATIVE_TOOL_NAMES: [&str; 23] = [
+pub(super) const NATIVE_TOOL_NAMES: [&str; 32] = [
+    "batch_move_notes",
+    "manage_folder",
+    "list_note_history",
+    "read_note_history",
+    "get_local_status",
+    "search_notes_keyword",
+    "search_notes_by_tag",
+    "get_note_outline",
+    "read_note_section",
     "search_notes",
     "read_note",
     "search_web",
@@ -86,9 +95,11 @@ pub(super) fn allowed_tool_schemas(input: &Value) -> Vec<Value> {
 
 pub(super) fn tool_capability(name: &str) -> Option<&'static str> {
     match name {
-        "search_notes" | "read_note" | "list_workspace_notes" | "propose_note_edit" | "create_note" | "rename_note"
+        "search_notes_keyword" | "search_notes_by_tag" | "get_note_outline" | "read_note_section"
+        | "search_notes" | "read_note" | "list_workspace_notes" | "propose_note_edit" | "create_note" | "rename_note"
         | "apply_note_edit" | "import_notes" | "preview_import" | "export_workspace"
-        | "transfer_notes" => Some("notes"),
+        | "transfer_notes" | "manage_folder" | "batch_move_notes"
+        | "list_note_history" | "read_note_history" | "get_local_status" => Some("notes"),
         "search_web" => Some("web"),
         _ => None,
     }
@@ -108,6 +119,8 @@ pub(super) fn is_write_tool(name: &str) -> bool {
             | "apply_note_edit"
             | "import_notes"
             | "transfer_notes"
+            | "manage_folder"
+            | "batch_move_notes"
             | "edit_user_message"
             | "rollback_user_message"
             | "select_answer_variant"
@@ -354,6 +367,7 @@ pub(super) fn handle_tool_pause(
     )?;
     let mut event = payload;
     if let Some(object) = event.as_object_mut() {
+        object.remove("nativeLocalPlan");
         object.remove("nativeTransferPlan");
         object.remove("nativeRenamePlan");
         object.remove("nativeCreateReview");
@@ -391,6 +405,36 @@ pub(super) async fn dispatch_tool_call(
         return Ok(
             json!({ "content": "工具名稱或參數不受支援；未執行。", "toolEvent": { "name": call.name, "status": "工具格式無效" } }),
         );
+    }
+    if matches!(call.name.as_str(), "batch_move_notes" | "manage_folder" | "list_note_history" | "read_note_history" | "get_local_status") {
+        if *cancellation.borrow() { return Err("聊天請求已取消。".into()); }
+        if !capability_approved {
+            return Ok(json!({"content":"本輪未授權筆記。","toolEvent":{"status":"未授權"}}));
+        }
+        if is_write_tool(&call.name) {
+            let args: Value = serde_json::from_str(&call.arguments).unwrap_or_default();
+            let words: &[&str] = match args["action"].as_str() {
+                Some("Create") => &["新增","建立","創建","create"],
+                Some("Rename") => &["改名","更名","重新命名","rename"],
+                Some("RemoveEmpty") => &["刪除","移除","delete","remove"],
+                _ => &["移動","移至","移到","搬移","搬到","move"],
+            };
+            let text = run.user_content.to_lowercase();
+            if !words.iter().any(|w| text.contains(w)) {
+                return Ok(json!({"content":"請先明確指定操作與目標。","toolEvent":{"status":"缺少明確指令，未執行"}}));
+            }
+        }
+        return Ok(crate::local_db::agent_local::execute(store, &run.conversation_id,
+            run.approved_capabilities.iter().any(|s| s == "notes"), &call.name, &call.arguments, None));
+    }
+    if crate::local_db::retrieval::supports(&call.name) {
+        if *cancellation.borrow() { return Err("聊天請求已取消。".into()); }
+        if !capability_approved {
+            return Ok(json!({"content":"本輪未授權筆記。","toolEvent":{"status":"未授權"}}));
+        }
+        return Ok(crate::local_db::retrieval::execute(store, &run.conversation_id,
+            run.approved_capabilities.iter().any(|s| s == "notes"), &call.name,
+            &call.arguments, count_sources(&run.sources, "note")));
     }
     if call.name == "search_notes" {
         if !capability_approved {
@@ -591,7 +635,7 @@ pub(super) fn create_failed(message: &str) -> Value {
 }
 
 pub(super) fn note_action_failed(call: &ProviderToolCall, message: &str) -> Value {
-    json!({ "content": message, "toolEvent": { "name": call.name, "status": if call.name == "rename_note" {"未重新命名"} else {"未執行移轉"} } })
+    json!({ "content": message, "toolEvent": { "name": call.name, "status": match call.name.as_str() { "rename_note" => "未重新命名", "transfer_notes" => "未執行移轉", _ => "未執行操作" } } })
 }
 
 pub(super) fn commit_approved_note_action(
@@ -608,6 +652,10 @@ pub(super) fn commit_approved_note_action(
             call,
             "一次性操作核准已被使用或逾時；未執行操作。",
         ));
+    }
+    if matches!(call.name.as_str(), "manage_folder" | "batch_move_notes") {
+        return Ok(crate::local_db::agent_local::execute(store, conversation, once,
+            &call.name, &call.arguments, Some(&approval["payload"]["nativeLocalPlan"])));
     }
     let Some(plan) = approval["payload"]
         .get(if call.name == "rename_note" {

@@ -202,6 +202,10 @@ fn coverage(db: &Connection, workspace: &str, s: &Settings) -> rusqlite::Result<
         FROM notes n WHERE n.workspace_id = ?1"), params![workspace, s.provider, s.model, s.dimensions, s.chunker], |r| Ok((r.get(0)?, r.get(1)?)))
 }
 
+pub(super) fn local_status(db: &Connection, workspace: &str) -> rusqlite::Result<Value> {
+    status(db, workspace, &settings(db)?)
+}
+
 fn status(db: &Connection, workspace: &str, s: &Settings) -> rusqlite::Result<Value> {
     let (total, indexed) = coverage(db, workspace, s)?;
     Ok(json!({ "enabled": s.enabled, "model": s.model, "dimensions": (s.dimensions != models::UNKNOWN).then_some(s.dimensions), "total": total, "indexed": indexed }))

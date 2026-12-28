@@ -605,6 +605,169 @@ fn model_catalog_normalizes_metadata_without_invalid_ids() {
 }
 
 #[tokio::test]
+async fn agent_retrieval_round_trip() {
+    use super::*;
+    use crate::local_db::retrieval::execute;
+    let store = LocalStore::open(std::path::Path::new(":memory:")).unwrap();
+    let post = |path: &str, args: Value| store.request(path, "POST", Some(&args.to_string())).body;
+    let home = post("/api/workspaces", json!({"name":"Home"}))["workspace"]["id"].clone();
+    let other = post("/api/workspaces", json!({"name":"Else"}))["workspace"]["id"].clone();
+    let body = "# 同名\n~~~rs\n# 假\n~~~\n# 同名\n## 子節\n目標%\n```\n# 假\n```\n# 結束";
+    let add = |ws: &Value, path: &str, text: &str| {
+        post(
+            "/api/notes",
+            json!({"workspaceId":ws,"path":path,"body":text}),
+        )["note"]["id"]
+            .clone()
+    };
+    let note = add(&home, "A.md", body);
+    let foreign = add(&other, "A.md", body);
+    let empty = add(&home, "B.md", "目標X\n    # code");
+    let chat = post(
+        "/api/conversations",
+        json!({"workspaceId":home,"notesEnabled":false}),
+    );
+    let id = chat["conversation"]["id"].as_str().unwrap();
+    let outline = json!({"noteId":note});
+    let section = json!({"noteId":note,"version":1,"line":5});
+    let keyword = json!({"query":"目標%"});
+    for (name, args) in [
+        ("search_notes_keyword", &keyword),
+        ("search_notes_by_tag", &json!({"tag":"Rust"})),
+        ("get_note_outline", &outline),
+        ("read_note_section", &section),
+    ] {
+        assert_eq!(tool_dispatch::tool_capability(name), Some("notes"));
+        assert!(!tool_dispatch::is_write_tool(name));
+        assert!(
+            execute(&store, id, false, name, &args.to_string(), 0)["content"]
+                .as_str()
+                .unwrap()
+                .contains("未授權")
+        );
+    }
+    let read = |name: &str, a: Value| {
+        execute(&store, id, true, name, &a.to_string(), 0)["content"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    assert!(read("get_note_outline", json!({"noteId":empty})).contains("\"outline\":[]"));
+    assert!(read("get_note_outline", json!({"noteId":foreign})).contains("找不到"));
+    assert!(read(
+        "read_note_section",
+        json!({"noteId":foreign,"version":1,"line":5})
+    )
+    .contains("找不到"));
+    assert!(read(
+        "read_note_section",
+        json!({"noteId":note,"version":2,"line":5})
+    )
+    .contains("重新取得"));
+    assert!(read(
+        "read_note_section",
+        json!({"noteId":note,"version":1,"line":3})
+    )
+    .contains("不存在"));
+    let text = "查找目標";
+    assert_eq!(store.prepare_chat(id, "req", text, None).status, 200);
+    let prompt = json!({"role":"user","content":text});
+    let mut context = semantic::chat::prepare(&store, id, std::slice::from_ref(&prompt), "")
+        .await
+        .unwrap();
+    let input = json!({"tools":tool_dispatch::NATIVE_TOOL_NAMES.iter().map(|name|
+        json!({"type":"function","function":{"name":name}})).collect::<Vec<_>>()});
+    let tools = references::configure(
+        &store,
+        id,
+        &mut context,
+        &json!({}),
+        &[],
+        &mut [],
+        text,
+        100,
+        true,
+        &input,
+    )
+    .unwrap();
+    let mut run = ChatContinuation {
+        conversation_id: id.into(),
+        request_id: "req".into(),
+        target_message_id: "req".into(),
+        user_content: text.into(),
+        model: "test/model".into(),
+        max_tool_calls: 4,
+        approved_capabilities: vec!["notes".into()],
+        context_scope: context.scope,
+        tools,
+        messages: vec![prompt],
+        ..Default::default()
+    };
+    let channel = Channel::new(|_| Ok(()));
+    let (_tx, mut cancel) = watch::channel(false);
+    let mut round = 0;
+    let mut provider = |state: &ChatContinuation, _: &[Value]| {
+        let mut result = ProviderStream::default();
+        round += 1;
+        let last = || {
+            serde_json::from_str::<Value>(
+                state.messages.last().unwrap()["content"].as_str().unwrap(),
+            )
+            .unwrap()
+        };
+        let (name, args) = match round {
+            1 => ("search_notes_keyword", keyword.clone()),
+            2 => {
+                let hits = last();
+                assert_eq!(hits["results"].as_array().unwrap().len(), 1);
+                (
+                    "get_note_outline",
+                    json!({"noteId":hits["results"][0]["id"]}),
+                )
+            }
+            3 => {
+                let hit = &last()["results"][0];
+                assert_eq!(hit["outline"].as_array().unwrap().len(), 4);
+                (
+                    "read_note_section",
+                    json!({"noteId":hit["id"],"version":hit["version"],"line":hit["outline"][1]["line"]}),
+                )
+            }
+            _ => {
+                let hit = &last()["results"][0];
+                assert_eq!(hit["section"], "# 同名\n## 子節\n目標%\n```\n# 假\n```\n");
+                assert_eq!(hit["citation"], "[N3]");
+                assert_eq!(state.sources[2]["noteId"], note);
+                result.answer = "子節含目標% [N3]".into();
+                return result;
+            }
+        };
+        assert!(state.tools.iter().any(|t| t["function"]["name"] == name));
+        result.tool_calls.insert(
+            0,
+            ProviderToolCall {
+                id: format!("call{round}"),
+                name: name.into(),
+                arguments: args.to_string(),
+            },
+        );
+        result
+    };
+    assert!(drive_agent(
+        &store,
+        &ChatCancellations::default(),
+        &mut cancel,
+        &channel,
+        "",
+        &mut run,
+        RoundProvider::Fixed(&mut provider)
+    )
+    .await
+    .unwrap());
+    assert_eq!(round, 4);
+}
+
+#[tokio::test]
 async fn agent_note_review_round_trip() {
     use super::*;
     for (name, decision) in [
@@ -612,6 +775,10 @@ async fn agent_note_review_round_trip() {
         ("transfer_notes", "approved"),
         ("rename_note", "denied"),
         ("transfer_notes", "cancel"),
+        ("batch_move_notes", "approved"),
+        ("batch_move_notes", "denied"),
+        ("manage_folder", "approved"),
+        ("manage_folder", "denied"),
     ] {
         let store = LocalStore::open(std::path::Path::new(":memory:")).unwrap();
         let post = |path, args: Value| store.request(path, "POST", Some(&args.to_string())).body;
@@ -629,6 +796,10 @@ async fn agent_note_review_round_trip() {
         let id = chat["conversation"]["id"].as_str().unwrap();
         let text = if name == "rename_note" {
             "筆記 A 改名 B"
+        } else if name == "batch_move_notes" {
+            "移動筆記 A 到 B"
+        } else if name == "manage_folder" {
+            "新增資料夾 Archive"
         } else {
             "複製筆記 A 到 Dest"
         };
@@ -652,7 +823,7 @@ async fn agent_note_review_round_trip() {
             &input,
         )
         .unwrap();
-        assert_eq!(schemas.len(), 21); // No anchor, so both edit tools are excluded.
+        assert_eq!(schemas.len(), 30); // No anchor, so both edit tools are excluded.
         assert!(schemas.iter().any(|s| s["function"]["name"] == name));
         let mut run = ChatContinuation {
             conversation_id: id.into(),
@@ -707,6 +878,10 @@ async fn agent_note_review_round_trip() {
                 assert_eq!(state.messages.last().unwrap()["content"], "A.md V1");
                 let args = if name == "rename_note" {
                     json!({"workspaceId":home,"note":note,"newPath":"B.md"})
+                } else if name == "batch_move_notes" {
+                    json!({"items":[{"id":note,"version":1}],"destination":"B"})
+                } else if name == "manage_folder" {
+                    json!({"action":"Create","path":"Archive"})
                 } else {
                     json!({"sourceWorkspaceId":home,"targetWorkspaceId":dest,"noteIds":[note],"notePaths":["A.md"],
                         "expectedVersions":[1],"mode":"copy","expectedConflicts":[]})
@@ -726,6 +901,10 @@ async fn agent_note_review_round_trip() {
                         "拒絕"
                     } else if name == "rename_note" {
                         "B.md"
+                    } else if name == "batch_move_notes" {
+                        "B/A.md"
+                    } else if name == "manage_folder" {
+                        "Archive"
                     } else {
                         "copied"
                     }),
@@ -749,7 +928,8 @@ async fn agent_note_review_round_trip() {
             .unwrap()
         );
         let event = events.try_recv().unwrap();
-        assert!(event.contains("A.md") && !event.contains("forged") && !event.contains("private"));
+        assert!(event.contains(if name == "manage_folder" { "Archive" } else { "A.md" }));
+        assert!(!event.contains("forged") && !event.contains("private") && !event.contains("nativeLocalPlan"));
         let data: Value = serde_json::from_str(event.split_once("data: ").unwrap().1).unwrap();
         if decision == "cancel" {
             tx.send(true).unwrap();
@@ -818,6 +998,8 @@ async fn agent_note_review_round_trip() {
             list(&home)["notes"][0]["path"],
             if name == "rename_note" && decision == "approved" {
                 "B.md"
+            } else if name == "batch_move_notes" && decision == "approved" {
+                "B/A.md"
             } else {
                 "A.md"
             }

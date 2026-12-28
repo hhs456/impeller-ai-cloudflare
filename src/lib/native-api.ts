@@ -1,6 +1,5 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
-import { TOOL_CATALOG } from "../../worker/capabilities";
-import { isAgentWriteTool } from "../../worker/agent-actions";
+import { nativeTools, isNativeWriteTool } from "./native-tools";
 import {
   handleNativeToolCall,
   clearNativeAgentRequest,
@@ -33,13 +32,14 @@ function chatStreamRequest(init?: RequestInit) {
     return Promise.resolve(Response.json({ error: "聊天請求格式無效。" }, { status: 400 }));
   }
   if (nativeInput.modelSupportsTools === true) {
-    nativeInput.tools = Object.values(TOOL_CATALOG).map(({ capability: _capability, label: _label, ...tool }) => ({
+    nativeInput.tools = Object.values(nativeTools).map(({ capability: _capability, label: _label, ...tool }) => ({
       ...tool, function: { ...tool.function, description: tool.function.description.replaceAll("Worker", "本機") }
     }));
-    nativeInput.toolPolicies = Object.fromEntries(Object.entries(TOOL_CATALOG).map(([name, tool]) => [name, {
+    nativeInput.toolLabels = Object.fromEntries(Object.entries(nativeTools).map(([name, tool]) => [name, tool.label]));
+    nativeInput.toolPolicies = Object.fromEntries(Object.entries(nativeTools).map(([name, tool]) => [name, {
       capability: tool.capability,
       label: tool.label,
-      write: isAgentWriteTool(name)
+      write: isNativeWriteTool(name)
     }]));
   }
   if (typeof nativeInput.agentFileHandoffId === "string") {

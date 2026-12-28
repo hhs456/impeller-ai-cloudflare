@@ -318,7 +318,7 @@ fn valid_tag_key(key: &str) -> bool {
         && tag_key(key) == key
 }
 
-fn tag_key(label: &str) -> String {
+pub(super) fn tag_key(label: &str) -> String {
     label.chars().flat_map(char::to_lowercase).collect()
 }
 

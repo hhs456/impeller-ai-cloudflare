@@ -1518,6 +1518,13 @@ fn native_tag_index_tracks_versions_and_keeps_tag_pages() {
         Some(r#"{"version":2,"name":"OtherName","key":"othername"}"#),
     );
     assert_eq!(alias.status, 200);
+    for label in ["Systems", "Rust", "#OTHERNAME"] {
+        let hits = super::retrieval::retrieve(
+            &store.connection.lock().unwrap(), workspace_id, "search_notes_by_tag",
+            &json!({"tag":label}), 0,
+        ).unwrap();
+        assert_eq!(hits["sources"][0]["noteId"], note_id);
+    }
     let alias_preview = store.request(
         &format!("/api/workspaces/{workspace_id}/tags/{tag_id}/alias-remove-preview"),
         "POST",

@@ -1,11 +1,22 @@
 import { expect, it } from "vitest";
-import { TOOL_CATALOG } from "../../worker/capabilities";
+import { nativeTools as TOOL_CATALOG } from "./native-tools";
 import { availability, lookupNative, nativeCatalog, nativeGuide } from "./native-guide";
 
 const state = { availableTools: Object.keys(TOOL_CATALOG), conversation: { workspace_id: "demo", notes_enabled: 1 } };
 const mode = (id: string, overrides = {}) => availability(nativeCatalog.find(op => op.id === id)!, { ...state, ...overrides });
 
 it("你能做什麼：只依本輪工具、設定和錨定", () => {
+  for (const id of ["notes.keyword", "notes.tag", "notes.outline", "notes.section", "history.list", "history.read", "settings.status"]) {
+    expect(mode(id)).toBe("可直接執行");
+    expect(mode(id, { conversation: {} })).toBe("需確認後執行");
+    expect(mode(id, { denied: ["notes"] })).toBe("目前不可用");
+    expect(mode(id, { availableTools: [] })).toBe("目前不可用");
+  }
+  for (const id of ["files.move", "files.folder"]) {
+    expect(mode(id)).toBe("需確認後執行");
+    expect(mode(id, { denied: ["notes"] })).toBe("目前不可用");
+    expect(mode(id, { availableTools: [] })).toBe("目前不可用");
+  }
   expect(mode("notes.search")).toBe("可直接執行");
   expect(mode("notes.search", { availableTools: [] })).toBe("目前不可用");
   expect(mode("web.search")).toBe("目前不可用");

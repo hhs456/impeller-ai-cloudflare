@@ -466,7 +466,7 @@ impl ChatContinuation {
             return Err("核准綁定的工具或參數不相符；未執行操作。".to_string());
         }
         let approved_note_action = expected_type == "action"
-            && matches!(pending_call.name.as_str(), "transfer_notes" | "rename_note")
+            && matches!(pending_call.name.as_str(), "transfer_notes" | "rename_note" | "manage_folder" | "batch_move_notes")
             && decision == "approved";
         if !approved_note_action && !store.consume_agent_approval(token, decision, now_ms())? {
             return Err("一次性核准已被使用或逾時；未執行操作。".to_string());
