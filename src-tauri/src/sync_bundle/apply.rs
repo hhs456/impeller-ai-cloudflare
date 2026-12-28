@@ -109,6 +109,12 @@ pub(super) fn write_checked(tx:&Transaction<'_>,op:&Operation,batch:bool)->Resul
 
 fn write_resource(tx: &Transaction<'_>, op: &Operation,batch:bool) -> Result<(), Error> {
     let kind = op.resource_type.as_str();
+    if kind=="folder_event" {
+        let Change::Upsert(data)=&op.change else{return Err(Error::Invalid)};
+        if op.resource_id!=op.op_id || op.base_revision_id.is_some() || op.new_revision_id.is_empty(){return Err(Error::Invalid)}
+        let change=crate::local_db::folders::parse(data)?;
+        return crate::local_db::folders::apply(tx,&op.scope_id,&change)
+    }
     if kind=="history_pin" {
         let Change::Upsert(data)=&op.change else{return Err(Error::Invalid)};
         if op.resource_id!=op.op_id || op.base_revision_id.is_some() || op.new_revision_id.is_empty() || op.scope_id.is_empty(){return Err(Error::Invalid)}
@@ -310,6 +316,7 @@ pub(super) fn verify_move(tx:&Transaction<'_>,ops:&[Operation])->Result<(),Error
     let mut paths=vec![];
     let mut changes=std::collections::HashMap::new();
     for op in ops{
+        if op.resource_type=="folder_event" && &op.scope_id==scope {continue}
         let Change::Upsert(data)=&op.change else{return Err(Error::Invalid)};
         let path=data["path"].as_str().ok_or(Error::Invalid)?;
         let old=snapshot["notes"].as_array().ok_or(Error::Invalid)?.iter().find(|r|r["id"]==op.resource_id).ok_or(Error::Conflict)?;

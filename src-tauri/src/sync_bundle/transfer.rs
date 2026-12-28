@@ -744,7 +744,8 @@ fn batch_move_wiki_sync(){
         let row=create_note(&db,Some(&json!({"workspaceId":scope,"path":path,"body":body}).to_string())).unwrap();
         if path.starts_with("工作/"){items.push(json!({"id":row["note"]["id"],"version":1}))}
     }
-    let mut input=json!({"workspaceId":scope,"items":items,"destination":"封存","folder":"工作","action":"preview"});
+    crate::local_db::folders::create(&db,scope.as_str().unwrap(),json!({"path":"工作/空白"})).unwrap();
+    let mut input=json!({"workspaceId":scope,"items":items,"destination":"封存","folders":["工作"],"explicit":["工作","工作/空白"],"action":"preview"});
     let preview=batch_move::run(&db,input.clone()).unwrap();
     assert_eq!(preview["items"].as_array().unwrap().len(),3);
     input["action"]=json!("move");input["token"]=preview["token"].clone();
@@ -762,6 +763,7 @@ fn batch_move_wiki_sync(){
     upload(&source,"test",&remote).unwrap();
     download::download(&target,"test",&remote,&dataset,None).unwrap();
     let db=target.connection.lock().unwrap();
+    assert!(crate::local_db::folders::list(&db,scope.as_str().unwrap()).unwrap().contains("封存/工作/空白"));
     assert_eq!(db.query_row("SELECT body FROM notes WHERE path='日記.md'",[],|r|r.get::<_,String>(0)).unwrap(),"[[封存/工作/甲.md|甲]] `[[工作/甲.md]]`");
     assert_eq!(db.query_row("SELECT count(*) FROM note_history",[],|r|r.get::<_,i64>(0)).unwrap(),3);
     assert_eq!(db.query_row("SELECT sum(pinned) FROM history_meta",[],|r|r.get::<_,i64>(0)).unwrap(),1);

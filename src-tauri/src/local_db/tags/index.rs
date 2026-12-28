@@ -176,6 +176,7 @@ pub(in crate::local_db) enum IndexMode<'a> {
     Repair,
     Rebuild,
     EditNote(&'a str),
+    Selected(&'a std::collections::HashSet<&'a str>),
     EditTags,
 }
 
@@ -327,7 +328,7 @@ pub(in crate::local_db) fn write_index(
             )
             .optional()
             .map_err(database_error)?;
-        if !force && previous == Some(version) {
+        if !force && previous == Some(version) && !matches!(mode, IndexMode::Selected(ids) if ids.contains(note_id.as_str())) {
             continue;
         }
         transaction

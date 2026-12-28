@@ -48,6 +48,12 @@ BEGIN
       AND h.action = CASE WHEN json_extract(NEW.payload_json,'$.deleted') THEN 'delete' ELSE 'update' END;
 END;
 
+CREATE TABLE IF NOT EXISTS note_folders (
+    workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    path TEXT NOT NULL,
+    PRIMARY KEY(workspace_id,path)
+);
+
 -- Metadata is separate so existing v12 snapshots and frozen outbox rows remain readable.
 CREATE TABLE IF NOT EXISTS history_meta (
     entry INTEGER PRIMARY KEY REFERENCES note_history(id) ON DELETE CASCADE,

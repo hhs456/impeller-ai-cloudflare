@@ -20,17 +20,28 @@ export function useNoteActions(appState: Pick<ReturnType<typeof useAppState>,
   const { updateStoredNote, loadCompleteNotes, mutateNotes, removeStoredNote } = noteCache;
   const { guardDraft, requireSaved, submitNote } = noteSaving;
 
-  const renameOrMoveNote = useCallback(async () => {
+  const renameOrMoveNote = useCallback(async (move = false) => {
     if (!selectedNote) return;
-    const path = await dialogs.prompt({
-      title: "重新命名或移動筆記", label: "新路徑", initialValue: selectedNote.path,
-      hint: "保留 .md 副檔名，使用 / 可移動到其他資料夾。若有連結需要舊標題，會嘗試自動保留為別名。", maxLength: 300
+    const parts = selectedNote.path.split("/");
+    const name = parts.pop()!;
+    const dir = parts.join("/");
+    const value = await dialogs.prompt(move ? {
+      title: "移動路徑", label: "目的資料夾", initialValue: dir || "/", hint: "使用 / 表示根目錄。檔名會維持不變。", maxLength: 300
+    } : {
+      title: "重新命名", label: "檔名", initialValue: name, hint: "保留 .md 副檔名。需要時會嘗試保留舊標題為別名。", maxLength: 300
     });
+    if (!value?.trim()) return;
+    if (!move && /[\\/]/.test(value)) {
+      toast({tone:"warning",title:"檔名不能包含路徑，請使用「移動路徑」。"});
+      return;
+    }
+    const path = move ? [value.trim().replace(/^\/+|\/+$/g,""),name].filter(Boolean).join("/")
+      : [...parts,value.trim()].join("/");
     if (!path || path === selectedNote.path || noteIdRef.current !== selectedNote.id) return;
     if (!requireSaved()) return;
     const moved = await submitNote(selectedNote.id, { path, body: savedBodyRef.current, version: versionRef.current },
       (error) => { if (!error.affectedLinks?.length) void fail(error, "移動筆記失敗"); });
-    if (moved) toast({ tone: "success", title: "筆記已移動", detail: path });
+    if (moved) toast({ tone: "success", title: move ? "筆記已移動" : "筆記已重新命名", detail: path });
   }, [dialogs, fail, requireSaved, selectedNote, submitNote, toast]);
 
   const saveDraftAsCopy = useCallback(async () => {

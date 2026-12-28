@@ -306,6 +306,10 @@ async fn index_next(store:&LocalStore, workspace:&str, provider:&impl EmbeddingP
 async fn index_selected(
     store: &LocalStore, workspace: &str, provider: &impl EmbeddingProvider, target:Option<IndexTarget>,
 ) -> Result<Value,String> {
+    index_one(store,workspace,provider,target,None,false).await
+}
+
+async fn index_one(store:&LocalStore,workspace:&str,provider:&impl EmbeddingProvider,target:Option<IndexTarget>,expected:Option<(&str,&str)>,force:bool)->Result<Value,String>{
     let _flight = store
         .semantic_index
         .try_lock()
@@ -327,13 +331,14 @@ async fn index_selected(
             }
         }
         let note = db.query_row(&format!("SELECT n.id, n.workspace_id, n.path, n.title, n.body, n.version, n.revision_id
-            FROM notes n WHERE n.workspace_id = ?1 AND NOT EXISTS(SELECT 1 FROM note_embedding_chunks c WHERE {CURRENT_VECTOR})
-            AND (?6 IS NULL OR n.id=?6) ORDER BY n.id LIMIT 1"), params![workspace, s.provider, s.model, s.dimensions, s.chunker,target.map(|t|t.note_id)], |r| Ok(SemanticNote {
+            FROM notes n WHERE n.workspace_id = ?1 AND (?7 OR NOT EXISTS(SELECT 1 FROM note_embedding_chunks c WHERE {CURRENT_VECTOR}))
+            AND (?6 IS NULL OR n.id=?6) ORDER BY n.id LIMIT 1"), params![workspace, s.provider, s.model, s.dimensions, s.chunker,target.map(|t|t.note_id),force], |r| Ok(SemanticNote {
                 id: r.get(0)?, workspace_id: r.get(1)?, path: r.get(2)?, title: r.get(3)?, body: r.get(4)?, version: r.get(5)?, revision_id: r.get(6)?,
             })).optional().map_err(db_error)?;
         let Some(note) = note else {
             return status(&db, workspace, &s).map_err(db_error);
         };
+        if expected.is_some_and(|(model,rev)|model!=s.model || rev!=note.revision_id){return Err("模型或筆記已變更，已停止。".into())}
         let mut old = db.prepare("SELECT chunk_text, vector FROM note_embedding_chunks
             WHERE note_id = ?1 AND workspace_id = ?2 AND provider = ?3 AND model_id = ?4 AND dimensions = ?5 AND chunker_version = ?6").map_err(db_error)?;
         let mut rows = old
@@ -357,6 +362,7 @@ async fn index_selected(
                 previous.insert(row.get::<_, String>(0).map_err(db_error)?, vector);
             }
         }
+        if force {previous.clear()}
         (s, note, previous)
     };
     let chunks = chunk_note(&note);
@@ -1032,6 +1038,14 @@ mod tests {
             assert_eq!(index_selected(&store,&workspace,&provider,target(1)).await.unwrap()["indexed"],1);
         }
         assert_eq!(provider.calls.borrow().len(),1);
+        let (path,rev):(String,String)=store.connection.lock().unwrap().query_row("SELECT path,revision_id FROM notes WHERE id=?",[id],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+        let args=|force:bool|json!({"items":[{"id":id,"path":path,"version":1}],"force":force});
+        let model=settings_request(&store,&workspace,None).body["model"].as_str().unwrap().to_string();
+        assert_eq!(selection::test_count(&store,&workspace,args(false)),0);
+        assert_eq!(selection::test_count(&store,&workspace,args(true)),1);
+        assert!(index_one(&store,&workspace,&provider,target(1),Some((&model,"wrong")),true).await.is_err());
+        index_one(&store,&workspace,&provider,target(1),Some((&model,&rev)),true).await.unwrap();
+        assert_eq!(provider.calls.borrow().len(),2);
         assert_eq!(store.connection.lock().unwrap().query_row("SELECT DISTINCT note_id FROM note_embedding_chunks",[],|r|r.get::<_,String>(0)).unwrap(),*id);
     }
 
@@ -1242,3 +1256,6 @@ mod tests {
         assert_eq!(changing.calls.borrow().len(), 1);
     }
 }
+
+#[path="semantic_selection.rs"]
+pub(crate) mod selection;

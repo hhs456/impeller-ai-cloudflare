@@ -70,6 +70,7 @@ pub fn run() {
 
 #[tauri::command]
 async fn local_api_request(
+    window: tauri::WebviewWindow,
     path: String,
     method: String,
     body: Option<String>,
@@ -99,6 +100,13 @@ async fn local_api_request(
         return Ok(native_ai::model_catalog_request(&app, &model_cache).await);
     }
     if let Some(workspace) = path.strip_prefix("/api/settings/semantic/") {
+        if let Some(id)=workspace.strip_suffix("/selection") && method=="POST" {
+            let data:serde_json::Value=serde_json::from_str(body.as_deref().unwrap_or("")).map_err(|_|"無效的選取範圍")?;
+            return Ok(match local_db::semantic::selection::run(window,app,&store,id,data).await {
+                Ok(body)=>ApiReply{status:200,body},
+                Err(message)=>ApiReply{status:409,body:serde_json::json!({"error":message})}
+            });
+        }
         if let Some(id) = workspace.strip_suffix("/index") {
             if method.eq_ignore_ascii_case("POST") {
                 let key = native_ai::read_credential(app.clone(), "openrouter.active".to_string())

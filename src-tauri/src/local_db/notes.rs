@@ -187,6 +187,12 @@ pub(super) struct StoredNote {
 
 pub(super) fn delete_note(connection: &Connection, id: &str) -> Result<Value, (u16, Value)> {
     let tx = connection.unchecked_transaction().map_err(database_error)?;
+    delete_in(&tx,id)?;
+    tx.commit().map_err(database_error)?;
+    Ok(json!({"ok":true}))
+}
+
+pub(super) fn delete_in(tx:&Transaction<'_>,id:&str)->Result<(),(u16,Value)>{
     let note = note_row(&tx, id)?.ok_or_else(|| failure_value(404, "找不到筆記。"))?;
     validate_wiki_change(&tx, &note.workspace_id, &json!({"id":id}), true)?;
     let group = new_id("group");
@@ -210,8 +216,7 @@ pub(super) fn delete_note(connection: &Connection, id: &str) -> Result<Value, (u
     record_operation(&tx, "note", id, &note.workspace_id, Some(&note.revision_id),
         &new_id("rev"), &json!({"deleted":true}), Some(&group))?;
     super::history::saved(&tx,id,&note.revision_id,"",false).map_err(database_error)?;
-    tx.commit().map_err(database_error)?;
-    Ok(json!({"ok":true}))
+    Ok(())
 }
 
 pub(super) fn rename_agent_note(

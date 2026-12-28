@@ -37,12 +37,13 @@ class BackupPlugin(private val host: Activity) : Plugin(host) {
       var confirmed = false
       try {
         val message = invoke.getArgs().getString("message")
+        val embedding = invoke.getArgs().optBoolean("embedding", false)
         val sync = invoke.getArgs().optBoolean("sync", false)
         val dialog = AlertDialog.Builder(host)
-          .setTitle(if (sync) "Impeller AI — 手動同步" else "Impeller AI — 確認還原")
+          .setTitle(if (embedding) "Impeller AI — 向量索引" else if (sync) "Impeller AI — 手動同步" else "Impeller AI — 確認還原")
           .setMessage(message)
           .setNegativeButton("取消", null)
-          .setPositiveButton(if (sync) "確認同步" else "還原全部資料") { _, _ -> confirmed = true }
+          .setPositiveButton(if (embedding) "確認建立向量" else if (sync) "確認同步" else "還原全部資料") { _, _ -> confirmed = true }
           .create()
         dialog.setOnDismissListener {
           if (restoreDialog === dialog) {

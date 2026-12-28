@@ -6,6 +6,7 @@ use crate::local_db::{file_events, history};
 const LIMIT: usize = 32 * 1024 * 1024;
 const PORTABLE: &[&str] = &[
     "workspaces",
+    "note_folders",
     "notes",
     "note_history",
     "history_meta",

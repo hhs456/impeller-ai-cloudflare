@@ -91,6 +91,11 @@ pub(super) fn project_history(kind: &str, id: &str, scope: &str, p: &Value) -> R
 }
 
 pub(in crate::local_db) fn project(kind: &str, id: &str, scope: &str, raw: &str) -> Result<Change, Error> {
+    if kind=="folder_event"{
+        let v:Value=serde_json::from_str(raw).map_err(|_|Error::Invalid)?;
+        crate::local_db::folders::parse(&v)?;
+        return Ok(Change::Upsert(v))
+    }
     if kind=="history_pin"{
         let v:Value=serde_json::from_str(raw).map_err(|_|Error::Invalid)?;
         crate::local_db::history::pin_data(&v)?;

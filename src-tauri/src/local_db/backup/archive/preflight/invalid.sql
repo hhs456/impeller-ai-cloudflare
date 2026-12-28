@@ -56,7 +56,7 @@ UNION ALL SELECT 1 FROM history h JOIN sync_outbox o ON o.rowid=h.seq JOIN notes
     (n.body IS NOT json_extract(o.payload_json,'$.body') OR n.path IS NOT json_extract(o.payload_json,'$.path')
      OR n.version IS NOT json_extract(o.payload_json,'$.version'))
 UNION ALL SELECT 1 FROM history h LEFT JOIN live l ON l.kind=h.kind AND l.id=h.id
-  WHERE h.kind NOT IN ('attachment_event','history_pin') AND h.successor IS NULL AND (
+  WHERE h.kind NOT IN ('attachment_event','history_pin','folder_event') AND h.successor IS NULL AND (
     (h.removed AND l.id IS NOT NULL) OR
     (NOT h.removed AND (l.rev IS NOT h.rev OR l.scope IS NOT h.scope)))
 UNION ALL SELECT 1 FROM conversation_file_sources s JOIN workspace_files f ON f.id=s.file_id JOIN conversations c ON c.id=s.conversation_id

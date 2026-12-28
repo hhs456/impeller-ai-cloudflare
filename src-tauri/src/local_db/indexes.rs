@@ -48,9 +48,13 @@ pub(super) fn maintain(db: &Connection, scope: &str, force: bool) -> Reply {
 }
 
 pub(super) fn update(db: &Connection, scope: &str, mode: tags::IndexMode<'_>) -> Reply {
+    let ids = match mode {
+        tags::IndexMode::Selected(ids) => Some(ids),
+        _ => None,
+    };
     let force = mode == tags::IndexMode::Rebuild;
     let state = status(db, scope)?;
-    if !force && state["status"] == "ready" {
+    if ids.is_none() && !force && state["status"] == "ready" {
         return Ok(state);
     }
     let mut snapshot = wiki::wiki_snapshot(db, scope)?;
@@ -67,6 +71,7 @@ pub(super) fn update(db: &Connection, scope: &str, mode: tags::IndexMode<'_>) ->
         let mut rows = stmt.query([scope]).map_err(database_error)?;
         while let Some(row) = rows.next().map_err(database_error)? {
             let id: String = row.get(0).map_err(database_error)?;
+            if ids.is_some_and(|set|set.contains(id.as_str())) {continue;}
             let doc: String = row.get(1).map_err(database_error)?;
             if let Ok(value) = serde_json::from_str::<Value>(&doc) {
                 cached[id] = value;
@@ -81,7 +86,7 @@ pub(super) fn update(db: &Connection, scope: &str, mode: tags::IndexMode<'_>) ->
     let sources = payload["wiki"].take();
     // Hold the store lock throughout. Each cache can be retried independently.
     tags::write_index(db, scope, payload, mode)?;
-    if force || state["wikiReady"] != true {
+    if ids.is_some() || force || state["wikiReady"] != true {
         let tx = db.unchecked_transaction().map_err(database_error)?;
         tx.execute(
             "DELETE FROM local_wiki_sources WHERE workspace_id=?1 AND source NOT IN

@@ -17,6 +17,8 @@ mod migration;
 mod notes;
 mod history;
 mod batch_move;
+mod batch_notes;
+mod folders;
 #[allow(dead_code)] // B5 replacement coordinator will consume this entry point.
 mod recovery;
 mod search;
@@ -808,6 +810,14 @@ fn route(
     }
     if let ("POST",["api","workspaces",scope,"history"])=(method,segments.as_slice()){
         return history::workspace(connection,scope,parse_body(body)?);
+    }
+    if let ["api","workspaces",scope,"folders"]=segments.as_slice() {
+        workspace_exists(connection,scope)?;
+        if method=="GET" {return Ok(json!({"folders":folders::list(connection,scope)?}))}
+        if method=="POST" {return folders::create(connection,scope,parse_body(body)?)}
+    }
+    if method=="POST" && path=="/api/batch-notes" {
+        return batch_notes::run(connection,parse_body(body)?);
     }
     if method=="POST" && path=="/api/batch-move" {
         return batch_move::run(connection,parse_body(body)?);

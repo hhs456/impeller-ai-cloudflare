@@ -67,14 +67,13 @@ export type NoteTreeFolder = { kind: "folder"; name: string; path: string; notes
 export type NoteTreeLeaf = { kind: "note"; note: Note };
 export type NoteTree = NoteTreeFolder | NoteTreeLeaf;
 
-export function buildNoteTree(notes: Note[]): NoteTree[] {
+export function buildNoteTree(notes: Note[], folders: string[] = []): NoteTree[] {
   const root: NoteTreeFolder = { kind: "folder", name: "", path: "", notes: 0, children: [] };
 
-  for (const note of notes) {
-    const segments = note.path.split("/");
+  const ensure = (segments:string[], count:number) => {
     let cursor = root;
     let trail = "";
-    for (const segment of segments.slice(0, -1)) {
+    for (const segment of segments) {
       trail = trail ? `${trail}/${segment}` : segment;
       let next = cursor.children.find((child): child is NoteTreeFolder => child.kind === "folder" && child.path === trail);
       if (!next) {
@@ -82,8 +81,13 @@ export function buildNoteTree(notes: Note[]): NoteTree[] {
         cursor.children.push(next);
       }
       cursor = next;
-      cursor.notes += 1;
+      cursor.notes += count;
     }
+    return cursor;
+  };
+  for (const path of folders) ensure(path.split("/"),0);
+  for (const note of notes) {
+    const cursor = ensure(note.path.split("/").slice(0,-1),1);
     cursor.children.push({ kind: "note", note });
   }
 

@@ -437,7 +437,7 @@ pub(super) mod tests;
 // Never recalculate an already frozen v1 upload with the new encoder.
 fn encode_history(bundle:&Bundle<'_>)->Result<Vec<u8>,Error>{
     let mut value=serde_json::to_value(bundle).map_err(|_|Error::Invalid)?;
-    let mut changed=bundle.operations.iter().any(|o|o.resource_type=="history_pin" || o.note_history.as_ref().is_some_and(|h|h.saved_at.is_some()));
+    let mut changed=bundle.operations.iter().any(|o|matches!(o.resource_type.as_str(),"history_pin"|"folder_event") || o.note_history.as_ref().is_some_and(|h|h.saved_at.is_some()));
     for op in value["operations"].as_array_mut().ok_or(Error::Invalid)?{
         let (Some(old),Some(new))=(op["noteHistory"]["body"].as_str(),op["change"]["upsert"]["body"].as_str()) else {continue};
         let patch=json!([crate::local_db::history::splice(old,new),format!("{:x}",Sha256::digest(old.as_bytes()))]);

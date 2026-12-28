@@ -1139,3 +1139,15 @@
   .editor-tools .segmented button { padding: 4px 6px; }
   .save-pill { display: none; }
 }
+
+.note-check, .note-count { display:flex; align-items:center; }
+.note-check > button { flex:1; min-width:0; }
+.note-check > input { flex:none; margin:0 0 0 8px; width:17px; height:17px; accent-color:var(--accent); }
+.note-count { justify-content:space-between; padding:4px 12px; font-size:var(--fs-sm); }
+.note-count button { color:var(--accent); }
+.files-foot.note-tools { grid-template-columns:repeat(auto-fit,minmax(65px,1fr)); padding-inline:5px; }
+.note-tools .foot-action { padding-inline:1px; gap:3px; }
+.note-tools [aria-pressed=true] { color:var(--accent); background:var(--accent-soft); }
+.files-foot.note-actions { grid-template-columns:repeat(5,minmax(0,1fr)); padding-inline:5px; }
+.note-actions .foot-action { flex-direction:column; padding:5px 0; gap:3px; height:auto; }
+.note-actions button:disabled { opacity:.45; cursor:default; }

@@ -352,6 +352,8 @@ fn reverse_history_backup_roundtrip(){
     let db=Connection::open_in_memory().unwrap();
     migration::migrate(&db).unwrap();
     let ws=create_workspace(&db,Some(r#"{"name":"test"}"#)).unwrap();
+    let scope=ws["workspace"]["id"].as_str().unwrap();
+    crate::local_db::folders::create(&db,scope,json!({"path":"備份/空白"})).unwrap();
     let text="字📝".repeat(200);
     let row=create_note(&db,Some(&json!({"workspaceId":ws["workspace"]["id"],"path":"keep.md","body":text}).to_string())).unwrap();
     let id=row["note"]["id"].as_str().unwrap();
@@ -368,6 +370,7 @@ fn reverse_history_backup_roundtrip(){
     let mut backup=vec![];
     super::super::encode(&db,&mut backup).unwrap();
     let restored=inspect(&backup[..]).unwrap().db;
+    assert!(crate::local_db::folders::list(&restored,scope).unwrap().contains("備份/空白"));
     assert_eq!(crate::local_db::history::read(&restored,id,1).unwrap(),text);
     assert!(restored.query_row("SELECT pinned FROM history_meta WHERE entry=1",[],|r|r.get::<_,bool>(0)).unwrap());
     let retry=sync_bundle::prepare(&restored,"local",None).unwrap().unwrap();

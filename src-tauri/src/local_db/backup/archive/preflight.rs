@@ -283,6 +283,7 @@ fn insert(
             let manifest: sync_bundle::Pending = serde_json::from_value(data["value"].clone())?;
             data["value"] = Value::String(serde_json::to_string(&manifest)?);
         }
+        "note_folders" if !crate::local_db::folders::valid(text(&data,"path")?) => return Err("invalid folder".into()),
         "notes" => validate_snapshot_path(text(&data, "path")?).map_err(|_| "invalid note path")?,
         _ => {}
     }
@@ -343,7 +344,7 @@ fn payload(row: &Value, change: Value) -> Result<String> {
     let kind = text(row, "resource_type")?;
     let id = text(row, "resource_id")?;
     let scope = text(row, "scope_id")?;
-    let raw = if matches!(kind,"attachment_event"|"history_pin") {change["upsert"].clone()} else if change == "tombstone" {
+    let raw = if matches!(kind,"attachment_event"|"history_pin"|"folder_event") {change["upsert"].clone()} else if change == "tombstone" {
         json!({"deleted":true})
     } else if let Some(v) = change.get("tagTombstone") {
         json!({"id":id,"status":"deleted","version":v["version"]})

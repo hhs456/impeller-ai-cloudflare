@@ -28,7 +28,7 @@ pub(crate) async fn confirm(
         }
         #[cfg(target_os = "android")]
         {
-            super::android::confirm(window, message, false).await
+            super::android::confirm(window, message, false, false).await
         }
         #[cfg(not(any(windows, target_os = "android")))]
         {

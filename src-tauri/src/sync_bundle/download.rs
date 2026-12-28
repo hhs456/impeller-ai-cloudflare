@@ -368,6 +368,7 @@ fn checkpoint_long_chain_and_offline_edits() {
         let db = source.connection.lock().unwrap();
         let w =
             create_workspace(&db, Some(r#"{"name":"main"}"#)).unwrap()["workspace"]["id"].clone();
+        crate::local_db::folders::create(&db,w.as_str().unwrap(),json!({"path":"空白"})).unwrap();
         let n = create_note(
             &db,
             Some(&json!({"workspaceId":w,"path":"test.md","body":"first"}).to_string()),
@@ -398,6 +399,7 @@ fn checkpoint_long_chain_and_offline_edits() {
     assert!(build_checkpoint(&remote, &dataset, "257").is_err());
     let raw = build_checkpoint(&remote, &dataset, "258").unwrap();
     let view: Value = serde_json::from_slice(&raw).unwrap();
+    assert!(view["rows"].as_array().unwrap().iter().any(|r|r[0]=="note_folders" && r[1]["path"]=="空白"));
     assert!(
         view["rows"]
             .as_array()

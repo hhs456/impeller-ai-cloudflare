@@ -37,7 +37,7 @@ export function validate(payload: string, byteLength: (text: string) => number) 
   }
 }
 
-import { buildNoteIndex, parseNoteMarkdown } from "../shared/note-markdown";
+import { noteTagKey, buildNoteIndex, parseNoteMarkdown } from "../shared/note-markdown";
 import { buildNativeTagIndexPayload, type NativeTagNote, type NativeTagPage } from "../shared/local-tags";
 
 export function localIndexes(payload: string) {
@@ -97,4 +97,23 @@ export function batchMove(payload: string, bytes: (s: string) => number) {
   }
   return JSON.stringify({changes: next.filter(n=>moves.has(n.id)||counts.has(n.id))
     .map(n=>({id:n.id,path:n.path,body:n.body,version:n.version,links:counts.get(n.id)??0}))});
+}
+
+export function batchTag(payload: string) {
+  const { body, label, remove } = JSON.parse(payload) as {body:string;label:string;remove:boolean};
+  const key = noteTagKey(label);
+  if (!key) return "null";
+  const matches = parseNoteMarkdown(body).hashtagOccurrences.filter(t => t.key === key);
+  if (remove !== !!matches.length) return JSON.stringify(body);
+  let next = body;
+  if (remove) {
+    for (const t of matches.sort((a,b)=>b.start-a.start)) {
+      if (!t.safeToRewrite || body.slice(t.start,t.end) !== "#" + t.label) return "null";
+      next = next.slice(0,t.start) + next.slice(t.end);
+    }
+  } else {
+    const eol = body.includes("\r\n") ? "\r\n" : "\n";
+    next += (body ? eol.repeat(2) : "") + "#" + label + eol;
+  }
+  return parseNoteMarkdown(next).hashtagOccurrences.some(t=>t.key===key) === remove ? "null" : JSON.stringify(next);
 }

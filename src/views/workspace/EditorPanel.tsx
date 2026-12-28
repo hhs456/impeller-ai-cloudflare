@@ -320,7 +320,8 @@ export function EditorPanel({ app, aliasManageRef, onManageAliases }: {
               {(close) => <>
                 {import.meta.env.MODE === "native" && <MenuItem icon={<History size={15} aria-hidden="true" />}
                   onClick={() => { close(); setHistoryId(note.id); }}>修改歷程</MenuItem>}
-                <MenuItem icon={<PencilLine size={15} strokeWidth={1.9} aria-hidden="true" />} onClick={() => { close(); void app.renameOrMoveNote(); }}>重新命名／移動</MenuItem>
+                <MenuItem icon={<PencilLine size={15} strokeWidth={1.9} aria-hidden="true" />} onClick={() => { close(); void app.renameOrMoveNote(); }}>重新命名</MenuItem>
+                <MenuItem icon={<FolderInput size={15}/>} onClick={() => { close(); void app.renameOrMoveNote(true); }}>移動路徑</MenuItem>
                 <MenuItem icon={<FolderInput size={15} strokeWidth={1.9} aria-hidden="true" />} disabled={app.chatLoading || app.saveState === "conflict"}
                   onClick={() => { close(); void app.openManualMove("note", note.id); }}>移至其他工作區</MenuItem>
                 <MenuItem icon={<Save size={15} strokeWidth={1.9} aria-hidden="true" />} onClick={() => { close(); void app.saveDraftAsCopy(); }}>另存草稿副本</MenuItem>

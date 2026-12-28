@@ -336,7 +336,7 @@ describe("native ZIP import transport", () => {
     invokeMock.mockImplementation(async (command, { path, method, body }) => {
       if (command !== "local_api_request") throw new Error(`Unexpected command: ${command}`);
       if (method === "GET" && (path.endsWith("/tag-index-status") || path.endsWith("/indexes"))) return { status: 200, body: { status: "ready" } };
-      if (method === "GET" && path === "/api/workspaces/source/notes") return { status: 200, body: { notes: [{ path: "New.md", body: "#team" }] } };
+      if (method === "GET" && path === "/api/workspaces/source/notes") return { status: 200, body: { notes: [{ id:"new", path: "New.md", body: "#team" }] } };
       if (method === "GET" && path === "/api/workspaces/source/tags") return { status: 200, body: { tags: [sourceTag] } };
       if (method === "GET" && path === `${workspace}/notes`) return { status: 200, body: { notes: [] } };
       if (path === `${workspace}/tags`) {
@@ -357,6 +357,9 @@ describe("native ZIP import transport", () => {
       }
       throw new Error(`Unexpected request: ${method} ${path}`);
     });
+    const selected = await apiResponse("/api/workspaces/source/export.zip?note=new");
+    expect(Object.keys((await JSZip.loadAsync(await selected.arrayBuffer())).files)).toEqual(["New.md"]);
+    expect((await apiResponse("/api/workspaces/source/export.zip?note=missing")).status).toBe(409);
     const exported = await apiResponse("/api/workspaces/source/export.zip");
     expect(exported.status).toBe(200);
     const preview = await apiResponse(`${workspace}/import/preview`, {

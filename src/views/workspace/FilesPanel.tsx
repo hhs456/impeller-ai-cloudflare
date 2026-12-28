@@ -1,22 +1,114 @@
 import {
-  ChevronRight, Download, FileText, Folder, FolderOpen, FolderPlus,
+  ListChecks, Tags, RefreshCw, FolderInput, ChevronRight, Download, FileText, Folder, FolderOpen, FolderPlus,
   MessagesSquare, MoreHorizontal, Pencil, Plus, Search, Trash2, Upload, X
 } from "lucide-react";
 import { useEffect, useState } from "react";
-import { Badge, IconButton } from "../../ui/primitives";
+import { Badge } from "../../ui/primitives";
 import { Menu, MenuItem, MenuLabel, MenuSeparator } from "../../ui/overlay";
 import { buildNoteTree, fileNameOf, relativeTime } from "../../lib/utils";
 import type { NoteTree } from "../../lib/utils";
 import type { AppController } from "../../lib/useApp";
 import { AttachmentList, useFileUsage } from "./Attachments";
+import { api, downloadFile } from "../../lib/api";
+import { Dialog } from "../../ui/overlay";
+import { Button } from "../../ui/primitives";
 import { BatchMove } from "./BatchMove";
 import { TagPanel } from "./TagPanel";
 
 export function FilesPanel({ app }: { app: AppController }) {
+  const [selection,setSelection] = useState<Set<string>>();
+  const [action,setAction] = useState("");
+  const [busy,setBusy] = useState(false);
+  const [label,setLabel] = useState("");
+  const [remove,setRemove] = useState(false);
+  const [error,setError] = useState("");
+  const [snapshot,setSnapshot] = useState<{id:string;version:number;path:string}[]>([]);
+  const [indexMode,setIndexMode] = useState("local");
+  const [folderList,setFolderList] = useState<string[]>([]);
+  const [reload,setReload] = useState(0);
+  const folderUrl = "/api/workspaces/"+encodeURIComponent(app.workspaceId)+"/folders";
+  useEffect(()=>{
+    if (import.meta.env.MODE!=="native" || !app.workspaceId || app.tagTab!=="notes") return;
+    let active = true;
+    void api<{folders:string[]}>(folderUrl).then(data=>{if(active)setFolderList(data.folders);})
+      .catch(()=>{if(active)app.toast({tone:"warning",title:"無法讀取資料夾"});});
+    return ()=>{active=false;};
+  },[folderUrl,reload,app.tagTab,app.notes]);
+  useEffect(()=>setFolderList([]),[folderUrl]);
+  const [folderSnapshot,setFolderSnapshot] = useState<{folders:string[];explicit:string[]}>({folders:[],explicit:[]});
+  const selectedDirs = [...(selection??[])].filter(id=>id.startsWith("folder:")).map(id=>id.slice(7));
+  const roots = selectedDirs.filter(d=>!selectedDirs.some(p=>d.startsWith(p+"/")));
+  const capture = (name:string)=>{
+    setFolderSnapshot({folders:roots,explicit:folderList.filter(f=>roots.some(r=>f===r || f.startsWith(r+"/")))});
+    setSnapshot(current.map(({id,path,version})=>({id,path,version})));
+    setAction(name);
+  };
+  const current = app.notes.filter(n=>selection?.has(n.id));
+  const chosen = action ? snapshot : current;
+  const reset = () => { setAction(""); setError(""); setLabel(""); setRemove(false); setIndexMode("local"); };
+  useEffect(()=>{setSelection(undefined); reset();},[app.workspaceId,app.tagTab]);
+  const check = !selection ? undefined : (path:string,ids:string[],folder=false) => {
+    if (folder) ids = [...ids,"folder:"+path,...folderList.filter(f=>f.startsWith(path+"/")).map(f=>"folder:"+f)];
+    const nested = folder ? selectedDirs.filter(d=>d.startsWith(path+"/")) : [];
+    const count = ids.filter(id=>selection.has(id)).length;
+    return <input type="checkbox" aria-label={"選取 "+path} checked={count===ids.length}
+      ref={el=>{if(el) el.indeterminate=count>0 && count<ids.length;}}
+      onChange={()=>{
+        const next = new Set(selection);
+        for (const id of ids) {
+          if (count===ids.length) next.delete(id);
+          else next.add(id);
+        }
+        if (count===ids.length) {
+          for (const dir of selectedDirs) if (path.startsWith(dir+"/")) next.delete("folder:"+dir);
+          for (const dir of nested) next.delete("folder:"+dir);
+        }
+        setSelection(next);
+      }}/>;
+  };
+  const createFolder = async () => {
+    const dir = await app.dialogs.prompt({title:"新增路徑",label:"資料夾路徑",placeholder:"工作/專案",
+      hint:import.meta.env.MODE==="native"?"使用 / 建立多層資料夾，可保留空目錄。":"下一步建立第一篇筆記。",maxLength:290});
+    const path = dir?.trim().replace(/\/+$/,"");
+    if (!path) return;
+    if (import.meta.env.MODE!=="native") return app.createNote(path+"/");
+    try {
+      await api(folderUrl,{method:"POST",body:JSON.stringify({path})});
+      setReload(n=>n+1);
+      app.toast({tone:"success",title:"已新增資料夾",detail:path});
+    } catch(cause){app.toast({tone:"warning",title:cause instanceof Error?cause.message:"新增失敗"});}
+
+  };
+  const execute = async () => {
+    if (busy || (!chosen.length && !folderSnapshot.folders.length) || app.hasPendingEdits()) return;
+    setBusy(true); setError("");
+    try {
+      if (action==="索引" && indexMode!=="local") {
+        const result=await app.mutateSavedNotes(()=>api<{changed:number}>("/api/settings/semantic/"+encodeURIComponent(app.workspaceId)+"/selection",{
+          method:"POST",body:JSON.stringify({items:chosen,force:indexMode==="force"})
+        }));
+        app.toast({tone:"success",title:result.changed?"已處理 "+result.changed+" 篇向量索引":"所選筆記已有向量索引"});
+      } else if (action==="匯出") {
+        const query = new URLSearchParams(chosen.map(n=>["note",n.id]));
+        await downloadFile("/api/workspaces/"+encodeURIComponent(app.workspaceId)+"/export.zip?"+query,"notes.zip");
+      } else {
+        const result = await app.mutateSavedNotes(()=>api<{changed:number;indexWarning:boolean}>("/api/batch-notes",{
+          method:"POST",body:JSON.stringify({workspaceId:app.workspaceId,...(action==="刪除"?folderSnapshot:{}),
+            items:chosen.map(({id,path,version})=>({id,path,version})),
+            action:action==="刪除"?"delete":action==="索引"?"index":remove?"remove":"add",
+            label:label.trim().replace(/^#/,"")})
+        }));
+        app.toast({tone:result.indexWarning?"warning":"success",title:action+"完成，處理 "+result.changed+" 篇"+(action==="刪除" && folderSnapshot.folders.length?"、"+folderSnapshot.folders.length+" 個資料夾":""),
+          detail:result.indexWarning?"請至設定重建索引。":undefined});
+      }
+      setReload(n=>n+1); setSelection(new Set()); reset();
+    } catch (cause) { setError(cause instanceof Error ? cause.message : "操作失敗"); }
+    finally {setBusy(false);}
+  };
   const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set(app.workspaceViewState?.collapsedFolders ?? []));
   const usage = useFileUsage(app.workspaceId);
   const searching = Boolean(app.query.trim());
-  const tree = buildNoteTree(app.visibleNotes);
+  const tree = buildNoteTree(app.visibleNotes,searching?[]:folderList);
 
   useEffect(() => {
     if (app.workspaceViewState?.workspaceId === app.workspaceId) {
@@ -44,8 +136,6 @@ export function FilesPanel({ app }: { app: AppController }) {
           {import.meta.env.MODE === "native" && <button type="button" role="tab" aria-selected={app.tagTab === "files"}
             className={app.tagTab === "files" ? "is-active" : ""} onClick={() => app.setTagTab("files")}>檔案 <Badge tone="neutral">{usage?.count ?? "…"}</Badge></button>}
         </div>
-        {import.meta.env.MODE === "native" && app.tagTab === "notes" && <BatchMove key={app.workspaceId} app={app}/>}
-        {app.tagTab === "notes" && <IconButton label="建立筆記" icon={<Plus />} size="sm" variant="secondary" onClick={() => void app.createNote()} />}
       </div>
 
       {app.tagTab === "files" && import.meta.env.MODE === "native" ? <AttachmentList usage={usage} key={app.workspaceId} app={app} /> : app.tagTab === "tags" ? (
@@ -67,6 +157,12 @@ export function FilesPanel({ app }: { app: AppController }) {
           onRetryIndex={app.refreshTagIndex}
         />
       ) : <>
+      <div className="files-foot note-tools">
+        {import.meta.env.MODE==="native" && <button className="foot-action" aria-pressed={!!selection}
+          onClick={()=>setSelection(selection ? undefined : new Set())}><ListChecks size={15}/>管理</button>}
+        <button className="foot-action" onClick={()=>void createFolder()}><FolderPlus size={15}/>新增路徑</button>
+        <button className="foot-action" onClick={()=>void app.createNote(roots.length===1?roots[0]+"/":"")}><Plus size={15}/>新增筆記</button>
+      </div>
       <div className="files-search">
         <Search size={14} strokeWidth={2} aria-hidden="true" />
         <input
@@ -84,7 +180,7 @@ export function FilesPanel({ app }: { app: AppController }) {
       {app.tagResolveMessage && <div className="note-link-warning" role="status">{app.tagResolveMessage}</div>}
 
       <div className="file-tree" data-view-scroll="files" role="tree" aria-label="筆記清單">
-        {app.visibleNotes.length === 0 && (
+        {tree.length === 0 && (
           <div className="tree-empty">
             {searching ? <>
               <b>沒有符合的筆記</b>
@@ -98,10 +194,10 @@ export function FilesPanel({ app }: { app: AppController }) {
             </>}
           </div>
         )}
-        {!searching && tree.map((node) => <TreeNode key={node.kind === "folder" ? node.path : node.note.id} node={node} app={app} collapsed={collapsed} onToggle={toggleFolder} depth={0} />)}
+        {!searching && tree.map((node) => <TreeNode key={node.kind === "folder" ? node.path : node.note.id} node={node} check={check} app={app} collapsed={collapsed} onToggle={toggleFolder} depth={0} />)}
         {searching && app.visibleNotes.map((note) => (
+          <div className="note-check" key={note.id}>{check?.(note.path,[note.id])}
           <button
-            key={note.id}
             type="button"
             role="treeitem"
             aria-selected={note.id === app.noteId}
@@ -114,11 +210,53 @@ export function FilesPanel({ app }: { app: AppController }) {
               <small>{note.path}</small>
             </span>
             {app.noteTargetIds.has(note.id) && <Badge tone="neutral" className="tree-note-target-badge">標籤筆記</Badge>}
-          </button>
+          </button></div>
         ))}
       </div>
 
-      <div className="files-foot">
+      {selection ? <>
+        <div className="note-count">已選 {chosen.length} 篇 · {roots.length} 個資料夾
+          {roots.length===1 && current.every(n=>n.path.startsWith(roots[0]+"/")) &&
+            <button onClick={()=>capture("重新命名")}><Pencil size={13}/>改名</button>}
+          <button onClick={()=>setSelection(new Set())}>取消全選</button>
+        </div>
+        <div className="files-foot note-actions">
+          {([["移動",FolderInput],["匯出",Download],["標籤",Tags],["索引",RefreshCw],["刪除",Trash2]] as const)
+            .map(([name,Icon])=><button key={name} className="foot-action" disabled={busy || (!chosen.length && !(roots.length && (name==="移動" || name==="刪除")))}
+              onClick={()=>capture(name)}><Icon size={16}/>{name}</button>)}
+        </div>
+        {action==="移動" || action==="重新命名" ? <BatchMove app={app} chosen={snapshot} dirs={folderSnapshot} all={folderList} rename={action==="重新命名"} onClose={done=>{
+          if(done) {setReload(n=>n+1); setSelection(new Set());} reset();
+        }}/> : action && <Dialog title={"批次"+action} description={"已選取 "+chosen.length+" 篇，包含篩選隱藏的筆記。"}
+          onClose={()=>{if(!busy)reset();}} footer={<>
+            <Button variant="ghost" disabled={busy} onClick={reset}>取消</Button>
+            <Button variant={action==="刪除"?"danger":"primary"} disabled={busy || (!chosen.length && !folderSnapshot.folders.length) || app.hasPendingEdits() || (action==="標籤"&&!label.trim())}
+              onClick={()=>void execute()}>確認{action}</Button>
+          </>}>
+          <div className="history-preview">
+            {action==="標籤" && <fieldset className="move-form" disabled={busy}>
+              <select aria-label="標籤操作" value={remove?"remove":"add"} onChange={e=>setRemove(e.target.value==="remove")}>
+                <option value="add">新增標籤</option><option value="remove">移除標籤</option>
+              </select>
+              <input aria-label="標籤名稱" placeholder="標籤名稱" value={label} onChange={e=>setLabel(e.target.value)}/>
+            </fieldset>}
+            {action==="刪除" && folderSnapshot.folders.map(f=><b key={f}>資料夾 · {f}/</b>)}
+            {action==="刪除" && <strong>將刪除選取的資料夾及以下筆記，保留對話並解除關聯。此操作無法復原。</strong>}
+            {action==="索引" && <fieldset className="move-form" disabled={busy}>
+              <label>索引方式<select value={indexMode} onChange={e=>setIndexMode(e.target.value)}>
+                <option value="local">重建本機 Wiki 與標籤索引</option>
+                <option value="missing">補齊缺少或過期的向量</option>
+                <option value="force">強制重建全部所選向量</option>
+              </select></label>
+              <small>{indexMode==="local"?"離線執行，不產生費用。":"會傳送筆記至 OpenRouter，可能收費。下一步由系統顯示模型、篇數和費用估算，再次確認後才會送出。"}</small>
+            </fieldset>}
+            {action==="匯出" && <p>以 ZIP 匯出 Markdown，保留原始路徑。</p>}
+            {app.hasPendingEdits() && <p>請先儲存草稿並等候儲存完成。</p>}
+            {error && <p role="alert">{error}</p>}
+            {chosen.map(n=><div key={n.id}>{n.path}</div>)}
+          </div>
+        </Dialog>}
+      </> : <div className="files-foot">
         <label className="foot-action">
           <Upload size={15} strokeWidth={1.9} aria-hidden="true" />
           <span>匯入 ZIP</span>
@@ -132,7 +270,7 @@ export function FilesPanel({ app }: { app: AppController }) {
           <MessagesSquare size={15} strokeWidth={1.9} aria-hidden="true" />
           <span>匯出聊天</span>
         </button>
-      </div>
+      </div>}
 
       {app.selectedWorkspace && (
         <div className="workspace-card">
@@ -170,9 +308,10 @@ export function FilesPanel({ app }: { app: AppController }) {
 }
 
 function TreeNode({
-  node, app, collapsed, onToggle, depth
+  node, app, check, collapsed, onToggle, depth
 }: {
   node: NoteTree;
+  check?: (path:string,ids:string[],folder?:boolean)=>React.ReactNode;
   app: AppController;
   collapsed: Set<string>;
   onToggle: (path: string) => void;
@@ -181,7 +320,7 @@ function TreeNode({
   if (node.kind === "note") {
     const active = node.note.id === app.noteId;
     return (
-      <button
+      <div className="note-check">{check?.(node.note.path,[node.note.id])}<button
         type="button"
         role="treeitem"
         aria-selected={active}
@@ -199,14 +338,14 @@ function TreeNode({
         {app.noteTargetIds.has(node.note.id) && <Badge tone="neutral" className="tree-note-target-badge">標籤筆記</Badge>}
         {node.note.embedding_status === "pending" && import.meta.env.MODE !== "native" && <span className="tree-flag" title="索引重建中" />}
         {node.note.embedding_status === "failed" && <span className="tree-flag is-failed" title="索引建立失敗，儲存筆記可重新建立索引" />}
-      </button>
+      </button></div>
     );
   }
 
   const open = !collapsed.has(node.path);
   return (
     <div role="group" aria-expanded={open}>
-      <button
+      <div className="note-check">{check?.(node.path,app.notes.filter(n=>n.path.startsWith(node.path+"/")).map(n=>n.id),true)}<button
         type="button"
         className="tree-folder"
         style={{ paddingLeft: 8 + depth * 13 }}
@@ -217,11 +356,11 @@ function TreeNode({
         {open ? <FolderOpen size={15} strokeWidth={1.9} aria-hidden="true" className="tree-icon" /> : <Folder size={15} strokeWidth={1.9} aria-hidden="true" className="tree-icon" />}
         <span className="tree-copy"><b>{node.name}</b></span>
         <small className="tree-count">{node.notes}</small>
-      </button>
+      </button></div>
       {open && node.children.map((child) => (
         <TreeNode
           key={child.kind === "folder" ? child.path : child.note.id}
-          node={child}
+          node={child} check={check}
           app={app}
           collapsed={collapsed}
           onToggle={onToggle}

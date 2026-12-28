@@ -25,10 +25,14 @@ export async function nativeWorkspaceExportResponse(path: string) {
   catch { return Response.json({ error: "工作區識別碼格式無效。" }, { status: 400 }); }
 
   try {
-    const [{ notes }, { tags }] = await Promise.all([
+    const selection = new URLSearchParams(path.split("?")[1]).getAll("note");
+    const [{ notes: all }, { tags }] = await Promise.all([
       requestJSON<{ notes: Array<{ id: string; path: string; body: string }> }>(`/api/workspaces/${encodeURIComponent(workspaceId)}/notes`),
-      requestJSON<{ tags: Array<{ id: string; name: string; aliases: string[]; description_md: string }> }>(`/api/workspaces/${encodeURIComponent(workspaceId)}/tags`)
+      selection.length ? {tags:[]} : requestJSON<{ tags: Array<{ id: string; name: string; aliases: string[]; description_md: string }> }>(`/api/workspaces/${encodeURIComponent(workspaceId)}/tags`)
     ]);
+    const ids = new Set(selection);
+    const notes = ids.size ? all.filter(n=>ids.has(n.id)) : all;
+    if (ids.size && notes.length!==ids.size) throw new Error("選取的筆記已變更，請重新選取。");
     if (notes.length > 500 || tags.length > 500) throw new Error("工作區超過 500 個筆記／標籤頁的完整匯出限制。");
     const encoder = new TextEncoder();
     let totalBytes = 0;

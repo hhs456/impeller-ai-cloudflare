@@ -176,6 +176,7 @@ fn clean_message(data: &mut Value) -> Result<()> {
 // Explicit v12 allowlist. Indexes and embedding status are device-local.
 const TABLES: &[(&str,&str,&str)] = &[
     ("workspaces","id,name,description,revision_id,updated_at",""),
+    ("note_folders","workspace_id,path","ORDER BY workspace_id,path"),
     ("notes","id,workspace_id,path,title,body,version,revision_id,updated_at",""),
     ("note_history","id,note_id,action,recorded_at,workspace_id,path,title,body,version,revision_id","ORDER BY id"),
     ("history_meta","entry,saved,important,pinned,checksum,base,patch","ORDER BY entry"),

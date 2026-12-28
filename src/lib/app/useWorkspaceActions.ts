@@ -119,10 +119,10 @@ export function useWorkspaceActions(appState: Pick<ReturnType<typeof useAppState
     } catch (cause) { void fail(cause, "刪除工作區失敗"); }
   }, [abortActiveChat, dialogs, fail, guardDraft, guardTagDraft, loadBootstrap, loadCompleteNotes, mutateNotes, navigateWorkspace, notes.length, selectedWorkspace, toast]);
 
-  const createOnce = useCallback(async () => {
+  const createOnce = useCallback(async (folder: string) => {
     if (!workspaceId) return;
     const path = await dialogs.prompt({
-      title: "建立筆記", label: "筆記路徑", initialValue: "新筆記.md",
+      title: folder ? "在指定路徑建立筆記" : "建立筆記", label: "筆記路徑", initialValue: folder + "新筆記.md",
       placeholder: "專案/想法.md", hint: "使用 / 建立資料夾，路徑需以 .md 結尾。", maxLength: 300
     });
     if (!path || workspaceId !== workspaceIdRef.current) return;
@@ -144,10 +144,10 @@ export function useWorkspaceActions(appState: Pick<ReturnType<typeof useAppState
   }, [dialogs, fail, guardDraft, guardTagDraft, openCreatedNote, mutateNotes, toast, updateStoredNote, workspaceId]);
 
   const creating = useRef(false);
-  const createNote = useCallback(async () => {
+  const createNote = useCallback(async (folder = "") => {
     if (creating.current) return;
     creating.current = true;
-    try { await createOnce(); }
+    try { await createOnce(folder); }
     finally { creating.current = false; }
   }, [createOnce]);
 

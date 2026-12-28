@@ -1,3 +1,4 @@
+import { buildNoteTree } from "./utils";
 import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -1153,6 +1154,15 @@ describe("useApp explicit note saves", () => {
     expect(app).toMatchObject({ draft, dirty: true, noteId: first.id });
   });
 
+  it("keeps the filename when moving and rejects directories in rename", async () => {
+    dialogs.prompt.mockResolvedValueOnce("Folder/Renamed.md");
+    await act(async () => { await app.renameOrMoveNote(); });
+    expect(put).not.toHaveBeenCalled();
+    dialogs.prompt.mockResolvedValueOnce("Folder");
+    await act(async () => { await app.renameOrMoveNote(true); });
+    expect(put).toHaveBeenCalledWith({ path: "Folder/First.md", version: first.version, body: first.body });
+  });
+
   it("retries a linked rename with the old title as an alias in the same version", async () => {
     dialogs.prompt.mockResolvedValueOnce("Renamed.md");
     put.mockReturnValueOnce(Response.json({ error: "Broken link", code: "wiki_link_impact",
@@ -1310,4 +1320,12 @@ describe("useApp explicit note saves", () => {
     });
     expect(unload()).toBe(false);
   });
+});
+
+it("keeps empty directories and merges explicit paths with note parents",()=>{
+  const tree=buildNoteTree([{...first,path:"Work/First.md"}],["Work","Work/Empty","Archive/2026"]);
+  expect(tree).toMatchObject([
+    {path:"Archive",notes:0,children:[{path:"Archive/2026",notes:0,children:[]}]},
+    {path:"Work",notes:1,children:[{path:"Work/Empty",notes:0},{kind:"note"}]}
+  ]);
 });

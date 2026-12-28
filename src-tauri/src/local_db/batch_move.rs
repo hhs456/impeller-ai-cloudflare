@@ -42,7 +42,78 @@ pub(super) fn run(db: &Connection, input: Value) -> Api<Value> {
         return Err(failure_value(409, "不能移入自身或子目錄。"));
     }
     let tx = db.unchecked_transaction().map_err(database_error)?;
-    let snapshot = wiki::wiki_snapshot(&tx, scope)?;
+    workspace_exists(&tx, scope)?;
+    let mut roots = folders::selection(&tx, scope, &input)?;
+    if let Some(f) = folder {
+        if !roots.is_empty() {
+            return Err(bad());
+        }
+        roots.push(f.to_string());
+    }
+    let rename = input["rename"].as_str();
+    if let Some(name) = rename
+        && (roots.len() != 1 || name.contains('/') || !folders::valid(name))
+    {
+        return Err(bad());
+    }
+    let existing = folders::list(&tx, scope)?;
+    let mut patch = folders::Change::default();
+    let mut mapping = vec![];
+    let mut destinations = HashSet::new();
+    for root in &roots {
+        let target = if let Some(name) = rename {
+            format!(
+                "{}{name}",
+                root.rsplit_once('/')
+                    .map(|(dir, _)| format!("{dir}/"))
+                    .unwrap_or_default()
+            )
+        } else {
+            format!("{prefix}{}", root.rsplit('/').next().unwrap())
+        };
+        if !folders::valid(&target)
+            || !destinations.insert(target.to_ascii_lowercase())
+            || (target != *root
+                && roots
+                    .iter()
+                    .any(|r| folders::under(&target.to_ascii_lowercase(), &r.to_ascii_lowercase())))
+        {
+            return Err(folders::bad());
+        }
+        if target != *root {
+            if existing.iter().any(|p| folders::under(p, &target)) {
+                return Err(folders::bad());
+            }
+            for old in existing.iter().filter(|p| folders::under(p, root)) {
+                patch.remove.push(old.clone());
+                patch.add.push(format!("{target}{}", &old[root.len()..]));
+            }
+        }
+        mapping.push((root, target));
+    }
+    if !patch.empty() {
+        folders::parse(&json!(patch)).map_err(|_| folders::bad())?;
+    }
+    // Empty folders need no Markdown parsing, even in large workspaces.
+    let snapshot = if !patch.empty() && input["items"].as_array().is_some_and(Vec::is_empty) {
+        let mut stmt = tx
+            .prepare("SELECT path FROM notes WHERE workspace_id=?")
+            .map_err(database_error)?;
+        let rows = stmt
+            .query_map([scope], |r| r.get::<_, String>(0))
+            .map_err(database_error)?;
+        for row in rows {
+            let path = row.map_err(database_error)?;
+            if mapping.iter().any(|(from, to)| {
+                path.starts_with(&format!("{from}/")) || path.starts_with(&format!("{to}/"))
+            }) {
+                return Err(folders::bad());
+            }
+        }
+        json!({"notes":[]})
+    } else {
+        wiki::wiki_snapshot(&tx, scope)?
+    };
     let notes = snapshot["notes"].as_array().ok_or_else(bad)?;
     let mut selected = HashMap::new();
     for row in input["items"].as_array().ok_or_else(bad)? {
@@ -56,7 +127,7 @@ pub(super) fn run(db: &Connection, input: Value) -> Api<Value> {
             return Err(bad());
         }
     }
-    if selected.is_empty() {
+    if selected.is_empty() && patch.empty() {
         return Err(bad());
     }
     let mut paths = vec![];
@@ -68,6 +139,12 @@ pub(super) fn run(db: &Connection, input: Value) -> Api<Value> {
         let id = n["id"].as_str().ok_or_else(bad)?;
         let old = n["path"].as_str().ok_or_else(bad)?;
         originals.insert(id, old);
+        if mapping
+            .iter()
+            .any(|(root, target)| *root != target && old.starts_with(&format!("{target}/")))
+        {
+            return Err(folders::bad());
+        }
         let chosen = selected.remove(id);
         if let Some(f) = folder
             && old.starts_with(&format!("{f}/")) != chosen.is_some()
@@ -79,11 +156,17 @@ pub(super) fn run(db: &Connection, input: Value) -> Api<Value> {
             if n["version"] != version {
                 return Err(stale());
             }
-            let name = match folder {
-                Some(f) => &old[f.rfind('/').map_or(0, |i| i + 1)..],
-                None => old.rsplit('/').next().ok_or_else(bad)?,
+            let source = mapping
+                .iter()
+                .find(|(r, _)| old.starts_with(&format!("{r}/")));
+            if rename.is_some() && source.is_none() {
+                return Err(bad());
+            }
+            let next = match source {
+                Some((root, target)) => format!("{target}{}", &old[root.len()..]),
+                None => format!("{prefix}{}", old.rsplit('/').next().ok_or_else(bad)?),
             };
-            path = normalize_note_path(&format!("{prefix}{name}"))?;
+            path = normalize_note_path(&next)?;
             if path != old {
                 paths.push((id.to_owned(), path.clone()))
             } else {
@@ -98,13 +181,17 @@ pub(super) fn run(db: &Connection, input: Value) -> Api<Value> {
     if !selected.is_empty() {
         return Err(stale());
     }
-    if paths.is_empty() {
+    if paths.is_empty() && patch.empty() {
         return Err(failure_value(409, "選取的筆記已在目的地。"));
     }
-    let changes = project(&snapshot, &paths)?;
+    let changes = if paths.is_empty() {
+        vec![]
+    } else {
+        project(&snapshot, &paths)?
+    };
     let token = format!(
         "{:x}",
-        Sha256::digest(json!([scope, snapshot, paths, changes]).to_string())
+        Sha256::digest(json!([scope, snapshot, paths, changes, patch]).to_string())
     );
     let mut preview = vec![];
     for item in &changes {
@@ -118,7 +205,7 @@ pub(super) fn run(db: &Connection, input: Value) -> Api<Value> {
             preview.push(json!({"id":id,"from":path,"to":path,"links":0}));
         }
     }
-    let mut result = json!({"token":token,"items":preview,"moved":paths.len(),"skipped":skipped});
+    let mut result = json!({"folders":mapping,"token":token,"items":preview,"moved":paths.len(),"skipped":skipped});
     if input["action"] == "preview" {
         return Ok(result);
     }
@@ -130,6 +217,12 @@ pub(super) fn run(db: &Connection, input: Value) -> Api<Value> {
         let id = row["id"].as_str().ok_or_else(bad)?;
         notes::update_group(&tx, id, &row, &group)?;
     }
+    if paths.is_empty() {
+        patch.save(&tx, scope, None)?;
+        tx.commit().map_err(database_error)?;
+        return Ok(result);
+    }
+    patch.save(&tx, scope, Some(&group))?;
     let size: i64 = tx
         .query_row(
             "SELECT sum(length(cast(payload_json as blob))) FROM sync_outbox WHERE group_id=?",

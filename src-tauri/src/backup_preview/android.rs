@@ -10,6 +10,7 @@ pub(super) async fn confirm(
     window: tauri::WebviewWindow,
     message: String,
     sync: bool,
+    embedding: bool,
 ) -> Result<bool, &'static str> {
     let status: String = window
         .state::<Picker>()
@@ -17,7 +18,7 @@ pub(super) async fn confirm(
         .run_mobile_plugin_with_webview_async(
             window.as_ref(),
             "confirmRestore",
-            serde_json::json!({ "message": message, "sync": sync }),
+            serde_json::json!({ "message": message, "sync": sync, "embedding": embedding }),
         )
         .await
         .map_err(|_| "dialog")?;
