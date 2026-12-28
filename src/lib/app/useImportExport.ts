@@ -48,7 +48,7 @@ export function useImportExport(appState: Pick<ReturnType<typeof useAppState>,
       setImportSkipped(result.summary?.skippedUnsupported ?? 0);
     } catch (cause) { void fail(cause, "匯入預覽失敗"); }
     finally { setImportBusy(false); }
-  }, [fail, workspaceId]);
+  }, [fail, toast, workspaceId]);
 
   const createAgentImportHandoff = useCallback(async () => {
     if (!workspaceId || !importFile || !importPreview) return;
@@ -114,15 +114,15 @@ export function useImportExport(appState: Pick<ReturnType<typeof useAppState>,
 
   const exportNotes = useCallback(async () => {
     if (!workspaceId) return;
-    try { await downloadFile(`/api/workspaces/${workspaceId}/export.zip`, "workspace-export.zip"); }
+    try { toast({ tone: "info", title: await downloadFile(`/api/workspaces/${workspaceId}/export.zip`, "workspace-export.zip") }); }
     catch (cause) { void fail(cause, "匯出筆記失敗"); }
-  }, [fail, workspaceId]);
+  }, [fail, toast, workspaceId]);
 
   const exportChats = useCallback(async () => {
     if (!workspaceId) return;
-    try { await downloadFile(`/api/workspaces/${workspaceId}/chats.json`, "workspace-chats.json"); }
+    try { toast({ tone: "info", title: await downloadFile(`/api/workspaces/${workspaceId}/chats.json`, "workspace-chats.json") }); }
     catch (cause) { void fail(cause, "匯出聊天失敗"); }
-  }, [fail, workspaceId]);
+  }, [fail, toast, workspaceId]);
 
   const exportConversation = useCallback(async (targetConversationId: string, format: "markdown" | "json") => {
     const target = conversations.find((item) => item.id === targetConversationId);
@@ -134,20 +134,19 @@ export function useImportExport(appState: Pick<ReturnType<typeof useAppState>,
     setExportingConversationIds(new Set(exportingConversationIdsRef.current));
     const extension = format === "markdown" ? "md" : "json";
     try {
-      await downloadFile(`/api/conversations/${encodeURIComponent(targetConversationId)}/export?format=${format}`,
-        `conversation-${targetConversationId}.${extension}`);
+      toast({ tone: "info", title: await downloadFile(`/api/conversations/${encodeURIComponent(targetConversationId)}/export?format=${format}`,
+        `conversation-${targetConversationId}.${extension}`) });
     } catch (cause) { void fail(cause, "匯出對話失敗"); }
     finally {
       exportingConversationIdsRef.current.delete(targetConversationId);
       setExportingConversationIds(new Set(exportingConversationIdsRef.current));
     }
-  }, [chatLoading, chatRequestOwner, conversations, fail, messagesReadyConversationId, switchingVariant, workspaceId]);
+  }, [chatLoading, chatRequestOwner, conversations, fail, messagesReadyConversationId, switchingVariant, toast, workspaceId]);
 
   const downloadAgentExport = useCallback(async (message: Message) => {
     if (!message.download_action) return;
     try {
-      await downloadFile(message.download_action.url, message.download_action.fileName);
-      toast({ tone: "success", title: "已要求瀏覽器下載", detail: message.download_action.fileName });
+      toast({ tone: "info", title: await downloadFile(message.download_action.url, message.download_action.fileName) });
     } catch (cause) { setChatError(cause instanceof Error ? cause.message : "下載失敗"); }
   }, [toast]);
 

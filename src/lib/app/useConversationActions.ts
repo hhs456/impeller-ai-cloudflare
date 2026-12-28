@@ -101,7 +101,7 @@ export function useConversationActions(appState: Pick<ReturnType<typeof useAppSt
     const requestId = ++manualMoveRequest.current;
     setManualMove((state) => state ? { ...state, busy: true, error: "" } : state);
     try {
-      const affectedWorkspaces = current.kind === "note"
+      const affectedWorkspaces = preview.note
         ? [current.sourceWorkspaceId, current.targetWorkspaceId] : [];
       const sendMove = () => api<{ note: Note | null; conversation: Conversation | null }>("/api/workspace-moves", {
         method: "POST", body: JSON.stringify({ kind: current.kind, itemId: current.itemId,

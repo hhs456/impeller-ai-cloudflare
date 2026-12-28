@@ -7,7 +7,7 @@ pub(super) fn select_answer_variant(
     body: Option<&str>,
 ) -> Result<Value, (u16, Value)> {
     let input = parse_body(body)?;
-    let answer_id = input.get("answerId").and_then(Value::as_str).unwrap_or("");
+    let answer_id = input.get("answerId").or_else(|| input.get("replyId")).and_then(Value::as_str).unwrap_or("");
     let transaction = connection.unchecked_transaction().map_err(database_error)?;
     let valid: bool = transaction
         .query_row(
@@ -102,6 +102,6 @@ pub(super) fn mutate_user_message(
     ).map_err(database_error)?;
     transaction.commit().map_err(database_error)?;
     Ok(
-        json!({ "updated": true, "messageId": message_id, "requiresRegeneration": content.is_some() }),
+        json!({ "updated": true, "content": content, "messageId": message_id, "requiresRegeneration": content.is_some() }),
     )
 }

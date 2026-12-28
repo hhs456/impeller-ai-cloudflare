@@ -85,6 +85,7 @@ pub fn run() {
             manual_sync::settings::load_sync_settings,
             manual_sync::settings::save_sync_settings,
             backup_export::export_backup,
+            backup_export::save_export,
             backup_preview::preview_backup,
             backup_preview::discard_backup_preview,
             #[cfg(any(windows, target_os = "android"))]

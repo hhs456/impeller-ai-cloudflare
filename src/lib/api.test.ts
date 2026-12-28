@@ -5,6 +5,7 @@ describe("api Access redirects", () => {
   afterEach(() => {
     vi.useRealTimers();
     vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
   });
 
   it("navigates to Access when fetch receives an opaque redirect", async () => {
@@ -95,6 +96,18 @@ describe("api Access redirects", () => {
     expect(logoutUrl.origin).toBe("https://impeller-ai.tinkerpump.workers.dev");
     expect(logoutUrl.pathname).toBe("/cdn-cgi/access/logout");
     expect(logoutUrl.searchParams.get("returnTo")).toBe("https://impeller-ai.tinkerpump.workers.dev/?tab=notes#recent");
+  });
+
+  it("原生匯出傳送完整位元組，區分儲存、取消及失敗", async () => {
+    vi.stubEnv("MODE", "native");
+    const invoke = vi.fn().mockResolvedValueOnce(true).mockResolvedValueOnce(false).mockRejectedValueOnce(new Error("儲存失敗"));
+    vi.stubGlobal("window", { __TAURI_INTERNALS__: { invoke } });
+    const data = new Uint8Array([0, 255, 1]);
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(data)));
+    expect(await downloadFile("/api/workspaces/a/export.zip", "notes.zip")).toBe("已儲存匯出檔案");
+    expect(invoke).toHaveBeenCalledWith("save_export", data, { headers: { "x-export-name": "notes.zip" } });
+    expect(await downloadFile("/api/conversations/c/export?format=markdown", "chat.md")).toBe("已取消匯出");
+    await expect(downloadFile("/api/workspaces/a/chats.json", "chat.json")).rejects.toThrow("儲存失敗");
   });
 
   it("prefers a valid UTF-8 filename* and falls back to the legacy name when decoding fails", async () => {

@@ -192,7 +192,12 @@ impl LocalStore {
             Ok(connection) => connection,
             Err(_) => return failure(500, "本機資料庫目前無法使用。"),
         };
-        match route(&connection, path, method, body, web_available) {
+        let result = if ui && method == "POST" && matches!(path, "/api/workspace-moves/preview" | "/api/workspace-moves") {
+            parse_body(body).and_then(|input| manual_move::run(&connection, input, path.ends_with("/preview")))
+        } else {
+            route(&connection, path, method, body, web_available)
+        };
+        match result {
             Ok(body) => {
                 // Only explicit local edits can materialize new hashtag definitions.
                 // The note is committed already, so a cache failure must not fail the save.
@@ -728,16 +733,42 @@ fn route(
             _ => {}
         }
     }
+    if let ["api", "conversations", cid, "messages", mid] = segments.as_slice()
+        && method == "GET"
+    {
+        return connection.query_row(
+            "SELECT content,sources,proposal_json,context_json,tool_events_json,timeline_json,
+                    reply_to_message_id,created_at,reasoning IS NOT NULL
+             FROM messages WHERE conversation_id=?1 AND id=?2 AND role='assistant' AND is_control=0",
+            params![cid,mid], |r| {
+                let timeline: Option<String> = r.get(5)?;
+                Ok(json!({"message":{
+                    "id":mid,"role":"assistant","content":r.get::<_,String>(0)?,
+                    "sources":r.get::<_,String>(1)?,"proposal_json":r.get::<_,Option<String>>(2)?,
+                    "context_json":r.get::<_,Option<String>>(3)?,"tool_events_json":r.get::<_,Option<String>>(4)?,
+                    "timeline":visible_timeline(timeline.as_deref()),"reply_to_message_id":r.get::<_,Option<String>>(6)?,
+                    "created_at":r.get::<_,String>(7)?,"has_reasoning":r.get::<_,bool>(8)?
+                }}))
+            }
+        ).optional().map_err(database_error)?.ok_or_else(||failure_value(404,"找不到回答版本。"));
+    }
     if segments.len() == 6
         && segments[0] == "api"
         && segments[1] == "conversations"
         && segments[3] == "messages"
     {
+        if method == "GET" && segments[5] == "reasoning" {
+            return connection.query_row(
+                "SELECT reasoning FROM messages WHERE conversation_id=?1 AND id=?2 AND role='assistant' AND is_control=0 AND reasoning IS NOT NULL",
+                params![segments[2],segments[4]], |row| row.get::<_,String>(0)
+            ).optional().map_err(database_error)?.map(|reasoning| json!({"reasoning":reasoning}))
+                .ok_or_else(||failure_value(404,"找不到這則回答的思考內容。"));
+        }
         match (method, segments[5]) {
-            ("POST", "select") => {
+            ("POST", "select") | ("PATCH", "variant") => {
                 return select_answer_variant(connection, segments[2], segments[4], body);
             }
-            ("POST", "edit") => {
+            ("POST" | "PATCH", "edit") => {
                 return edit_user_message(connection, segments[2], segments[4], body);
             }
             ("POST", "rollback") => {
@@ -1049,6 +1080,7 @@ fn portable_metadata(
 mod messages;
 use messages::*;
 
+mod manual_move;
 mod agent_transfer;
 use agent_transfer::*;
 

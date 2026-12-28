@@ -143,7 +143,17 @@ export async function downloadFile(path: string, fallbackName: string) {
     await redirectToAccess();
     throw new ApiError("Access 工作階段已過期，正在重新驗證。", response.status || undefined);
   }
-  if (!response.ok) throw new ApiError("匯出失敗，請稍後重試。", response.status);
+  if (!response.ok) {
+    const detail = await response.json().catch(() => null);
+    throw new ApiError(typeof detail?.error === "string" ? detail.error : "匯出失敗，請稍後重試。", response.status);
+  }
+  if (import.meta.env.MODE === "native") {
+    const { invoke } = await import("@tauri-apps/api/core");
+    const ext = path.includes("export.zip") ? "zip" : path.includes("format=markdown") ? "md" : "json";
+    const name = (fallbackName.replace(/\.[^.]*$/, "").replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 150) || "export") + "." + ext;
+    const saved = await invoke<boolean>("save_export", new Uint8Array(await response.arrayBuffer()), { headers: { "x-export-name": name } });
+    return saved ? "已儲存匯出檔案" : "已取消匯出";
+  }
   const blob = await response.blob();
   const link = document.createElement("a");
   link.href = URL.createObjectURL(blob);
@@ -157,4 +167,5 @@ export async function downloadFile(path: string, fallbackName: string) {
   link.download = decodedName || legacyName || fallbackName;
   link.click();
   URL.revokeObjectURL(link.href);
+  return "已要求瀏覽器下載";
 }

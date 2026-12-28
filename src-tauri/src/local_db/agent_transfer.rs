@@ -227,7 +227,16 @@ pub(super) fn execute_agent_transfer(
     expected_plan: &Value,
 ) -> Result<Value, (u16, Value)> {
     let transaction = connection.unchecked_transaction().map_err(database_error)?;
-    let plan = agent_transfer_plan(&transaction, source_workspace_id, input)?;
+    let result = apply_transfer(&transaction, source_workspace_id, input, expected_plan)?;
+    transaction.commit().map_err(database_error)?;
+    Ok(result)
+}
+
+pub(super) fn apply_transfer(
+    transaction: &rusqlite::Transaction<'_>, source_workspace_id: &str,
+    input: &Value, expected_plan: &Value,
+) -> Result<Value, (u16, Value)> {
+    let plan = agent_transfer_plan(transaction, source_workspace_id, input)?;
     if &plan != expected_plan {
         return Err(failure_value(
             409,
@@ -368,7 +377,6 @@ pub(super) fn execute_agent_transfer(
     }
     invalidate_tag_page_index(&transaction, source_workspace_id)?;
     invalidate_tag_page_index(&transaction, target_workspace_id)?;
-    transaction.commit().map_err(database_error)?;
     Ok(json!({
         "mode": mode,
         "moved": if mode == "move" { changed.clone() } else { Vec::new() },

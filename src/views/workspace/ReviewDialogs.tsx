@@ -233,7 +233,7 @@ export function ManualMoveDialog({ app }: { app: AppController }) {
             {preview.snapshot.conflicts.length > 0 && <Badge tone="danger"><AlertTriangle size={12} aria-hidden="true" />路徑衝突</Badge>}
             {preview.blocked.length > 0 && <Badge tone="warning">待處理操作</Badge>}
           </div>
-          {preview.note && <p className="review-note">筆記路徑將維持 <code>{preview.note.path}</code>。移動會重建語意索引；固定對話與其訊息、用量及其他關聯資料會保留。</p>}
+          {preview.note && <p className="review-note">筆記路徑將維持 <code>{preview.note.path}</code>。移動後需重新建立語意索引；固定對話與其訊息、用量及其他關聯資料會保留。</p>}
           {preview.conversation && <p className="review-note">對話「{preview.conversation.title}」的 ID、訊息歷史、模型、檢索設定與用量記錄都會保留。</p>}
           {preview.snapshot.conflicts.length > 0 && (
             <div className="conflict-table" role="alert">

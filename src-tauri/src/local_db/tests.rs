@@ -237,6 +237,11 @@ fn conversation_history_pages_selected_variants_and_exports_raw_data() {
             .get("reasoning")
             .is_none()
     );
+    for (cid, status) in [(conversation_id, 200), ("wrong", 404)] {
+        let reasoning = store.request(&format!("/api/conversations/{cid}/messages/answer-021/reasoning"), "GET", None);
+        assert_eq!(reasoning.status, status);
+        if status == 200 { assert_eq!(reasoning.body["reasoning"], "hidden reasoning"); }
+    }
     assert_eq!(latest.body["page"]["hasOlder"], true);
 
     let cursor = latest.body["page"]["olderCursor"].as_str().unwrap();
@@ -811,6 +816,18 @@ fn native_chat_persists_selected_answers_and_checks_web_credentials() {
     assert_eq!(history.body["messages"].as_array().unwrap().len(), 2);
     assert_eq!(history.body["messages"][0]["selected_reply_id"], "answer-2");
     assert_eq!(history.body["usage"].as_array().unwrap().len(), 2);
+
+    let messages = format!("/api/conversations/{conversation_id}/messages");
+    let variant = store.request(&format!("{messages}/answer-1"), "GET", None);
+    assert_eq!(variant.body["message"]["reply_to_message_id"], "request-1");
+    let user = format!("{messages}/request-1");
+    assert_eq!(store.request(&format!("{user}/variant"), "PATCH", Some(r#"{"replyId":"answer-1"}"#)).status, 200);
+    assert_eq!(store.request(&format!("{user}/variant"), "PATCH", Some(r#"{"replyId":"missing"}"#)).status, 404);
+    assert_eq!(store.request(&format!("{user}/rollback"), "POST", None).status, 200);
+    assert_eq!(store.request(&format!("{messages}/answer-1"), "GET", None).status, 404);
+    let edit = store.request(&format!("{user}/edit"), "PATCH", Some(r#"{"content":"edited"}"#));
+    assert_eq!(edit.body["content"], "edited");
+    assert_eq!(store.prepare_chat(conversation_id,"request-3","edited",Some("request-1")).status, 200);
 
     let tool_conversation = store.request_with_web(
         "/api/conversations",

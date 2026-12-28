@@ -90,7 +90,7 @@ export function FilesPanel({ app }: { app: AppController }) {
         app.toast({tone:"success",title:result.changed?"已處理 "+result.changed+" 篇向量索引":"所選筆記已有向量索引"});
       } else if (action==="匯出") {
         const query = new URLSearchParams(chosen.map(n=>["note",n.id]));
-        await downloadFile("/api/workspaces/"+encodeURIComponent(app.workspaceId)+"/export.zip?"+query,"notes.zip");
+        app.toast({tone:"info",title:await downloadFile("/api/workspaces/"+encodeURIComponent(app.workspaceId)+"/export.zip?"+query,"notes.zip")});
       } else {
         const result = await app.mutateSavedNotes(()=>api<{changed:number;indexWarning:boolean}>("/api/batch-notes",{
           method:"POST",body:JSON.stringify({workspaceId:app.workspaceId,...(action==="刪除"?folderSnapshot:{}),

@@ -50,6 +50,17 @@ pub(crate) async fn save_attachment(
 }
 
 #[tauri::command]
+pub(crate) async fn save_export(window: tauri::WebviewWindow, request: tauri::ipc::Request<'_>) -> Result<bool, String> {
+    let name = request.headers().get("x-export-name").and_then(|h| h.to_str().ok()).unwrap_or("");
+    if name.len()>160 || !name.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
+        || !matches!(name.rsplit_once('.'), Some((stem,"zip"|"json"|"md")) if !stem.is_empty() && !stem.contains('.')) {
+        return Err("匯出檔名無效".into());
+    }
+    let tauri::ipc::InvokeBody::Raw(data) = request.body() else { return Err("匯出內容無效".into()); };
+    save_attachment(window, name.to_owned(), data.clone()).await
+}
+
+#[tauri::command]
 pub(crate) async fn export_backup(window: tauri::WebviewWindow) -> Result<bool, String> {
     #[cfg(windows)]
     {
