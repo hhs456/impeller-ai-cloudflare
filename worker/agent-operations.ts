@@ -325,7 +325,7 @@ export function buildAgentOperationDescription() {
   ].join("\n");
 }
 
-export function findAgentOperations(query: string, limit = 6) {
+export function findAgentOperations(query: string, limit = 6, catalog = AGENT_OPERATION_CATALOG) {
   const terms = query.toLocaleLowerCase().split(/[\s、，。！？；：]+/u).filter(Boolean).flatMap((term) => {
     if (!/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u.test(term)) return [term];
     const pairs = Array.from({ length: Math.max(0, term.length - 1) }, (_, index) => term.slice(index, index + 2));
@@ -333,7 +333,7 @@ export function findAgentOperations(query: string, limit = 6) {
   });
   const uniqueTerms = [...new Set(terms)];
   if (!uniqueTerms.length) return [];
-  return AGENT_OPERATION_CATALOG
+  return catalog
     .map((operation) => ({ operation, score: uniqueTerms.reduce((score, term) => score + (
       [operation.id, operation.area, operation.action, operation.intent, operation.target, operation.preconditions, operation.desktop, operation.android]
         .some((value) => value.toLocaleLowerCase().includes(term)) ? 1 : 0), 0) }))

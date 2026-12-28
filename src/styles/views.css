@@ -513,7 +513,9 @@
   overflow-wrap: anywhere;
 }
 .msg-user .msg-bubble { border-color: rgb(var(--accent-rgb) / 0.28); background: var(--accent-soft); }
-.msg-plain { font-size: var(--fs-md); line-height: 1.65; white-space: pre-wrap; }
+.msg-bubble .prose :is(p, li, blockquote) { white-space: pre-wrap; overflow-wrap: anywhere; }
+.msg-bubble .prose :is(table, pre) { display: block; max-width: 100%; overflow-x: auto; white-space: pre; }
+.msg-bubble .prose .code-block { min-width: 0; max-width: 100%; }
 .msg-bubble .prose { min-width: 0; font-size: var(--fs-md); }
 .msg.is-empty .msg-bubble { min-height: 40px; }
 .caret {

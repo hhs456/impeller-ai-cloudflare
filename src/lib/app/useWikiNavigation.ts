@@ -22,21 +22,24 @@ export function useWikiNavigation(appState: Pick<ReturnType<typeof useAppState>,
   const { guardDraft } = noteSaving;
   const { openCreatedNote, selectNote } = navigation;
 
-  const openWikiTarget = useCallback(async (encodedTarget: string) => {
-    if (!workspaceId || selectedNoteRef.current?.workspace_id !== workspaceId) return;
+  const openWikiTarget = useCallback(async (encodedTarget: string, preview?: (note: Note) => void) => {
+    if (!workspaceId || (!preview && selectedNoteRef.current?.workspace_id !== workspaceId)) return;
     const target = decodeWikiTarget(encodedTarget);
     const result = target === null ? { status: "invalid" as const }
       : buildNoteIndex(notes.filter((note) => note.workspace_id === workspaceId)).resolve(target);
     if (result.status === "invalid") { toast({ tone: "warning", title: "此 Wiki 連結的目標格式無效" }); return; }
-    if (result.status === "resolved") { await selectNote(result.note); return; }
+    if (result.status === "resolved") { if (preview) preview(result.note); else await selectNote(result.note); return; }
     if (result.status === "ambiguous") {
       const id = await dialogs.choose({
         title: `選擇「${target}」`, description: "多篇筆記符合此連結。這次選擇不會修改原始連結。", options: result.candidates
       });
       const selected = result.candidates.find((note) => note.id === id);
-      if (selected && workspaceIdRef.current === workspaceId) await selectNote(selected);
+      if (selected && workspaceIdRef.current === workspaceId) {
+        if (preview) preview(selected); else await selectNote(selected);
+      }
       return;
     }
+    if (preview) { toast({ tone: "warning", title: "此筆記不存在或無權存取" }); return; }
     const title = titleFromPath(result.path);
     const create = await dialogs.confirm({
       title: `建立「${title}」`, description: `這個 Wiki 連結指向尚未存在的頁面：${result.path}`, confirmLabel: "建立頁面"

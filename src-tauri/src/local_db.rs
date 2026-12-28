@@ -990,7 +990,7 @@ fn portable_metadata(
     }
     fn sources(value: &Value) -> Value {
         Value::Array(value.as_array().into_iter().flatten().map(|v| fields(v,
-            &["type", "title", "path", "noteId", "workspaceId", "excerpt", "url", "relation"])).collect())
+            &["type", "title", "path", "noteId", "workspaceId", "excerpt", "url", "relation", "citation"])).collect())
     }
     let mut payload = json!({"sources":sources(sources_raw)});
     let tools: Vec<_> = events.as_array().into_iter().flatten()

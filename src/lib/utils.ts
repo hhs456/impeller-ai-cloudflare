@@ -26,8 +26,13 @@ export function filterNotes<T extends Pick<Note, "path" | "title" | "body">>(not
 }
 
 export function parseSources(input?: string | Source[]): Source[] {
-  if (Array.isArray(input)) return input;
-  try { return input ? (JSON.parse(input) as Source[]) : []; } catch { return []; }
+  try {
+    const items: unknown = typeof input === "string" ? JSON.parse(input) : input;
+    if (!Array.isArray(items) || !items.every(s => s && ["note", "web"].includes(s.type)
+      && typeof s.title === "string" && (s.excerpt == null || typeof s.excerpt === "string")
+      && (s.url == null || typeof s.url === "string"))) return [];
+    return items;
+  } catch { return []; }
 }
 
 export function formatMessageTime(value?: string) {

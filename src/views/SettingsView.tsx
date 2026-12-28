@@ -2,6 +2,8 @@ import {
   AlertTriangle, ArrowLeft, Check, KeyRound, Loader2, RefreshCw,
   Search, ServerCog, SlidersHorizontal, Trash2, Wand2
 } from "lucide-react";
+import { lookupNative, nativeCatalog } from "../lib/native-guide";
+import { Dialog } from "../ui/overlay";
 import { useState } from "react";
 import { defaults, FileLimitsTab, invalidLimits } from "./FileLimits";
 import { IndexSettings } from "./IndexSettings";
@@ -21,6 +23,7 @@ const TABS = [
 ];
 
 export function SettingsView({ app }: { app: AppController }) {
+  const [guide, setGuide] = useState<string>();
   const nativeBuild = import.meta.env.MODE === "native";
   const settings = app.bootstrap?.settings;
   const draft = app.settingsDraft;
@@ -48,6 +51,16 @@ export function SettingsView({ app }: { app: AppController }) {
           </Badge>
         </div>
         <h1>設定</h1>
+        {nativeBuild && <Button onClick={() => setGuide("")}>操作指南</Button>}
+        {guide !== undefined && <Dialog title="操作指南" onClose={() => setGuide(undefined)}>
+          <input type="search" aria-label="搜尋操作指南" placeholder="搜尋操作，例如備份" value={guide} onChange={e => setGuide(e.target.value)} />
+          <p>以下為手動操作。AI 能否代辦取決於本輪模型、工具與授權。</p>
+          {guide.trim() && !lookupNative(guide).length && <p>找不到指引，請縮短關鍵字。</p>}
+          {(guide.trim() ? lookupNative(guide) : nativeCatalog).map(op => <details key={op.id}>
+            <summary>{op.action}</summary>
+            <p>{op.preconditions}</p><p>Windows　{op.desktop}</p><p>Android　{op.android}</p>
+          </details>)}
+        </Dialog>}
         <p>
           {nativeBuild
             ? "供應商憑證僅存放在此裝置的作業系統安全憑證儲存區，不會寫入 SQLite 或同步至伺服器。"
@@ -145,7 +158,7 @@ function ProviderCard({
             ? "原生聊天生成與選用的筆記語意搜尋使用此 Key。測試會呼叫 /v1/key 驗證有效性。"
             : "聊天生成與 AI 筆記提案都依賴這個 Key。測試會呼叫 /v1/key 驗證有效性。"
           : nativeBuild
-            ? "原生網路搜尋與相關核准流程尚未移植，因此目前不會用於聊天。測試會發送一筆最小搜尋請求，可能消耗 Tavily 額度。"
+            ? "啟用網路搜尋或允許本輪使用後，可將查詢送至 Tavily。測試會發送一筆最小搜尋請求，可能消耗 Tavily 額度。"
             : "只有在對話中啟用網路搜尋時才會使用。測試會發送一筆最小搜尋請求，可能消耗 Tavily 額度。"}
       </p>
       {state?.configured && <div className="masked">目前 Key：<code>{state.masked}</code></div>}
@@ -268,18 +281,15 @@ function ModelsTab({ app }: { app: AppController }) {
           <Toggle
             label="預設參照工作區筆記"
             description={nativeBuild
-              ? "原生筆記檢索與核准尚未移植。已啟用時可關閉；啟用中的對話會拒絕送出模型請求。"
+              ? "新對話會將授權筆記片段提供給模型。關閉後仍可逐輪授權工具。"
               : "新對話會啟用筆記檢索，並附上引用片段。仍可逐段對話調整。"}
             checked={draft.notesEnabled}
-            disabled={nativeBuild && !draft.notesEnabled}
             onChange={(next) => app.setSettingsDraft({ ...draft, notesEnabled: next })}
           />
           <Toggle
             label="預設啟用網路搜尋"
-            description={nativeBuild
-              ? "原生網路搜尋與核准尚未移植。已啟用時可關閉；啟用中的對話會拒絕送出模型請求。"
-              : tavilyReady ? "透過 Tavily 搜尋公開網頁作為參考。" : "需先在供應商憑證設定並測試 Tavily Key。"}
-            disabled={nativeBuild ? !draft.webEnabled : !tavilyReady}
+            description={tavilyReady ? "新對話可透過 Tavily 查詢公開網頁，可能消耗額度。" : "請先在供應商憑證設定並測試 Tavily Key。"}
+            disabled={!tavilyReady && !draft.webEnabled}
             checked={draft.webEnabled}
             onChange={(next) => app.setSettingsDraft({ ...draft, webEnabled: next })}
           />

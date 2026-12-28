@@ -3,6 +3,8 @@ import { memo, useMemo, useState } from "react";
 import type { AnchorHTMLAttributes, ReactNode } from "react";
 import ReactMarkdown, { defaultUrlTransform } from "react-markdown";
 import remarkGfm from "remark-gfm";
+import { chatLinks, followWeb, webUrl } from "./chat-links";
+import type { Source } from "../lib/types";
 import { safeMarkdownUrl } from "./markdown-url";
 import { markdownSourceMarkerPlugin } from "../lib/markdown-source";
 import type { MarkdownSourceOffsets } from "../lib/markdown-source";
@@ -51,17 +53,19 @@ function CodeBlock({ code, language, sourceAttributes }: { code: string; languag
 }
 
 export const MarkdownBody = memo(function MarkdownBody({
-  source,
+  source, chatSources, onCitation,
   onWikiLink,
   sourceOffsets,
   className = ""
 }: {
   source: string;
+  chatSources?: Source[];
+  onCitation?: (source: Source) => void;
   onWikiLink?: (target: string) => void;
   sourceOffsets?: MarkdownSourceOffsets;
   className?: string;
 }) {
-  const plugins = useMemo(() => sourceOffsets ? [remarkGfm, markdownSourceMarkerPlugin(sourceOffsets)] : markdownPlugins, [sourceOffsets]);
+  const plugins = useMemo(() => chatSources ? [remarkGfm, chatLinks(chatSources)] : sourceOffsets ? [remarkGfm, markdownSourceMarkerPlugin(sourceOffsets)] : markdownPlugins, [sourceOffsets, chatSources]);
   const components = useMemo(() => ({
     a: (props: AnchorHTMLAttributes<HTMLAnchorElement> & { href?: string }) => {
       const { href, children, ...rest } = props;
@@ -78,8 +82,21 @@ export const MarkdownBody = memo(function MarkdownBody({
           </a>
         );
       }
+      if (chatSources) {
+        const citation = href?.match(/^cite:(\d+)$/);
+        if (citation) {
+          const item = chatSources[Number(citation[1])];
+          if (!item) return <>{children}</>;
+          if (item.type === "note") return <a href="#" onClick={e => { e.preventDefault(); onCitation?.(item); }}>{children}</a>;
+          const url = webUrl(item.url);
+          return url ? <a href={url} target="_blank" rel="noreferrer" onClick={e => followWeb(e, url)}>{children}</a> : <>{children}</>;
+        }
+        const url = webUrl(href);
+        return url ? <a href={url} target="_blank" rel="noreferrer" onClick={e => followWeb(e, url)}>{children}</a> : <>{children}</>;
+      }
       return <a {...rest} href={href} target="_blank" rel="noreferrer">{children}</a>;
     },
+    ...(chatSources ? { img: ({ alt }: { alt?: string }) => <>{alt}</> } : {}),
     pre: ({ children }: { children?: ReactNode }) => {
       const child = Array.isArray(children) ? children[0] : children;
       if (child && typeof child === "object" && "props" in child) {
@@ -96,13 +113,13 @@ export const MarkdownBody = memo(function MarkdownBody({
       }
       return <pre>{children}</pre>;
     }
-  }), [onWikiLink, sourceOffsets]);
+  }), [onWikiLink, sourceOffsets, chatSources, onCitation]);
 
   return (
     <div className={`prose ${className}`}>
       <ReactMarkdown
         remarkPlugins={plugins}
-        urlTransform={onWikiLink ? safeMarkdownUrl : defaultUrlTransform}
+        urlTransform={chatSources ? url => /^(wiki:|cite:)/.test(url) ? url : webUrl(url) ?? "" : onWikiLink ? safeMarkdownUrl : defaultUrlTransform}
         components={components}
       >
         {source}

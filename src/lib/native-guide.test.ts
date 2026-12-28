@@ -1,0 +1,37 @@
+import { expect, it } from "vitest";
+import { TOOL_CATALOG } from "../../worker/capabilities";
+import { availability, lookupNative, nativeCatalog, nativeGuide } from "./native-guide";
+
+const state = { availableTools: Object.keys(TOOL_CATALOG), conversation: { workspace_id: "demo", notes_enabled: 1 } };
+const mode = (id: string, overrides = {}) => availability(nativeCatalog.find(op => op.id === id)!, { ...state, ...overrides });
+
+it("你能做什麼：只依本輪工具、設定和錨定", () => {
+  expect(mode("notes.search")).toBe("可直接執行");
+  expect(mode("notes.search", { availableTools: [] })).toBe("目前不可用");
+  expect(mode("web.search")).toBe("目前不可用");
+  expect(mode("web.search", { tavilyConfigured: true })).toBe("需確認後執行");
+  expect(mode("notes.propose-edit")).toBe("目前不可用");
+  expect(mode("notes.propose-edit", { conversation: { note_id: "a", notes_enabled: 1 } })).toBe("需確認後執行");
+  expect(mode("files.import")).toBe("目前不可用");
+});
+
+it("怎麼做：離線查閱兩平台所有指南，保留共用工具覆蓋", () => {
+  expect(new Set(nativeCatalog.map(op => op.id)).size).toBe(nativeCatalog.length);
+  for (const op of nativeCatalog) {
+    expect(lookupNative(op.id)).toContain(op);
+    expect(op.desktop && op.android).toBeTruthy();
+  }
+  for (const tool of Object.keys(TOOL_CATALOG).filter(name => !["rename_note", "transfer_notes"].includes(name))) {
+    expect(nativeCatalog.some(op => op.toolName === tool), tool).toBe(true);
+  }
+  expect(nativeGuide("如何備份", state).operations.some(op => op.id === "data.backup")).toBe(true);
+});
+
+it("幫我做：拒絕、授權與寫入確認分開", () => {
+  expect(mode("notes.search", { denied: ["notes"] })).toBe("目前不可用");
+  expect(mode("notes.search", { conversation: {}, approved: ["notes"] })).toBe("可直接執行");
+  expect(mode("workspaces.create")).toBe("需確認後執行");
+  for (const id of ["notes.rename", "notes.transfer", "sync.manual", "settings.credentials"]) {
+    expect(mode(id)).toBe("僅能引導");
+  }
+});

@@ -41,4 +41,4 @@ jni = { version = "0.22", default-features = false }
 rustls-platform-verifier = "0.7"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_UI_Controls_Dialogs", "Win32_UI_WindowsAndMessaging", "Win32_Storage_FileSystem"] }
+windows-sys = { version = "0.61.2", features = ["Win32_UI_Shell", "Win32_UI_Controls_Dialogs", "Win32_UI_WindowsAndMessaging", "Win32_Storage_FileSystem"] }

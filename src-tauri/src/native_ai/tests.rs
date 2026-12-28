@@ -19,6 +19,10 @@ async fn native_chat_web_fallback_only_for_enabled_non_tool_models() {
     assert!(text.contains("[W1] 來源"));
     assert_eq!(sources.len(), 3);
     assert_eq!(sources[0]["excerpt"], "文".repeat(600));
+    let (text, sources) = super::chat_web_context(true, false, "filtered", async |_| {
+        Ok(vec![json!({"url":"javascript:alert(1)"}), json!({"url":"https://example.test","title":"安全"})])
+    }).await;
+    assert!(text.contains("[W1] 安全") && sources.len() == 1);
     let (text, sources) = super::chat_web_context(true, false, "question", async |_| {
         Err("offline".into())
     }).await;
@@ -46,6 +50,10 @@ async fn native_chat_web_round_trip() {
             assert!(!tools && store.permits_web_query(id, request, &query, model));
             Ok(vec![source.clone()])
         }).await;
+        let mut labeled = Vec::new();
+        for item in sources { super::tool_dispatch::append_source(&mut labeled, item); }
+        let mut expected = source.clone();
+        expected["citation"] = json!("W1");
         let prompt = json!({"role":"user","content":"查詢"});
         let ctx = semantic::chat::prepare(&store, id, std::slice::from_ref(&prompt), "")
             .await.unwrap();
@@ -57,7 +65,7 @@ async fn native_chat_web_round_trip() {
             max_tool_calls: 1,
             tavily_configured: true,
             context_scope: ctx.scope,
-            sources,
+            sources: labeled,
             ..Default::default()
         };
         if tools {
@@ -97,7 +105,7 @@ async fn native_chat_web_round_trip() {
                 });
             } else {
                 assert!(schemas.is_empty());
-                assert_eq!(state.sources, vec![source.clone()]);
+                assert_eq!(state.sources, vec![expected.clone()]);
                 round.answer = "回答 [W1]".into();
             }
             round
@@ -113,7 +121,7 @@ async fn native_chat_web_round_trip() {
         let history = store.request(&format!("/api/conversations/{id}"), "GET", None);
         let answer = history.body["messages"].as_array().unwrap().last().unwrap();
         assert_eq!(answer["id"], format!("{request}-answer"));
-        assert_eq!(answer["sources"], json!([source]).to_string());
+        assert_eq!(answer["sources"], json!([expected]).to_string());
     }
 }
 

@@ -6,10 +6,11 @@ import { Attachments } from "./Attachments";
 import { memo, useCallback, useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { Badge, Button, EmptyState, IconButton, Kbd } from "../../ui/primitives";
-import { Menu, MenuItem, MenuSeparator, Select } from "../../ui/overlay";
+import { followWeb, webUrl } from "../../ui/chat-links";
+import { Dialog, Menu, MenuItem, MenuSeparator, Select } from "../../ui/overlay";
 import { MarkdownBody } from "../../ui/markdown";
 import { shouldLoadReasoning, sliceReasoningSegment, sortToolEvents } from "../../lib/chat-state";
-import { formatCount, formatMessageTime, modelShortName, parseSources } from "../../lib/utils";
+import { formatCount, formatMessageTime, modelShortName, parseSources, wikiMarkdown } from "../../lib/utils";
 import type { AppController } from "../../lib/useApp";
 import type { Message, Source } from "../../lib/types";
 
@@ -40,7 +41,16 @@ export function ChatPanel({ app }: { app: AppController }) {
   const costEstimated = app.conversationUsage.some((call) => call.cost_source === "estimated");
   const appRef = useRef(app);
   appRef.current = app;
-  const openNote = useCallback((note: AppController["notes"][number]) => { void appRef.current.selectNote(note); }, []);
+  const [previewId, setPreviewId] = useState("");
+  const preview = app.notes.find(n => n.id === previewId && n.workspace_id === app.workspaceId);
+  const openNote = useCallback((note?: AppController["notes"][number]) => {
+    if (!note || note.workspace_id !== appRef.current.workspaceId) {
+      appRef.current.setChatError("來源筆記不存在或無權存取。");
+      return;
+    }
+    setPreviewId(note.id);
+  }, []);
+  const openWiki = useCallback((target: string) => { void appRef.current.openWikiTarget(target, openNote); }, [openNote]);
   const openProposal = useCallback((message: Message) => appRef.current.openMessageProposal(message), []);
   const resolveConsent = useCallback((message: Message, decision: "approved" | "denied") => {
     const consent = message.pending_consent;
@@ -84,6 +94,9 @@ export function ChatPanel({ app }: { app: AppController }) {
 
   return (
     <div className="panel chat-panel">
+      {preview && <Dialog title={preview.path} description="已儲存的筆記內容" onClose={() => setPreviewId("")}>
+        <MarkdownBody source={wikiMarkdown(preview.body)} chatSources={[]} onWikiLink={openWiki} />
+      </Dialog>}
       <div className="panel-head">
         <div className="panel-title">
           <h2>{conversation?.note_id ? conversationLabel(conversation) : "對話"}</h2>
@@ -179,7 +192,7 @@ export function ChatPanel({ app }: { app: AppController }) {
             />
             )}
             {conversation && app.modelCatalog.find((model) => model.id === conversation.model)?.supportsTools === false && (
-              <small className="chat-tool-hint">此模型不支援工具呼叫；筆記修改仍可使用手動提案，網路搜尋改為提問前搜尋。</small>
+              <small className="chat-tool-hint">此模型不支援工具呼叫。可手動提出筆記修改，啟用網路時會在提問前搜尋。{import.meta.env.MODE === "native" && "可到設定 → 操作指南離線查閱。"}</small>
             )}
           </div>
 
@@ -204,7 +217,7 @@ export function ChatPanel({ app }: { app: AppController }) {
                   streaming={requestOwnsChat && message.role === "assistant" && message.id.startsWith("pending-")}
                   actionsDisabled={requestOwnsChat}
                   notes={app.notes}
-                  onOpenNote={openNote}
+                  onOpenNote={openNote} onWiki={openWiki}
                   onOpenProposal={openProposal}
                   onResolveConsent={resolveConsent}
                   onResolveActionApproval={resolveActionApproval}
@@ -386,14 +399,15 @@ function Composer({ app }: { app: AppController }) {
 }
 
 const MessageRow = memo(function MessageRow({
-  message, streaming, actionsDisabled, notes, onOpenNote, onOpenProposal, onResolveConsent, onResolveActionApproval, onDownload, onRegenerate,
+  message, streaming, actionsDisabled, notes, onOpenNote, onWiki, onOpenProposal, onResolveConsent, onResolveActionApproval, onDownload, onRegenerate,
   onEdit, onRollback, onSelectVariant, variantLoading, reasoningState, onLoadReasoning
 }: {
   message: Message;
   streaming: boolean;
   actionsDisabled: boolean;
   notes: AppController["notes"];
-  onOpenNote: (note: AppController["notes"][number]) => void;
+  onOpenNote: (note?: AppController["notes"][number]) => void;
+  onWiki: (target: string) => void;
   onOpenProposal: (message: Message) => void;
   onResolveConsent: (message: Message, decision: "approved" | "denied") => void;
   onResolveActionApproval: (message: Message, decision: "approved" | "denied") => void;
@@ -491,12 +505,10 @@ const MessageRow = memo(function MessageRow({
         </button>
       )}
       <div className="msg-bubble">
-        {mine
-          ? <p className="msg-plain">{message.content}</p>
-          : <>
-            <MarkdownBody source={message.content || (streaming ? "" : "（空回覆）")} />
-            {streaming && <span className="caret" aria-hidden="true" />}
-          </>}
+        <MarkdownBody source={wikiMarkdown(message.content || (streaming || mine ? "" : "（空回覆）"))}
+          chatSources={mine ? [] : sources} onWikiLink={onWiki}
+          onCitation={s => onOpenNote(notes.find(n => n.id === s.noteId))} />
+        {!mine && streaming && <span className="caret" aria-hidden="true" />}
       </div>
 
       {!mine && message.pending_consent && (
@@ -525,7 +537,7 @@ const MessageRow = memo(function MessageRow({
             <pre className="tool-action-target">{message.pending_action_approval.target}</pre>
             <p>{message.pending_action_approval.impact}</p>
           </details>
-          <small>確認僅綁定以上目標與內容，5 分鐘內有效且只能使用一次。批准後 Worker 仍會重新驗證權限與版本；拒絕不執行。</small>
+          <small>確認僅綁定以上目標與內容，5 分鐘內有效且只能使用一次。批准後系統仍會重新驗證權限與版本；拒絕不執行。</small>
           <div className="tool-consent-actions">
             <button type="button" disabled={actionsDisabled} onClick={() => onResolveActionApproval(message, "denied")}>拒絕操作</button>
             <button type="button" className="is-approve" disabled={actionsDisabled}
@@ -631,13 +643,13 @@ function CiteRow({
   source: Source;
   index: number;
   notes: AppController["notes"];
-  onOpenNote: (note: AppController["notes"][number]) => void;
+  onOpenNote: (note?: AppController["notes"][number]) => void;
 }) {
   const label = `${source.type === "note" ? "N" : "W"}${index + 1}`;
   if (source.type === "note") {
     const note = source.noteId ? notes.find((item) => item.id === source.noteId) : undefined;
     return (
-      <button type="button" className="cite" onClick={() => { if (note) onOpenNote(note); }} disabled={!note}>
+      <button type="button" className="cite" onClick={() => onOpenNote(note)}>
         <span className="cite-tag cite-note">{label}</span>
         <span className="cite-copy">
           <b>{source.title}</b>
@@ -648,7 +660,7 @@ function CiteRow({
     );
   }
   return (
-    <a className="cite" href={source.url} target="_blank" rel="noreferrer">
+    <a className="cite" href={webUrl(source.url)} onClick={e => followWeb(e, source.url)} target="_blank" rel="noreferrer">
       <span className="cite-tag cite-web">{label}</span>
       <span className="cite-copy">
         <b>{source.title}</b>

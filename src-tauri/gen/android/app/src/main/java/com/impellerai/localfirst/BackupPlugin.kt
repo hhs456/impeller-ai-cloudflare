@@ -21,6 +21,20 @@ import kotlin.concurrent.thread
 
 @TauriPlugin
 class BackupPlugin(private val host: Activity) : Plugin(host) {
+  @Command
+  fun openWebUrl(invoke: Invoke) {
+    host.runOnUiThread {
+      try {
+        val uri = Uri.parse(invoke.getArgs().getString("url"))
+        require(uri.scheme in listOf("https", "http") && !uri.host.isNullOrBlank())
+        host.startActivity(Intent(Intent.ACTION_VIEW, uri).addCategory(Intent.CATEGORY_BROWSABLE))
+        invoke.resolveObject("opened")
+      } catch (_: Exception) {
+        invoke.resolveObject("failed")
+      }
+    }
+  }
+
   private var restoreDialog: AlertDialog? = null
 
   override fun onPause(activity: AppCompatActivity) {

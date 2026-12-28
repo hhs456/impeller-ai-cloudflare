@@ -4,6 +4,38 @@ pub use local_db::run_d1_import;
 #[cfg(target_os = "android")]
 mod android_tls;
 mod backup_export;
+
+fn valid_web_url(url: &str) -> bool {
+    url.len() <= 8192 && reqwest::Url::parse(url).is_ok_and(|u|
+        matches!(u.scheme(), "http" | "https") && u.host_str().is_some())
+}
+
+#[tauri::command]
+async fn open_web_url(window: tauri::WebviewWindow, url: String) -> Result<(), String> {
+    if !valid_web_url(&url) { return Err("網址無效".into()); }
+    let url = reqwest::Url::parse(&url).map_err(|_| "網址無效")?.to_string();
+    #[cfg(windows)]
+    {
+        let _ = window;
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        let wide: Vec<u16> = url.encode_utf16().chain(Some(0)).collect();
+        let null = std::ptr::null();
+        let result = unsafe { ShellExecuteW(std::ptr::null_mut(), null, wide.as_ptr(), null, null, 1) };
+        if result as usize <= 32 { return Err("無法開啟瀏覽器".into()); }
+        Ok(())
+    }
+    #[cfg(target_os="android")]
+    {
+        use tauri::Manager;
+        use crate::backup_export::android::Picker;
+        let status: String = window.state::<Picker>().0
+            .run_mobile_plugin_with_webview_async(window.as_ref(), "openWebUrl", serde_json::json!({"url":url}))
+            .await.map_err(|_| "無法開啟瀏覽器")?;
+        if status == "opened" { Ok(()) } else { Err("無法開啟瀏覽器".into()) }
+    }
+    #[cfg(not(any(windows,target_os="android")))]
+    Err("平台不支援".into())
+}
 mod backup_preview;
 mod database_owner;
 mod local_db;
@@ -61,6 +93,7 @@ pub fn run() {
             native_chat_stream,
             cancel_native_chat,
             native_tool_result,
+            open_web_url,
             native_tavily_search,
             native_note_proposal
         ])

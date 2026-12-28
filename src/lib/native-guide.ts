@@ -1,0 +1,122 @@
+import { AGENT_OPERATION_CATALOG, findAgentOperations, sanitizeAgentUIContext, type AgentOperation } from "../../worker/agent-operations";
+import { TOOL_CATALOG } from "../../worker/capabilities";
+import { isAgentWriteTool } from "../../worker/agent-actions";
+
+const entries = [
+  ["notes.rename", "重新命名、移動路徑", "編輯", "筆記操作 → 重新命名或移動路徑。先儲存，若 Wiki 指向衝突請改用其他名稱。"],
+  ["notes.transfer", "跨工作區移轉筆記", "編輯", "筆記操作 → 移至其他工作區 → 選目標 → 確認並移動。檢查錨定對話與連結影響，衝突時取消。無跨區複製工具。"],
+  ["notes.copy", "另存筆記副本", "編輯", "筆記操作 → 另存草稿副本，使用未占用的路徑。"],
+  ["notes.format", "Markdown 格式、復原、重做及預覽", "編輯", "選取正文，用工具列套用標題、粗斜體、引用、程式碼或清單，使用復原、重做與縮排。按儲存或儲存並檢視。衝突先另存草稿副本。"],
+  ["notes.wiki", "Wiki 連結、別名、反向連結與標籤", "編輯", "輸入 [[筆記名稱]]，儲存並檢視後點連結。同名請選路徑。展開連結與標籤查看反向連結或新增標籤。"],
+  ["notes.history", "修改歷程與還原版本", "編輯", "先儲存，再開筆記操作 → 修改歷程，選版本核對內容後確認還原。過期時重新開啟歷程。"],
+  ["files.folder", "新增資料夾與路徑", "檔案", "筆記 → 新增路徑，可用 / 分層。路徑重複請改名。"],
+  ["files.batch", "批次移動、改名、匯出、標籤、索引、刪除", "檔案", "筆記 → 管理，勾選筆記或資料夾。移動先預覽再確認移動。匯出保留路徑，標籤可新增或移除，索引可選本機或付費向量。先儲存並核對隱藏選項，刪除無法復原。"],
+  ["files.tags", "搜尋標籤、管理別名與合併", "檔案", "標籤 → 搜尋正名或別名 → 選取查看引用。依目前標籤頁可用選單操作，索引異常先重建。"],
+  ["files.search", "搜尋筆記與動作、篩選", "頂欄", "搜尋 → 輸入關鍵字 → 選結果。也可在檔案面板輸入 #標籤 篩選，無結果先核對工作區。"],
+  ["files.attach", "匯入附件與跨對話引用", "對話", "附件 → 選檔；用來源搜尋、加入或移除明確引用的筆記及檔案。待下載或超限時檢查同步和設定 → 檔案與引用。送出前檢查會提供給模型的資料。"],
+  ["files.manage", "檔案共享、匯出與刪除", "檔案", "檔案分頁 → 重新命名檔案、另存副本、刪除檔案或勾選全域共享。關閉全域共享會移除跨區引用，刪除會使引用失效。待下載請先手動下載。"],
+  ["references.list", "列出本對話引用", "對話", "來源 → 檢查目前引用。未加入請先選取來源。", "list_referenced_sources"],
+  ["references.read", "分段閱讀已引用文字", "對話", "來源 → 選取文字檔案或筆記後提問。來源異動時重新選取。", "read_referenced_source"],
+  ["messages.links", "訊息 Markdown、網址與來源引用", "對話", "點 [[筆記]]、[N1]、[W1]、唯一來源標題或下方來源卡。筆記預覽關閉即返回，網址以外部瀏覽器開啟。失效請核對工作區。"],
+  ["messages.inspect", "複製、推理、工具紀錄、用量與費用", "對話", "展開回答的推理或工具紀錄，訊息下方可複製原文、查看用量，底部顯示合計。未提供用量時無法確定實際費用。"],
+  ["messages.approve", "本輪授權、確認與拒絕操作", "對話", "核對範圍後選允許本輪使用或本輪拒絕。寫入另展開檢視完整變更與影響，按確認並執行或拒絕操作。逾時需重新提出。"],
+  ["chat.export", "匯出對話或移動對話", "對話", "對話操作 → 匯出 Markdown、匯出 JSON（原始資料）或移至其他工作區。先等待生成結束並核對目的地。"],
+  ["settings.vectors", "建立向量索引與暫停接續", "頂欄", "設定 → 索引管理，選工作區與模型，啟用語意搜尋後按開始建立，可暫停、接續建立或重試並接續。開關和模型跨工作區共用，會向 OpenRouter 傳送文字，可能收費。"],
+  ["history.clean", "釘選版本與清理歷程", "編輯", "筆記操作 → 修改歷程 → 預覽 → 釘選版本或取消釘選。單篇可預覽清理。工作區整理在設定 → 索引管理 → 筆記歷史版本 → 統計容量並預覽。永久移除前先備份。"],
+  ["sync.vectors", "同步語意向量", "頂欄", "設定 → 同步 → 勾選同步語意向量 → 儲存同步設定，之後手動上傳或下載。服務端可讀取，取消勾選不刪除已上傳快取。"],
+  ["settings.index", "重建索引、語意向量模型與歷史保留", "頂欄", "設定 → 索引管理 → 選工作區。重建本機索引可離線。啟用語意搜尋前先設定 OpenRouter，核對模型與費用。筆記歷史版本區調整保留策略前先備份。"],
+  ["settings.files", "附件大小與引用限制", "頂欄", "設定 → 檔案與引用，檢查上限再儲存，超限請縮小檔案。"],
+  ["settings.models", "模型目錄、預設模型、工具開關與生成偏好", "頂欄", "設定 → 模型與預設，搜尋模型、調整新對話預設。生成偏好可調整回答參數與指示，儲存後核對。目錄失敗請檢查網路。"],
+  ["data.backup", "備份全部資料", "頂欄", "頭像 → 備份全部資料，選擇安全位置儲存。取消或空間不足時重新備份，請另行保存憑證。"],
+  ["data.restore", "預覽備份與還原全部資料", "頂欄", "先備份現況，再從頭像 → 預覽備份檔 → 選檔 → 還原全部資料…，核對覆蓋範圍再確認。檢查失敗請停止。"],
+  ["sync.setup", "同步設定與裝置憑證", "頂欄", "頭像 → 同步設定，首台使用本機資料集 ID 上傳，第二台須空白，填入相同 ID 後下載。核對伺服器，每台分別輸入裝置權杖並儲存同步設定。不可在聊天提供密鑰。"],
+  ["sync.manual", "手動上傳、下載與衝突處理", "頂欄", "先儲存並設定同步。頭像 → 手動上傳或手動下載 → 開始並確認。上傳會先下載。逐項比較差異、選擇保留版本再確認，無法判斷請取消。"],
+  ["sync.maintenance", "建立同步基準與整併同步包", "頂欄", "頭像 → 手動上傳 → 建立雲端同步基準或預覽雲端同步包整併。確認所有裝置狀態與備份後才確認整併並回收舊物件。失敗先停止。"],
+  ["ui.navigation", "介面導覽與操作指南", "頂欄", "設定 → 操作指南，可離線搜尋。Windows 使用檔案、編輯、對話面板，Android 使用底部導覽。", "get_ui_guide"]
+] as const;
+
+const positions: Record<string, string> = { 檔案: "左側", 編輯: "中央", 對話: "右側", 頂欄: "" };
+const local: AgentOperation[] = entries.map(([id, action, area, steps, toolName]) => ({
+  id, area, action, toolName, intent: action, target: area, mode: toolName ? "agent" : "ui-guide",
+  status: toolName ? "available" : "excluded", scope: "本機", result: steps,
+  preconditions: "請先核對操作目標。", desktop: positions[area] + area + " → " + steps,
+  android: (area === "頂欄" ? "" : "底部") + area + " → " + steps
+}));
+const requirements: Record<string, string> = {
+  "ui.presentation": "僅變更本機檢視。",
+  "notes.list-workspace": "僅目前工作區，需筆記授權，最多 100 篇摘要。",
+  "workspaces.list": "最多 50 筆，超出時須說明清單不完整。",
+  "conversations.list": "需指定工作區，最多 100 筆摘要。",
+  "chat.send": "先在設定 → 供應商憑證設定 OpenRouter，確認模型及網路。",
+  "files.export": "需筆記授權，收到下載提示後由使用者儲存。",
+  "files.import": "先從匯入 ZIP 預覽交接，逾時重新選檔，確認路徑與衝突。",
+  "files.preview-import": "先從匯入 ZIP 建立有效交接，不讀取檔案正文。"
+};
+const controls: Record<string, [string, string]> = {
+  "workspaces.create": ["檔案", "工作區操作 → 建立其他工作區，輸入未使用的名稱。"],
+  "workspaces.update": ["檔案", "工作區操作 → 重新命名或編輯說明，確認目標後儲存。"],
+  "workspaces.delete": ["檔案", "工作區操作 → 刪除工作區。先備份，再核對影響並確認。"],
+  "notes.create": ["檔案", "筆記 → 新增筆記，輸入路徑。重名時請改名。"],
+  "notes.delete": ["編輯", "筆記操作 → 刪除筆記，核對影響再確認。"],
+  "conversations.create": ["對話", "新對話，選模型與開關後傳送。"],
+  "conversations.rename": ["對話", "對話操作 → 重新命名對話。錨定對話只能編輯副標題。"],
+  "conversations.anchor-subtitle": ["對話", "對話操作 → 編輯筆記對話副標題。"],
+  "conversations.delete": ["對話", "對話操作 → 刪除對話，先匯出再確認。"],
+  "settings.credentials": ["頂欄", "設定 → 供應商憑證，選 OpenRouter 或 Tavily，在此輸入並按儲存並測試，或刪除已儲存的 Key。測試會連網，Tavily 可能計費。失敗檢查連線和憑證庫。"],
+  "preferences.update": ["頂欄", "設定 → 模型與預設或生成偏好 → 儲存偏好，既有對話另行調整。"],
+  "files.export": ["檔案", "筆記 → 匯出筆記或匯出聊天，核對儲存位置。"],
+  "files.import": ["檔案", "筆記 → 匯入 ZIP → 選檔，核對預覽及衝突，預設略過。附件不會隨筆記匯入。"]
+};
+function nativeOperation(op: AgentOperation): AgentOperation {
+  const control = controls[op.id];
+  const [area, steps] = control ?? ["", ""];
+  return {
+    ...op,
+    result: op.result.replaceAll("伺服器", "本機").replace("瀏覽器下載", "下載"),
+    preconditions: requirements[op.id] ?? op.preconditions,
+    desktop: control ? positions[area] + area + " → " + steps : op.desktop.replace("與來源工作區", ""),
+    android: control ? (area === "頂欄" ? "" : "底部") + area + " → " + steps : op.android.replace("與來源工作區", "")
+  };
+}
+
+export const nativeCatalog = [...local, ...AGENT_OPERATION_CATALOG.filter(op => !local.some(row => row.id === op.id))
+  .map(nativeOperation)];
+export function lookupNative(query: string) {
+  return findAgentOperations(query, 5, nativeCatalog);
+}
+
+export type GuideState = {
+  availableTools?: string[];
+  approved?: string[];
+  denied?: string[];
+  conversation: Record<string, unknown>;
+  tavilyConfigured?: boolean;
+  fileHandoffId?: string;
+  uiContext?: unknown;
+};
+
+export function availability(op: AgentOperation, state: GuideState) {
+  const name = op.toolName;
+  if (op.id === "conversations.rename" && state.conversation.note_id) return "目前不可用";
+  if (op.id === "conversations.anchor-subtitle" && !state.conversation.note_id) return "目前不可用";
+  if (!name) return "僅能引導";
+  if (!state.availableTools?.includes(name)) return "目前不可用";
+  if (["apply_note_edit", "propose_note_edit"].includes(name) && !state.conversation.note_id) return "目前不可用";
+  if (["import_notes", "preview_import"].includes(name) && !state.fileHandoffId) return "目前不可用";
+  const cap = name === "list_workspace_notes" ? "notes" : TOOL_CATALOG[name]?.capability;
+  if (cap === "web" && !state.tavilyConfigured) return "目前不可用";
+  if (cap === "notes" || cap === "web") {
+    if (state.denied?.includes(cap)) return "目前不可用";
+    if (!state.approved?.includes(cap) && !state.conversation[cap + "_enabled"]) return "需確認後執行";
+  }
+  return isAgentWriteTool(name) ? "需確認後執行" : "可直接執行";
+}
+
+export function nativeGuide(query: string, state: GuideState) {
+  const operations = lookupNative(query).map(op => ({
+    id: op.id, action: op.action, mode: availability(op, state), preconditions: op.preconditions,
+    Windows: op.desktop, Android: op.android, result: op.result
+  }));
+  return { operations, currentUiState: sanitizeAgentUIContext(state.uiContext),
+    notice: "僅供引導，非授權或執行結果。不可用時說明缺少的工具或前置條件，再教手動步驟。未知時明說。" };
+}

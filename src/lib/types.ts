@@ -101,6 +101,7 @@ export type ManualMoveState = {
 };
 
 export type Source = {
+  citation?: string;
   type: "note" | "web";
   title: string;
   path?: string;

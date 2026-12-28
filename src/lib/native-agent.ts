@@ -10,22 +10,19 @@ import {
 } from "../../worker/agent-actions";
 import { CAPABILITY_CATALOG, getToolCapability, TOOL_CATALOG, validateToolArguments } from "../../worker/capabilities";
 import { classifyImportArchivePath, inspectZipCentralDirectory, parseTagPageMarkdown } from "../../shared/zip-import-rules";
-import { buildAgentUIGuide, findAgentOperations, sanitizeAgentUIContext } from "../../worker/agent-operations";
+import { nativeGuide, type GuideState } from "./native-guide";
 import { apiResponse } from "./api";
 import type { AgentImportHandoff, ImportItem, ImportTagItem } from "./types";
 import { buildNoteIndex, noteTagKey, parseNoteMarkdown } from "../../shared/note-markdown";
 
-type NativeToolCall = {
+type NativeToolCall = GuideState & {
   requestId: string;
   toolCallId: string;
   conversationId: string;
   targetMessageId: string;
   userContent: string;
   toolCall: { id: string; name: string; arguments: string };
-  conversation: Record<string, unknown>;
-  fileHandoffId?: string;
   fileHandoff?: Record<string, unknown>;
-  uiContext?: unknown;
   sourceOffset?: number;
   capabilityApproved?: boolean;
   actionApproved?: boolean;
@@ -698,10 +695,10 @@ async function dispatchTool(payload: NativeToolCall): Promise<NativeToolResult> 
     switch (toolCall.name) {
       case "get_ui_guide": {
         const query = String(args.query ?? "").slice(0, 300);
-        const context = sanitizeAgentUIContext(payload.uiContext);
+        const guide = nativeGuide(query, payload);
         return {
-          content: buildAgentUIGuide(query, context),
-          toolEvent: { name: toolCall.name, status: findAgentOperations(query, 1).length ? "完成" : "沒有相關指引", detail: query }
+          content: JSON.stringify(guide),
+          toolEvent: { name: toolCall.name, status: guide.operations.length ? "完成" : "沒有相關指引", detail: query }
         };
       }
       case "list_workspaces": {

@@ -1,5 +1,46 @@
 use super::*;
 
+#[test]
+fn mixed_citation_order_survives_reload() {
+    let mut sources = Vec::new();
+    for (kind, expected) in [("note","N1"), ("web","W1"), ("note","N2"), ("web","W2")] {
+        append_source(&mut sources, json!({"type":kind}));
+        assert_eq!(sources.last().unwrap()["citation"], expected);
+        sources = serde_json::from_value(json!(sources)).unwrap();
+    }
+    for _ in 0..20 { append_source(&mut sources, json!({"type":"note"})); }
+    assert_eq!(sources.len(), 20);
+}
+
+#[test]
+fn citation_batch_limits() {
+    let note = json!({"type":"note","noteId":"a"});
+    assert!(valid_batch(18, &[note.clone(), note.clone()]));
+    assert!(!valid_batch(19, &[note.clone(), note.clone()]));
+    assert!(!valid_batch(0, &[json!({"type":"web","url":"file:///private"}), note]));
+}
+
+fn valid_batch(existing: usize, sources: &[Value]) -> bool {
+    sources.len() + existing <= 20 && sources.iter().all(|s| match s["type"].as_str() {
+        Some("note") => s["noteId"].as_str().is_some_and(|id| !id.is_empty()),
+        Some("web") => s["url"].as_str().is_some_and(crate::valid_web_url),
+        _ => false,
+    })
+}
+
+fn count_sources(sources: &[Value], kind: &str) -> usize {
+    sources.iter().filter(|s| s["type"] == kind).count()
+}
+
+pub(super) fn append_source(sources: &mut Vec<Value>, mut source: Value) {
+    if sources.len() >= 20 { return; }
+    let Some(kind @ ("note" | "web")) = source["type"].as_str() else { return; };
+    let prefix = if kind == "note" { "N" } else { "W" };
+    let number = count_sources(sources, kind) + 1;
+    source["citation"] = json!(format!("{prefix}{number}"));
+    sources.push(source);
+}
+
 pub(super) const NATIVE_TOOL_NAMES: [&str; 23] = [
     "search_notes",
     "read_note",
@@ -145,8 +186,6 @@ pub(super) fn apply_tool_result(
     {
         run.tools_stopped = true;
     }
-    run.messages
-        .push(json!({ "role": "tool", "tool_call_id": call.id, "content": content }));
 
     if let Some(usage_value) = result.get("usage").filter(|value| value.is_object()) {
         let usage: ChatUsage = serde_json::from_value(usage_value.clone())
@@ -175,34 +214,23 @@ pub(super) fn apply_tool_result(
     }
 
     if let Some(sources) = result["sources"].as_array() {
-        for source in sources
-            .iter()
-            .take(20usize.saturating_sub(run.sources.len()))
-        {
-            let kind = source["type"].as_str().unwrap_or_default();
-            if !matches!(kind, "note" | "web") {
-                continue;
-            }
-            if kind == "web" {
-                let url = source["url"].as_str().unwrap_or_default();
-                if !url.starts_with("https://") && !url.starts_with("http://") {
-                    continue;
-                }
-            }
-            let mut source = source.clone();
-            if let Some(object) = source.as_object_mut() {
-                for key in ["title", "path", "url", "excerpt", "noteId", "relation"] {
-                    if let Some(value) = object.get(key).and_then(Value::as_str) {
-                        object.insert(
-                            key.to_string(),
-                            Value::String(value.chars().take(1000).collect()),
-                        );
+        // Keep repeated results in order. Reject a whole batch if dropping a row
+        // would make a later marker point at a different result.
+        if valid_batch(run.sources.len(), sources) {
+            for source in sources {
+                let mut row = source.clone();
+                for key in ["title", "path", "excerpt", "relation"] {
+                    if let Some(value) = source[key].as_str() {
+                        row[key] = json!(value.chars().take(1000).collect::<String>());
                     }
                 }
+                append_source(&mut run.sources, row);
             }
-            if !run.sources.iter().any(|current| current == &source) {
-                run.sources.push(source);
+            if call.name == "read_note" && !sources.is_empty() {
+                content.insert_str(0, &format!("[N{}] ", count_sources(&run.sources, "note")));
             }
+        } else {
+            content = "來源無效或超過 20 筆上限，未提供本批內容，請勿引用。".into();
         }
         send_event(
             channel,
@@ -212,6 +240,7 @@ pub(super) fn apply_tool_result(
             ),
         )?;
     }
+    run.messages.push(json!({ "role": "tool", "tool_call_id": call.id, "content": content }));
     send_event(channel, &format!("event: tool\ndata: {tool_event}\n\n"))?;
     send_event(
         channel,
@@ -378,7 +407,7 @@ pub(super) async fn dispatch_tool_call(
         return tokio::select! {
             biased;
             _ = cancellation.changed() => Err("聊天請求已取消。".to_string()),
-            result = semantic::search_tool(store, key, &run.conversation_id, approved_once, query, run.sources.len()) => Ok(result),
+            result = semantic::search_tool(store, key, &run.conversation_id, approved_once, query, count_sources(&run.sources, "note")) => Ok(result),
         };
     }
     let waiter = cancellations.register_tool_waiter(
@@ -413,10 +442,13 @@ pub(super) async fn dispatch_tool_call(
         "toolCall": { "id": call.id, "name": call.name, "arguments": call.arguments },
         "conversation": conversation_reply.body["conversation"],
         "uiContext": run.ui_context,
+        "availableTools": run.tools.iter().filter_map(|t| t["function"]["name"].as_str()).collect::<Vec<_>>(),
+        "approved": run.approved_capabilities,
+        "denied": run.denied_capabilities,
         "capabilityApproved": capability_approved,
         "actionApproved": action_approved,
         "tavilyConfigured": run.tavily_configured,
-        "sourceOffset": run.sources.len()
+        "sourceOffset": count_sources(&run.sources, "web")
     });
     send_event(
         channel,
