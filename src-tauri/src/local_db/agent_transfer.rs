@@ -81,7 +81,7 @@ pub(super) fn agent_transfer_plan(
             if anchor_workspace != source_workspace_id {
                 blocked.push(format!("{}：錨定對話工作區不一致。", note.path));
             }
-            if mode == "move" {
+            if mode == "move" && !conflict_paths.contains(&note.path) {
                 let pending: bool = connection.query_row(
                     "SELECT EXISTS(SELECT 1 FROM native_agent_runs WHERE conversation_id = ?1 AND state IN ('processing','waiting'))
                      OR EXISTS(SELECT 1 FROM native_agent_approvals WHERE conversation_id = ?1 AND status IN ('pending','approved'))",
@@ -93,7 +93,7 @@ pub(super) fn agent_transfer_plan(
             }
         }
         selected.push(json!({
-            "id": note.id, "path": note.path, "title": note.value["title"], "version": note.version,
+            "id": note.id, "revision": note.revision_id, "path": note.path, "title": note.value["title"], "version": note.version,
             "anchor": anchor.map(|conversation| json!({ "id": conversation["id"], "title": conversation["title"] }))
         }));
     }
@@ -104,7 +104,8 @@ pub(super) fn agent_transfer_plan(
         .filter_map(Value::as_str)
         .map(str::to_string)
         .collect::<Vec<_>>();
-    if conflicts != expected {
+    // Native listing is source-scoped. An empty hint requests SQLite discovery.
+    if expected.len() != expected_conflicts.len() || (!expected.is_empty() && conflicts != expected && conflict_paths != expected) {
         return Err(failure_value(409, "目標路徑衝突已變更；請重新預覽。"));
     }
     let movable = selected

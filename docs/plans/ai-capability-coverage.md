@@ -1,20 +1,20 @@
 # Impeller AI 原生操作覆蓋清單
 
-2026-12-28，基準 c5e4910 加上本輪工作樹。共 62 個指南 ID。每列的兩端證據為 Windows 與 Android 共用的 src/views 或 src/views/workspace 元件靜態核對。兩端均未實機點驗。操作步驟相同時仍分列入口。「無對應目錄」只指網頁版共用目錄沒有同 ID。
+2026-12-29，A4 基準 33faad5 加上本輪工作樹。共 62 個指南 ID。每列的兩端證據為 Windows 與 Android 共用的 src/views 或 src/views/workspace 元件靜態核對。兩端均未實機點驗。操作步驟相同時仍分列入口。「無對應目錄」只指網頁版共用目錄沒有同 ID。
 
 ## 工具路徑與判讀
 
-- 網頁版從 worker/capabilities.ts 與 worker/agent-operations.ts 至 worker/index.ts 的工具分支。原生版由 useChatStream.ts 的模型目錄旗標及 native-api.ts 提交 23 個共用 schema，native_ai/references.rs 排除 rename_note 和 transfer_notes，無錨定再去掉提案及套用。有引用才可能額外提供兩個引用工具，附圖回合停用工具。stream.rs 依 Tavily 設定及 ZIP 交接縮減。agent.rs 只在未停止且未達上限時把清單送給模型。
-- 下表假定該列所需工具、模型、錨定、授權與設定均齊備。缺少工具、拒絕能力、缺必要憑證或交接時目前不可用。筆記或網路開關關閉且尚未同意時需確認後執行。寫入另需具體指令與單次確認。介面與指南不授權。讀取工作區筆記清單在原生端也需要筆記授權，工作區最多列 50 筆且沒有續頁。
-- tool_dispatch.rs 檢查本輪工具、拒絕及能力。search_notes 走 native_semantic.rs，引用清單及文字分段走 references.rs。其餘經 native_tool_call 至 src/lib/native-agent.ts 同名分支，查詢本機 API、發出確認卡或呼叫專用原生命令。search_web 經 native_tavily_search，propose_note_edit 經 native_note_proposal。匯出只準備下載。native_tool_result 回傳，apply_tool_result 加入工具訊息，agent.rs 續輪或停止。原生確認與交易逐工具安全性仍待 A4，不能由分支存在推定成功。
-- 改名有前端分支，移轉有局部原生流程，兩者都沒有開放給模型。原生版僅提供手動指南。A4 尚須核對過期、拒絕、重送、匯入衝突、工具上限和交易。無工具模型可讀本輪提供的片段，使用者可離線開啟設定 → 操作指南。
+- 網頁版從 worker/capabilities.ts 與 worker/agent-operations.ts 至 worker/index.ts 的工具分支。原生版由 useChatStream.ts 的模型目錄旗標及 native-api.ts 提交 23 個共用 schema，native_ai/references.rs 保留 rename_note 和 transfer_notes，無錨定去掉提案及套用。有引用才可能額外提供兩個引用工具，附圖回合停用工具。stream.rs 依 Tavily 設定及 ZIP 交接縮減。agent.rs 只在未停止且未達上限時把清單送給模型。
+- 下表假定該列所需工具、模型、錨定、授權與設定均齊備。缺少工具、拒絕能力、缺必要憑證或交接時目前不可用。筆記或網路開關關閉且尚未同意時需確認後執行。寫入另需具體指令與單次確認。介面與指南不授權。讀取工作區筆記清單在原生端也需要筆記授權，工作區每頁最多 50 筆，依 nextCursor 續讀。
+- tool_dispatch.rs 檢查本輪工具、拒絕及能力。search_notes 走 native_semantic.rs，引用清單及文字分段走 references.rs。其餘經 native_tool_call 至 src/lib/native-agent.ts 同名分支，查詢本機 API、發出確認卡或呼叫專用原生命令。search_web 經 native_tavily_search，propose_note_edit 經 native_note_proposal。匯出只準備下載。native_tool_result 回傳，apply_tool_result 加入工具訊息，agent.rs 續輪或停止。各項測試層級見文末 A4 紀錄。
+- 改名、移轉與複製均須逐次確認。前端只提出預覽要求，Rust 從 SQLite 建立確認卡，核准後重驗再執行。無工具模型可讀本輪提供的片段，使用者可離線開啟設定 → 操作指南。
 
 ## 逐項核對
 
 指南 ID | 操作 | Windows | Android | 網頁工具或入口 | 原生工具與參與方式 | 條件、結果與影響 | 兩端靜態證據與缺口
 --- | --- | --- | --- | --- | --- | --- | ---
-notes.rename | 重新命名、移動路徑 | 中央編輯 → 筆記操作 → 重新命名或移動路徑。先儲存，若 Wiki 指向衝突請改用其他名稱。 | 底部編輯 → 筆記操作 → 重新命名或移動路徑。先儲存，若 Wiki 指向衝突請改用其他名稱。 | rename_note | 手動 · 僅能引導 | 先儲存，若 Wiki 指向衝突請改用其他名稱 | EditorPanel／ChatPanel · A4 工具目前不可用，手動替代
-notes.transfer | 跨工作區移轉筆記 | 中央編輯 → 筆記操作 → 移至其他工作區 → 選目標 → 確認並移動。檢查錨定對話與連結影響，衝突時取消。無跨區複製工具。 | 底部編輯 → 筆記操作 → 移至其他工作區 → 選目標 → 確認並移動。檢查錨定對話與連結影響，衝突時取消。無跨區複製工具。 | transfer_notes | 手動 · 僅能引導 | 檢查錨定對話與連結影響，衝突時取消。無跨區複製工具 | EditorPanel／ChatPanel · A4 工具目前不可用，手動替代
+notes.rename | 重新命名、移動路徑 | 中央編輯 → 筆記操作 → 重新命名或移動路徑。先儲存，若 Wiki 指向衝突請改用其他名稱。 | 底部編輯 → 筆記操作 → 重新命名或移動路徑。先儲存，若 Wiki 指向衝突請改用其他名稱。 | rename_note | rename_note · 需確認後執行 | 目前工作區唯一未錨定目標，檢查路徑、版本與 Wiki 指向 | EditorPanel／ChatPanel · A4 原生交易及模擬續行
+notes.transfer | 跨工作區移轉筆記 | 中央編輯 → 筆記操作 → 移至其他工作區 → 選目標 → 確認並移動。檢查錨定對話與連結影響，衝突時取消。跨區複製可在支援工具的對話中提出。 | 底部編輯 → 筆記操作 → 移至其他工作區 → 選目標 → 確認並移動。檢查錨定對話與連結影響，衝突時取消。跨區複製可在支援工具的對話中提出。 | transfer_notes | transfer_notes · 需確認後執行 | 目前工作區 1 至 20 篇，衝突略過，移動帶走錨定對話，複製只複製筆記 | EditorPanel／ChatPanel · A4 原生交易及模擬續行
 notes.copy | 另存筆記副本 | 中央編輯 → 筆記操作 → 另存草稿副本，使用未占用的路徑。 | 底部編輯 → 筆記操作 → 另存草稿副本，使用未占用的路徑。 | 介面 | 手動 · 僅能引導 | 依左列步驟手動操作 | EditorPanel／ChatPanel · A7 實機
 notes.format | Markdown 格式、復原、重做及預覽 | 中央編輯 → 選取正文，用工具列套用標題、粗斜體、引用、程式碼或清單，使用復原、重做與縮排。按儲存或儲存並檢視。衝突先另存草稿副本。 | 底部編輯 → 選取正文，用工具列套用標題、粗斜體、引用、程式碼或清單，使用復原、重做與縮排。按儲存或儲存並檢視。衝突先另存草稿副本。 | 無對應目錄 | 手動 · 僅能引導 | 按儲存或儲存並檢視。衝突先另存草稿副本 | EditorPanel／ChatPanel · A6／A7 實機
 notes.wiki | Wiki 連結、別名、反向連結與標籤 | 中央編輯 → 輸入 [[筆記名稱]]，儲存並檢視後點連結。同名請選路徑。展開連結與標籤查看反向連結或新增標籤。 | 底部編輯 → 輸入 [[筆記名稱]]，儲存並檢視後點連結。同名請選路徑。展開連結與標籤查看反向連結或新增標籤。 | 無對應目錄 | 手動 · 僅能引導 | 同名請選路徑。展開連結與標籤查看反向連結或新增標籤 | EditorPanel／ChatPanel · A6／A7 實機
@@ -52,7 +52,7 @@ notes.apply-edit | 套用筆記提案 | 提案檢視視窗的差異與套用控�
 notes.create | 建立筆記 | 左側檔案 → 筆記 → 新增筆記，輸入路徑。重名時請改名。 | 底部檔案 → 筆記 → 新增筆記，輸入路徑。重名時請改名。 | create_note | create_note · 需確認後執行 | 使用者明確指定目標；路徑有效且不存在同名筆記。高度相似候選或索引檢查不完整時須逐次確認。內容限本輪可用來源，不得補造事實。新筆記預設不錨定對話，只有明確要求才錨定目前一般對話。 回報建立後的筆記識別碼、路徑、版本、錨定狀態及相似檢查結果。 | EditorPanel／ChatPanel · A4 逐工具模擬
 notes.edit-body | 直接編輯筆記正文 | 中央編輯面板的 Markdown 編輯器。 | 底部「編輯」面板的 Markdown 編輯器。 | 介面 | 手動 · 僅能引導 | Agent 不可略過提案流程直接寫入正文。 Agent 僅可建立提案，不得聲稱已直接修改筆記。 | EditorPanel／ChatPanel · A7 實機
 notes.delete | 永久刪除筆記 | 中央編輯 → 筆記操作 → 刪除筆記，核對影響再確認。 | 底部編輯 → 筆記操作 → 刪除筆記，核對影響再確認。 | 介面 | 手動 · 僅能引導 | 此操作不提供 Agent 執行工具。 由使用者在 UI 確認；Agent 不得聲稱已刪除。 | EditorPanel／ChatPanel · A7 實機
-workspaces.list | 列出工作區 | 左側檔案面板頂端的工作區選擇器。 | 底部「檔案」面板頂端的工作區選擇器。 | list_workspaces | list_workspaces · 可直接執行 | 最多 50 筆，超出時須說明清單不完整。 回傳工作區識別碼、名稱、說明、筆記數及續讀狀態；多頁時 Agent 應合併至完整或明確標示部分清單。 | FilesPanel · A4 逐工具模擬
+workspaces.list | 列出工作區 | 左側檔案面板頂端的工作區選擇器。 | 底部「檔案」面板頂端的工作區選擇器。 | list_workspaces | list_workspaces · 可直接執行 | 每頁最多 50 筆，依 nextCursor 續讀，未讀完須說明清單不完整。 回傳工作區識別碼、名稱、說明、筆記數及續讀狀態；多頁時 Agent 應合併至完整或明確標示部分清單。 | FilesPanel · A4 逐工具模擬
 workspaces.create | 建立工作區 | 左側檔案 → 工作區操作 → 建立其他工作區，輸入未使用的名稱。 | 底部檔案 → 工作區操作 → 建立其他工作區，輸入未使用的名稱。 | create_workspace | create_workspace · 需確認後執行 | 使用者明確指定名稱；名稱唯一且符合長度限制。 回報新工作區識別碼與名稱。 | FilesPanel · A4 逐工具模擬
 workspaces.update | 編輯工作區 | 左側檔案 → 工作區操作 → 重新命名或編輯說明，確認目標後儲存。 | 底部檔案 → 工作區操作 → 重新命名或編輯說明，確認目標後儲存。 | update_workspace | update_workspace · 需確認後執行 | 使用者明確指定唯一工作區與變更內容。 回報本機儲存後的工作區資料。 | FilesPanel · A4 逐工具模擬
 workspaces.delete | 永久刪除工作區 | 左側檔案 → 工作區操作 → 刪除工作區。先備份，再核對影響並確認。 | 底部檔案 → 工作區操作 → 刪除工作區。先備份，再核對影響並確認。 | 介面 | 手動 · 僅能引導 | 此操作不提供 Agent 執行工具。 由使用者在 UI 確認；Agent 不得聲稱已刪除。 | FilesPanel · A7 實機
@@ -93,3 +93,26 @@ read_target_block | notes.read 可分段讀正文 | A5 缺精確章節讀取
 
 - A1 合成混合來源、重載、相同標題、未完成標記、危險網址及 GFM 已測。待驗證窄螢幕捲動、系統瀏覽器、預覽返回、舊版同步與備份相容性。
 - A2～A3 以「你能做什麼」「怎麼做」「幫我做」測試目錄查找、條件縮減及拒絕。僅驗證資料與模擬工具，不推論實際模型回答。進階選單與平台差異待 A7 逐按鈕核對。
+
+### A4 逐工具驗證 · 2026-12-29
+
+`native-api.test.ts` 核對 23 個 schema 及新增兩項寫入政策。`native-guide.test.ts` 核對「你能做什麼」「怎麼做」「幫我做」的目錄、平台步驟與不可用條件。`native-agent.test.ts` 模擬 IPC 和本機 API。下列結果區分原生測試與前端模擬，均未使用真實模型。
+
+工具 | 已驗證 | 限制及後續
+--- | --- | ---
+get_ui_guide | 指南查詢與橋接回傳 | 實機按鈕待核
+list_workspaces | 51 筆分兩頁，游標續讀 | 清單異動後可能需重讀
+list_conversations、list_workspace_notes | 工作區摘要、筆記清單排除正文 | 超過 100 筆只有 hasMore
+read_note | 模擬指定筆記讀取 | 長文續讀待實機
+search_notes | Rust 離線範圍、優先序、工具上限與續行 | 未測真實向量
+search_web | 模擬原生搜尋、來源與下一輪回答 | 未連 Tavily
+create_note | 前端不能直接建立，原生相似度、索引缺漏與確認測試 | 實際模型未測
+rename_note | 模擬查找、原生卡、批准或拒絕、回傳與防重送。SQLite 驗證授權、跨區、同名、占用、錨定、Wiki 變更、歷史與待同步 | Wiki 快照限 500 篇及 1 MiB，超限停止
+transfer_notes | 模擬複製、取消與重送。SQLite 驗證版本、連結變動、衝突略過、錨定移動與複製、索引 pending、歷史、同步分組及注入錯誤回滾 | 連結影響超過 20 項停止。標題與路徑比對可能漏掉別名或同名改指，未驗證同步往返
+propose_note_edit、apply_note_edit | 模擬提案、核准、套用及過期版本拒絕，Rust 核對錨定讀取 | 未生成真實提案
+create_workspace、update_workspace、create_conversation、update_conversation、update_ai_preferences | 逐項模擬確認卡與寫入回傳 | 未逐項驗證原生落盤
+edit_user_message、rollback_user_message、select_answer_variant | 逐項模擬確認與回傳 | 進行中請求及實機歷史切換待測
+preview_import、import_notes | 合成 ZIP 交接、衝突版本、隱藏正文、略過與新增確認、模擬匯入 | 原有 ZIP 逐筆寫入，途中失敗可能部分完成，重新預覽後再試
+export_workspace | 模擬產生下載動作 | 未驗證檔案實際儲存
+
+Rust `agent_note_review_round_trip` 使用固定模型回合與模擬橋接，核對無錨定時保留 21 項、原生卡取代偽造目標、核准後工具結果送回下一輪。另測同批多寫入拒絕、工具上限、授權過期與一次性消耗。Windows 測試機未開啟實際介面，Android 未編譯或實機操作。A7 補兩端 UI、舊工具的原生寫入及跨裝置結果。

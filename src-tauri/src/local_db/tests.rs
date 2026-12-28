@@ -1098,6 +1098,9 @@ fn workspace_transfer_preview_and_commit_revalidate_versions_and_links() {
         "noteIds": [note_id], "notePaths": ["Guide/首頁@更新.md"], "expectedVersions": [version],
         "mode": "copy", "expectedConflicts": []
     });
+    let anchored = store.request("/api/conversations","POST",
+        Some(&json!({"workspaceId":source_id,"noteId":note_id}).to_string()));
+    assert_eq!(anchored.status,200);
     let preview = store.agent_transfer(&request, None);
     assert_eq!(preview.status, 200);
     let mut untrusted = request.clone();
@@ -1272,6 +1275,20 @@ fn workspace_transfer_preview_and_commit_revalidate_versions_and_links() {
         |r| r.get(0),
     ).unwrap();
     assert_eq!(grouped, 3);
+    let copy_id = copied.body["copied"][0]["id"].as_str().unwrap();
+    assert!(conversation_for_note(&db,copy_id).unwrap().is_none());
+    assert_eq!(conversation_for_note(&db,note_id).unwrap().unwrap()["workspace_id"],source_id);
+    assert_eq!(conversation_for_note(&db,companion_id).unwrap().unwrap()["workspace_id"],target_id);
+    for id in [linked_id,companion_id,copy_id] {
+        let row = note_row(&db,id).unwrap().unwrap();
+        assert_eq!(row.value["embedding_status"],"pending");
+        assert_eq!(row.workspace_id,target_id);
+        if id != copy_id {
+            assert!(db.query_row("SELECT EXISTS(SELECT 1 FROM sync_outbox WHERE new_revision_id=?1
+                AND json_extract(payload_json,'$.noteHistory.workspaceId')=?2)",
+                params![row.revision_id,source_id],|r| r.get::<_,bool>(0)).unwrap());
+        }
+    }
     drop(db);
     drop(store);
     let _ = fs::remove_file(&path);
@@ -1805,4 +1822,93 @@ fn note_history_list_is_scoped_and_paginated() {
     assert_eq!(last["entries"][0]["version"], 1);
     assert_eq!(last["hasMore"], false);
     assert_eq!(get("/api/notes/n/history?before=bad").status, 400);
+}
+
+#[test]
+fn agent_rename_rechecks_scope_target_version_anchor_and_wiki() {
+    let store = LocalStore::open(std::path::Path::new(":memory:")).unwrap();
+    let create = |route, input: Value| store.request(route, "POST", Some(&input.to_string())).body;
+    let ws = create("/api/workspaces", json!({"name":"Demo"}))["workspace"]["id"].clone();
+    let chat = create(
+        "/api/conversations",
+        json!({"workspaceId":ws,"notesEnabled":false}),
+    );
+    let cid = chat["conversation"]["id"].as_str().unwrap();
+    let add = |path: &str, body: &str| {
+        create(
+            "/api/notes",
+            json!({"workspaceId":ws,"path":path,"body":body}),
+        )["note"]["id"]
+            .clone()
+    };
+    let id = add("Old.md", "private");
+    add("Ref.md", "[[Else]]");
+    let args = json!({"workspaceId":ws,"note":id,"newPath":"New.md"});
+    let action =
+        |a: &Value, plan: Option<&Value>| store.agent_note_action(cid, true, true, a, plan);
+    assert_eq!(
+        store
+            .agent_note_action(cid, false, true, &args, None)
+            .status,
+        403
+    );
+    let mut other = args.clone();
+    other["workspaceId"] = json!("other");
+    assert_eq!(action(&other, None).status, 403);
+    other = args.clone();
+    other["newPath"] = json!("ref.md");
+    assert_eq!(action(&other, None).status, 409);
+    let preview = action(&args, None);
+    assert_eq!(preview.status, 200, "{}", preview.body);
+    let reply = action(&args, Some(&preview.body["plan"]));
+    assert_eq!(reply.body["version"], 2, "{}", reply.body);
+    assert!(!reply.body.to_string().contains("private"));
+    assert_eq!(action(&args, Some(&preview.body["plan"])).status, 409);
+    let next = json!({"workspaceId":ws,"note":id,"newPath":"Final.md"});
+    let plan = action(&next, None).body;
+    add("Incoming.md", "[[New]]");
+    assert_ne!(action(&next, Some(&plan["plan"])).status, 200);
+    add("folder/Ref.md", "other");
+    assert_eq!(
+        action(
+            &json!({"workspaceId":ws,"note":"Ref","newPath":"Single.md"}),
+            None
+        )
+        .status,
+        409
+    );
+    let anchor = add("Anchor.md", "body");
+    create(
+        "/api/conversations",
+        json!({"workspaceId":ws,"noteId":anchor}),
+    );
+    assert_eq!(
+        action(
+            &json!({"workspaceId":ws,"note":anchor,"newPath":"Other.md"}),
+            None
+        )
+        .status,
+        409
+    );
+    let db = store.connection.lock().unwrap();
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM note_history WHERE note_id=?",
+            [id.as_str().unwrap()],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        1
+    );
+    let saved = note_row(&db, id.as_str().unwrap()).unwrap().unwrap();
+    assert_eq!(saved.value["embedding_status"], "pending");
+    assert_eq!(saved.path, "New.md");
+    assert!(
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sync_outbox WHERE new_revision_id=?)",
+            [saved.revision_id],
+            |r| r.get::<_, bool>(0)
+        )
+        .unwrap()
+    );
 }

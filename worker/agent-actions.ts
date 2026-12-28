@@ -40,7 +40,7 @@ export type AgentActionApprovalBinding = {
   impact: string;
 };
 
-type AgentImportFileTarget = { path: string; conflict: boolean; existingVersion?: number };
+type AgentImportFileTarget = { path: string; conflict: boolean; skip?: boolean; existingVersion?: number };
 
 function displayValue(value: unknown) {
   const text = typeof value === "string" ? value : JSON.stringify(value);
@@ -107,7 +107,7 @@ export function buildAgentActionConfirmation(
         const overwrite = args.conflictMode === "replace";
         const hasOverwrites = overwrite && args.expectedConflicts.length > 0;
         const files = importFiles?.map((file) => {
-          const action = file.conflict
+          const action = file.skip ? (file.existingVersion ? `略過 V${file.existingVersion}` : "略過") : file.conflict
             ? overwrite ? `覆寫 V${displayValue(file.existingVersion)}` : `略過 V${displayValue(file.existingVersion)}`
             : "新增";
           return `${displayValue(file.path)}（${action}）`;

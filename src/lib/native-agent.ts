@@ -271,7 +271,8 @@ async function prepareNativeAgentImport(payload: NativeToolCall, args: Record<st
     || !handoff || args.fileHash !== handoff.fileHash || args.fileName !== handoff.fileName) {
     throw new Error("ZIP 交接不存在、逾時、工作區不符或識別資料不符；未匯入。");
   }
-  const conflictMode = args.conflictMode === "replace" ? "replace" : args.conflictMode === "skip" ? "skip" : null;
+  const preview = payload.toolCall.name === "preview_import";
+  const conflictMode = preview ? "skip" : args.conflictMode === "replace" ? "replace" : args.conflictMode === "skip" ? "skip" : null;
   if (!conflictMode) throw new Error("ZIP 衝突處理方式無效；未匯入。");
   const current = await importConflictSnapshot(workspaceId);
   const currentByPath = new Map(current.notes.map((note) => [String(note.path).toLocaleLowerCase(), note]));
@@ -280,7 +281,7 @@ async function prepareNativeAgentImport(payload: NativeToolCall, args: Record<st
     return existing ? [`${item.path}@${String(existing.version)}`] : [];
   }).sort();
   const expected = Array.isArray(args.expectedConflicts) ? args.expectedConflicts.filter((value): value is string => typeof value === "string").slice().sort() : [];
-  if (JSON.stringify(conflicts) !== JSON.stringify(expected)) throw new Error("ZIP 衝突或筆記版本已變更；請重新預覽，未匯入。");
+  if (!preview && JSON.stringify(conflicts) !== JSON.stringify(expected)) throw new Error("ZIP 衝突或筆記版本已變更；請重新預覽，未匯入。");
 
   const beforeIndex = buildNoteIndex(current.notes.map((note) => ({
     id: String(note.id), path: String(note.path), title: String(note.title), body: String(note.body ?? "")
@@ -291,7 +292,7 @@ async function prepareNativeAgentImport(payload: NativeToolCall, args: Record<st
   const wikiBlockedPaths: string[] = [];
   for (const item of handoff.items) {
     const existing = currentByPath.get(item.path.toLocaleLowerCase());
-    if (existing && conflictMode === "skip") { actions.push({ path: item.path, action: "skip" }); continue; }
+    if (existing && conflictMode === "skip") { actions.push({ path: item.path, action: "skip", version: Number(existing.version) }); continue; }
     if (item.blockedByTags?.length) { actions.push({ path: item.path, action: "skip" }); continue; }
     const title = item.path.split("/").at(-1)!.replace(/\.md$/iu, "");
     const proposed = { id: String(existing?.id ?? `import:${item.path}`), path: item.path, title, body: item.content };
@@ -643,6 +644,7 @@ async function dispatchTool(payload: NativeToolCall): Promise<NativeToolResult> 
       return { content: "缺少使用者對此項操作的明確指令；未執行。", toolEvent: { name: toolCall.name, status: "缺少明確指令，未執行" } };
     }
     if (!payload.actionApproved) {
+      if (["rename_note", "transfer_notes"].includes(toolCall.name)) return actionPause(toolCall.name, args);
       let confirmation: AgentActionConfirmation | null = null;
       if (toolCall.name === "create_note") {
         if (args.anchorCurrentConversation === true && !isExplicitNoteAnchorIntent(userContent)) {
@@ -655,6 +657,7 @@ async function dispatchTool(payload: NativeToolCall): Promise<NativeToolResult> 
         const importFiles = importPlan.plan.actions.map((action) => ({
           path: action.path,
           conflict: action.action === "replace",
+          skip: action.action === "skip",
           existingVersion: action.version
         }));
         const workspace = await localApi<{ workspace: Record<string, unknown> }>(`/api/workspaces/${encodeURIComponent(String(args.workspaceId))}`);
@@ -671,7 +674,7 @@ async function dispatchTool(payload: NativeToolCall): Promise<NativeToolResult> 
             catch { return null; }
           })
           .find((value) => value && value.proposalId === args.proposalId && value.noteId === args.noteId);
-        if (proposal && typeof proposal.base === "string" && typeof proposal.body === "string" && typeof proposal.version === "number") {
+        if (proposal && proposal.version === args.expectedVersion && typeof proposal.base === "string" && typeof proposal.body === "string" && typeof proposal.version === "number") {
           confirmation = buildAgentActionConfirmation(toolCall.name, args, undefined, undefined, undefined, {
             base: proposal.base,
             body: proposal.body,
@@ -704,7 +707,11 @@ async function dispatchTool(payload: NativeToolCall): Promise<NativeToolResult> 
       case "list_workspaces": {
         const result = await localApi<{ workspaces: Array<Record<string, unknown>> }>("/api/bootstrap");
         const workspaces = result.workspaces ?? [];
-        return { content: jsonResult({ workspaces: workspaces.slice(0, 50), hasMore: workspaces.length > 50 }), toolEvent: { name: toolCall.name, status: "完成" } };
+        const start = args.cursor ? workspaces.findIndex(row => row.id === args.cursor) + 1 : 0;
+        if (args.cursor && !start) throw new Error("工作區游標失效，請重新列出。");
+        const page = workspaces.slice(start, start + 50);
+        const hasMore = start + page.length < workspaces.length;
+        return { content: jsonResult({ workspaces: page, hasMore, nextCursor: hasMore ? page.at(-1)?.id : null }), toolEvent: { name: toolCall.name, status: "完成" } };
       }
       case "list_conversations": {
         const result = await localApi<{ conversations: Array<Record<string, unknown>> }>("/api/bootstrap");
@@ -773,22 +780,16 @@ async function dispatchTool(payload: NativeToolCall): Promise<NativeToolResult> 
       }
       case "create_note":
         return { content: "建立筆記必須由原生端驗證相似內容確認卡。", toolEvent: { name: toolCall.name, status: "未建立" } };
-      case "rename_note": {
-        const workspaceId = String(args.workspaceId);
-        const target = String(args.note);
-        const notes = await getWorkspaceNotes(workspaceId);
-        const matches = notes.notes.filter((note) => note.id === target || note.path === target || note.title === target);
-        if (matches.length !== 1) return { content: "筆記目標不存在或不唯一；未重新命名。", toolEvent: { name: toolCall.name, status: "目標不唯一，未執行" } };
-        const result = await localApi(`/api/notes/${encodeURIComponent(String(matches[0]!.id))}/rename`, "POST", { newPath: args.newPath, expectedVersion: matches[0]!.version });
-        return { content: jsonResult(result), stateChanged: true, toolEvent: { name: toolCall.name, status: "已重新命名", detail: String(args.newPath) } };
-      }
+      case "rename_note":
+      case "transfer_notes":
+        return { content: "筆記操作只可由原生端核准後執行。", toolEvent: { name: toolCall.name, status: "未執行" } };
       case "apply_note_edit": {
         const page = await localApi<{ messages: Array<Record<string, unknown>> }>(`/api/conversations/${encodeURIComponent(conversationId)}`);
         const proposal = page.messages.map((message) => {
           try { return JSON.parse(String(message.proposal_json ?? "null")) as Record<string, unknown>; }
           catch { return null; }
         }).find((item) => item && item.proposalId === args.proposalId && item.noteId === args.noteId);
-        if (!proposal || typeof proposal.body !== "string" || typeof proposal.version !== "number") throw new Error("找不到可套用的筆記提案。");
+        if (!proposal || proposal.version !== args.expectedVersion || typeof proposal.body !== "string" || typeof proposal.version !== "number") throw new Error("找不到可套用的筆記提案。");
         const result = await localApi(`/api/notes/${encodeURIComponent(String(args.noteId))}`, "PUT", { body: proposal.body, version: proposal.version });
         return { content: jsonResult(result), stateChanged: true, toolEvent: { name: toolCall.name, status: "已套用提案" } };
       }
@@ -844,7 +845,7 @@ async function dispatchTool(payload: NativeToolCall): Promise<NativeToolResult> 
           fileHash: prepared.handoff.fileHash,
           totalBytes: prepared.handoff.summary.totalBytes,
           files: prepared.plan.actions.map(({ path, action, version }) => ({ path, action, version })),
-          conflicts: prepared.plan.expectedConflicts,
+          expectedConflicts: prepared.plan.expectedConflicts,
           wikiBlockedPaths: prepared.plan.wikiBlockedPaths,
           skippedUnsupported: prepared.handoff.summary.skippedUnsupported
         }), toolEvent: { name: toolCall.name, status: "已預覽 ZIP 路徑與衝突", detail: prepared.handoff.fileName } };

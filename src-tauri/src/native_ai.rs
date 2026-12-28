@@ -465,10 +465,10 @@ impl ChatContinuation {
         {
             return Err("核准綁定的工具或參數不相符；未執行操作。".to_string());
         }
-        let approved_transfer = expected_type == "action"
-            && pending_call.name == "transfer_notes"
+        let approved_note_action = expected_type == "action"
+            && matches!(pending_call.name.as_str(), "transfer_notes" | "rename_note")
             && decision == "approved";
-        if !approved_transfer && !store.consume_agent_approval(token, decision, now_ms())? {
+        if !approved_note_action && !store.consume_agent_approval(token, decision, now_ms())? {
             return Err("一次性核准已被使用或逾時；未執行操作。".to_string());
         }
         run.pending_approval_token = Some(token.to_string());
@@ -515,11 +515,12 @@ impl ChatContinuation {
                 run.context_scope[1] = created["newAnchor"].clone();
             }
             created
-        } else if approved_transfer {
+        } else if approved_note_action {
             if *cancellation.borrow() {
                 return Err("聊天請求已取消。".to_string());
             }
-            commit_approved_transfer(store, &pending_call, token, &approval, now_ms())?
+            commit_approved_note_action(store, &pending_call, token, &approval, conversation_id,
+                run.approved_capabilities.iter().any(|item| item == "notes"), now_ms())?
         } else {
             dispatch_tool_call(
                 &run,

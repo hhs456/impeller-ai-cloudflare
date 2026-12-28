@@ -3,8 +3,8 @@ import { TOOL_CATALOG } from "../../worker/capabilities";
 import { isAgentWriteTool } from "../../worker/agent-actions";
 
 const entries = [
-  ["notes.rename", "重新命名、移動路徑", "編輯", "筆記操作 → 重新命名或移動路徑。先儲存，若 Wiki 指向衝突請改用其他名稱。"],
-  ["notes.transfer", "跨工作區移轉筆記", "編輯", "筆記操作 → 移至其他工作區 → 選目標 → 確認並移動。檢查錨定對話與連結影響，衝突時取消。無跨區複製工具。"],
+  ["notes.rename", "重新命名、移動路徑", "編輯", "筆記操作 → 重新命名或移動路徑。先儲存，若 Wiki 指向衝突請改用其他名稱。", "rename_note"],
+  ["notes.transfer", "跨工作區移轉筆記", "編輯", "筆記操作 → 移至其他工作區 → 選目標 → 確認並移動。檢查錨定對話與連結影響，衝突時取消。跨區複製可在支援工具的對話中提出。", "transfer_notes"],
   ["notes.copy", "另存筆記副本", "編輯", "筆記操作 → 另存草稿副本，使用未占用的路徑。"],
   ["notes.format", "Markdown 格式、復原、重做及預覽", "編輯", "選取正文，用工具列套用標題、粗斜體、引用、程式碼或清單，使用復原、重做與縮排。按儲存或儲存並檢視。衝突先另存草稿副本。"],
   ["notes.wiki", "Wiki 連結、別名、反向連結與標籤", "編輯", "輸入 [[筆記名稱]]，儲存並檢視後點連結。同名請選路徑。展開連結與標籤查看反向連結或新增標籤。"],
@@ -37,15 +37,17 @@ const entries = [
 
 const positions: Record<string, string> = { 檔案: "左側", 編輯: "中央", 對話: "右側", 頂欄: "" };
 const local: AgentOperation[] = entries.map(([id, action, area, steps, toolName]) => ({
-  id, area, action, toolName, intent: action, target: area, mode: toolName ? "agent" : "ui-guide",
+  id, area, action, toolName, intent: action, target: area, mode: toolName ? (isAgentWriteTool(toolName) ? "confirm" : "agent") : "ui-guide",
   status: toolName ? "available" : "excluded", scope: "本機", result: steps,
-  preconditions: "請先核對操作目標。", desktop: positions[area] + area + " → " + steps,
+  preconditions: id === "notes.rename" ? "限目前工作區唯一、未錨定筆記。逐次確認版本與路徑，不能改變 Wiki 指向。"
+    : id === "notes.transfer" ? "從目前工作區選 1 至 20 篇，確認目的、版本、衝突及連結影響。衝突略過，移動會帶走錨定對話，複製只複製筆記。"
+    : "請先核對操作目標。", desktop: positions[area] + area + " → " + steps,
   android: (area === "頂欄" ? "" : "底部") + area + " → " + steps
 }));
 const requirements: Record<string, string> = {
   "ui.presentation": "僅變更本機檢視。",
   "notes.list-workspace": "僅目前工作區，需筆記授權，最多 100 篇摘要。",
-  "workspaces.list": "最多 50 筆，超出時須說明清單不完整。",
+  "workspaces.list": "每頁最多 50 筆，依 nextCursor 續讀，未讀完須說明清單不完整。",
   "conversations.list": "需指定工作區，最多 100 筆摘要。",
   "chat.send": "先在設定 → 供應商憑證設定 OpenRouter，確認模型及網路。",
   "files.export": "需筆記授權，收到下載提示後由使用者儲存。",

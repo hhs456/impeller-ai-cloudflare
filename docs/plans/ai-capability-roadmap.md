@@ -1,6 +1,6 @@
 # Impeller AI 功能移植與 AI 能力整合路線圖
 
-2026-12-28 · 盤點基準 `c5e4910` · A1～A3 已實作，實機驗收待補 · A4～A7 待辦
+2026-12-28 · 盤點基準 `c5e4910` · A1～A4 已實作，實機驗收待補 · A5～A7 待辦
 
 ## 接手方式
 
@@ -15,7 +15,7 @@
 
 新對話可直接使用以下指令。
 
-> 請閱讀 AGENTS.md 與 docs/plans/ai-capability-roadmap.md，從 A1～A3 開始實作。逐階段驗證並更新交接紀錄，保留既有工作，不提交或推送。
+> 請閱讀 AGENTS.md 與 docs/plans/ai-capability-roadmap.md，閱讀 docs/plans/ai-capability-coverage.md 後接續 A5。逐階段驗證並更新交接紀錄，保留既有工作，不提交或推送。
 
 ## 完成標準
 
@@ -82,9 +82,10 @@
 | 階段 | 狀態 | 證據與下一步 |
 | --- | --- | --- |
 | A1 | 已實作，待實機 | N/W 獨立編號，保留來源序號，續行重送來源。訊息 GFM、Wiki 與來源預覽、HTTP(S) 系統開啟。混合舊訊息無可靠序號時保留文字。待驗證兩端排版、預覽返回與瀏覽器。 |
-| A2 | 靜態盤點完成 | [覆蓋清單](ai-capability-coverage.md) 列出 62 個指南 ID，對照 23 個共用工具及 Logseq 六項工具。原生改名與移轉仍封鎖，A4 補執行與交易驗證。 |
+| A2 | 靜態盤點完成 | [覆蓋清單](ai-capability-coverage.md) 列出 62 個指南 ID，對照 23 個共用工具及 Logseq 六項工具。盤點時未開放的改名與移轉已在 A4 補上。 |
 | A3 | 已實作，待實機 | 原生身分、按需指南、設定 → 操作指南離線入口、筆記與 Tavily 預設。指南依提供工具、授權、錨定、ZIP 交接與憑證縮減，無工具時只教手動操作。 |
-| A4～A6 | 待開始 | 依清單逐項實作與驗收 |
+| A4 | 已實作，待實機 | 改名、跨區移動與複製經 SQLite 預覽、一次性核准、交易重驗及結果續行。23 項工具的驗證層級見覆蓋清單。 |
+| A5～A6 | 待開始 | 依清單逐項實作與驗收 |
 | A7 | 待開始 | 彙整自動化與兩端實機結果 |
 
 ### 第一輪交接 · 2026-12-28
@@ -92,3 +93,10 @@
 - 通過 tsc -b、Vitest 的 chat-links、markdown-source、native-guide、native-api、agent-operations 共 39 項，以及 cargo test --offline --lib native_ai:: 的 14 項。最後調整網頁過濾及文字預算後另跑 native_chat_web 兩項通過。僅用合成資料、測試資料庫及模擬服務。
 - Windows 已編譯 Rust 測試，未實機操作。Android 未編譯及實機驗收。兩端均需檢查窄版表格、程式碼捲動、草稿與對話位置、同名及失效筆記、外部瀏覽器、操作指南與實際按鈕。
 - 未呼叫真實模型、embedding、Tavily 或 R2。未驗證真實回答、付費服務、跨版同步和備份往返。來源增加 citation 欄位，舊版可能忽略。A4 先驗證逐工具核准、續行和交易後才開放改名與跨區移轉。
+
+### 第二輪交接 · 2026-12-29 · A4
+
+- 起點 `33faad5`。解除兩項原生工具過濾，移除舊的直接改名 API。來源限定目前對話工作區。原生端重讀授權、目標、版本與關聯，只接受資料庫保存的核准計畫。改名沿用 Wiki 規則與一般儲存交易。跨區操作沿用整批交易，空衝突提示由 SQLite 查出實際衝突，卡片列出路徑及版本，整批重驗後略過衝突。
+- 逐工具核對時另修正工作區續頁、套用提案的 expectedVersion、ZIP 預覽錯用寫入參數及確認卡將略過誤列為新增。操作指南與模型提示同步更新。
+- 通過 `tsc -b`、Vitest 4 檔 56 項（native-api、native-agent、native-guide、agent-actions）。Windows 上 `cargo test --offline --lib` 分批通過 22 個不同測試，涵蓋 native_ai、agent_rename、workspace_transfer、native_agent_approval_is_bound、traditional_chinese_scope 及 create_similarity。只用隔離資料與模擬服務，未連真實模型、embedding、Tavily 或 R2。
+- 兩端實機、Android 編譯、實際模型選工具與回答、跨裝置同步未測。其餘舊工具以分層測試為主，並未逐一完成原生端到端驗收。移轉連結提示依標題與路徑估算，別名及同名改指仍需人工檢查。下一輪接 A5，A7 補齊覆蓋清單列出的缺口。

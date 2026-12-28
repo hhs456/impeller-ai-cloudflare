@@ -187,11 +187,16 @@ describe("native chat stream transport", () => {
 
     const response = await apiResponse("/api/chat", {
       method: "POST",
-      body: JSON.stringify({ requestId: "request-tool" })
+      body: JSON.stringify({ requestId: "request-tool", modelSupportsTools: true })
     });
     const body = await response.text();
     await Promise.resolve();
     await Promise.resolve();
+    const input = JSON.parse(invokeMock.mock.calls.find(([command]) => command === "native_chat_stream")![1].input);
+    expect(input.tools).toHaveLength(23);
+    for (const name of ["rename_note", "transfer_notes"]) {
+      expect(input.toolPolicies[name]).toMatchObject({ write: true, capability: "notes" });
+    }
     expect(body).not.toContain("native_tool_call");
     expect(invokeMock.mock.calls.map(([command]) => command)).toContain("native_tool_result");
   });

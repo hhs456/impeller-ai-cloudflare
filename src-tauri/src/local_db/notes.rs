@@ -220,58 +220,59 @@ pub(super) fn delete_in(tx:&Transaction<'_>,id:&str)->Result<(),(u16,Value)>{
 }
 
 pub(super) fn rename_agent_note(
-    connection: &Connection,
-    note_id: &str,
-    body: Option<&str>,
+    db: &Connection,
+    input: &Value,
+    approved: Option<&Value>,
 ) -> Result<Value, (u16, Value)> {
-    let input = parse_body(body)?;
-    let new_path = input
-        .get("newPath")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let expected_version = input
-        .get("expectedVersion")
-        .and_then(Value::as_i64)
-        .unwrap_or(0);
-    let note = note_row(connection, note_id)?.ok_or_else(|| failure_value(404, "找不到筆記。"))?;
-    if note.version != expected_version {
-        return Err(failure_value(409, "筆記版本已變更；未重新命名。"));
+    let tx = db.unchecked_transaction().map_err(database_error)?;
+    let workspace = input["workspaceId"].as_str().unwrap_or_default();
+    let target = input["note"].as_str().unwrap_or_default().trim();
+    let path = normalize_note_path(input["newPath"].as_str().unwrap_or_default())?;
+    let snapshot = wiki_snapshot(&tx, workspace)?;
+    let notes = snapshot["notes"]
+        .as_array()
+        .ok_or_else(|| failure_value(409, "無法取得筆記清單。"))?;
+    let mut matches = notes
+        .iter()
+        .filter(|n| n["id"] == target || n["path"] == target || n["title"] == target);
+    let note = matches
+        .next()
+        .filter(|_| !target.is_empty() && matches.next().is_none())
+        .ok_or_else(|| failure_value(409, "筆記目標不存在或不唯一。"))?;
+    let id = note["id"].as_str().unwrap_or_default();
+    if conversation_for_note(&tx, id)?.is_some() {
+        return Err(failure_value(409, "錨定筆記請在編輯面板改名。"));
     }
-    let new_path = normalize_note_path(new_path)?;
-    let snapshot = wiki_snapshot(connection, &note.workspace_id)?;
-    let has_links = snapshot["notes"].as_array().is_some_and(|notes| {
-        notes.iter().any(|other| {
-            other["id"] != note_id
-                && other["body"]
-                    .as_str()
-                    .is_some_and(|body| body.contains("[["))
-        })
-    });
-    if has_links {
-        return Err(failure_value(
-            503,
-            "此工作區含有 Wiki 連結；原生改名無法完整比對所有引用，因此未改名。",
-        ));
+    if notes.iter().any(|n| {
+        n["path"]
+            .as_str()
+            .is_some_and(|p| p.eq_ignore_ascii_case(&path))
+    }) {
+        return Err(failure_value(409, "路徑已使用，請選擇其他路徑。"));
     }
-    let anchored: bool = connection
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM conversations WHERE note_id = ?1)",
-            [note_id],
-            |row| row.get(0),
-        )
-        .map_err(database_error)?;
-    if anchored {
-        return Err(failure_value(
-            409,
-            "錨定筆記不可由 Agent 改名；請在編輯面板操作。",
-        ));
+    let stored = note_row(&tx, id)?.ok_or_else(|| failure_value(404, "找不到筆記。"))?;
+    let plan = json!({"workspace": super::get_workspace(&tx,workspace)?["workspace"]["name"],
+        "workspaceId":workspace, "id":id, "path":note["path"], "version":note["version"],
+        "revision":stored.revision_id, "newPath":path});
+    let Some(expected) = approved else {
+        let mut candidate = note.clone();
+        candidate["path"] = json!(path);
+        candidate["title"] = json!(title_from_path(&path));
+        validate_wiki_change(&tx, workspace, &candidate, false)?;
+        return Ok(json!({"plan":plan}));
+    };
+    if &plan != expected {
+        return Err(failure_value(409, "改名目標或版本已變更，請重新預覽。"));
     }
-    let members: Vec<_> = snapshot["notes"].as_array().into_iter().flatten()
-        .map(|n| json!([n["id"], n["version"]])).collect();
-    let body = json!({ "body": note.value["body"], "path": new_path, "version": expected_version,
-        "wikiMembership": members })
-        .to_string();
-    update_note(connection, note_id, Some(&body))
+    let result = update_in(
+        &tx,
+        id,
+        json!({"body":note["body"], "version":note["version"],
+        "path":path, "wikiMembership":wiki_membership(&tx,workspace)?}),
+        false,
+    )?;
+    tx.commit().map_err(database_error)?;
+    Ok(json!({"id":id,"path":path,"version":result["note"]["version"]}))
 }
 
 pub(super) fn note_row(connection: &Connection, id: &str) -> Result<Option<StoredNote>, (u16, Value)> {

@@ -355,6 +355,7 @@ pub(super) fn handle_tool_pause(
     let mut event = payload;
     if let Some(object) = event.as_object_mut() {
         object.remove("nativeTransferPlan");
+        object.remove("nativeRenamePlan");
         object.remove("nativeCreateReview");
     }
     event["token"] = approval["token"].clone();
@@ -473,20 +474,43 @@ pub(super) async fn dispatch_tool_call(
                 Ok(preview.unwrap_or_else(create_failed)),
         };
     }
-    if call.name == "transfer_notes" && result["pause"]["kind"] == "action" {
+    if matches!(call.name.as_str(), "rename_note" | "transfer_notes") {
+        let rename = call.name == "rename_note";
+        if !capability_approved
+            || action_approved
+            || *cancellation.borrow()
+            || result["pause"]["kind"] != "action"
+        {
+            return Ok(note_action_failed(call, "未取得有效筆記操作要求或授權。"));
+        }
         let args = serde_json::from_str::<Value>(&call.arguments).unwrap_or(Value::Null);
-        let preview = store.agent_transfer(&args, None);
+        let once = run.approved_capabilities.iter().any(|item| item == "notes");
+        let preview = store.agent_note_action(&run.conversation_id, once, rename, &args, None);
         if preview.status != 200 {
-            return Ok(transfer_failed(
-                preview.body["error"].as_str().unwrap_or("無法預覽移轉。"),
+            return Ok(note_action_failed(
+                call,
+                preview.body["error"]
+                    .as_str()
+                    .unwrap_or("無法預覽筆記操作。"),
             ));
         }
         let plan = &preview.body["plan"];
+        result = json!({"content":"","pause":{"kind":"action"},"toolEvent":{"name":call.name,"status":"等待操作確認"}});
+        if rename {
+            result["pause"]["payload"] = json!({
+                "actionId":"notes.rename","label":"重新命名筆記",
+                "target":format!("{}：{} V{} → {}", plan["workspace"],plan["path"],plan["version"],plan["newPath"]),
+                "impact":"只改路徑與標題，不改寫正文。版本、錨定或 Wiki 檢查失敗時取消。",
+                "nativeRenamePlan": plan
+            });
+            return Ok(result);
+        }
         if plan["blocked"]
             .as_array()
             .is_some_and(|items| !items.is_empty())
         {
-            return Ok(transfer_failed(
+            return Ok(note_action_failed(
+                call,
                 &plan["blocked"]
                     .as_array()
                     .unwrap()
@@ -514,7 +538,7 @@ pub(super) async fn dispatch_tool_call(
             };
             format!("{} V{}{conversation}", note["path"], note["version"])
         });
-        let conflicts = lines("conflicts", Value::to_string);
+        let conflicts = lines("conflictVersions", Value::to_string);
         let impacts = lines("linkImpacts", |link| {
             let direction = if link["direction"] == "incoming" {
                 "入向"
@@ -558,6 +582,7 @@ pub(super) async fn dispatch_tool_call(
             "nativeTransferPlan": plan
         });
     }
+
     Ok(result)
 }
 
@@ -565,42 +590,61 @@ pub(super) fn create_failed(message: &str) -> Value {
     json!({ "content": message, "toolEvent": { "name": "create_note", "status": "未建立筆記" } })
 }
 
-pub(super) fn transfer_failed(message: &str) -> Value {
-    json!({ "content": message, "toolEvent": { "name": "transfer_notes", "status": "未執行移轉" } })
+pub(super) fn note_action_failed(call: &ProviderToolCall, message: &str) -> Value {
+    json!({ "content": message, "toolEvent": { "name": call.name, "status": if call.name == "rename_note" {"未重新命名"} else {"未執行移轉"} } })
 }
 
-pub(super) fn commit_approved_transfer(
+pub(super) fn commit_approved_note_action(
     store: &LocalStore,
     call: &ProviderToolCall,
     token: &str,
     approval: &Value,
+    conversation: &str,
+    once: bool,
     now: i64,
 ) -> Result<Value, String> {
     if !store.consume_agent_approval(token, "approved", now)? {
-        return Ok(transfer_failed(
-            "一次性移轉核准已被使用或逾時；未執行操作。",
+        return Ok(note_action_failed(
+            call,
+            "一次性操作核准已被使用或逾時；未執行操作。",
         ));
     }
     let Some(plan) = approval["payload"]
-        .get("nativeTransferPlan")
+        .get(if call.name == "rename_note" {
+            "nativeRenamePlan"
+        } else {
+            "nativeTransferPlan"
+        })
         .filter(|plan| plan.is_object())
     else {
-        return Ok(transfer_failed(
-            "找不到與此核准綁定的原生移轉預覽；請重新預覽。",
+        return Ok(note_action_failed(
+            call,
+            "找不到與此核准綁定的原生操作預覽；請重新預覽。",
         ));
     };
     let args = serde_json::from_str::<Value>(&call.arguments).unwrap_or(Value::Null);
-    let reply = store.agent_transfer(&args, Some(plan));
+    let reply = store.agent_note_action(
+        conversation,
+        once,
+        call.name == "rename_note",
+        &args,
+        Some(plan),
+    );
     if reply.status != 200 {
-        return Ok(transfer_failed(
-            reply.body["error"].as_str().unwrap_or("移轉未完成。"),
+        return Ok(note_action_failed(
+            call,
+            reply.body["error"].as_str().unwrap_or("筆記操作未完成。"),
         ));
+    }
+    if call.name == "rename_note" {
+        return Ok(json!({"content":reply.body.to_string(),"stateChanged":true,
+            "toolEvent":{"name":call.name,"status":"已重新命名","detail":reply.body["path"]}}));
     }
     let count = |key: &str| reply.body[key].as_array().map_or(0, Vec::len);
     let (moved, copied, skipped) = (count("moved"), count("copied"), count("skippedConflicts"));
     Ok(
         json!({ "content": reply.body.to_string(), "stateChanged": moved + copied > 0,
-        "toolEvent": { "name": call.name, "status": "移轉／複製完成", "detail": format!("{moved} 移動、{copied} 複製、{skipped} 衝突略過") } }),
+        "toolEvent": { "name": call.name, "status": if moved + copied > 0 {"移轉／複製完成"} else {"全數衝突，未變更"}, "detail": format!("{moved} 移動、{copied} 複製、{skipped} 衝突略過") } }),
     )
 }
 

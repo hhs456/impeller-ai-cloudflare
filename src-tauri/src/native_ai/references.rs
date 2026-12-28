@@ -29,15 +29,6 @@ pub(super) fn configure(
     } else {
         Vec::new()
     };
-    schemas.retain(|s| {
-        !matches!(
-            s["function"]["name"].as_str(),
-            Some(
-                "transfer_notes"
-                    | "rename_note"
-            )
-        )
-    });
     if !scope[1].is_string() {
         schemas.retain(|s| {
             !matches!(

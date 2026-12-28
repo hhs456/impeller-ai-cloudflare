@@ -34,9 +34,7 @@ function chatStreamRequest(init?: RequestInit) {
   }
   if (nativeInput.modelSupportsTools === true) {
     nativeInput.tools = Object.values(TOOL_CATALOG).map(({ capability: _capability, label: _label, ...tool }) => ({
-      ...tool, function: { ...tool.function, description: tool.function.name === "list_workspaces"
-        ? "列出本機工作區摘要，最多 50 筆。hasMore 為真時請說明清單不完整。"
-        : tool.function.description.replaceAll("Worker", "本機") }
+      ...tool, function: { ...tool.function, description: tool.function.description.replaceAll("Worker", "本機") }
     }));
     nativeInput.toolPolicies = Object.fromEntries(Object.entries(TOOL_CATALOG).map(([name, tool]) => [name, {
       capability: tool.capability,

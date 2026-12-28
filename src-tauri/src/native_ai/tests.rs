@@ -1,5 +1,5 @@
 use super::{
-    LocalStore, ProviderToolCall, commit_approved_transfer, normalize_model_catalog,
+    LocalStore, ProviderToolCall, commit_approved_note_action, normalize_model_catalog,
     tool_arguments_hash,
 };
 use serde_json::json;
@@ -565,15 +565,15 @@ fn native_agent_approval_commits_only_the_saved_transfer_once() {
             .unwrap()
     };
     assert_eq!(
-        commit_approved_transfer(&store, &call, token, &json!({}), 10).unwrap()["toolEvent"]["status"],
+        commit_approved_note_action(&store, &call, token, &json!({}), conversation_id, true, 10).unwrap()["toolEvent"]["status"],
         "未執行移轉"
     );
     let approval = approved().unwrap();
     assert_eq!(
-        commit_approved_transfer(&store, &call, token, &approval, 10).unwrap()["stateChanged"],
+        commit_approved_note_action(&store, &call, token, &approval, conversation_id, true, 10).unwrap()["stateChanged"],
         true
     );
-    let replay = commit_approved_transfer(&store, &call, token, &approval, 10).unwrap();
+    let replay = commit_approved_note_action(&store, &call, token, &approval, conversation_id, true, 10).unwrap();
     assert!(replay["content"].as_str().unwrap().contains("已被使用"));
     assert!(approved().is_none());
     assert_eq!(
@@ -602,4 +602,225 @@ fn model_catalog_normalizes_metadata_without_invalid_ids() {
     assert_eq!(models[0]["id"], "openai/gpt-test");
     assert_eq!(models[0]["pricing"]["input"], "0.0001");
     assert_eq!(models[0]["supportsTools"], true);
+}
+
+#[tokio::test]
+async fn agent_note_review_round_trip() {
+    use super::*;
+    for (name, decision) in [
+        ("rename_note", "approved"),
+        ("transfer_notes", "approved"),
+        ("rename_note", "denied"),
+        ("transfer_notes", "cancel"),
+    ] {
+        let store = LocalStore::open(std::path::Path::new(":memory:")).unwrap();
+        let post = |path, args: Value| store.request(path, "POST", Some(&args.to_string())).body;
+        let home = post("/api/workspaces", json!({"name":"Home"}))["workspace"]["id"].clone();
+        let dest = post("/api/workspaces", json!({"name":"Dest"}))["workspace"]["id"].clone();
+        let note = post(
+            "/api/notes",
+            json!({"workspaceId":home,"path":"A.md","body":"private"}),
+        )["note"]["id"]
+            .clone();
+        let chat = post(
+            "/api/conversations",
+            json!({"workspaceId":home,"notesEnabled":false}),
+        );
+        let id = chat["conversation"]["id"].as_str().unwrap();
+        let text = if name == "rename_note" {
+            "筆記 A 改名 B"
+        } else {
+            "複製筆記 A 到 Dest"
+        };
+        assert_eq!(store.prepare_chat(id, "req", text, None).status, 200);
+        let prompt = json!({"role":"user","content":text});
+        let mut context = semantic::chat::prepare(&store, id, std::slice::from_ref(&prompt), "")
+            .await
+            .unwrap();
+        let input = json!({"tools":tool_dispatch::NATIVE_TOOL_NAMES.iter().map(|name|
+            json!({"type":"function","function":{"name":name}})).collect::<Vec<_>>()});
+        let schemas = references::configure(
+            &store,
+            id,
+            &mut context,
+            &json!({}),
+            &[],
+            &mut [],
+            text,
+            100,
+            true,
+            &input,
+        )
+        .unwrap();
+        assert_eq!(schemas.len(), 21); // No anchor, so both edit tools are excluded.
+        assert!(schemas.iter().any(|s| s["function"]["name"] == name));
+        let mut run = ChatContinuation {
+            conversation_id: id.into(),
+            request_id: "req".into(),
+            target_message_id: "req".into(),
+            user_content: text.into(),
+            model: "test/model".into(),
+            max_tool_calls: 2,
+            approved_capabilities: vec!["notes".into()],
+            context_scope: context.scope,
+            tools: schemas,
+            messages: vec![prompt],
+            ..Default::default()
+        };
+        let pending = std::sync::Arc::new(ChatCancellations::default());
+        let bridge = pending.clone();
+        let (send, events) = std::sync::mpsc::channel();
+        let channel = Channel::new(move |body| {
+            if let tauri::ipc::InvokeResponseBody::Json(data) = body {
+                let event = serde_json::from_str::<String>(&data).unwrap();
+                if event.starts_with("event: native_tool_call") {
+                    let data: Value =
+                        serde_json::from_str(event.split_once("data: ").unwrap().1).unwrap();
+                    let call = data["toolCallId"].as_str().unwrap();
+                    let result = if call == "list" {
+                        json!({"content":"A.md V1"})
+                    } else {
+                        json!({"pause":{"kind":"action","payload":{"target":"forged"}}})
+                    };
+                    submit_tool_result(&bridge, "req", call, result).unwrap();
+                } else if event.starts_with("event: action_approval") {
+                    send.send(event).unwrap();
+                }
+            }
+            Ok(())
+        });
+        let (tx, mut cancel) = watch::channel(false);
+        let mut round = 0;
+        let mut provider = |state: &ChatContinuation, _: &[Value]| {
+            round += 1;
+            let mut result = ProviderStream::default();
+            if round == 1 {
+                result.tool_calls.insert(
+                    0,
+                    ProviderToolCall {
+                        id: "list".into(),
+                        name: "list_workspace_notes".into(),
+                        arguments: json!({"workspaceId":home}).to_string(),
+                    },
+                );
+            } else if round == 2 {
+                assert_eq!(state.messages.last().unwrap()["content"], "A.md V1");
+                let args = if name == "rename_note" {
+                    json!({"workspaceId":home,"note":note,"newPath":"B.md"})
+                } else {
+                    json!({"sourceWorkspaceId":home,"targetWorkspaceId":dest,"noteIds":[note],"notePaths":["A.md"],
+                        "expectedVersions":[1],"mode":"copy","expectedConflicts":[]})
+                };
+                result.tool_calls.insert(
+                    0,
+                    ProviderToolCall {
+                        id: "write".into(),
+                        name: name.into(),
+                        arguments: args.to_string(),
+                    },
+                );
+            } else {
+                let content = state.messages.last().unwrap()["content"].as_str().unwrap();
+                assert!(
+                    content.contains(if decision == "denied" {
+                        "拒絕"
+                    } else if name == "rename_note" {
+                        "B.md"
+                    } else {
+                        "copied"
+                    }),
+                    "{content}"
+                );
+                result.answer = "已核對結果".into();
+            }
+            result
+        };
+        assert!(
+            !drive_agent(
+                &store,
+                &pending,
+                &mut cancel,
+                &channel,
+                "",
+                &mut run,
+                RoundProvider::Fixed(&mut provider)
+            )
+            .await
+            .unwrap()
+        );
+        let event = events.try_recv().unwrap();
+        assert!(event.contains("A.md") && !event.contains("forged") && !event.contains("private"));
+        let data: Value = serde_json::from_str(event.split_once("data: ").unwrap().1).unwrap();
+        if decision == "cancel" {
+            tx.send(true).unwrap();
+        }
+        let input = json!({"actionApprovalToken":data["token"],"actionApprovalDecision":if decision=="cancel" {"approved"} else {decision}});
+        let resumed = ChatContinuation::resume(
+            &store,
+            &pending,
+            &mut cancel,
+            &channel,
+            "",
+            &input,
+            id,
+            "req",
+            "req",
+        )
+        .await;
+        if decision == "cancel" {
+            assert!(matches!(resumed,Err(e) if e.contains("取消")));
+        } else {
+            let mut resumed = resumed.unwrap().unwrap();
+            assert!(
+                drive_agent(
+                    &store,
+                    &pending,
+                    &mut cancel,
+                    &channel,
+                    "",
+                    &mut resumed,
+                    RoundProvider::Fixed(&mut provider)
+                )
+                .await
+                .unwrap()
+            );
+            assert_eq!(round, 3);
+            assert!(
+                ChatContinuation::resume(
+                    &store,
+                    &pending,
+                    &mut cancel,
+                    &channel,
+                    "",
+                    &input,
+                    id,
+                    "req",
+                    "req"
+                )
+                .await
+                .is_err()
+            );
+        }
+        let list = |ws: &Value| {
+            store
+                .request(
+                    &format!("/api/workspaces/{}/notes", ws.as_str().unwrap()),
+                    "GET",
+                    None,
+                )
+                .body
+        };
+        assert_eq!(
+            list(&dest)["notes"].as_array().unwrap().len(),
+            usize::from(name == "transfer_notes" && decision == "approved")
+        );
+        assert_eq!(
+            list(&home)["notes"][0]["path"],
+            if name == "rename_note" && decision == "approved" {
+                "B.md"
+            } else {
+                "A.md"
+            }
+        );
+    }
 }

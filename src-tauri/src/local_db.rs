@@ -205,11 +205,48 @@ impl LocalStore {
         }
     }
 
+    pub(crate) fn agent_note_action(
+        &self,
+        conversation: &str,
+        once: bool,
+        rename: bool,
+        args: &Value,
+        approved_plan: Option<&Value>,
+    ) -> ApiReply {
+        let connection = match self.connection.lock() {
+            Ok(connection) => connection,
+            Err(_) => return failure(500, "本機資料庫目前無法使用。"),
+        };
+        let Ok(Some(chat)) = conversation_by_id(&connection, conversation) else {
+            return failure(403, "找不到授權對話。");
+        };
+        let source = if rename {
+            "workspaceId"
+        } else {
+            "sourceWorkspaceId"
+        };
+        if chat["workspace_id"] != args[source] || (!once && chat["notes_enabled"] != 1) {
+            return failure(403, "僅可操作已授權的目前工作區筆記。");
+        }
+        if rename {
+            return match rename_agent_note(&connection, args, approved_plan) {
+                Ok(body) => ApiReply { status: 200, body },
+                Err((status, body)) => ApiReply { status, body },
+            };
+        }
+        Self::transfer_reply(&connection, args, approved_plan)
+    }
+
+    #[cfg(test)]
     pub(crate) fn agent_transfer(&self, args: &Value, approved_plan: Option<&Value>) -> ApiReply {
         let connection = match self.connection.lock() {
             Ok(connection) => connection,
             Err(_) => return failure(500, "本機資料庫目前無法使用。"),
         };
+        Self::transfer_reply(&connection,args,approved_plan)
+    }
+
+    fn transfer_reply(connection: &Connection, args: &Value, approved_plan: Option<&Value>) -> ApiReply {
         let source_id = args["sourceWorkspaceId"].as_str().unwrap_or_default();
         let result = match approved_plan {
             Some(plan) => execute_agent_transfer(&connection, source_id, args, plan),
@@ -891,15 +928,6 @@ fn route(
             _ => Err(unsupported()),
         };
     }
-    if segments.len() == 4
-        && segments[0] == "api"
-        && segments[1] == "notes"
-        && segments[3] == "rename"
-        && method == "POST"
-    {
-        return rename_agent_note(connection, segments[2], body);
-    }
-
     Err(unsupported())
 }
 
