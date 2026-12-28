@@ -346,3 +346,32 @@ mod restore_tests {
         }
     }
 }
+
+#[test]
+fn reverse_history_backup_roundtrip(){
+    let db=Connection::open_in_memory().unwrap();
+    migration::migrate(&db).unwrap();
+    let ws=create_workspace(&db,Some(r#"{"name":"test"}"#)).unwrap();
+    let text="字📝".repeat(200);
+    let row=create_note(&db,Some(&json!({"workspaceId":ws["workspace"]["id"],"path":"keep.md","body":text}).to_string())).unwrap();
+    let id=row["note"]["id"].as_str().unwrap();
+    for i in 1..=3{
+        crate::local_db::update_note(&db,id,Some(&json!({"version":i,"body":format!("{text}{i}")}).to_string())).unwrap();
+    }
+    let p=crate::local_db::history::action(&db,id,json!({"action":"preview","id":"1"})).unwrap();
+    crate::local_db::history::action(&db,id,json!({"action":"pin","id":"1","pinned":true,"token":p["token"]})).unwrap();
+    let batch=sync_bundle::prepare(&db,"local",None).unwrap().unwrap();
+    let bytes=batch.parts().flat_map(|(_,p)|p).copied().collect::<Vec<_>>();
+    let wire:Value=serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(wire["formatVersion"],2);
+    assert!(wire["operations"].as_array().unwrap().iter().any(|op|op["noteHistory"]["reverse"].is_array()));
+    let mut backup=vec![];
+    super::super::encode(&db,&mut backup).unwrap();
+    let restored=inspect(&backup[..]).unwrap().db;
+    assert_eq!(crate::local_db::history::read(&restored,id,1).unwrap(),text);
+    assert!(restored.query_row("SELECT pinned FROM history_meta WHERE entry=1",[],|r|r.get::<_,bool>(0)).unwrap());
+    let retry=sync_bundle::prepare(&restored,"local",None).unwrap().unwrap();
+    assert_eq!(batch.parts().collect::<Vec<_>>(),retry.parts().collect::<Vec<_>>());
+    let broken=changed(&backup,|r|if r["table"]=="history_meta" {r["data"]["checksum"]=json!("invalid")});
+    assert!(inspect(&broken[..]).is_err());
+}

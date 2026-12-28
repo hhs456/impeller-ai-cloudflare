@@ -78,12 +78,26 @@ pub(super) fn update_note(
     body: Option<&str>,
 ) -> Result<Value, (u16, Value)> {
     let input = parse_body(body)?;
+    let tx = connection.unchecked_transaction().map_err(database_error)?;
+    let result = update_in(&tx,note_id,input,false)?;
+    tx.commit().map_err(database_error)?;
+    Ok(result)
+}
+
+pub(super) fn update_in(transaction:&Transaction<'_>,note_id:&str,input:Value,restore:bool)->Result<Value,(u16,Value)> {
+    update_inner(transaction,note_id,&input,restore,None)
+}
+
+pub(super) fn update_group(tx:&Transaction<'_>,id:&str,input:&Value,group:&str)->Result<Value,(u16,Value)>{
+    update_inner(tx,id,input,false,Some(group))
+}
+
+fn update_inner(transaction:&Transaction<'_>,note_id:&str,input:&Value,restore:bool,group:Option<&str>)->Result<Value,(u16,Value)>{
     let content = input.get("body").and_then(Value::as_str).unwrap_or("");
     let expected_version = input
         .get("version")
         .and_then(Value::as_i64)
         .ok_or_else(|| failure_value(400, "筆記版本格式無效。"))?;
-    let transaction = connection.unchecked_transaction().map_err(database_error)?;
     let existing =
         note_row(&transaction, note_id)?.ok_or_else(|| failure_value(404, "找不到筆記。"))?;
     let path = input
@@ -115,7 +129,7 @@ pub(super) fn update_note(
     if input
         .get("workspaceId")
         .is_some_and(|id| id != existing.workspace_id.as_str())
-        || ((needs_snapshot || input.get("wikiMembership").is_some())
+        || (group.is_none() && !restore && (needs_snapshot || input.get("wikiMembership").is_some())
             && input["wikiMembership"] != wiki_membership(&transaction, &existing.workspace_id)?)
     {
         return Err((
@@ -124,7 +138,7 @@ pub(super) fn update_note(
                 "code": "wiki_snapshot_changed", "current": existing.value }),
         ));
     }
-    if needs_snapshot {
+    if group.is_none() && needs_snapshot {
         validate_wiki_change(&transaction, &existing.workspace_id, &note, false)?;
     }
     let changed = transaction.execute(
@@ -147,9 +161,12 @@ pub(super) fn update_note(
         Some(&existing.revision_id),
         &revision,
         &note,
-        None,
+        group,
     )?;
-    transaction.commit().map_err(database_error)?;
+    super::history::saved(transaction,note_id,&existing.revision_id,content,restore).map_err(database_error)?;
+    transaction.execute("UPDATE sync_outbox SET payload_json=json_set(payload_json,'$.noteHistory.savedAt',?1,'$.noteHistory.restored',?2)
+        WHERE new_revision_id=?3 AND json_type(payload_json,'$.noteHistory')='object'",
+        params![existing.value["updated_at"].as_str(),restore,revision]).map_err(database_error)?;
     Ok(json!({ "note": note }))
 }
 
@@ -192,6 +209,7 @@ pub(super) fn delete_note(connection: &Connection, id: &str) -> Result<Value, (u
     tx.execute("DELETE FROM notes WHERE id=?1", [id]).map_err(database_error)?;
     record_operation(&tx, "note", id, &note.workspace_id, Some(&note.revision_id),
         &new_id("rev"), &json!({"deleted":true}), Some(&group))?;
+    super::history::saved(&tx,id,&note.revision_id,"",false).map_err(database_error)?;
     tx.commit().map_err(database_error)?;
     Ok(json!({"ok":true}))
 }
@@ -337,7 +355,7 @@ pub(super) fn note_update_error(error: rusqlite::Error) -> (u16, Value) {
 pub(super) fn history(db: &Connection, id: &str, before: i64) -> rusqlite::Result<Value> {
     // Use the local sequence for stable pagination even when device clocks differ.
     let mut stmt = db.prepare(
-        "SELECT id, action, recorded_at, version, title, path FROM note_history
+        "SELECT id, action, recorded_at, version, title, path, coalesce(pinned,0), important FROM note_history LEFT JOIN history_meta ON entry=id
          WHERE note_id = ?1 AND id < ?2 ORDER BY id DESC LIMIT 31",
     )?;
     let mut entries = stmt.query_map(params![id, before], |row| {
@@ -348,6 +366,7 @@ pub(super) fn history(db: &Connection, id: &str, before: i64) -> rusqlite::Resul
             "version": row.get::<_, i64>(3)?,
             "title": row.get::<_, String>(4)?,
             "path": row.get::<_, String>(5)?,
+            "pinned": row.get::<_,bool>(6)?, "important":row.get::<_,Option<String>>(7)?,
         }))
     })?.collect::<rusqlite::Result<Vec<_>>>()?;
     let more = entries.len() > 30;

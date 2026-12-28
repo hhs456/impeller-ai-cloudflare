@@ -9,7 +9,8 @@ interface Env extends BudgetEnv {
   DEVICE_TOKENS: string;
   FILE_ACCESS?: string;
 }
-type Entry = { id: string; hash: string; size: number };
+import { prefixEntries, publish, windowPlan } from "./checkpoint";
+import { compact, fetchPacked, type Entry } from "./history-pack";
 const maxBytes = 64 * 1024 * 1024;
 const deny = (status: number) => new Response(null, { status });
 const reply = (cursor: string | null) => Response.json({ cursor }, { headers: { "cache-control": "no-store" } });
@@ -72,14 +73,35 @@ export default {
     const key = prefix + "chain";
     const index = await env.SYNC.get(key);
     const chain = index ? await index.json<Entry[]>() : [];
-    const head = chain.at(-1)?.id ?? null;
     const id = url.searchParams.get("id");
-    if (request.method === "GET" && url.pathname === "/head") return Response.json({cursor:head,protocol:2},{headers:{"cache-control":"no-store"}});
+    if (url.pathname==="/window" && request.method==="GET")
+      return windowPlan(env,prefix,chain,id,true);
+    if (url.pathname==="/window-all" && request.method==="GET")
+      return windowPlan(env,prefix,chain,id,false);
+    if (url.pathname==="/checkpoint"){
+      if (!index) return deny(409);
+      if (request.method==="POST") return publish(request,env,prefix,chain,index.etag,id);
+      const first=chain[0], base=first?.baseline;
+      if (request.method!=="GET" || !base || first?.id!==id) return deny(409);
+      const data=await env.SYNC.get(prefix+"baselines/state/"+base.hash);
+      if (!data || data.size!==base.size) return deny(502);
+      return new Response(data.body,{headers:{"cache-control":"no-store","x-bundle-sha256":base.hash,"content-length":String(base.size)}});
+    }
+    if (url.pathname === "/compact") {
+      if (!index) return Response.json({count:0,before:0,after:0});
+      if (request.method !== "GET" && request.method !== "POST") return deny(405);
+      const token = request.method === "POST" ? request.headers.get("x-confirm-compact") ?? "" : null;
+      return compact(env,prefix,chain,index.etag,token);
+    }
+    const head = chain.at(-1)?.id ?? null;
+    if (request.method === "GET" && url.pathname === "/head") return Response.json({cursor:head,protocol:2,windows:true},{headers:{"cache-control":"no-store"}});
     if (!id || !/^[A-Za-z0-9_-]{1,100}$/.test(id)) return deny(400);
-    const entry = chain.find(item => item.id === id);
+    const entry = chain.find(item => item.id === id) ??
+      (await prefixEntries(env,prefix,chain)).find(item=>item.id===id);
     if (request.method === "GET" && url.pathname === "/receipt") return reply(entry?.id ?? null);
     if (request.method === "GET" && url.pathname === "/fetch") {
       if (!entry) return deny(404);
+      if (entry.pack) return fetchPacked(env,prefix,entry);
       const data = await env.SYNC.get(prefix + entry.hash);
       if (!data || data.size !== entry.size) return deny(502);
       return new Response(data.body, { headers: { "cache-control": "no-store", "x-bundle-sha256": entry.hash, "content-length":String(data.size) } });

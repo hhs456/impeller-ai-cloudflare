@@ -15,6 +15,8 @@ mod lifecycle;
 mod indexes;
 mod migration;
 mod notes;
+mod history;
+mod batch_move;
 #[allow(dead_code)] // B5 replacement coordinator will consume this entry point.
 mod recovery;
 mod search;
@@ -803,6 +805,15 @@ fn route(
         let notes = semantic::note_index_status(connection, segments[2], &ids)
             .map_err(database_error)?;
         return Ok(json!({ "notes": notes }));
+    }
+    if let ("POST",["api","workspaces",scope,"history"])=(method,segments.as_slice()){
+        return history::workspace(connection,scope,parse_body(body)?);
+    }
+    if method=="POST" && path=="/api/batch-move" {
+        return batch_move::run(connection,parse_body(body)?);
+    }
+    if let ("POST", ["api", "notes", id, "history"]) = (method, segments.as_slice()) {
+        return history::action(connection, id, parse_body(body)?);
     }
     if let ("GET", ["api", "notes", id, "history"]) = (method, segments.as_slice()) {
         let before = query_parameter(path, "before")

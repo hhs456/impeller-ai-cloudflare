@@ -21,6 +21,7 @@ WHEN OLD.workspace_id IS NOT NEW.workspace_id OR OLD.path IS NOT NEW.path
 BEGIN
     INSERT INTO note_history(note_id, action, workspace_id, path, title, body, version, revision_id)
     VALUES (OLD.id, 'update', OLD.workspace_id, OLD.path, OLD.title, OLD.body, OLD.version, OLD.revision_id);
+    INSERT INTO history_meta(entry,saved) VALUES(last_insert_rowid(),OLD.updated_at);
 END;
 
 CREATE TRIGGER IF NOT EXISTS note_history_delete
@@ -28,6 +29,7 @@ AFTER DELETE ON notes
 BEGIN
     INSERT INTO note_history(note_id, action, workspace_id, path, title, body, version, revision_id)
     VALUES (OLD.id, 'delete', OLD.workspace_id, OLD.path, OLD.title, OLD.body, OLD.version, OLD.revision_id);
+    INSERT INTO history_meta(entry,saved) VALUES(last_insert_rowid(),OLD.updated_at);
 END;
 
 -- Freeze the snapshot before upload, including during pending-bundle retries.
@@ -45,3 +47,13 @@ BEGIN
       AND h.revision_id = NEW.base_revision_id
       AND h.action = CASE WHEN json_extract(NEW.payload_json,'$.deleted') THEN 'delete' ELSE 'update' END;
 END;
+
+-- Metadata is separate so existing v12 snapshots and frozen outbox rows remain readable.
+CREATE TABLE IF NOT EXISTS history_meta (
+    entry INTEGER PRIMARY KEY REFERENCES note_history(id) ON DELETE CASCADE,
+    saved TEXT, important TEXT, pinned INTEGER NOT NULL DEFAULT 0 CHECK(pinned IN (0,1)),
+    checksum TEXT, base INTEGER REFERENCES note_history(id), patch TEXT,
+    CHECK ((base IS NULL AND patch IS NULL) OR
+           (base IS NOT NULL AND base > entry AND patch IS NOT NULL AND checksum IS NOT NULL))
+);
+CREATE INDEX IF NOT EXISTS history_base ON history_meta(base);

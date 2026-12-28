@@ -466,7 +466,8 @@ fn sync_delete_note_checks_redirect_and_detaches_atomically() {
     assert_eq!(delete().unwrap_err().0, 404);
     db.query_row("SELECT 1 FROM sync_outbox n JOIN sync_outbox a USING(group_id)
             JOIN conversations c ON c.id=a.resource_id JOIN messages m ON m.conversation_id=c.id
-            WHERE n.resource_id='n' AND n.base_revision_id='rn' AND n.payload_json='{\"deleted\":true}'
+            WHERE n.resource_id='n' AND n.base_revision_id='rn' AND json_extract(n.payload_json,'$.deleted')=1
+              AND json_extract(n.payload_json,'$.noteHistory.body')='private'
               AND a.base_revision_id='rc' AND a.new_revision_id=c.revision_id AND c.revision_id!='rc'
               AND c.note_id IS NULL AND json_type(a.payload_json,'$.note_id')='null' AND m.id='m'",
         [], |_| Ok(())).unwrap();

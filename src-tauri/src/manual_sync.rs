@@ -69,6 +69,8 @@ pub(crate) async fn manual_sync(
     operation_id: String,
     choices: Option<Vec<Choice>>,
     proof: Option<String>,
+    compact_token: Option<String>,
+    checkpoint: Option<bool>,
 ) -> Result<Value, &'static str> {
     let _active = ACTIVE.try_lock().map_err(|_| "busy")?;
     let _gate = GATE.operation()?;
@@ -84,6 +86,11 @@ pub(crate) async fn manual_sync(
     let current = store.sync_identity()?;
     if (upload && current != dataset) || !store.endpoint_allowed(&origin)? {
         return Err("scope");
+    }
+    let checkpoint=checkpoint.unwrap_or(false);
+    if checkpoint && (!upload || compact_token.is_some() || choices.is_some() || proof.is_some()){return Err("configuration")}
+    if let Some(token)=&compact_token {
+        if !upload || choices.is_some() || proof.is_some() || (!token.is_empty() && (token.len()!=64 || !token.bytes().all(|b|b.is_ascii_hexdigit()))){return Err("configuration")}
     }
     let review = REVIEW.lock().map_err(|_| "busy")?.take();
     let mut decision = None;
@@ -115,7 +122,7 @@ pub(crate) async fn manual_sync(
         decision = Some((token, choices));
     }
     let action = if upload {
-        "先下載並套用雲端資料，再上傳一批本機變更。若有衝突，會先列出差異供您選擇。"
+        "先下載並套用雲端資料，再上傳一批本機變更。若有衝突，會先列出差異供您選擇。歷史差異、釘選及批量移動需要其他裝置也更新版本。"
     } else if current != dataset {
         "將空白裝置加入資料集並下載"
     } else {
@@ -153,9 +160,14 @@ pub(crate) async fn manual_sync(
     } else {
         String::new()
     };
-    let message = format!(
+    let message = if checkpoint {
+        format!("建立同步基準？將下載已提交的雲端資料，在隔離資料庫重建並驗證後發布。將保留舊同步包和離線裝置的進度，未上傳的本機修改不會加入。基準每篇保留最近 30 版及額外的重要、釘選、月度版本。此操作會增加封存用量。\n伺服器 {origin}\n資料集 {dataset}")
+    }else if let Some(token)=&compact_token {
+        let verb=if token.is_empty(){"連線預覽可整併的同步包，不會修改雲端。"}else{"確認在雲端壓縮整併同步包，驗證完整後刪除原始物件。此操作保留原同步紀錄。"};
+        format!("{verb}\n伺服器 {origin}\n資料集 {dataset}")
+    }else{format!(
         "{action}\n{files}{policy}{sharing}{details}伺服器 {origin}\n資料集 {dataset}\n服務端可讀取同步內容。僅確認您信任的伺服器。"
-    );
+    )};
     if !backup_preview::confirm_sync(window.clone(), message).await? {
         return Ok(json!({"kind":"cancelled"}));
     }
@@ -189,6 +201,24 @@ pub(crate) async fn manual_sync(
             progress: progress.clone(),
             upload: false,
         };
+        if checkpoint {
+            use crate::local_db::sync_provider::Provider;
+            let head=provider.head(&dataset).map_err(|_|progress.error())?.ok_or("invalid")?;
+            let info=provider.request("window",&dataset,None,None).map_err(|_|progress.error())?.ok_or("transport")?;
+            let plan:Value=serde_json::from_slice(&info).map_err(|_|"invalid")?;
+            if plan["head"]!=head{return Err("conflict")}
+            if plan["baseline"]==head{return Ok(json!({"kind":"current"}))}
+            let data=download::build_checkpoint(&provider,&dataset,&head).map_err(status)?;
+            let reply=provider.request("checkpoint",&dataset,Some(&head),Some((&data,None))).map_err(|_|progress.error())?.ok_or("transport")?;
+            let ack:Value=serde_json::from_slice(&reply).map_err(|_|"invalid")?;
+            if ack["cursor"]!=head || ack["hash"]!=format!("{:x}",Sha256::digest(&data)){return Err("invalid")}
+            return Ok(json!({"kind":"published","bytes":data.len()}));
+        }
+        if let Some(token)=compact_token {
+            let id=(!token.is_empty()).then_some(token.as_str());
+            let bytes=provider.request("compact",&dataset,id,None).map_err(|_|progress.error())?.ok_or("transport")?;
+            return serde_json::from_slice(&bytes).map_err(|_|"invalid");
+        }
         let report = |e| if matches!(e,Error::Transport) {progress.error()} else {status(e)};
         let mut file_summary=String::new();
         let legacy=provider.legacy(&dataset)?;
@@ -226,6 +256,14 @@ pub(crate) async fn manual_sync(
                 other => other.map_err(report)?,
             };
 
+        if received>0 {
+            use crate::local_db::sync_provider::Provider;
+            let at=download::cursor(&store,&origin,&dataset);
+            if !matches!((at,provider.head(&dataset)),(Ok(Some(local)),Ok(Some(remote))) if local==remote){
+                return Ok(json!({"kind":"done","received":received,"action":"downloaded","count":0,
+                    "summary":"已保存這批同步進度。請再次手動同步以繼續，本次沒有上傳。","unsaved":false,"stats":progress.snapshot()}));
+            }
+        }
         provider.upload = upload;
         // A later network failure must not leave the editor showing stale data.
         let mut finish = || -> Result<Value, &'static str> {

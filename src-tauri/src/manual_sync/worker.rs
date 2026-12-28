@@ -89,13 +89,17 @@ impl Worker {
         let p = &self.progress;
         let vector = path == "vectors/object";
         let attachment = path == "files/object";
-        let payload = attachment || vector || path == "fetch" || path == "commit";
+        let payload = attachment || vector || path == "fetch" || path == "commit" || path=="checkpoint";
         let can_cancel = path != "receipt" && !(self.upload && path == "fetch");
         let phase = match path {
             "files/check" => "核對已上傳檔案",
             "files/object" if body.is_some() => "上傳工作區檔案",
             "files/object" => "下載工作區檔案",
             "files/delete" => "清理雲端檔案",
+            "window"|"window-all"=>"檢查同步進度",
+            "checkpoint" if body.is_some()=>"發布同步基準",
+            "checkpoint"=>"下載同步基準",
+            "compact" => "整併雲端同步包",
             "policy" => "確認雲端容量政策",
             "usage" => "查詢雲端容量",
             "head" => "檢查雲端版本",
@@ -126,11 +130,13 @@ impl Worker {
             path
         });
         url.query_pairs_mut().append_pair("dataset", dataset);
-        if let Some(id) = id {
+        if let Some(id) = id && path!="compact" {
             url.query_pairs_mut().append_pair("id", id);
         }
         let request = if path == "files/delete" {
             self.client.delete(url)
+        } else if path=="compact" && id.is_some(){
+            self.client.post(url).header("x-confirm-compact",id.ok_or(())?)
         } else if path == "policy" {
             self.client
                 .post(url)
@@ -146,7 +152,11 @@ impl Worker {
             if let Some(p) = parent {
                 url.query_pairs_mut().append_pair("parent", p);
             }
-            let post = self.client.post(url);
+            let mut post = self.client.post(url);
+            if path=="checkpoint"{
+                post=post.header("x-confirm-checkpoint",id.ok_or(())?)
+                    .header("x-checkpoint-sha256",format!("{:x}",Sha256::digest(data)));
+            }
             if payload {
                 post.header("Content-Length", data.len()).body(stream(data))
             } else {
@@ -162,7 +172,7 @@ impl Worker {
                     .send()
                     .await
                     .map_err(|_| ())?;
-                if path == "vectors/check" && matches!(response.status().as_u16(), 400 | 404) {
+                if matches!(path,"vectors/check"|"window"|"window-all") && matches!(response.status().as_u16(), 400 | 404) {
                     return Ok(None);
                 }
                 if response.status().as_u16() == 409 && path == "commit" {
@@ -194,6 +204,8 @@ impl Worker {
                     30_000_000
                 } else if path == "vectors/object" {
                     1024 * 1024
+                } else if path=="checkpoint" && body.is_none(){
+                    32*1024*1024
                 } else if path == "fetch" {
                     64 * 1024 * 1024
                 } else {
@@ -215,7 +227,7 @@ impl Worker {
                 if payload {
                     p.phase("驗證傳輸結果", None, can_cancel)?;
                 }
-                if path == "fetch"
+                if (path == "fetch" || (path=="checkpoint" && body.is_none()))
                     && response
                         .headers()
                         .get("x-bundle-sha256")
@@ -256,6 +268,18 @@ impl Worker {
 }
 impl Provider for Worker {
     type Error = ();
+    fn window(&self,dataset:&str,base:Option<&str>,empty:bool,head:&str)->Result<Option<crate::local_db::sync_provider::Window>,()>{
+        let path=if empty{"window"}else{"window-all"};
+        let Some(bytes)=self.request(path,dataset,base,None)? else{return Ok(None)};
+        let v:serde_json::Value=serde_json::from_slice(&bytes).map_err(|_|())?;
+        if v["head"]!=head{return Err(())}
+        let through=v["through"].as_str().filter(|s|!s.is_empty()&&s.len()<=100).ok_or(())?.to_owned();
+        let checkpoint=if let Some(cursor)=v["baseline"].as_str(){
+            if !empty || base.is_some() || cursor.is_empty() || cursor.len()>100{return Err(())}
+            Some((cursor.to_owned(),self.request("checkpoint",dataset,Some(cursor),None)?.ok_or(())?))
+        }else{None};
+        Ok(Some(crate::local_db::sync_provider::Window{through,checkpoint}))
+    }
     fn before_apply(&self) -> Result<(), ()> {
         self.progress.phase("套用本機資料", None, false)
     }

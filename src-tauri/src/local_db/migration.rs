@@ -8,6 +8,9 @@ pub(super) fn migrate(connection: &Connection) -> Result<(), rusqlite::Error> {
     }
     if version == 12 {
         let tx=connection.unchecked_transaction()?;
+        if !tx.table_exists(None,"history_meta")? {
+            tx.execute_batch("DROP TRIGGER IF EXISTS note_history_update; DROP TRIGGER IF EXISTS note_history_delete;")?;
+        }
         tx.execute_batch(include_str!("note_history.sql"))?;
         if !tx.table_exists(None, "orphan_files")? {
             tx.execute_batch(include_str!("files_v1.sql"))?;

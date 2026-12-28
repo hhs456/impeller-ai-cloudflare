@@ -600,3 +600,10 @@ body.is-resizing { cursor: col-resize; user-select: none; }
 .note-history li { display: grid; gap: 4px; padding: 12px 0; border-top: 1px solid var(--line); }
 .note-history li > div { display: flex; flex-wrap: wrap; gap: 4px 12px; justify-content: space-between; font-size: 12px; }
 .note-history time, .note-history small { opacity: .8; font-variant-numeric: tabular-nums; }
+.history-preview { display: grid; gap: 12px; min-width: 0; overflow-wrap: anywhere; }
+.history-preview pre { white-space: pre-wrap; max-height: 35vh; overflow: auto; padding: 12px; border: 1px solid var(--line); border-radius: 8px; }
+.history-preview > div { display: flex; gap: 8px; flex-wrap: wrap; }
+.move-form { display: grid; gap: 12px; min-width: 0; padding: 0; border: 0; }
+.move-form section { display: grid; overflow: auto; max-height: 30vh; gap: 6px; }
+.move-form label { display: flex; align-items: center; gap: 8px; min-height: 32px; }
+.move-form select, .move-form input:not([type=checkbox]) { min-width: 0; flex: 1; border: 1px solid var(--line); padding: 8px; border-radius: 6px; background: transparent; color: inherit; }

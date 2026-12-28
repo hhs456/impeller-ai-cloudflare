@@ -1143,6 +1143,16 @@ describe("useApp explicit note saves", () => {
     expect(state === "conflict" ? app.conflictMessage : app.saveError).not.toBe("");
   });
 
+  it("blocks history restore and batch move while keeping the draft", async () => {
+    const action = vi.fn(async () => true);
+    await act(() => app.setDraft(draft));
+    await act(async () => {
+      await expect(app.mutateSavedNotes(action)).rejects.toThrow("儲存草稿");
+    });
+    expect(action).not.toHaveBeenCalled();
+    expect(app).toMatchObject({ draft, dirty: true, noteId: first.id });
+  });
+
   it("retries a linked rename with the old title as an alias in the same version", async () => {
     dialogs.prompt.mockResolvedValueOnce("Renamed.md");
     put.mockReturnValueOnce(Response.json({ error: "Broken link", code: "wiki_link_impact",

@@ -14,6 +14,18 @@ struct Incoming {
     operations: Vec<Operation>,
 }
 
+fn empty(db: &Connection) -> Result<bool, Error> {
+    Ok(!db
+        .prepare(
+            "SELECT 1 FROM workspaces UNION ALL SELECT 1 FROM sync_outbox
+            UNION ALL SELECT 1 FROM sync_progress UNION ALL SELECT 1 FROM sync_pending
+            UNION ALL SELECT 1 FROM sync_processed UNION ALL SELECT 1 FROM ai_calls
+            UNION ALL SELECT 1 FROM ai_preferences UNION ALL SELECT 1 FROM note_history
+            UNION ALL SELECT 1 FROM local_meta WHERE key IN ('file_limits','storage_intent')",
+        )?
+        .exists([])?)
+}
+
 pub(crate) fn download(
     store: &LocalStore,
     endpoint: &str,
@@ -26,7 +38,7 @@ pub(crate) fn download(
         .operation()
         .map_err(|_| Error::Busy)?;
     let lock = || store.connection.lock().map_err(|_| Error::Busy);
-    let (current, base) = {
+    let (current, base, vacant) = {
         let db = lock()?;
         if super::super::restore_offline(&db)? {
             return Err(Error::Unsupported);
@@ -38,7 +50,7 @@ pub(crate) fn download(
         )?;
         let scope = Scope::open(&db, &dataset, endpoint)?;
         let base = scope.progress(&db)?.cursor;
-        (dataset, base)
+        (dataset, base, empty(&db)?)
     };
     let dataset = requested.to_owned();
     let join = current != dataset;
@@ -52,9 +64,29 @@ pub(crate) fn download(
         return Err(Error::Invalid);
     }
     if head == base {
-        if choice.is_some() { return Err(Error::Conflict); }
+        if choice.is_some() {
+            return Err(Error::Conflict);
+        }
         return Ok(0);
     }
+    let observed = head.ok_or(Error::Invalid)?;
+    let window = remote
+        .window(&dataset, base.as_deref(), vacant, &observed)
+        .map_err(|_| Error::Transport)?;
+    let (head, checkpoint) = match window {
+        Some(w) => (Some(w.through), w.checkpoint),
+        None => (Some(observed.clone()), None),
+    };
+    if head == base || head.as_ref().is_none_or(|h| h.trim().is_empty()) {
+        return Err(Error::Invalid);
+    }
+    if checkpoint.is_some() && (!vacant || base.is_some() || choice.is_some()) {
+        return Err(Error::Conflict);
+    }
+    let stop = checkpoint
+        .as_ref()
+        .map(|(cursor, _)| cursor.clone())
+        .or_else(|| base.clone());
     let mut next = head.clone();
     let mut seen = HashSet::new();
     let mut bundles = HashSet::new();
@@ -62,16 +94,16 @@ pub(crate) fn download(
     let mut devices = HashMap::new();
     let mut remaining = HARD_BYTES;
     let mut count = 0;
-    while next != base {
+    while next != stop {
         let cursor = next.take().ok_or(Error::Invalid)?;
-        if cursor.trim().is_empty() || chain.len() >= 256 || !seen.insert(cursor.clone()) {
+        if cursor.trim().is_empty() || chain.len() >= HARD_OPS || !seen.insert(cursor.clone()) {
             return Err(Error::Invalid);
         }
         let bytes = remote
             .fetch(&dataset, &cursor)
             .map_err(|_| Error::Transport)?;
         remaining = remaining.checked_sub(bytes.len()).ok_or(Error::Limit)?;
-        let bundle: Incoming = serde_json::from_slice(&bytes).map_err(|_| Error::Invalid)?;
+        let bundle: Incoming = super::decode_history(&bytes)?;
         count += bundle.operations.len();
         if count > HARD_OPS {
             return Err(Error::Limit);
@@ -99,7 +131,7 @@ pub(crate) fn download(
         }
         chain.push(bundle.operations);
     }
-    if remote.head(&dataset).map_err(|_| Error::Transport)? != head {
+    if remote.head(&dataset).map_err(|_| Error::Transport)? != Some(observed) {
         return Err(Error::Blocked(
             "下載期間雲端已有更新，請重新開始下載。".into(),
         ));
@@ -107,6 +139,9 @@ pub(crate) fn download(
     remote.before_apply().map_err(|_| Error::Transport)?;
     let mut db = lock()?;
     let tx = db.transaction()?;
+    if checkpoint.is_some() && !empty(&tx)? {
+        return Err(Error::Conflict);
+    }
     if join {
         let occupied = "SELECT 1 FROM workspaces UNION ALL SELECT 1 FROM sync_outbox
             UNION ALL SELECT 1 FROM sync_progress UNION ALL SELECT 1 FROM sync_pending
@@ -145,11 +180,17 @@ pub(crate) fn download(
         )?;
     }
     tx.execute_batch("PRAGMA defer_foreign_keys=ON")?;
-    let mut applied = 0;
+    let mut applied = if let Some((cursor, bytes)) = checkpoint {
+        crate::local_db::preflight::checkpoint::install(&tx, &dataset, &cursor, &bytes)
+            .map_err(|_| Error::Blocked("同步基準驗證失敗，未套用資料。".into()))?
+    } else {
+        0
+    };
     let mut ops: Vec<_> = chain.into_iter().rev().flatten().collect();
     let edits = super::conflicts::Edits::prepare(&tx, &ops, &devices, head.as_deref(), choice)?;
     super::conflicts::deletions::order(&tx, &mut ops)?;
-    for op in ops {
+    let mut verified_end = 0;
+    for (i, op) in ops.iter().enumerate() {
         let digest: [u8; 32] = Sha256::digest(
             serde_json::to_value(&op)
                 .map_err(|_| Error::Invalid)?
@@ -167,7 +208,26 @@ pub(crate) fn download(
             applied += 1;
             continue;
         }
-        if let Err(error) = super::apply::write(&tx, &op) {
+        let batch = op
+            .group_id
+            .as_deref()
+            .is_some_and(|s| s.starts_with("batchmove_"));
+        if batch && i >= verified_end {
+            verified_end = i + ops[i..]
+                .iter()
+                .take_while(|o| o.group_id == op.group_id)
+                .count();
+            let group = &ops[i..verified_end];
+            for member in group {
+                if edits.matched.contains(&member.op_id)
+                    || scope.processed(&tx, &member.op_id)?.is_some()
+                {
+                    return Err(Error::Conflict);
+                }
+            }
+            super::apply::verify_move(&tx, group)?;
+        }
+        if let Err(error) = super::apply::write_checked(&tx, op, batch) {
             return Err(match error {
                 Error::Conflict => super::conflicts::blocked(&tx, &op)?,
                 Error::Storage(rusqlite::Error::SqliteFailure(ref e, _))
@@ -211,4 +271,206 @@ pub(crate) fn download(
     scope.save(&tx, &progress)?;
     tx.commit()?;
     Ok(applied)
+}
+
+pub(crate) fn cursor(
+    store: &LocalStore,
+    endpoint: &str,
+    dataset: &str,
+) -> Result<Option<String>, Error> {
+    let db = store.connection.lock().map_err(|_| Error::Busy)?;
+    Ok(Scope::open(&db, dataset, endpoint)?.progress(&db)?.cursor)
+}
+
+// Construct a materialized checkpoint by replaying committed remote operations
+// into a disposable database. Never serialize the device's working database.
+pub(crate) fn build_checkpoint(
+    remote: &impl Provider,
+    dataset: &str,
+    expected: &str,
+) -> Result<Vec<u8>, Error> {
+    let scratch = LocalStore::open(std::path::Path::new(":memory:"))?;
+    let endpoint = "checkpoint-builder";
+    let mut seen = HashSet::new();
+    loop {
+        if remote
+            .head(dataset)
+            .map_err(|_| Error::Transport)?
+            .as_deref()
+            != Some(expected)
+        {
+            return Err(Error::Conflict);
+        }
+        download(&scratch, endpoint, remote, dataset, None)?;
+        let at = cursor(&scratch, endpoint, dataset)?.ok_or(Error::Invalid)?;
+        if at == expected {
+            break;
+        }
+        if !seen.insert(at) || seen.len() > HARD_OPS {
+            return Err(Error::Limit);
+        }
+    }
+    let db = scratch.connection.lock().map_err(|_| Error::Busy)?;
+    if db
+        .prepare("SELECT 1 FROM sync_outbox UNION ALL SELECT 1 FROM sync_pending")?
+        .exists([])?
+    {
+        return Err(Error::Invalid);
+    }
+    // Retention affects only the isolated projection. Older devices can still
+    // replay archived bundles without rewriting their own retention policy.
+    let scopes = db
+        .prepare("SELECT DISTINCT workspace_id FROM note_history")?
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for scope in scopes {
+        let plan =
+            crate::local_db::history::workspace(&db, &scope, json!({"action":"plan","limit":30}))
+                .map_err(|_| Error::Invalid)?;
+        crate::local_db::history::workspace(
+            &db,
+            &scope,
+            json!({"action":"clean","limit":30,"token":plan["token"]}),
+        )
+        .map_err(|_| Error::Invalid)?;
+    }
+    let bytes = crate::local_db::preflight::checkpoint::encode(&db, dataset, expected)
+        .map_err(|_| Error::Limit)?;
+    drop(db);
+    drop(scratch);
+    let verify = Connection::open_in_memory()?;
+    crate::local_db::migration::migrate(&verify)?;
+    let tx = verify.unchecked_transaction()?;
+    tx.execute_batch("PRAGMA defer_foreign_keys=ON")?;
+    tx.execute(
+        "UPDATE local_meta SET value=? WHERE key='dataset_id'",
+        [dataset],
+    )?;
+    crate::local_db::preflight::checkpoint::install(&tx, dataset, expected, &bytes)
+        .map_err(|_| Error::Invalid)?;
+    tx.commit()?;
+    Ok(bytes)
+}
+
+#[cfg(test)]
+#[test]
+fn checkpoint_long_chain_and_offline_edits() {
+    use crate::local_db::{
+        create_note, create_workspace, sync_provider::fake::Remote, update_note,
+    };
+    let device = || LocalStore::open(std::path::Path::new(":memory:")).unwrap();
+    let source = device();
+    let dataset = source.sync_identity().unwrap();
+    let remote = Remote::new(&dataset);
+    let push = || transfer::upload(&source, "test", &remote).unwrap();
+    let receive = |s: &LocalStore| download(s, "test", &remote, &dataset, None);
+    let (w, n) = {
+        let db = source.connection.lock().unwrap();
+        let w =
+            create_workspace(&db, Some(r#"{"name":"main"}"#)).unwrap()["workspace"]["id"].clone();
+        let n = create_note(
+            &db,
+            Some(&json!({"workspaceId":w,"path":"test.md","body":"first"}).to_string()),
+        )
+        .unwrap();
+        (w, n["note"]["id"].as_str().unwrap().to_owned())
+    };
+    push();
+    let offline = device();
+    receive(&offline).unwrap();
+    create_note(
+        &offline.connection.lock().unwrap(),
+        Some(&json!({"workspaceId":w,"path":"local.md","body":"offline"}).to_string()),
+    )
+    .unwrap();
+    let edit = |i| {
+        update_note(
+            &source.connection.lock().unwrap(),
+            &n,
+            Some(&json!({"version":i,"body":format!("{} {i}","文".repeat(60))}).to_string()),
+        )
+        .unwrap();
+        push();
+    };
+    for i in 1..=257 {
+        edit(i);
+    }
+    assert!(build_checkpoint(&remote, &dataset, "257").is_err());
+    let raw = build_checkpoint(&remote, &dataset, "258").unwrap();
+    let view: Value = serde_json::from_slice(&raw).unwrap();
+    assert!(
+        view["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| !r[0].as_str().unwrap().starts_with("sync_"))
+    );
+    assert!(
+        view["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r[0] == "note_history")
+            .count()
+            <= 32
+    );
+    let mut bad: Value = serde_json::from_slice(&raw).unwrap();
+    bad["rows"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!(["local_meta",{"key":"device_id","value":"wrong"}]));
+    remote.publish("258".into(), serde_json::to_vec(&bad).unwrap());
+    let fresh = device();
+    let identity = fresh.sync_identity().unwrap();
+    assert!(receive(&fresh).is_err());
+    assert_eq!(identity, fresh.sync_identity().unwrap());
+    remote.publish("258".into(), raw);
+    edit(258);
+    receive(&fresh).unwrap();
+    assert_eq!(
+        cursor(&fresh, "test", &dataset).unwrap().as_deref(),
+        Some("259")
+    );
+    for v in ["129", "257", "259"] {
+        receive(&offline).unwrap();
+        assert_eq!(
+            cursor(&offline, "test", &dataset).unwrap().as_deref(),
+            Some(v)
+        );
+    }
+    for store in [&fresh, &offline] {
+        let db = store.connection.lock().unwrap();
+        assert_eq!(
+            db.query_row("SELECT version FROM notes WHERE id=?", [&n], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            259
+        );
+        let histories = db
+            .query_row("SELECT count(*) FROM note_history", [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .unwrap();
+        if std::ptr::eq(store, &fresh) {
+            assert!((31..=33).contains(&histories))
+        } else {
+            assert_eq!(histories, 258)
+        }
+    }
+    assert_eq!(
+        transfer::upload(&offline, "test", &remote).unwrap(),
+        transfer::Outcome::Uploaded(1)
+    );
+    receive(&fresh).unwrap();
+    assert_eq!(
+        fresh
+            .connection
+            .lock()
+            .unwrap()
+            .query_row("SELECT body FROM notes WHERE path='local.md'", [], |r| {
+                r.get::<_, String>(0)
+            })
+            .unwrap(),
+        "offline"
+    );
 }

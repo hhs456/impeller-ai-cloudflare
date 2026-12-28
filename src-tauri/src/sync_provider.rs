@@ -7,7 +7,21 @@ pub(crate) enum Receipt {
     Committed { cursor: String },
     Unconfirmed,
 }
+pub(crate) struct Window {
+    pub through: String,
+    pub checkpoint: Option<(String, Vec<u8>)>,
+}
+
 pub(crate) trait Provider {
+    fn window(
+        &self,
+        _dataset: &str,
+        _base: Option<&str>,
+        _empty: bool,
+        _head: &str,
+    ) -> Result<Option<Window>, Self::Error> {
+        Ok(None)
+    }
     type Error;
     fn before_apply(&self) -> Result<(), Self::Error> {
         Ok(())
@@ -44,6 +58,7 @@ pub(super) mod fake {
     struct State {
         fault: Option<Fault>,
         chain: Vec<(String, Vec<u8>)>,
+        checkpoint: Option<(String, Vec<u8>)>,
     }
 
     pub struct Remote {
@@ -57,6 +72,9 @@ pub(super) mod fake {
                 dataset: dataset.into(),
                 state: Mutex::default(),
             }
+        }
+        pub fn publish(&self, at: String, raw: Vec<u8>) {
+            self.state.lock().unwrap().checkpoint = Some((at, raw));
         }
         pub fn fail_once(&self, fault: Fault) {
             self.state.lock().unwrap().fault = Some(fault);
@@ -80,6 +98,32 @@ pub(super) mod fake {
 
     impl Provider for Remote {
         type Error = &'static str;
+        fn window(
+            &self,
+            _: &str,
+            base: Option<&str>,
+            empty: bool,
+            head: &str,
+        ) -> Result<Option<Window>, Self::Error> {
+            let state = self.state.lock().unwrap();
+            let checkpoint = if empty {
+                state.checkpoint.clone()
+            } else {
+                None
+            };
+            let start = checkpoint
+                .as_ref()
+                .map(|c| c.0.as_str())
+                .or(base)
+                .unwrap_or("0")
+                .parse::<usize>()
+                .unwrap();
+            let end = (start + 128).min(head.parse::<usize>().unwrap());
+            Ok(Some(Window {
+                through: end.to_string(),
+                checkpoint,
+            }))
+        }
         fn head(&self, dataset: &str) -> Result<Option<String>, Self::Error> {
             let s = self.access(dataset, Fault::Head)?;
             Ok(s.chain.last().map(|_| s.chain.len().to_string()))

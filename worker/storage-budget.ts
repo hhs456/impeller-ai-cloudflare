@@ -96,6 +96,21 @@ export class StorageBudget {
     if (!key) return new Response(null,{status:400});
     const old = await this.env.SYNC.head(key);
     if (req.method === "DELETE") {
+      if (u.pathname === "/retire") {
+        // Re-read the newly published index inside the same queue as commits.
+        const slash = key.lastIndexOf("/");
+        const hash = key.slice(slash+1);
+        const index = await this.env.SYNC.get(key.slice(0,slash+1)+"chain");
+        if (!index || !/^[a-f0-9]{64}$/.test(hash)) return new Response(null,{status:409});
+        const chain = await index.json<{hash:string;pack?:string;baseline?:{archive:string}}[]>();
+        if (chain[0]?.baseline) {
+          const previous=await this.env.SYNC.get(key.slice(0,slash+1)+"baselines/index/"+chain[0].baseline.archive);
+          if (!previous || (await previous.json<{hash:string;pack?:string}[]>()).some(e=>e.hash===hash && !e.pack))
+            return new Response(null,{status:409});
+        }
+        if (!chain.some(e=>e.hash===hash && e.pack) || chain.some(e=>e.hash===hash && !e.pack))
+          return new Response(null,{status:409});
+      }
       if (old) {
         s.pending = key;
         await store.put("state", s);

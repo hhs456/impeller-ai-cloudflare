@@ -61,3 +61,40 @@ export function localIndexes(payload: string) {
   });
   return JSON.stringify({ wiki, ...buildNativeTagIndexPayload(notes, tagPages, note => graph.documents.get(note.id)!) });
 }
+
+export function batchMove(payload: string, bytes: (s: string) => number) {
+  const {notes, paths}: {notes: Note[]; paths: [string,string][]} = JSON.parse(payload);
+  const moves = new Map(paths);
+  const before = buildNoteIndex(notes);
+  const next = notes.map(n => ({ ...n, path: moves.get(n.id) ?? n.path }));
+  const projected = buildNoteIndex(next, n => before.documents.get(n.id)!);
+  const counts = new Map<string, number>();
+  for (const note of next) {
+    for (const link of [...before.documents.get(note.id)!.links].reverse()) {
+      const old = before.resolve(link.target);
+      if (old.status !== "resolved") continue;
+      const target = projected.resolve(link.target);
+      if (target.status === "resolved" && target.note.id === old.note.id) continue;
+      const path = moves.get(old.note.id);
+      if (!path) return JSON.stringify({error: note.path + " 的連結無法安全移動：" + link.target});
+      const label = note.body.slice(link.start, link.end).includes("|") ? link.label : old.note.title;
+      note.body = note.body.slice(0,link.start) + "[[" + path + "|" + label + "]]" + note.body.slice(link.end);
+      counts.set(note.id, (counts.get(note.id) ?? 0)+1);
+    }
+  }
+  if (next.reduce((sum,n) => sum + bytes(n.body),0) > 1024*1024)
+    return JSON.stringify({error:"更新連結後超過 Wiki 檢查容量。"});
+  const after = buildNoteIndex(next);
+  for (const n of next) {
+    const original = before.documents.get(n.id)!, updated = after.documents.get(n.id)!;
+    if (original.links.length !== updated.links.length || JSON.stringify(original.aliases)!==JSON.stringify(updated.aliases))
+      return JSON.stringify({error:n.path + " 的連結或別名無法安全改寫。"});
+    for (const [i,link] of original.links.entries()) {
+      const old = before.resolve(link.target), now = after.resolve(updated.links[i]!.target);
+      if (old.status === "resolved" && (now.status !== "resolved" || old.note.id !== now.note.id))
+        return JSON.stringify({error:n.path + " 的連結目標會改變：" + link.target});
+    }
+  }
+  return JSON.stringify({changes: next.filter(n=>moves.has(n.id)||counts.has(n.id))
+    .map(n=>({id:n.id,path:n.path,body:n.body,version:n.version,links:counts.get(n.id)??0}))});
+}

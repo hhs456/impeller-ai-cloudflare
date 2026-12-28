@@ -9,6 +9,7 @@ import { buildNoteTree, fileNameOf, relativeTime } from "../../lib/utils";
 import type { NoteTree } from "../../lib/utils";
 import type { AppController } from "../../lib/useApp";
 import { AttachmentList, useFileUsage } from "./Attachments";
+import { BatchMove } from "./BatchMove";
 import { TagPanel } from "./TagPanel";
 
 export function FilesPanel({ app }: { app: AppController }) {
@@ -43,6 +44,7 @@ export function FilesPanel({ app }: { app: AppController }) {
           {import.meta.env.MODE === "native" && <button type="button" role="tab" aria-selected={app.tagTab === "files"}
             className={app.tagTab === "files" ? "is-active" : ""} onClick={() => app.setTagTab("files")}>檔案 <Badge tone="neutral">{usage?.count ?? "…"}</Badge></button>}
         </div>
+        {import.meta.env.MODE === "native" && app.tagTab === "notes" && <BatchMove key={app.workspaceId} app={app}/>}
         {app.tagTab === "notes" && <IconButton label="建立筆記" icon={<Plus />} size="sm" variant="secondary" onClick={() => void app.createNote()} />}
       </div>
 

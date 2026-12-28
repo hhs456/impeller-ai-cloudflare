@@ -88,3 +88,68 @@ it("round trips files and serializes competing commits with receipts",async()=>{
   expect((await call(object)).status).toBe(404);
   expect(await (await call("usage?")).json()).toMatchObject({percent:80,revision:0});
 });
+
+it("packs only after explicit confirmation and serves identical bytes by original cursor",async()=>{
+  const token="c".repeat(43);
+  const {objects,env:base}=testBudget();
+  const env={...base,DEVICE_TOKENS:token,DATASET:"test"};
+  const call=(path:string,method="GET",body?:string,confirm?:string)=>worker.fetch(new Request("https://sync.invalid/"+path,{
+    method,body,headers:{authorization:"Bearer "+token,...(body?{"content-length":String(body.length)}:{}),
+      ...(confirm?{"x-confirm-compact":confirm}:{})}
+  }),env);
+  const original="hello".repeat(500);
+  expect((await call("commit?dataset=test&id=a","POST",original)).ok).toBe(true);
+  expect((await call("commit?dataset=test&id=b&parent=a","POST",original+"b")).ok).toBe(true);
+  const plan=await (await call("compact?dataset=test")).json() as {count:number;token:string};
+  expect(plan.count).toBe(2);
+  expect((await call("compact?dataset=test","POST",undefined,"stale")).status).toBe(409);
+  expect(objects.size).toBe(3);
+  expect((await call("compact?dataset=test","POST",undefined,plan.token)).status).toBe(200);
+  expect(objects.size).toBe(2);
+  expect(await (await call("fetch?dataset=test&id=a")).text()).toBe(original);
+  expect(await (await call("fetch?dataset=test&id=b")).text()).toBe(original+"b");
+  expect(await (await call("receipt?dataset=test&id=a")).json()).toEqual({cursor:"a"});
+});
+
+it("rotates the active chain twice while preserving offline cursors, raw bundles and receipts",async()=>{
+  const {env:base}=testBudget();
+  const env={...base,DEVICE_TOKENS:"z".repeat(43),DATASET:"home"};
+  const call=(path:string,body?:string,headers:Record<string,string>={})=>worker.fetch(new Request("https://sync.invalid/"+path.replace("?","?dataset=home&"),{
+    method:body?"POST":"GET",body,headers:{authorization:"Bearer "+env.DEVICE_TOKENS,...(body?{"content-length":String(body.length)}:{}),...headers}
+  }),env);
+  const commit=(id:string,parent?:string)=>call("commit?id="+id+(parent?"&parent="+parent:""),"bundle"+id);
+  const publish=async(id:string)=>{
+    const body=JSON.stringify({dataset:"home",cursor:id,version:1,rows:[]});
+    const hash=Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",new TextEncoder().encode(body))),
+      n=>n.toString(16).padStart(2,"0")).join("");
+    return call("checkpoint?id="+id,body,{"x-confirm-checkpoint":id,"x-checkpoint-sha256":hash});
+  };
+  expect((await commit("a")).ok).toBe(true);
+  expect((await commit("b","a")).ok).toBe(true);
+  expect((await publish("a")).status).toBe(409);
+  expect((await publish("b")).ok).toBe(true);
+  expect((await commit("c","b")).ok).toBe(true);
+  expect((await publish("c")).ok).toBe(true);
+  expect((await commit("d","c")).ok).toBe(true);
+  expect(await (await call("window?")).json()).toEqual({head:"d",through:"d",baseline:"c"});
+  expect(await (await call("window-all?id=a")).json()).toEqual({head:"d",through:"d",baseline:null});
+  expect((await call("window-all?id=unknown")).status).toBe(409);
+  expect(await (await call("checkpoint?id=c")).json()).toMatchObject({cursor:"c"});
+  expect(await (await call("receipt?id=a")).json()).toEqual({cursor:"a"});
+  expect(await (await call("fetch?id=b")).text()).toBe("bundleb");
+  expect((await commit("a","d")).status).toBe(409);
+  expect(await (await env.SYNC.get("v1/home/chain"))!.json()).toHaveLength(2);
+});
+
+it("bounds catch-up pages by cursor, size and operation budget without splitting bundles",async()=>{
+  const {windowPlan}=await import("./checkpoint");
+  const {env}=testBudget();
+  const rows=Array.from({length:259},(_,i)=>({id:String(i+1),size:120,hash:"test"}));
+  const page=async(cursor:string|null)=> (await windowPlan(env,"test",rows,cursor,false)).json();
+  expect(await page(null)).toMatchObject({through:"128",head:"259"});
+  expect(await page("128")).toMatchObject({through:"256"});
+  expect(await page("256")).toMatchObject({through:"259"});
+  rows[1]!.size=30*1024*1024;
+  expect(await page(null)).toMatchObject({through:"1"});
+  expect(await page("1")).toMatchObject({through:"2"});
+});

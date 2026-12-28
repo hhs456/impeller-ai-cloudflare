@@ -72,6 +72,9 @@ fn encode_files(db:&Connection,output:&mut impl Write,limit:u64,line_limit:u64,r
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
             let mut data = fields(row)?;
+            if table=="note_history" {
+                crate::local_db::history::read(db,row.get_ref("note_id")?.as_str()?,row.get("id")?)?;
+            }
             match table {
                 "workspace_files" if data["deleted_at"].is_null()=>{
                     let raw=crate::local_db::files::verified(root.ok_or("missing file root")?,
@@ -174,6 +177,8 @@ fn clean_message(data: &mut Value) -> Result<()> {
 const TABLES: &[(&str,&str,&str)] = &[
     ("workspaces","id,name,description,revision_id,updated_at",""),
     ("notes","id,workspace_id,path,title,body,version,revision_id,updated_at",""),
+    ("note_history","id,note_id,action,recorded_at,workspace_id,path,title,body,version,revision_id","ORDER BY id"),
+    ("history_meta","entry,saved,important,pinned,checksum,base,patch","ORDER BY entry"),
     ("tag_pages","id,workspace_id,name,description_md,version,status,merged_into,updated_at,revision_id",""),
     ("tag_names","workspace_id,key,tag_id,label,is_primary",""),
     ("conversations","id,workspace_id,note_id,title,subtitle,model,notes_enabled,web_enabled,source_workspace_ids,revision_id,created_at,updated_at",""),

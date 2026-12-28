@@ -11,6 +11,7 @@ use std::io::{BufRead, BufReader, Read};
 mod tests;
 mod restore;
 mod validate;
+pub(crate) mod checkpoint;
 #[cfg(feature = "d1-import")]
 pub(crate) mod d1;
 
@@ -153,6 +154,13 @@ fn read(input: impl Read, limit: u64, line_limit: u64) -> Result<Staged> {
         }
         insert(&tx, table, data, &header, &mut sequence)?;
     };
+    if header.schema==12 {
+        let mut stmt=tx.prepare("SELECT id,note_id FROM note_history")?;
+        let mut rows=stmt.query([])?;
+        while let Some(row)=rows.next()? {
+            crate::local_db::history::read(&tx,row.get_ref("note_id")?.as_str()?,row.get(0)?)?;
+        }
+    }
     tx.commit()?;
     migration::migrate(&db)?;
     db.execute_batch(include_str!("../../restrict_legacy_sources.sql"))?;
@@ -282,7 +290,7 @@ fn insert(
     let fields = data.as_object_mut().ok_or("invalid row")?;
     for name in columns.split(',') {
         let value = fields.remove(name).ok_or("missing column")?;
-        if (name == "id" && table != "ai_preferences" || name.ends_with("_id") && !value.is_null())
+        if (name == "id" && !matches!(table,"ai_preferences"|"note_history") || name.ends_with("_id") && !value.is_null())
             && value.as_str().is_none_or(|s| s.trim().is_empty())
         {
             return Err("invalid identifier".into());
@@ -296,6 +304,9 @@ fn insert(
             "temperature" | "cost_usd" | "input_price_per_million" | "output_price_per_million" => {
                 value.is_null() || value.as_f64().is_some_and(|n| n >= 0.0)
             }
+            "id" if table == "note_history" => value.as_i64().is_some_and(|n|n>0 && n<i64::MAX),
+            "entry" | "pinned" if table=="history_meta" => value.is_i64(),
+            "base" if table=="history_meta" => value.is_null() || value.is_i64(),
             "id" if table == "ai_preferences" => value == 1,
             _ => value.is_null() || value.is_string(),
         };
@@ -332,7 +343,7 @@ fn payload(row: &Value, change: Value) -> Result<String> {
     let kind = text(row, "resource_type")?;
     let id = text(row, "resource_id")?;
     let scope = text(row, "scope_id")?;
-    let raw = if kind=="attachment_event" {change["upsert"].clone()} else if change == "tombstone" {
+    let raw = if matches!(kind,"attachment_event"|"history_pin") {change["upsert"].clone()} else if change == "tombstone" {
         json!({"deleted":true})
     } else if let Some(v) = change.get("tagTombstone") {
         json!({"id":id,"status":"deleted","version":v["version"]})

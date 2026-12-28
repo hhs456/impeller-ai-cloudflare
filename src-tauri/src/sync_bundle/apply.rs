@@ -58,8 +58,12 @@ fn sql(v: &Value) -> Result<Sql, Error> {
 }
 
 pub(super) fn write(tx: &Transaction<'_>, op: &Operation) -> Result<(), Error> {
+    write_checked(tx,op,false)
+}
+
+pub(super) fn write_checked(tx:&Transaction<'_>,op:&Operation,batch:bool)->Result<(),Error>{
     let Some(h) = &op.note_history else {
-        return write_resource(tx, op);
+        return write_resource(tx, op,batch);
     };
     let base = op.base_revision_id.as_deref().ok_or(Error::Invalid)?;
     if op.resource_type != "note" || h.version < 1 || h.workspace_id.trim().is_empty()
@@ -75,7 +79,7 @@ pub(super) fn write(tx: &Transaction<'_>, op: &Operation) -> Result<(), Error> {
         _ => return Err(Error::Invalid),
     };
     let before: i64 = tx.query_row("SELECT coalesce(max(id),0) FROM note_history", [], |r| r.get(0))?;
-    write_resource(tx, op)?;
+    write_resource(tx, op,batch)?;
     // Keep a divergent local preimage during conflict resolution.
     let matched = tx.execute(
         "UPDATE note_history SET recorded_at=?1 WHERE note_id=?2 AND action=?3 AND workspace_id=?4
@@ -91,11 +95,25 @@ pub(super) fn write(tx: &Transaction<'_>, op: &Operation) -> Result<(), Error> {
                     h.body, h.version, base],
         )?;
     }
+    if let Some(saved)=&h.saved_at {
+        if !tx.query_row("SELECT julianday(?) IS NOT NULL",[saved],|r|r.get::<_,bool>(0))?{return Err(Error::Invalid)}
+        tx.execute("INSERT INTO history_meta(entry,saved) SELECT id,? FROM note_history WHERE id>? AND revision_id=? AND note_id=?
+           ON CONFLICT(entry) DO UPDATE SET saved=excluded.saved",params![saved,before,base,op.resource_id])?;
+    }
+    if matched==1 {
+        let body=match &op.change{Change::Upsert(data)=>data["body"].as_str().ok_or(Error::Invalid)?,_=>""};
+        crate::local_db::history::saved(tx,&op.resource_id,base,body,h.restored==Some(1))?;
+    }
     Ok(())
 }
 
-fn write_resource(tx: &Transaction<'_>, op: &Operation) -> Result<(), Error> {
+fn write_resource(tx: &Transaction<'_>, op: &Operation,batch:bool) -> Result<(), Error> {
     let kind = op.resource_type.as_str();
+    if kind=="history_pin" {
+        let Change::Upsert(data)=&op.change else{return Err(Error::Invalid)};
+        if op.resource_id!=op.op_id || op.base_revision_id.is_some() || op.new_revision_id.is_empty() || op.scope_id.is_empty(){return Err(Error::Invalid)}
+        return crate::local_db::history::apply_pin(tx,&op.scope_id,data)
+    }
     if kind=="attachment_event" {
         let Change::Upsert(data)=&op.change else{return Err(Error::Invalid)};
         if op.resource_id!=op.op_id || op.base_revision_id.is_some() || op.new_revision_id.is_empty(){return Err(Error::Invalid)}
@@ -207,7 +225,7 @@ fn write_resource(tx: &Transaction<'_>, op: &Operation) -> Result<(), Error> {
     if kind == "note" {
         let mut candidate = data.clone();
         candidate["id"] = json!(id);
-        if existing.is_some() {
+        if !batch && existing.is_some() {
             crate::local_db::wiki::validate_sync_note(tx, scope, &candidate, false).map_err(
                 |(_, v)| Error::Blocked(v["error"].as_str().unwrap_or("Wiki 相依資料衝突").into()),
             )?;
@@ -283,4 +301,32 @@ pub(super) fn portable_raw(
         return Err(Error::Invalid);
     }
     Ok(raw)
+}
+
+pub(super) fn verify_move(tx:&Transaction<'_>,ops:&[Operation])->Result<(),Error>{
+    let scope=&ops.first().ok_or(Error::Invalid)?.scope_id;
+    let blocked=|(_,v):(u16,Value)|Error::Blocked(v["error"].as_str().unwrap_or("無法驗證整批移動。").into());
+    let snapshot=crate::local_db::wiki::wiki_snapshot(tx,scope).map_err(blocked)?;
+    let mut paths=vec![];
+    let mut changes=std::collections::HashMap::new();
+    for op in ops{
+        let Change::Upsert(data)=&op.change else{return Err(Error::Invalid)};
+        let path=data["path"].as_str().ok_or(Error::Invalid)?;
+        let old=snapshot["notes"].as_array().ok_or(Error::Invalid)?.iter().find(|r|r["id"]==op.resource_id).ok_or(Error::Conflict)?;
+        if op.resource_type!="note" || &op.scope_id!=scope || data["title"]!=old["title"]
+            || data["version"].as_i64()!=old["version"].as_i64().and_then(|n|n.checked_add(1))
+            || changes.insert(op.resource_id.as_str(),data).is_some(){return Err(Error::Conflict)}
+        if old["path"]!=path{
+            if old["path"].as_str().and_then(|p|p.rsplit('/').next())!=path.rsplit('/').next(){return Err(Error::Invalid)}
+            paths.push((op.resource_id.clone(),path.to_owned()));
+        }
+    }
+    if paths.is_empty(){return Err(Error::Invalid)}
+    let expected=crate::local_db::batch_move::project(&snapshot,&paths).map_err(blocked)?;
+    for row in expected{
+        let data=changes.remove(row["id"].as_str().ok_or(Error::Invalid)?).ok_or(Error::Conflict)?;
+        if data["path"]!=row["path"] || data["body"]!=row["body"]{return Err(Error::Conflict)}
+    }
+    if !changes.is_empty(){return Err(Error::Invalid)}
+    Ok(())
 }

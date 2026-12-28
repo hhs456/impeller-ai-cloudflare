@@ -114,6 +114,12 @@ export function useApp(dialogs: DialogActions) {
 
   return {
     dialogs, toast: appState.toast,
+    mutateSavedNotes: <T,>(action: () => Promise<T>) => noteCache.mutateNotes([workspaceId], async () => {
+      if (appState.workspaceIdRef.current !== workspaceId || appState.noteIdRef.current !== noteId
+        || saveInFlight.current.size || hasDirtyDraft() || tagDraftRef.current !== tagSavedDescriptionRef.current)
+        throw new Error("請先儲存草稿並確認目前工作區。");
+      return action();
+    }),
     loading, accessBlocked, bootstrap, theme, toggleTheme, online, conflictMessage,
     workspaceId, switchWorkspace, selectedWorkspace, workspaceViewState, persistWorkspaceView, stageWorkspaceView, flushWorkspaceViewState,
     notes, visibleNotes, noteId, selectNote, createNote, selectedNote,

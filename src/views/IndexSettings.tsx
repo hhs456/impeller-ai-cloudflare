@@ -106,6 +106,7 @@ function WorkspaceIndexes({ workspace, workspaces, select, credentialReady }: {
     </label>
     <div className="settings-cols">
       <LocalCard id={id} onBusy={setRebuilding} />
+      <HistoryCard key={id} id={id}/>
       <section className="card">
         <header className="card-head"><div><span className="card-kicker">選配 · 可能產生費用</span><h2>語意向量索引</h2></div></header>
         <p className="card-desc">語意搜尋開關及模型適用所有工作區，索引進度與建立操作只針對所選工作區。啟用後，聊天語意查詢會將查詢文字傳送至 OpenRouter。手動開始後，會逐篇傳送缺少向量的筆記片段。暫停或離開分頁時會完成當前請求。</p>
@@ -126,4 +127,43 @@ function WorkspaceIndexes({ workspace, workspaces, select, credentialReady }: {
       </section>
     </div>
   </>;
+}
+
+type HistoryPlan = {count:number; total:number; bytes:number; estimate:number; token:string};
+function HistoryCard({id}:{id:string}) {
+  const key = "history-retention-" + id;
+  const [limit,setLimit] = useState(() => {
+    if (typeof window === "undefined") return 30;
+    const value=Number(window.localStorage.getItem(key) ?? 30);
+    return [0,10,30,50,100].includes(value) ? value : 30;
+  });
+  const [busy,setBusy]=useState(false);
+  const [plan,setPlan]=useState<HistoryPlan>();
+  const [message,setMessage]=useState("");
+  async function run(clean:boolean) {
+    if (busy || (clean && !plan)) return;
+    setBusy(true); setMessage("");
+    try {
+      const result=await api<HistoryPlan>("/api/workspaces/"+encodeURIComponent(id)+"/history",{
+        method:"POST",body:JSON.stringify({limit,action:clean?"clean":"plan",token:clean?plan?.token:undefined})
+      });
+      setPlan(clean?undefined:result);
+      if (clean) setMessage("已整理本機歷史，移除 "+result.count+" 個版本。");
+    } catch (cause) {
+      setPlan(undefined); setMessage(cause instanceof Error ? cause.message : "無法讀取歷史。");
+    } finally {setBusy(false);}
+  }
+  return <section className="card">
+    <header className="card-head"><div><span className="card-kicker">目前工作區 · 本機</span><h2>筆記歷史版本</h2></div></header>
+    <label>每篇保留最近 <select disabled={busy} value={limit} onChange={e=>{
+      setLimit(Number(e.target.value)); localStorage.setItem(key,e.target.value); setPlan(undefined); setMessage("");
+    }}>{[10,30,50,100,0].map(n=><option key={n} value={n}>{n?n+" 版":"全部"}</option>)}</select></label>
+    <p className="card-desc">額外保護最近 20 個重要版本、手動釘選、每月正文代表及待同步版本。僅在確認時整理，不會清理雲端。</p>
+    <Button disabled={busy} onClick={()=>void run(false)}>統計容量並預覽</Button>
+    {plan && <>
+      <p>共 {plan.total} 版，正文及差異 {plan.bytes.toLocaleString()} bytes。預計移除 {plan.count} 版，約 {plan.estimate.toLocaleString()} bytes。重新編碼後的實際用量可能不同。</p>
+      <Button disabled={busy || !plan.total} onClick={()=>void run(true)}>{plan.count?"確認永久移除舊版並整理":"重新編碼保留版本"}</Button>
+    </>}
+    {message && <p role="status">{message}</p>}
+  </section>;
 }

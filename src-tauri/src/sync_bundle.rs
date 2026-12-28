@@ -91,6 +91,10 @@ struct Bundle<'a> {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct NoteHistory {
     recorded_at: String,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    saved_at: Option<String>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    restored: Option<i64>,
     workspace_id: String,
     path: String,
     title: String,
@@ -137,6 +141,8 @@ pub(super) enum Change {
 pub(super) struct Pending {
     #[serde(default)]
     skip_files: bool,
+    #[serde(default)]
+    reverse_history: bool,
     version: u32,
     id: String,
     count: usize,
@@ -369,7 +375,9 @@ fn prepare_mode(db:&Connection, endpoint_id:&str, parent:Option<&str>, legacy:bo
     }
     bundle.operations.truncate(complete);
     validate_references(&bundle.operations, parent.is_none())?;
-    let encoded = serde_json::to_vec(&bundle).map_err(|_| Error::Invalid)?;
+    let reverse_history = pending.as_ref().map_or(!legacy,|p|p.reverse_history);
+    let encoded = if reverse_history { encode_history(&bundle)? }
+        else {serde_json::to_vec(&bundle).map_err(|_|Error::Invalid)?};
     if encoded.len() > HARD_BYTES {
         return Err(Error::Limit);
     }
@@ -390,6 +398,7 @@ fn prepare_mode(db:&Connection, endpoint_id:&str, parent:Option<&str>, legacy:bo
     } else {
         let manifest = Pending {
             skip_files,
+            reverse_history,
             version,
             id: bundle.bundle_id.clone(),
             count: complete,
@@ -423,3 +432,42 @@ fn prepare_mode(db:&Connection, endpoint_id:&str, parent:Option<&str>, legacy:bo
 #[cfg(test)]
 #[path = "sync_bundle/tests.rs"]
 pub(super) mod tests;
+
+// Wire v2 deltas are self-contained: each uses the new body in its own operation.
+// Never recalculate an already frozen v1 upload with the new encoder.
+fn encode_history(bundle:&Bundle<'_>)->Result<Vec<u8>,Error>{
+    let mut value=serde_json::to_value(bundle).map_err(|_|Error::Invalid)?;
+    let mut changed=bundle.operations.iter().any(|o|o.resource_type=="history_pin" || o.note_history.as_ref().is_some_and(|h|h.saved_at.is_some()));
+    for op in value["operations"].as_array_mut().ok_or(Error::Invalid)?{
+        let (Some(old),Some(new))=(op["noteHistory"]["body"].as_str(),op["change"]["upsert"]["body"].as_str()) else {continue};
+        let patch=json!([crate::local_db::history::splice(old,new),format!("{:x}",Sha256::digest(old.as_bytes()))]);
+        if patch.to_string().len()+16<old.len(){
+            op["noteHistory"].as_object_mut().ok_or(Error::Invalid)?.remove("body");
+            op["noteHistory"]["reverse"]=patch;
+            changed=true;
+        }
+    }
+    if !changed{return serde_json::to_vec(bundle).map_err(|_|Error::Invalid)}
+    value["formatVersion"]=json!(2);
+    serde_json::to_vec(&value).map_err(|_|Error::Invalid)
+}
+
+fn decode_history<T:serde::de::DeserializeOwned>(bytes:&[u8])->Result<T,Error>{
+    let mut value:Value=serde_json::from_slice(bytes).map_err(|_|Error::Invalid)?;
+    if value["formatVersion"]==2{
+        let mut expanded=bytes.len();
+        for op in value["operations"].as_array_mut().ok_or(Error::Invalid)?{
+            let Some(patch)=op.get_mut("noteHistory").and_then(Value::as_object_mut).and_then(|h|h.remove("reverse")) else{continue};
+            if op["resourceType"]!="note" || op["noteHistory"].get("body").is_some(){return Err(Error::Invalid)}
+            let ((a,b,text),hash):((usize,usize,String),String)=serde_json::from_value(patch).map_err(|_|Error::Invalid)?;
+            let new=op["change"]["upsert"]["body"].as_str().ok_or(Error::Invalid)?;
+            let end=new.len().checked_sub(b).filter(|e|*e>=a).ok_or(Error::Invalid)?;
+            expanded=expanded.checked_add(a+b).filter(|n|*n<=HARD_BYTES).ok_or(Error::Limit)?;
+            let body=format!("{}{}{}",new.get(..a).ok_or(Error::Invalid)?,text,new.get(end..).ok_or(Error::Invalid)?);
+            if hash!=format!("{:x}",Sha256::digest(body.as_bytes())){return Err(Error::Invalid)}
+            op["noteHistory"]["body"]=Value::String(body);
+        }
+        value["formatVersion"]=json!(1);
+    }
+    serde_json::from_value(value).map_err(|_|Error::Invalid)
+}

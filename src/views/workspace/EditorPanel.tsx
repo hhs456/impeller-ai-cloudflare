@@ -332,7 +332,7 @@ export function EditorPanel({ app, aliasManageRef, onManageAliases }: {
         </div>
       </div>
 
-      {note && historyId === note.id && <NoteHistoryDialog noteId={note.id} path={note.path} onClose={() => setHistoryId(null)} />}
+      {note && historyId === note.id && <NoteHistoryDialog key={note.id} version={app.version} blocked={app.dirty || app.saveState === "saving" || app.saveState === "conflict"} mutateSavedNotes={app.mutateSavedNotes} noteId={note.id} path={note.path} onClose={() => setHistoryId(null)} />}
       <NoteSaveFeedback app={app} />
 
       {note && app.editorMode !== "preview" && <div className="format-toolbar" role="toolbar" aria-label="Markdown 格式工具">

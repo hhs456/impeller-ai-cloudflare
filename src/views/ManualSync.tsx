@@ -37,7 +37,36 @@ export function ManualSync({ app, close, upload }: { upload: boolean; app: AppCo
     window.location.reload();
   }
 
+  const [compactToken,setCompactToken]=useState("");
+  async function checkpoint() {
+    const operationId=crypto.randomUUID();
+    setBusy(true); setOperation(operationId); setCompactToken(""); setMessage("等待原生確認…");
+    try {
+      const result=await invoke<{kind:string;bytes:number}>("manual_sync",{operationId,upload:true,checkpoint:true});
+      setMessage(result.kind==="cancelled"?"已取消。":result.kind==="current"?"目前已是最新同步基準。":
+        "已建立同步基準（"+result.bytes.toLocaleString()+" bytes）。舊裝置仍可從原進度同步。");
+    } catch (e) {
+      setMessage("未確認同步基準發布成功。"+(errors[String(e)] ?? "請檢查伺服器版本及連線後重試。"));
+    } finally { setBusy(false); }
+  }
+  async function compact(token:string) {
+    const operationId=crypto.randomUUID();
+    setBusy(true); setOperation(operationId); setCompactToken(""); setMessage("等待原生確認…");
+    try {
+      const result=await invoke<{kind?:string;token:string;count:number;before:number;after:number;retained?:number}>("manual_sync",{
+        operationId, upload:true, compactToken:token
+      });
+      if (result.kind==="cancelled") { setMessage("已取消。"); return; }
+      if (!result.count || result.after>=result.before) { setMessage("本批沒有可節省空間的同步包。"); return; }
+      if (!token) setCompactToken(result.token);
+      setMessage((token?"已整併 ":"可整併 ")+result.count+" 個同步包，約 "+result.before.toLocaleString()+" → "+result.after.toLocaleString()+" bytes。保留原同步紀錄。"+
+        (result.retained?"部分舊物件未能回收。":""));
+    } catch { setMessage("整併未確認完成。請檢查 Worker 版本及連線，再重新預覽。"); }
+    finally {setBusy(false);}
+  }
+
   async function sync(choices?: Choice[]) {
+    setCompactToken("");
     const lease = await prepareRestore();
     if (!lease) { setMessage(blockedReason()); return; }
     const operationId = crypto.randomUUID();
@@ -64,7 +93,7 @@ export function ManualSync({ app, close, upload }: { upload: boolean; app: AppCo
       const warning = result.unsaved ? " 同步時間未儲存。" : "";
       const details = (summary ? " " + summary : "") + warning + " " + summaryText(result.stats);
       if (result.received > 0 || (action === "downloaded" && summary)) {
-        const sent = upload ? (count ? "已上傳 " + count + " 項變更。" : "沒有待上傳的變更。") : "";
+        const sent = upload && action !== "downloaded" ? (count ? "已上傳 " + count + " 項變更。" : "沒有待上傳的變更。") : "";
         await reloadAfterSync("已下載 " + result.received + " 項變更。" + sent + details);
         return;
       }
@@ -91,6 +120,9 @@ export function ManualSync({ app, close, upload }: { upload: boolean; app: AppCo
     </>}>
     <div style={{ display: "grid", gap: 12 }}>
       {config && <p className="dialog-note">上次成功同步　{config.lastSync ? new Date(config.lastSync).toLocaleString() : "尚無紀錄"}</p>}
+      {upload && config && !busy && <Button variant="secondary" disabled={frozen} onClick={()=>void checkpoint()}>建立雲端同步基準</Button>}
+      {upload && config && !busy && <Button variant="secondary" disabled={frozen} onClick={()=>void compact(compactToken)}>
+        {compactToken?"確認整併並回收舊物件":"預覽雲端同步包整併"}</Button>}
       {failure === "capacity" && <div>
         <Button onClick={() => { close(); app.setTagTab("files"); app.setMobilePanel("files"); window.dispatchEvent(new Event("sort-files-by-size")); }}>管理檔案</Button>
         <Button onClick={() => { close(); app.setSettingsTab("files"); app.setSettingsOpen(true); }}>調整容量上限</Button>

@@ -119,7 +119,7 @@ pub(crate) fn upload_mode(store:&LocalStore,endpoint:&str,remote:&impl Provider,
         |r| r.get(0),
     )?;
     let fixed: Pending = serde_json::from_str(&manifest).map_err(|_| Error::PendingMismatch)?;
-    let original: Value = serde_json::from_slice(&upload.bytes).map_err(|_| Error::Invalid)?;
+    let original: Value = super::decode_history(&upload.bytes)?;
     let ops = original["operations"].as_array().ok_or(Error::Invalid)?;
     if progress.cursor != parent
         || batch.id != *id
@@ -263,6 +263,14 @@ mod tests {
             download::download(&other, "test", &remote, &dataset, None).unwrap(),
             count
         );
+        let checkpoint=download::build_checkpoint(&remote,&dataset,"1").unwrap();
+        remote.publish("1".into(),checkpoint);
+        let cold=LocalStore::open(std::path::Path::new(":memory:")).unwrap();
+        download::download(&cold,"test",&remote,&dataset,None).unwrap();
+        for table in ["workspaces","notes","messages","conversations","ai_calls","ai_preferences","tag_pages"]{
+            let rows=|s:&LocalStore|s.connection.lock().unwrap().query_row(&format!("SELECT count(*) FROM {table}"),[],|r|r.get::<_,i64>(0)).unwrap();
+            assert_eq!(rows(&other),rows(&cold),"{table}");
+        }
         let scope: String = other
             .connection
             .lock()
@@ -719,4 +727,42 @@ mod tests {
             );
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn batch_move_wiki_sync(){
+    use crate::local_db::{batch_move,create_note,create_workspace,sync_provider::fake::Remote};
+    let source=LocalStore::open(std::path::Path::new(":memory:")).unwrap();
+    let target=LocalStore::open(std::path::Path::new(":memory:")).unwrap();
+    let db=source.connection.lock().unwrap();
+    let ws=create_workspace(&db,Some(r#"{"name":"test"}"#)).unwrap();
+    let scope=&ws["workspace"]["id"];
+    let dataset:String=db.query_row("SELECT value FROM local_meta WHERE key='dataset_id'",[],|r|r.get(0)).unwrap();
+    let mut items=vec![];
+    for (path,body) in [("工作/甲.md","[[工作/乙.md|原文]]"),("工作/乙.md","[[工作/甲.md]]"),("日記.md","[[工作/甲.md]] `[[工作/甲.md]]`")]{
+        let row=create_note(&db,Some(&json!({"workspaceId":scope,"path":path,"body":body}).to_string())).unwrap();
+        if path.starts_with("工作/"){items.push(json!({"id":row["note"]["id"],"version":1}))}
+    }
+    let mut input=json!({"workspaceId":scope,"items":items,"destination":"封存","folder":"工作","action":"preview"});
+    let preview=batch_move::run(&db,input.clone()).unwrap();
+    assert_eq!(preview["items"].as_array().unwrap().len(),3);
+    input["action"]=json!("move");input["token"]=preview["token"].clone();
+    db.execute_batch("CREATE TEMP TRIGGER fail_move BEFORE UPDATE ON notes WHEN OLD.path='日記.md' BEGIN SELECT RAISE(ABORT,'test');END;").unwrap();
+    assert!(batch_move::run(&db,input.clone()).is_err());
+    assert_eq!(db.query_row("SELECT count(*) FROM note_history",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+    db.execute_batch("DROP TRIGGER fail_move").unwrap();
+    batch_move::run(&db,input.clone()).unwrap();
+    let (n,id)=db.query_row("SELECT note_id,id FROM note_history WHERE path='日記.md'",[],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?.to_string()))).unwrap();
+    let p=crate::local_db::history::action(&db,&n,json!({"action":"preview","id":id})).unwrap();
+    crate::local_db::history::action(&db,&n,json!({"action":"pin","pinned":true,"id":id,"token":p["token"]})).unwrap();
+    assert!(batch_move::run(&db,input).is_err());
+    drop(db);
+    let remote=Remote::new(&dataset);
+    upload(&source,"test",&remote).unwrap();
+    download::download(&target,"test",&remote,&dataset,None).unwrap();
+    let db=target.connection.lock().unwrap();
+    assert_eq!(db.query_row("SELECT body FROM notes WHERE path='日記.md'",[],|r|r.get::<_,String>(0)).unwrap(),"[[封存/工作/甲.md|甲]] `[[工作/甲.md]]`");
+    assert_eq!(db.query_row("SELECT count(*) FROM note_history",[],|r|r.get::<_,i64>(0)).unwrap(),3);
+    assert_eq!(db.query_row("SELECT sum(pinned) FROM history_meta",[],|r|r.get::<_,i64>(0)).unwrap(),1);
 }
