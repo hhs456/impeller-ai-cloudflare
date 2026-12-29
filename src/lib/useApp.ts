@@ -122,7 +122,7 @@ export function useApp(dialogs: DialogActions) {
     }),
     loading, accessBlocked, bootstrap, theme, toggleTheme, online, conflictMessage,
     workspaceId, switchWorkspace, selectedWorkspace, workspaceViewState, persistWorkspaceView, stageWorkspaceView, flushWorkspaceViewState,
-    notes, visibleNotes, noteId, selectNote, createNote, selectedNote,
+    noteMarkers: navigation.markers, notes, visibleNotes, noteId, selectNote, createNote, selectedNote,
     workspaceTags, tagIndexStatus, tagLoading, tagSearch, setTagSearch, tagTab, setTagTab, selectedTag, selectedTagId,
     tagTargetsEnabled, tagTargetsAvailable, tagTargets, tagTargetsStatus, tagTargetsLoading, noteTargetIds, selectedTagTarget, selectedTagTargetNotes,
     tagTargetNotesStatus, tagTargetNotesLoading, tagTargetNotesHasMore, loadMoreTagTargetNotes, tagResolveMessage,

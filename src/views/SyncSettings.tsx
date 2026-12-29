@@ -27,6 +27,7 @@ export function SyncSettings({ datasetId }: { datasetId: string }) {
     const server = origin.trim().replace(/\/+$/, "");
     try {
       await invoke("save_sync_settings", { origin: server, dataset: dataset.trim(), token: token.trim(), vectors });
+      window.dispatchEvent(new Event("note-markers-changed"));
       setOrigin(server);
       setDataset(dataset.trim());
       setToken("");

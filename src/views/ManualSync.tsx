@@ -104,6 +104,7 @@ export function ManualSync({ app, close, upload }: { upload: boolean; app: AppCo
       setFailure(String(cause));
       setMessage(errors[String(cause)] ?? "同步未完成，請確認資料及連線後重試。");
     } finally {
+      window.dispatchEvent(new Event("note-markers-changed"));
       window.dispatchEvent(new Event("attachments-changed"));
       lease.release();
       setBusy(false);

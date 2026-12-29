@@ -28,6 +28,7 @@ mod settings;
 pub(crate) mod files;
 mod file_events;
 mod sync_settings;
+mod note_markers;
 pub(crate) use sync_settings::SyncSettings;
 mod tags;
 mod wiki;
@@ -192,7 +193,9 @@ impl LocalStore {
             Ok(connection) => connection,
             Err(_) => return failure(500, "本機資料庫目前無法使用。"),
         };
-        let result = if ui && method == "POST" && matches!(path, "/api/workspace-moves/preview" | "/api/workspace-moves") {
+        let result = if ui && path == "/api/note-markers" && method == "POST" {
+            parse_body(body).and_then(|input| note_markers::read(&connection, input))
+        } else if ui && method == "POST" && matches!(path, "/api/workspace-moves/preview" | "/api/workspace-moves") {
             parse_body(body).and_then(|input| manual_move::run(&connection, input, path.ends_with("/preview")))
         } else {
             route(&connection, path, method, body, web_available)
@@ -797,6 +800,9 @@ fn route(
     }
     if segments.len() == 4 && segments[0] == "api" && segments[1] == "workspaces" {
         let workspace_id = segments[2];
+        if method == "GET" && segments[3] == "note-markers" {
+            return note_markers::list(connection, workspace_id);
+        }
         if method == "GET" && segments[3] == "notes" {
             let mut list = list_notes(connection, workspace_id)?;
             if let Some(notes) = list["notes"].as_array_mut() {

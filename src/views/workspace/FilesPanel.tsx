@@ -2,7 +2,7 @@ type IndexProgress = { id: string; done: number; total: number };
 
 import { NoteIcon } from "./NoteIcon";
 import {
-  ListChecks, Tags, RefreshCw, FolderInput, ChevronRight, Download, FileText, Folder, FolderOpen, FolderPlus,
+  ArrowUp, ArrowDown, ListChecks, Tags, RefreshCw, FolderInput, ChevronRight, Download, FileText, Folder, FolderOpen, FolderPlus,
   MessagesSquare, MoreHorizontal, Pencil, Plus, Search, Trash2, Upload, X
 } from "lucide-react";
 import { useEffect, useState } from "react";
@@ -17,6 +17,17 @@ import { Dialog } from "../../ui/overlay";
 import { Button } from "../../ui/primitives";
 import { BatchMove } from "./BatchMove";
 import { TagPanel } from "./TagPanel";
+
+function SyncArrow({marker}: {marker?: AppController["noteMarkers"][string]}) {
+  if (!marker) return null;
+  const upload = marker.direction === "upload";
+  const Icon = upload ? ArrowUp : ArrowDown;
+  const label = upload ? "本機變更待上傳" : "下載後尚未開啟";
+  return <span role="img" aria-label={label} title={label}
+    style={{display:"inline-flex", flexShrink:0, color:upload ? "#d97706" : "#3985e6"}}>
+    <Icon aria-hidden="true" size={16} strokeWidth={2.6}/>
+  </span>;
+}
 
 export function FilesPanel({ app }: { app: AppController }) {
   const [selection,setSelection] = useState<Set<string>>();
@@ -221,6 +232,7 @@ export function FilesPanel({ app }: { app: AppController }) {
               <b>{note.title}</b>
               <small>{note.path}</small>
             </span>
+            <SyncArrow marker={app.noteMarkers?.[note.id]} />
             {app.noteTargetIds.has(note.id) && <Badge tone="neutral" className="tree-note-target-badge">標籤筆記</Badge>}
           </button></div>
         ))}
@@ -354,6 +366,7 @@ function TreeNode({
             ? <small>{relativeTime(node.note.updated_at) || fileNameOf(node.note.path)}</small>
             : null}
         </span>
+        <SyncArrow marker={app.noteMarkers?.[node.note.id]} />
         {app.noteTargetIds.has(node.note.id) && <Badge tone="neutral" className="tree-note-target-badge">標籤筆記</Badge>}
         {node.note.embedding_status === "pending" && import.meta.env.MODE !== "native" && <span className="tree-flag" title="索引重建中" />}
         {import.meta.env.MODE !== "native" && node.note.embedding_status === "failed" && <span className="tree-flag is-failed" title="索引建立失敗，儲存筆記可重新建立索引" />}

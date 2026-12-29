@@ -1,4 +1,5 @@
 import { useCallback, useEffect } from "react";
+import { useNoteMarkers } from "./useNoteMarkers";
 import type { Bootstrap, Note } from "../types";
 import { historyWorkspaceIndex, parseWorkspacePath, writeWorkspacePath } from "../workspace-route";
 import type { useAppState } from "./useAppState";
@@ -6,7 +7,7 @@ import type { useNoteCache } from "./useNoteCache";
 import type { useNoteSaving } from "./useNoteSaving";
 
 export function useNavigation(appState: Pick<ReturnType<typeof useAppState>,
-    "initialRouteResolvedRef" | "setWorkspaceId" | "restoreWorkspaceView" | "historyIndexRef" |
+    "notes" | "initialRouteResolvedRef" | "setWorkspaceId" | "restoreWorkspaceView" | "historyIndexRef" |
     "workspaceId" | "workspaceIdRef" | "setSelectedTagTarget" | "setTagTab" | "canonicalNotesRef" |
     "noteIdRef" | "restoredNoteAnchorRef" | "workspaceEntryRef" | "loginGenerationRef" | "conversations" |
     "setConversationId" | "selectedConversation" | "hasDirtyDraft" | "loadNote" | "bootstrap" |
@@ -23,6 +24,7 @@ export function useNavigation(appState: Pick<ReturnType<typeof useAppState>,
     hasDirtyDraft, loadNote, bootstrap, discardActiveChat, tagDirty, saveState, setMobilePanel,
     flushWorkspaceViewState, navigationSequenceRef, setQuery, setSettingsOpen, setPaletteOpen,
     ignoreCorrectedPopstateRef, setEditorMode } = appState;
+  const { markers, markOpened } = useNoteMarkers(workspaceId, appState.notes);
   const { ensureNotesFresh } = noteCache;
   const { guardDraft, guardTagDraft } = noteSaving;
 
@@ -66,6 +68,7 @@ export function useNavigation(appState: Pick<ReturnType<typeof useAppState>,
       setSelectedTagTarget(null);
       setTagTab("notes");
       setMobilePanel("edit");
+      void markOpened(note);
       return true;
     }
     if (note.workspace_id !== workspaceIdRef.current) return false;
@@ -81,8 +84,9 @@ export function useNavigation(appState: Pick<ReturnType<typeof useAppState>,
     const noteConversation = conversations.find((conversation) => conversation.note_id === note.id);
     setConversationId(noteConversation?.id ?? "");
     setMobilePanel("edit");
+    void markOpened(note);
     return true;
-  }, [conversations, ensureNotesFresh, guardDraft, loadNote, selectedConversation]);
+  }, [markOpened, conversations, ensureNotesFresh, guardDraft, loadNote, selectedConversation]);
 
   const navigateWorkspace = useCallback(async (next: string, historyMode: "push" | "replace" | "pop" = "push",
     forcedConversationId?: string | null, navigationBootstrap?: Bootstrap) => {
@@ -145,5 +149,5 @@ export function useNavigation(appState: Pick<ReturnType<typeof useAppState>,
     void navigateWorkspace("", "replace");
   }, [bootstrap?.workspaces, navigateWorkspace, workspaceId]);
 
-  return { navigateWorkspace, abortActiveChat, selectNote, openCreatedNote, switchWorkspace };
+  return { markers, navigateWorkspace, abortActiveChat, selectNote, openCreatedNote, switchWorkspace };
 }

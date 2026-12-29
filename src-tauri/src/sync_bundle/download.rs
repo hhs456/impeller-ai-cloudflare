@@ -180,15 +180,21 @@ pub(crate) fn download(
         )?;
     }
     tx.execute_batch("PRAGMA defer_foreign_keys=ON")?;
+    let from_checkpoint = checkpoint.is_some();
     let mut applied = if let Some((cursor, bytes)) = checkpoint {
         crate::local_db::preflight::checkpoint::install(&tx, &dataset, &cursor, &bytes)
             .map_err(|_| Error::Blocked("同步基準驗證失敗，未套用資料。".into()))?
     } else {
         0
     };
+    if from_checkpoint {
+        tx.execute("INSERT OR REPLACE INTO local_meta(key,value)
+            SELECT 'unread_note:' || id, revision_id FROM notes", [])?;
+    }
     let mut ops: Vec<_> = chain.into_iter().rev().flatten().collect();
     let edits = super::conflicts::Edits::prepare(&tx, &ops, &devices, head.as_deref(), choice)?;
     super::conflicts::deletions::order(&tx, &mut ops)?;
+    let mut received_notes = Vec::new();
     let mut verified_end = 0;
     for (i, op) in ops.iter().enumerate() {
         let digest: [u8; 32] = Sha256::digest(
@@ -202,6 +208,9 @@ pub(crate) fn download(
                 return Err(Error::Invalid);
             }
             continue;
+        }
+        if op.resource_type == "note" {
+            received_notes.push(op);
         }
         if edits.matched.contains(&op.op_id) {
             scope.remember(&tx, &op.op_id, &digest)?;
@@ -262,6 +271,17 @@ pub(crate) fn download(
     {
         return Err(Error::Invalid);
     }
+    // Only mark remote revisions that survived conflict resolution and deletion.
+    {
+        let mut mark = tx.prepare("INSERT OR REPLACE INTO local_meta(key,value)
+            SELECT 'unread_note:' || id, revision_id FROM notes WHERE id=?1 AND revision_id=?2")?;
+        for op in received_notes {
+            mark.execute(params![op.resource_id, op.new_revision_id])?;
+        }
+    }
+    tx.execute("DELETE FROM local_meta WHERE key GLOB 'unread_note:*'
+        AND NOT EXISTS (SELECT 1 FROM notes WHERE id=substr(local_meta.key,13)
+            AND revision_id=local_meta.value)", [])?;
     progress.cursor = head;
     progress.downloaded_at = Some(tx.query_row(
         "SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')",

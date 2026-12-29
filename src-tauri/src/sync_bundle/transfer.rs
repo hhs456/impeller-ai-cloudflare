@@ -197,6 +197,41 @@ mod tests {
     }
 
     #[test]
+    fn note_sync_markers_follow_revisions() {
+        let source = LocalStore::open(std::path::Path::new(":memory:")).unwrap();
+        let target = LocalStore::open(std::path::Path::new(":memory:")).unwrap();
+        let dataset = source.sync_identity().unwrap();
+        let remote = Remote::new(&dataset);
+        let scope = create_workspace(&source.connection.lock().unwrap(), Some(r#"{"name":"markers"}"#))
+            .unwrap()["workspace"]["id"].as_str().unwrap().to_owned();
+        let note = crate::local_db::create_note(&source.connection.lock().unwrap(),
+            Some(&json!({"workspaceId":scope,"path":"marker.md","body":"test"}).to_string())).unwrap();
+        let id = note["note"]["id"].as_str().unwrap();
+        let config = crate::local_db::SyncSettings {
+            origin:"test".into(), dataset:dataset.clone(), vectors:false, last_sync:None,
+        };
+        let path = format!("/api/workspaces/{scope}/note-markers");
+        let marker = |s:&LocalStore| s.ui_request(&path,"GET",None,false).body[id].clone();
+        assert!(marker(&source).is_null());
+        source.put_sync_settings(&config).unwrap();
+        assert_eq!(marker(&source)["direction"], "upload");
+        upload(&source, "test", &remote).unwrap();
+        assert!(marker(&source).is_null());
+        download::download(&target, "test", &remote, &dataset, None).unwrap();
+        target.put_sync_settings(&config).unwrap();
+        let m = marker(&target);
+        assert_eq!(m["direction"], "download");
+        let read = |revision: &str| target.ui_request("/api/note-markers","POST",
+            Some(&json!({"id":id,"version":m["version"],"revision":revision}).to_string()),false).body;
+        assert_eq!(read("stale")["read"], false);
+        assert_eq!(marker(&target), m);
+        assert_eq!(read(m["revision"].as_str().unwrap())["read"], true);
+        assert!(marker(&target).is_null());
+        download::download(&target, "test", &remote, &dataset, None).unwrap();
+        assert!(marker(&target).is_null());
+    }
+
+    #[test]
     fn lost_reply_and_later_edit() {
         let store = LocalStore::open(std::path::Path::new(":memory:")).unwrap();
         let dataset: String = {
