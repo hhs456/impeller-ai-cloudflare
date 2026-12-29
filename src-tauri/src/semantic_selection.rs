@@ -96,12 +96,21 @@ pub(crate) async fn run(
         "{mode} · {count} 篇\n將筆記標題、路徑與內容送至 OpenRouter\n模型 {}\n費用 {estimate}\n確定執行？",
         p.model
     );
-    if !crate::backup_preview::confirm_operation(window, msg, true)
+    if !crate::backup_preview::confirm_operation(window.clone(), msg, true)
         .await
         .map_err(|_| "無法確認操作")?
     {
         return Err("已取消，未送出請求。".into());
     }
+    let report = |done: usize| {
+        use tauri::Emitter;
+        if let Some(id) = input["progressId"].as_str() {
+            let _ = window.emit("selection-index-progress", json!({
+                "id": id, "done": done, "total": count
+            }));
+        }
+    };
+    report(0);
     let key = crate::native_ai::read_credential(app, "openrouter.active".into()).await?;
     let provider = OpenRouter(key.as_deref());
     for (i, (target, rev)) in p.targets.into_iter().enumerate() {
@@ -115,6 +124,7 @@ pub(crate) async fn run(
         )
         .await
         .map_err(|e| format!("已處理 {i}/{count} 篇，已停止。{e}"))?;
+        report(i + 1);
     }
     Ok(json!({"changed":count}))
 }

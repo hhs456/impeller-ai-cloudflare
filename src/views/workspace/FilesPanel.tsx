@@ -1,3 +1,5 @@
+type IndexProgress = { id: string; done: number; total: number };
+
 import { NoteIcon } from "./NoteIcon";
 import {
   ListChecks, Tags, RefreshCw, FolderInput, ChevronRight, Download, FileText, Folder, FolderOpen, FolderPlus,
@@ -24,6 +26,7 @@ export function FilesPanel({ app }: { app: AppController }) {
   const [remove,setRemove] = useState(false);
   const [error,setError] = useState("");
   const [snapshot,setSnapshot] = useState<{id:string;version:number;path:string}[]>([]);
+  const [progress,setProgress] = useState<IndexProgress>();
   const [indexMode,setIndexMode] = useState("local");
   const [folderList,setFolderList] = useState<string[]>([]);
   const [reload,setReload] = useState(0);
@@ -83,10 +86,18 @@ export function FilesPanel({ app }: { app: AppController }) {
   const execute = async () => {
     if (busy || (!chosen.length && !folderSnapshot.folders.length) || app.hasPendingEdits()) return;
     setBusy(true); setError("");
+    let stopListening: (() => void) | undefined;
     try {
       if (action==="索引" && indexMode!=="local") {
+        const progressId = crypto.randomUUID();
+        if (import.meta.env.MODE === "native") {
+          const { listen } = await import("@tauri-apps/api/event");
+          stopListening = await listen<IndexProgress>("selection-index-progress", ({payload}) => {
+            if (payload.id === progressId) setProgress(payload);
+          });
+        }
         const result=await app.mutateSavedNotes(()=>api<{changed:number}>("/api/settings/semantic/"+encodeURIComponent(app.workspaceId)+"/selection",{
-          method:"POST",body:JSON.stringify({items:chosen,force:indexMode==="force"})
+          method:"POST",body:JSON.stringify({items:chosen,progressId,force:indexMode==="force"})
         }));
         app.toast({tone:"success",title:result.changed?"已處理 "+result.changed+" 篇向量索引":"所選筆記已有向量索引"});
       } else if (action==="匯出") {
@@ -104,7 +115,7 @@ export function FilesPanel({ app }: { app: AppController }) {
       }
       setReload(n=>n+1); setSelection(new Set()); reset();
     } catch (cause) { setError(cause instanceof Error ? cause.message : "操作失敗"); }
-    finally {setBusy(false);}
+    finally {stopListening?.(); setProgress(undefined); setBusy(false);}
   };
   const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set(app.workspaceViewState?.collapsedFolders ?? []));
   const usage = useFileUsage(app.workspaceId);
@@ -234,6 +245,13 @@ export function FilesPanel({ app }: { app: AppController }) {
             <Button variant={action==="刪除"?"danger":"primary"} disabled={busy || (!chosen.length && !folderSnapshot.folders.length) || app.hasPendingEdits() || (action==="標籤"&&!label.trim())}
               onClick={()=>void execute()}>確認{action}</Button>
           </>}>
+          {busy && action==="索引" && <div role="status">
+            <div>{indexMode==="local" ? "正在重建本機 Wiki 與標籤索引…"
+              : progress ? "向量索引已處理 "+progress.done+" / "+progress.total+" 篇"
+              : "正在準備向量索引，請留意系統確認視窗…"}</div>
+            <progress aria-label="批次索引進度" style={{width:"100%"}}
+              value={progress?.done} max={progress?.total ?? 1}/>
+          </div>}
           <div className="history-preview">
             {action==="標籤" && <fieldset className="move-form" disabled={busy}>
               <select aria-label="標籤操作" value={remove?"remove":"add"} onChange={e=>setRemove(e.target.value==="remove")}>
