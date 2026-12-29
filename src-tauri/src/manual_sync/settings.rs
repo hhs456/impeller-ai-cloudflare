@@ -15,7 +15,7 @@ pub(crate) fn sync_connections(
     store
         .sync_connections()?
         .into_iter()
-        .filter(|s| s.provider == "cloudflare")
+        .filter(|s| matches!(s.provider.as_str(), "cloudflare" | "folder"))
         .map(|site| {
             let mut value = serde_json::json!(site);
             value["config"] = serde_json::json!(store.cloud_config(&site.connection_id)?);
@@ -54,7 +54,8 @@ pub(crate) fn load_sync_settings(
 
 #[tauri::command]
 pub(crate) async fn save_sync_settings(
-    app: AppHandle,
+    window: WebviewWindow,
+    folder_path: Option<String>,
     connection_id: Option<String>,
     name: Option<String>,
     origin: String,
@@ -62,27 +63,64 @@ pub(crate) async fn save_sync_settings(
     token: String,
     vectors: Option<bool>,
     acceleration: Option<bool>,
-) -> Result<(), &'static str> {
-    validate(&origin, &dataset, &token)?;
+) -> Result<String, &'static str> {
+    let app = window.app_handle().clone();
+    let folder = folder_path.is_some();
+    if let Some(dir) = &folder_path {
+        super::validate_dataset(&dataset)?;
+        if !cfg!(windows)
+            || !token.is_empty()
+            || acceleration == Some(true)
+            || dir.chars().any(char::is_control)
+        {
+            return Err("configuration");
+        }
+        if connection_id.is_none() && !backup_preview::confirm_sync(window,format!("在此資料夾建立或開啟 Impeller.sync？\n{dir}\n資料集 {dataset}\n只使用信任的本機專用目錄，內容未加密。")).await? {return Err("cancelled")}
+    } else if validate(&origin, &dataset, &token)?.scheme() != "https" {
+        return Err("configuration");
+    }
     tauri::async_runtime::spawn_blocking(move || {
         let _active = ACTIVE.try_lock().map_err(|_| "busy")?;
         let _gate = GATE.operation()?;
         let store = app.state::<LocalStore>();
         store.require_remote_access()?;
 
+        let sites = store.sync_connections()?;
+        if sites.iter().any(|s| s.dataset != dataset) {
+            return Err("duplicate");
+        }
+        if name
+            .as_ref()
+            .is_some_and(|n| n.trim().len() > 512 || n.trim().chars().any(char::is_control))
+        {
+            return Err("configuration");
+        }
+        let origin = if folder {
+            if let Some(id) = &connection_id {
+                let prior = store.cloud_config(id)?;
+                if !prior.origin.starts_with("file:") {
+                    return Err("scope");
+                }
+                prior.origin
+            } else {
+                super::folder::enroll(
+                    std::path::Path::new(folder_path.as_ref().unwrap()),
+                    &dataset,
+                )
+                .map_err(|_| "folder")?
+            }
+        } else {
+            origin
+        };
         let name = name
             .as_deref()
             .map(str::trim)
             .filter(|n| !n.is_empty())
-            .unwrap_or(&origin);
-        if name.chars().any(char::is_control) || name.len() > 512 {
-            return Err("configuration");
-        }
-        let sites = store.sync_connections()?;
-        if sites.iter().any(|s| {
-            s.dataset != dataset
-                || (s.endpoint == origin && Some(&s.connection_id) != connection_id.as_ref())
-        }) {
+            .unwrap_or(if folder { "本機資料夾" } else { &origin });
+        if sites
+            .iter()
+            .any(|s| s.endpoint == origin && Some(&s.connection_id) != connection_id.as_ref())
+        {
             return Err("duplicate");
         }
         let previous = connection_id
@@ -104,6 +142,11 @@ pub(crate) async fn save_sync_settings(
             dataset: dataset.clone(),
         };
         invalidate()?;
+        if folder {
+            return store
+                .save_cloud(connection_id.as_deref(), name, &config)
+                .map(|_| origin);
+        }
         let keyring = app.keyring();
         let key = account(&origin, &dataset);
         let old = keyring.store.get_password(&key).map_err(|_| "credential")?;
@@ -128,7 +171,7 @@ pub(crate) async fn save_sync_settings(
                 keyring.store.delete(&key).map_err(|_| "credential")?
             }
         }
-        result
+        result.map(|_| origin)
     })
     .await
     .map_err(|_| "storage")?
@@ -140,7 +183,7 @@ impl manager::Site for Worker {
         Ok((endpoint, endpoint))
     }
     fn ready(&self) -> bool {
-        !self.token.is_empty()
+        self.origin.scheme() == "file" || !self.token.is_empty()
     }
 }
 
@@ -150,14 +193,18 @@ pub(super) fn open(
     progress: std::sync::Arc<Progress>,
     revision: u64,
 ) -> Result<Worker, &'static str> {
-    let token = app
-        .keyring()
-        .store
-        .get_password(&account(&config.origin, &config.dataset))
-        .map_err(|_| "credential")?
-        .ok_or("credential")?;
+    let folder = config.origin.starts_with("file:");
+    let token = if folder {
+        String::new()
+    } else {
+        app.keyring()
+            .store
+            .get_password(&account(&config.origin, &config.dataset))
+            .map_err(|_| "credential")?
+            .ok_or("credential")?
+    };
     let origin = validate(&config.origin, &config.dataset, &token)?;
-    if token.is_empty() {
+    if !folder && token.is_empty() {
         return Err("credential");
     }
     let client = reqwest::Client::builder()
@@ -191,7 +238,10 @@ pub(crate) async fn manage_cloud(
     let sites = store.sync_connections()?;
     let site = sites
         .iter()
-        .find(|s| s.connection_id == connection_id && s.provider == "cloudflare")
+        .find(|s| {
+            s.connection_id == connection_id
+                && matches!(s.provider.as_str(), "cloudflare" | "folder")
+        })
         .ok_or("scope")?;
     let label = match action.as_str() {
         "forget" if site.primary => "移除尚無同步紀錄的主站設定與憑證？不會自動指定替代站。",
@@ -230,6 +280,9 @@ pub(crate) async fn manage_cloud(
                 store.forget_unused(&connection_id, action == "forget")?;
             } else {
                 manager::remove(&store, &connection_id).map_err(status)?;
+            }
+            if config.origin.starts_with("file:") {
+                return Ok(None);
             }
             app.keyring()
                 .store

@@ -181,6 +181,9 @@ impl Mock {
 }
 impl Drop for Mock {
     fn drop(&mut self) {
+        if self.origin.starts_with("file:") {
+            return;
+        }
         let _ = std::net::TcpStream::connect(self.origin.trim_start_matches("http://"));
     }
 }
@@ -262,6 +265,14 @@ fn sync_cloud_stop_rules() {
 
 #[test]
 fn sync_cloud_history_chat_usage_and_files() {
+    content_restore(false)
+}
+#[cfg(windows)]
+#[test]
+fn sync_folder_content_restore() {
+    content_restore(true)
+}
+fn content_restore(folder: bool) {
     use crate::local_db::files::{cloud_fixture, cloud_snapshot};
     let root = std::env::temp_dir().join(format!("impeller-cloud-{}", uuid::Uuid::new_v4()));
     let file = |name: &str| {
@@ -271,16 +282,43 @@ fn sync_cloud_history_chat_usage_and_files() {
     };
     let source = cloud_fixture(&file("source"));
     let ds = source.sync_identity().unwrap();
-    let a = Mock::new(ds.clone(), "first", source.storage_limit().unwrap());
-    let b = Mock::new(ds.clone(), "second", 30);
-    let first = a.add(&source, &ds, true);
+    let site = |label: &str, percent| {
+        if !folder {
+            return Mock::new(ds.clone(), label, percent);
+        }
+        let path = file(label);
+        let origin = folder::enroll(path.parent().unwrap(), &ds).unwrap();
+        Mock {
+            origin,
+            secret: String::new(),
+            requests: Arc::new(AtomicUsize::new(0)),
+        }
+    };
+    let a = site("first", source.storage_limit().unwrap());
+    let b = site("second", 30);
+    let first = a.add(&source, &ds, !folder);
     let second = b.add(&source, &ds, false);
     let expected = cloud_snapshot(&source);
     for (remote, id, label) in [(&a, first, "A"), (&b, second, "B")] {
         let result = remote.run(&source, &id, true).unwrap();
         assert_eq!(result["action"], "uploaded", "{result}");
+        if folder {
+            use crate::local_db::sync_provider::Objects;
+            let mut w = remote.worker();
+            w.acceleration = false;
+            let head = w.head(&ds).unwrap().unwrap();
+            let bytes = download::build_checkpoint(&w, &ds, &head).unwrap();
+            w.publish_checkpoint(&ds, &head, &bytes).unwrap();
+            assert!(
+                w.window(&ds, None, true, &head)
+                    .unwrap()
+                    .unwrap()
+                    .checkpoint
+                    .is_some()
+            );
+        }
         let restored = LocalStore::open(&file(label)).unwrap();
-        let target = remote.add(&restored, &ds, label == "A");
+        let target = remote.add(&restored, &ds, !folder && label == "A");
         let result = remote.run(&restored, &target, false).unwrap();
         assert_eq!(result["incomplete"], false, "{result}");
         assert_eq!(cloud_snapshot(&restored), expected);
@@ -300,4 +338,49 @@ fn sync_cloud_history_chat_usage_and_files() {
     }
     drop(source);
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn sync_folder_mixed_reopen_retry_switch() {
+    let dir = std::env::temp_dir().join(format!("impeller-mixed-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("local.sqlite");
+    let db = LocalStore::open(&path).unwrap();
+    let ds = db.sync_identity().unwrap();
+    let a = Mock::new(ds.clone(), "test", db.storage_limit().unwrap());
+    let b = Mock {
+        origin: folder::enroll(&dir, &ds).unwrap(),
+        secret: String::new(),
+        requests: Arc::new(AtomicUsize::new(0)),
+    };
+    let aid = a.add(&db, &ds, true);
+    let bid = b.add(&db, &ds, false);
+    manager::sample(&db).unwrap();
+    let archive = dir.join("Impeller.sync");
+    let offline = dir.join("offline");
+    std::fs::rename(&archive, &offline).unwrap();
+    assert_eq!(a.run(&db, &aid, true).unwrap()["count"], 2);
+    assert_eq!(b.run(&db, &bid, true).unwrap_err(), "folder");
+    db.select_upload(&aid, false).unwrap();
+    drop(db);
+    std::fs::rename(&offline, &archive).unwrap();
+    let db = LocalStore::open(&path).unwrap();
+    let sites = db.sync_connections().unwrap();
+    assert!(!sites[0].selected && sites[1].selected);
+    assert_eq!(sites[1].provider, "folder");
+    let before = a.requests.load(Ordering::SeqCst);
+    assert_eq!(b.run(&db, &bid, true).unwrap()["count"], 2);
+    assert_eq!(before, a.requests.load(Ordering::SeqCst));
+    let remotes =
+        std::collections::HashMap::from([(aid.clone(), a.worker()), (bid.clone(), b.worker())]);
+    for next in [&bid, &aid] {
+        let preview = manager::preview(&db, Some(next), &remotes).unwrap();
+        manager::switch(&db, &preview, &remotes, |_| true).unwrap();
+        assert_eq!(db.sync_connections().unwrap()[0].connection_id, *next);
+    }
+    manager::remove(&db, &bid).unwrap();
+    assert!(archive.exists());
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
 }

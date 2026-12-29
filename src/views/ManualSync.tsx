@@ -7,7 +7,7 @@ import { useRestorePreparation } from "../lib/useRestorePreparation";
 import { Dialog } from "../ui/overlay";
 import { Button } from "../ui/primitives";
 
-import { errors, loadCloudSites, type CloudSite as Connection } from "../lib/sync-settings";
+import { errors, siteLocation, loadCloudSites, type CloudSite as Connection } from "../lib/sync-settings";
 
 import { SyncReview, type Choice, type Review } from "./SyncReview";
 
@@ -109,7 +109,7 @@ export function ManualSync({ app, close, upload }: { upload: boolean; app: AppCo
         let reload=false;
         const lines=result.results.map(({id,result:r})=>{
           const entry=sites.find(s=>s.connectionId===id);
-          const label=entry ? entry.name+"（"+entry.endpoint+"）" : id;
+          const label=entry ? entry.name+"（"+siteLocation(entry)+"）" : id;
           if("received" in r && r.received>0)reload=true;
           if(r.kind!=="done" || r.incomplete || r.action==="downloaded")failed.push(id);
           const text=r.kind==="done" ? ("已下載 "+r.received+" 項，已上傳 "+r.count+" 項。"+r.summary+(r.unsaved?" 時間未儲存。":""))
@@ -166,10 +166,10 @@ export function ManualSync({ app, close, upload }: { upload: boolean; app: AppCo
     }
   }
 
-  if (review && !busy) return <SyncReview upload={upload} key={review.proof} review={review} busy={busy || frozen} close={close} message={[`來源　${site?.name} · ${site?.endpoint}（${site?.dataset}）`, message].filter(Boolean).join("　")}
+  if (review && !busy) return <SyncReview upload={upload} key={review.proof} review={review} busy={busy || frozen} close={close} message={[`來源　${site?.name} · ${site ? siteLocation(site) : ""}（${site?.dataset}）`, message].filter(Boolean).join("　")}
     apply={values => void sync(values,reviewIds)} />;
   return <Dialog eyebrow="本機資料集" title={upload ? "手動上傳" : "手動下載"} onClose={() => { if (!busy && !frozen) close(); }}
-    description={(upload ? "逐站確認上傳。勾選主站會先比對下載，衝突時暫停後續站。備援有更新請單選下載。" : "下載並檢查衝突，套用後重新載入。") + "按開始並確認後才會連線。伺服器可讀取內容。"}
+    description={(upload ? "逐站確認上傳。勾選主站會先比對下載，衝突時暫停後續站。備援有更新請單選下載。" : "下載並檢查衝突，套用後重新載入。") + "按開始並確認後才會連線。可存取該站的人能讀取內容。"}
     footer={<>
       <Button disabled={busy || frozen} onClick={close}>關閉</Button>
       {upload && selected.some(s=>retry.includes(s.connectionId)) && <Button disabled={saving||busy||frozen} onClick={()=>void sync(undefined,retry)}>只重試未完成站</Button>}
@@ -182,14 +182,14 @@ export function ManualSync({ app, close, upload }: { upload: boolean; app: AppCo
               onChange={event => void selectUpload(s, event.target.checked)} />
           : <input type="radio" name="sync-source" disabled={busy || frozen}
               checked={s.connectionId === source} onChange={() => setSource(s.connectionId)} />}
-        {upload ? "上傳至" : "下載自"}{s.primary ? "主站" : "備援"} {s.name}（{s.endpoint} · {s.dataset}）待傳 {s.pending} 項，上次成功 {s.config.lastSync ? new Date(s.config.lastSync).toLocaleString() : "尚無紀錄"}
+        {upload ? "上傳至" : "下載自"}{s.primary ? "主站" : "備援"} {s.name}（{siteLocation(s)} · {s.dataset}）待傳 {s.pending} 項，上次成功 {s.config.lastSync ? new Date(s.config.lastSync).toLocaleString() : "尚無紀錄"}
       </label>)}
       {upload && sites.length>0 && !busy && <label>維護站（獨立操作）<select value={maintenance} onChange={e=>{setMaintenance(e.target.value);setCompactToken("");setMessage("");}}>
         {sites.map(s=><option key={s.connectionId} value={s.connectionId}>{s.name}</option>)}
       </select></label>}
-      {upload && target && !busy && <Button variant="secondary" disabled={frozen} onClick={()=>void checkpoint()}>建立雲端同步基準</Button>}
+      {upload && target && !busy && <Button variant="secondary" disabled={frozen} onClick={()=>void checkpoint()}>{target.provider==="folder"?"建立資料夾同步基準":"建立雲端同步基準"}</Button>}
       {upload && target && !busy && <Button variant="secondary" disabled={frozen} onClick={()=>void compact(compactToken)}>
-        {compactToken?"確認整併並回收舊物件":"預覽雲端同步包整併"}</Button>}
+        {compactToken?"確認整併並回收舊物件":target.provider==="folder"?"預覽資料夾同步包整併":"預覽雲端同步包整併"}</Button>}
       {failure === "capacity" && <div>
         <Button onClick={() => { close(); app.setTagTab("files"); app.setMobilePanel("files"); window.dispatchEvent(new Event("sort-files-by-size")); }}>管理檔案</Button>
         <Button onClick={() => { close(); app.setSettingsTab("files"); app.setSettingsOpen(true); }}>調整容量上限</Button>

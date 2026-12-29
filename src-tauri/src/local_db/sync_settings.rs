@@ -154,7 +154,7 @@ impl LocalStore {
         let db = self.connection.lock().map_err(|_| "busy")?;
         let raw:String=db.query_row("SELECT config FROM sync_cloud JOIN sync_connections USING(connection_id)
           JOIN sync_bindings USING(connection_id) WHERE connection_id=? AND authorized=1 AND account=endpoint
-          AND provider='cloudflare' AND endpoint=json_extract(config,'$.origin') AND dataset=json_extract(config,'$.dataset')",
+          AND provider IN ('cloudflare','folder') AND endpoint=json_extract(config,'$.origin') AND dataset=json_extract(config,'$.dataset')",
           [id],|r|r.get(0)).map_err(|_|"scope")?;
         serde_json::from_str(&raw).map_err(|_| "storage")
     }
@@ -164,7 +164,7 @@ impl LocalStore {
     pub(crate) fn forget_unused(&self, id: &str, primary: bool) -> Result<(), &'static str> {
         let mut lock = self.connection.lock().map_err(|_| "busy")?;
         let db = lock.transaction().map_err(|_| "storage")?;
-        let changed=db.execute("DELETE FROM sync_connections AS c WHERE connection_id=? AND provider='cloudflare' AND is_primary=?
+        let changed=db.execute("DELETE FROM sync_connections AS c WHERE connection_id=? AND provider IN ('cloudflare','folder') AND is_primary=?
           AND NOT EXISTS(SELECT 1 FROM sync_progress WHERE dataset_id=c.dataset AND endpoint_id=c.endpoint)
           AND NOT EXISTS(SELECT 1 FROM sync_pending WHERE dataset_id=c.dataset AND endpoint_id=c.endpoint)
           AND NOT EXISTS(SELECT 1 FROM sync_processed WHERE dataset_id=c.dataset AND endpoint_id=c.endpoint)
@@ -225,13 +225,28 @@ impl LocalStore {
             .map(str::to_owned)
             .unwrap_or_else(|| super::new_id("connection"));
         let value = serde_json::to_string(config).map_err(|_| "storage")?;
-        let args = params![key, config.dataset, config.origin, name];
+        let folder = config.origin.starts_with("file:");
+        let provider = if folder { "folder" } else { "cloudflare" };
+        if folder {
+            let url = reqwest::Url::parse(&config.origin).map_err(|_| "configuration")?;
+            let location = url.fragment().ok_or("location")?;
+            let (path, _) = config.origin.split_once('#').ok_or("location")?;
+            if db.prepare("SELECT 1 FROM sync_connections
+                WHERE provider='folder' AND connection_id<>?1 AND
+                (substr(endpoint,-64)=?2 OR substr(endpoint,1,length(endpoint)-65)=?3 COLLATE NOCASE)")
+                .map_err(|_|"storage")?
+                .exists(params![key,location,path])
+                .map_err(|_|"storage")? {
+                return Err("alias");
+            }
+        }
+        let args = params![key, config.dataset, config.origin, name, provider];
         let changed=if id.is_some(){
-            db.execute("UPDATE sync_connections SET name=?4 WHERE connection_id=?1 AND dataset=?2 AND endpoint=?3 AND provider='cloudflare'",args)
+            db.execute("UPDATE sync_connections SET name=?4 WHERE connection_id=?1 AND dataset=?2 AND endpoint=?3 AND provider=?5",args)
         }else{
             db.execute("INSERT INTO sync_connections(connection_id,dataset,endpoint,name,provider,is_primary)
-            SELECT ?1,?2,?3,?4,'cloudflare',NOT EXISTS(SELECT 1 FROM sync_connections)
-            WHERE NOT EXISTS(SELECT 1 FROM sync_connections WHERE dataset<>?2 OR endpoint=?3 OR provider<>'cloudflare')",args)
+            SELECT ?1,?2,?3,?4,?5,NOT EXISTS(SELECT 1 FROM sync_connections)
+            WHERE NOT EXISTS(SELECT 1 FROM sync_connections WHERE dataset<>?2 OR endpoint=?3 OR provider NOT IN ('cloudflare','folder'))",args)
         }.map_err(|_|"storage")?;
         if changed != 1 {
             return Err("scope");

@@ -88,3 +88,11 @@ it("手動同步只開視窗，拒絕或沒有介面時不觸發操作", () => {
   } finally { release(); }
   expect(() => runAppAction("manual_sync", { mode: "sync" }, true)).toThrow();
 });
+
+it("本機資料夾同步只有平台指引，無自動執行工具", () => {
+  const op=nativeGuide("本機資料夾同步", {...state,availableTools:[]}).operations.find(o=>o.id==="sync.folder");
+  expect(op?.mode).toBe("僅能引導");
+  expect(op?.Windows).toContain("資料夾完整路徑");
+  expect(op?.Android).toContain("尚未開放");
+  expect(mode("sync.folder")).toBe("僅能引導");
+});

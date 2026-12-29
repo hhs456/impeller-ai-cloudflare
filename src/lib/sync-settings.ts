@@ -1,16 +1,17 @@
 import { invoke } from "@tauri-apps/api/core";
 
 export type SyncConfig = { origin: string; dataset: string; vectors: boolean; acceleration: boolean; lastSync: number | null };
-export type CloudSite = { connectionId: string; primary: boolean; selected: boolean; name: string; dataset: string; endpoint: string; pending: number; config: SyncConfig };
+export type CloudSite = { provider?: string; connectionId: string; primary: boolean; selected: boolean; name: string; dataset: string; endpoint: string; pending: number; config: SyncConfig };
 export const loadCloudSites = () => invoke<CloudSite[]>("sync_connections");
 export const loadSyncSettings = () => invoke<SyncConfig | null>("load_sync_settings");
 
 export const errors: Record<string, string> = {
+  folder: "無法讀寫 Impeller.sync。請檢查原磁碟、目錄權限、可用空間與資料集。請勿刪除或替換封存。",
   used: "此站已有同步紀錄。請先完成同步，再預覽切換或停用主站。",
-  alias: "此遠端位置已綁定另一條連線，已停止傳輸。請核對 Worker 與儲存桶。",
+  alias: "此遠端位置已綁定另一條連線，已停止傳輸。請核對資料夾或 Worker 與儲存桶。",
   location: "遠端位置識別已變更或消失，已停止傳輸。請核對原 Worker 設定，不要沿用舊進度。",
   replay: "缺少已確認的舊操作。請到同步設定選完整原站，按「重建重播資料」後再上傳。",
-  duplicate: "同一裝置的各站須使用相同資料集及不同伺服器。請編輯現有站或核對網址。",
+  duplicate: "同一裝置的各站須使用相同資料集及不同位置。請編輯現有站或核對網址。",
   keyCleanup: "已移除連線，但系統憑證未能清除。請撤銷舊權杖。",
   missingFile: "本機缺少附件，請從有完整附件的站手動下載後重試。",
   storage: "無法讀寫本機同步設定。",
@@ -33,3 +34,13 @@ export const errors: Record<string, string> = {
   limit: "變更超過單次接收上限，已停止套用。",
   busy: "其他工作正在執行，請稍後再試。"
 };
+
+export function siteLocation(site: CloudSite) {
+  if (site.provider !== "folder") return site.endpoint;
+  try {
+    const path = decodeURIComponent(new URL(site.endpoint).pathname);
+    return path.slice(1, path.lastIndexOf("/")).replaceAll("/", "\\");
+  } catch {
+    return site.endpoint;
+  }
+}

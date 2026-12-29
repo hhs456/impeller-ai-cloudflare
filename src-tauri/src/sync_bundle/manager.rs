@@ -93,7 +93,7 @@ pub(crate) fn remove(store: &LocalStore, id: &str) -> Result<(), Error> {
     let (dataset, endpoint): (String, String) = tx
         .query_row(
             "SELECT dataset,endpoint FROM sync_connections
-        WHERE connection_id=? AND provider IN ('simulation','cloudflare') AND is_primary=0",
+        WHERE connection_id=? AND provider IN ('simulation','cloudflare','folder') AND is_primary=0",
             [id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )

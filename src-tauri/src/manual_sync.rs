@@ -13,6 +13,7 @@ use sha2::{Digest, Sha256};
 use std::time::Duration;
 use tauri::{Manager, WebviewWindow};
 mod attachments;
+mod folder;
 mod packs;
 #[cfg(debug_assertions)]
 pub(crate) mod simulation;
@@ -50,15 +51,26 @@ fn status(error: Error) -> &'static str {
 pub(crate) mod settings;
 static ACTIVE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+fn validate_dataset(dataset: &str) -> Result<(), &'static str> {
+    if !(1..=100).contains(&dataset.len())
+        || !dataset.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err("configuration");
+    }
+    Ok(())
+}
+
 fn validate(origin: &str, dataset: &str, token: &str) -> Result<reqwest::Url, &'static str> {
     let url = reqwest::Url::parse(origin).map_err(|_| "configuration")?;
+    validate_dataset(dataset)?;
+    if cfg!(windows) && url.scheme() == "file" && token.is_empty()
+        && url.fragment().is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return Ok(url);
+    }
     if url.scheme() != "https"
         || url.origin().ascii_serialization() != origin
         || !url.has_host()
-        || !(1..=100).contains(&dataset.len())
-        || !dataset
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
         || (!token.is_empty()
             && (!(43..=128).contains(&token.len())
                 || !token
@@ -118,7 +130,7 @@ pub(crate) async fn manual_sync(
     }
     let ids = connection_ids.ok_or("configuration")?;
     let targets = store.upload_targets(&store.sync_identity()?, &ids)?;
-    if targets.iter().any(|s| s.provider != "cloudflare") {
+    if targets.iter().any(|s| !matches!(s.provider.as_str(),"cloudflare"|"folder")) {
         return Err("scope");
     }
     if targets.len() == 1 {
@@ -244,7 +256,7 @@ async fn run_site(
                     && c.primary == primary
                     && c.endpoint == origin
                     && c.dataset == dataset
-                    && c.provider == "cloudflare"
+                    && matches!(c.provider.as_str(),"cloudflare"|"folder")
                     && (!sending || c.selected)
             })
             .ok_or("scope")
@@ -280,14 +292,27 @@ async fn run_site(
         }
         decision = Some((token, choices));
     }
+    let folder = origin.starts_with("file:");
+    let target = if folder {
+        let file = reqwest::Url::parse(&origin).map_err(|_| "folder")?
+            .to_file_path().map_err(|_| "folder")?;
+        format!("本機封存 {}", file.display())
+    } else {
+        format!("伺服器 {origin}")
+    };
+    let warning = if folder {
+        "封存未加密。請確認資料夾位置與存取權限。"
+    } else {
+        "服務端可讀取同步內容。僅確認您信任的伺服器。"
+    };
     let action = if upload && !primary {
         "上傳一批至備援。發現未知變更會暫停，請另行單選下載。"
     } else if upload {
-        "先下載並套用雲端資料，再上傳一批本機變更。若有衝突，會先列出差異供您選擇。歷史差異、釘選及批量移動需要其他裝置也更新版本。"
+        "先下載並套用該站資料，再上傳一批本機變更。若有衝突，會先列出差異供您選擇。歷史差異、釘選及批量移動需要其他裝置也更新版本。"
     } else if current != dataset {
         "將空白裝置加入資料集並下載"
     } else {
-        "下載並套用雲端變更"
+        "下載並套用該站變更"
     };
     let sharing = if config.vectors {
         "包含所有工作區目前模型的語意向量。\n"
@@ -296,10 +321,14 @@ async fn run_site(
     };
     let limit = store.storage_limit()?;
     let revision = store.policy_revision()?;
-    let pending_policy = primary && store.policy_pending(limit)?;
+    let pending_policy = !folder && primary && store.policy_pending(limit)?;
     let pending = store.pending_files()?;
     let files = if upload && (store.sync_connections()?.len() > 1 || !primary) {
-        format!("將檢查所有有效附件並補傳缺件，依該站容量計費。\n")
+        if folder {
+            "將檢查所有有效附件並補傳缺件。\n".to_owned()
+        } else {
+            "將檢查所有有效附件並補傳缺件，依該站容量計費。\n".to_owned()
+        }
     } else if upload {
         let local = pending.iter().filter(|f| f.state == "local");
         let bytes: u64 = local.clone().map(|f| f.size).sum();
@@ -308,7 +337,7 @@ async fn run_site(
             .filter(|f| matches!(f.state.as_str(), "delete" | "orphan"))
             .count();
         format!(
-            "待上傳檔案 {} 個（{:.2} MB），待清除雲端副本 {remove} 個。\n",
+            "待上傳檔案 {} 個（{:.2} MB），待清除該站副本 {remove} 個。\n",
             local.count(),
             bytes as f64 / 1e6
         )
@@ -325,26 +354,26 @@ async fn run_site(
     };
     let message = if checkpoint {
         format!(
-            "建立同步基準？將下載已提交的雲端資料，在隔離資料庫重建並驗證後發布。將保留舊同步包和離線裝置的進度，未上傳的本機修改不會加入。基準每篇保留最近 30 版及額外的重要、釘選、月度版本。此操作會增加封存用量。\n伺服器 {origin}\n資料集 {dataset}"
+            "建立同步基準？將下載該站已提交的資料，在隔離資料庫重建並驗證後發布。將保留舊同步包和離線裝置的進度，未上傳的本機修改不會加入。基準每篇保留最近 30 版及額外的重要、釘選、月度版本。此操作會增加封存用量。\n{target}\n資料集 {dataset}"
         )
     } else if let Some(token) = &compact_token {
         let verb = if token.is_empty() {
-            "連線預覽可整併的同步包，不會修改雲端。"
+            "連線預覽可整併的同步包，不會修改該站。"
         } else {
-            "確認整併同步包並發布到雲端，驗證完整後刪除原始物件。此操作保留原同步紀錄。"
+            "確認整併同步包並發布到該站，驗證完整後刪除原始物件。此操作保留原同步紀錄。"
         };
-        format!("{verb}\n伺服器 {origin}\n資料集 {dataset}")
+        format!("{verb}\n{target}\n資料集 {dataset}")
     } else {
         format!(
-            "{action}\n{files}{policy}{sharing}{details}伺服器 {origin}\n資料集 {dataset}\n服務端可讀取同步內容。僅確認您信任的伺服器。"
+            "{action}\n{files}{policy}{sharing}{details}{target}\n資料集 {dataset}\n{warning}"
         )
     };
     if !backup_preview::confirm_sync(
         window.clone(),
         format!(
-            "{} · {}\n{message}",
+            "{} · {}\n{}",
             if primary { "主站" } else { "備援" },
-            site.name
+            site.name, message
         ),
     )
     .await?
@@ -513,54 +542,54 @@ fn transfer_site(
     }
     provider.upload = upload;
     // A later network failure must not leave the editor showing stale data.
+    let folder = provider.origin.scheme() == "file";
     let mut finish = || -> Result<Value, &'static str> {
         if upload && !legacy {
-            if primary && store.storage_limit()? != limit {
-                return Err("conflict");
-            }
-            let initial = provider.usage(&dataset)?;
-            let current = initial["revision"].as_u64().ok_or("transport")?;
-            if pending_policy && initial["percent"] != limit {
-                if current != revision {
-                    store.cache_capacity(&initial)?;
-                    return Err("policy");
-                }
-                let bytes = provider
-                    .request("policy", &dataset, Some(&limit.to_string()), None)
-                    .map_err(|_| progress.error())?
-                    .ok_or("transport")?;
-                if serde_json::from_slice::<Value>(&bytes).map_err(|_| "transport")?["percent"]
-                    != limit
-                {
-                    return Err("transport");
-                }
-            }
-            let usage = if pending_policy && initial["percent"] != limit {
-                provider.usage(&dataset)?
+            let capacity = if folder {
+                folder::available(&provider.origin)?
             } else {
-                initial
-            };
-            if primary {
-                store.cache_capacity(&usage)?;
-                if usage["percent"] != limit {
-                    return Err("policy");
+                if primary && store.storage_limit()? != limit {
+                    return Err("conflict");
                 }
-            }
-            let limit = usage["percent"]
-                .as_u64()
-                .filter(|v| (1..=1000).contains(v))
-                .ok_or("metrics")?;
+                let initial = provider.usage(&dataset)?;
+                let current = initial["revision"].as_u64().ok_or("transport")?;
+                if pending_policy && initial["percent"] != limit {
+                    if current != revision {
+                        store.cache_capacity(&initial)?;
+                        return Err("policy");
+                    }
+                    let bytes = provider
+                        .request("policy", &dataset, Some(&limit.to_string()), None)
+                        .map_err(|_| progress.error())?
+                        .ok_or("transport")?;
+                    if serde_json::from_slice::<Value>(&bytes).map_err(|_| "transport")?["percent"]
+                        != limit
+                    {
+                        return Err("transport");
+                    }
+                }
+                let usage = if pending_policy && initial["percent"] != limit {
+                    provider.usage(&dataset)?
+                } else {
+                    initial
+                };
+                if primary {
+                    store.cache_capacity(&usage)?;
+                    if usage["percent"] != limit {
+                        return Err("policy");
+                    }
+                }
+                let limit = usage["percent"]
+                    .as_u64()
+                    .filter(|v| (1..=1000).contains(v))
+                    .ok_or("metrics")?;
+                (limit * 100_000_000).saturating_sub(usage["used"].as_u64().ok_or("metrics")?)
+            };
             if multi && primary {
                 attachments::exchange(store, &provider, &dataset, false)?;
             }
             let pending = attachments::required(store, &provider, &dataset, multi)?;
-            if pending > 0
-                && usage["used"]
-                    .as_u64()
-                    .ok_or("metrics")?
-                    .saturating_add(pending)
-                    > limit * 100_000_000
-            {
+            if pending > capacity {
                 return Err("capacity");
             }
             let n = if multi {
@@ -614,7 +643,7 @@ fn transfer_site(
             String::new()
         };
         summary.push_str(&file_summary);
-        if !legacy && !progress.stopped() && (upload || count > 0 || !summary.is_empty()) {
+        if !folder && !legacy && !progress.stopped() && (upload || count > 0 || !summary.is_empty()) {
             if let Ok(usage) = provider.usage(&dataset) {
                 if primary {
                     let _ = store.cache_capacity(&usage);

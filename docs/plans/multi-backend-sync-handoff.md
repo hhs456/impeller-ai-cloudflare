@@ -1,6 +1,27 @@
 # Impeller AI 多後端統一手動同步架構與實作交接
 
-更新於 2026-12-30。完整目標見[多後端統一同步架構實作計畫](multi-backend-sync-plan.md)。M1 `e4a80e1`、M2 `5ff6cdb` 為本機提交。M3-1 在工作樹，未提交、推送、部署或連線真實 R2。下方 M1、M2 保留當時紀錄。
+更新於 2026-12-30。完整目標見[多後端統一同步架構實作計畫](multi-backend-sync-plan.md)。M1 `e4a80e1`、M2 `5ff6cdb` 為本機提交。M3-1 已本機提交 `083be5a`。M3-2 Windows 實作在工作樹，未提交、推送、部署或連線真實 R2。下方保留各階段當時紀錄。
+
+## M3-2 本機資料夾（Windows 隔離驗收，Android 待完成）
+
+### 使用與限制
+
+- Windows 頭像 → 同步設定 → 同步連線 → 新增連線 → 後端選「本機資料夾」。填入已存在、可信任的本機 NTFS 專用資料夾完整路徑，建議為每站命名。儲存時核對原生提示，確認會建立或開啟 `Impeller.sync`，不會自動傳送本機資料。首台用本機資料集 ID，空白裝置使用同一 ID、同一實體封存手動下載。資料夾不需權杖，向量逐站選配，不支援 Worker 加速。R2 入口改在同一後端選單。
+- 沿用頭像 → 手動上傳、手動下載、維護站、重建重播資料、主備切換、移除流程。資料夾站維護按鈕為「建立資料夾同步基準」「預覽資料夾同步包整併」。舊單站要先在完整原站重建缺少的重播資料。移除連線保留封存。路徑變更不可直接改站，遺失或替換時停止，先接回原磁碟。不要在操作中拔除磁碟。
+- 封存未加密，請勿使用網路磁碟、雲端鏡像目錄或多份各自寫入的複本。僅支援同一份實體檔案及本機可靠鎖定。未自動辨識所有同步軟體。相同磁碟失效時副本也可能遺失。同一封存的複本帶相同位置 ID，禁止在同一裝置重複登錄。外部複製後分叉、惡意置換與磁碟損壞沒有完整防護。請另外備份。
+- Android 目前停用本機資料夾，原生端也拒絕，保留 R2 及備份。**尚未實作 SAF**。不可把 content URI 當 Windows 路徑或讓兩台裝置各自複製到暫存檔再覆蓋。下次先在隔離目錄驗證目錄選擇、持久讀寫授權、重啟及失效，再驗證同一封存的跨程序鎖、交易復原與首次建立不覆寫。不能保證者不得開放完整同步與擔任主站。不可將本階段記為雙平台完成。
+
+### 實作與相容性
+
+- `src-tauri/src/manual_sync/folder.rs` 為獨立交換封存，採 SQLite rollback journal 保存版本鏈、物件與基準。沒有複製使用中的 App SQLite、WAL、SHM。初始化先提交暫存檔，再以不覆蓋的硬連結發布，要求檔案系統支援。中斷可能留下未引用暫存檔。透過 IMMEDIATE 交易比對父版本、提交與整併，回執只查已提交版本鏈。每次重開並核對資料集和位置 ID。檢查剩餘磁碟空間，仍可能因日誌或並行用量失敗。整併核對索引及解壓內容才在同一交易回收原物件，空頁由 SQLite 重用，檔案不一定縮小。
+- 共用 `manual_sync/worker.rs` 的 Provider、Objects、Vectors 協定轉接，file 分支在 HTTP 前返回。沿用 Rust Gzip、歷史差異、基準、衝突、未決確認及附件流程。沿用本機 sync_connections、sync_cloud、sync_bindings 與位置對照，provider 為 folder，endpoint 為正規 file URL 加位置 ID。R2 原有 HTTPS、keyring、容量政策及遠端格式不變。無 App schema 版本調整。
+- `src/lib/native-guide.ts` 新增 sync.folder，兩平台分別說明。已核對共用 capabilities、agent-operations、原生工具及指令入口。資料夾設定僅引導，manual_sync 工具仍只能核准後開啟視窗，不能代為開始同步。不新增 AI 寫入工具。
+
+### 驗證紀錄
+
+- Windows 暫存目錄與隔離資料庫，模擬 Worker 只使用 loopback。新增 sync_folder_competition_recovery_and_integrity、sync_folder_content_restore、sync_folder_mixed_reopen_retry_switch。涵蓋中文路徑、首次競爭、同父競爭、後續推進後查回執、孤立物件、回滾、損毀與過時整併、向量物件、錯資料集與替換拒絕、兩站基準逐站還原筆記歷史、聊天、用量、附件和 Wiki 索引狀態、離線重開補傳、未選站零請求、主備互換、移除保留封存。
+- src-tauri 下 `cargo test --offline --lib -- sync_ manual_sync backup::archive history_roundtrip lost_reply attachment_round_trip --skip sync_pack_measurement --test-threads=1`，75 通過、1 略過。最後調整位置去重與顯示後，另複驗資料夾、模擬 Worker 及設定重開 7 項通過。TypeScript 建置檢查及 native-guide.test.ts 5 項通過。
+- 未驗證 Windows 原生互動、實體外接碟、跨機及跨程序斷電、滿碟、Android 編譯與實機、真實 R2、系統憑證、模型或付費服務。競爭使用同程序不同執行緒與獨立 SQLite 連線。未逐欄比對整庫或在資料夾站跑完整向量索引復原。未安裝依賴、打包或發布。
 
 ## M3-1 Cloudflare R2 多連線（2026-12-30）
 

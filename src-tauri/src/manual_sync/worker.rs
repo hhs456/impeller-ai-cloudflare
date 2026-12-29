@@ -105,7 +105,7 @@ impl Worker {
             "files/check" => "核對已上傳檔案",
             "files/object" if body.is_some() => "上傳工作區檔案",
             "files/object" => "下載工作區檔案",
-            "files/delete" => "清理雲端檔案",
+            "files/delete" => "清理該站檔案",
             "window"|"window-all"=>"檢查同步進度",
             "checkpoint" if body.is_some()=>"發布同步基準",
             "checkpoint"=>"下載同步基準",
@@ -116,6 +116,7 @@ impl Worker {
             "compact" => "整併雲端同步包",
             "policy" => "確認雲端容量政策",
             "usage" => "查詢雲端容量",
+            "head" if self.origin.scheme()=="file" => "檢查資料夾版本",
             "head" => "檢查雲端版本",
             "receipt" => "核對上傳回執",
             "commit" => "上傳同步包",
@@ -130,6 +131,16 @@ impl Worker {
             body.filter(|_| payload).map(|(b, _)| b.len() as u64),
             can_cancel,
         )?;
+        if self.origin.scheme() == "file" {
+            let result = super::folder::request(&self.origin, path, dataset, id, body)
+                .map_err(|_| p.fail("folder"))?;
+            if payload {
+                p.add(body.map_or_else(|| result.as_ref().map_or(0, Vec::len), |(b, _)| b.len()));
+                p.completed();
+            }
+            p.phase("處理同步資料", None, can_cancel)?;
+            return Ok(result);
+        }
         let stream = |data: &[u8]| {
             reqwest::Body::wrap_stream(Upload {
                 data: data.to_vec(),
