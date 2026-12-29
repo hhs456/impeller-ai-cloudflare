@@ -87,6 +87,9 @@ export default {
       if (!data || data.size!==base.size) return deny(502);
       return new Response(data.body,{headers:{"cache-control":"no-store","x-bundle-sha256":base.hash,"content-length":String(base.size)}});
     }
+    if (url.pathname==="/pack-plan" && request.method==="GET" || url.pathname==="/pack-submit" && request.method==="POST") {
+      return compact(env,prefix,chain,index?.etag ?? "",null,request);
+    }
     if (url.pathname === "/compact") {
       if (!index) return Response.json({count:0,before:0,after:0});
       if (request.method !== "GET" && request.method !== "POST") return deny(405);
@@ -94,13 +97,21 @@ export default {
       return compact(env,prefix,chain,index.etag,token);
     }
     const head = chain.at(-1)?.id ?? null;
-    if (request.method === "GET" && url.pathname === "/head") return Response.json({cursor:head,protocol:2,windows:true},{headers:{"cache-control":"no-store"}});
+    if (request.method === "GET" && url.pathname === "/head") return Response.json({cursor:head,protocol:2,windows:true,localPacks:1},{headers:{"cache-control":"no-store"}});
     if (!id || !/^[A-Za-z0-9_-]{1,100}$/.test(id)) return deny(400);
     const entry = chain.find(item => item.id === id) ??
       (await prefixEntries(env,prefix,chain)).find(item=>item.id===id);
+    if (request.method==="GET" && url.pathname==="/pack-receipt")
+      return Response.json({pack:entry?.pack ?? null},{headers:{"cache-control":"no-store"}});
     if (request.method === "GET" && url.pathname === "/receipt") return reply(entry?.id ?? null);
-    if (request.method === "GET" && url.pathname === "/fetch") {
+    if (request.method === "GET" && (url.pathname === "/fetch" || url.pathname === "/raw")) {
       if (!entry) return deny(404);
+      if (entry.pack && url.pathname==="/raw") {
+        const obj=await env.SYNC.get(prefix+"packs/"+entry.pack);
+        if (!obj || obj.size>4194304) return deny(502);
+        const {id,hash,size,pack,offset}=entry;
+        return new Response(obj.body,{headers:{"cache-control":"no-store","x-pack-entry":JSON.stringify({id,hash,size,pack,offset}),"content-length":String(obj.size)}});
+      }
       if (entry.pack) return fetchPacked(env,prefix,entry);
       const data = await env.SYNC.get(prefix + entry.hash);
       if (!data || data.size !== entry.size) return deny(502);

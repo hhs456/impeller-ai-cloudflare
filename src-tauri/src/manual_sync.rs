@@ -15,8 +15,10 @@ use tauri_plugin_keyring_store::KeyringExt;
 #[cfg(debug_assertions)]
 pub(crate) mod simulation;
 mod attachments;
+mod packs;
+use packs::invalidate_preview;
 pub(crate) mod progress;
-mod vectors;
+pub(crate) mod vectors;
 mod worker;
 static REVIEW: std::sync::Mutex<Option<(String, String, String, bool, Vec<(String, bool, bool, bool)>)>> =
     std::sync::Mutex::new(None);
@@ -181,7 +183,7 @@ pub(crate) async fn manual_sync(
     let message = if checkpoint {
         format!("建立同步基準？將下載已提交的雲端資料，在隔離資料庫重建並驗證後發布。將保留舊同步包和離線裝置的進度，未上傳的本機修改不會加入。基準每篇保留最近 30 版及額外的重要、釘選、月度版本。此操作會增加封存用量。\n伺服器 {origin}\n資料集 {dataset}")
     }else if let Some(token)=&compact_token {
-        let verb=if token.is_empty(){"連線預覽可整併的同步包，不會修改雲端。"}else{"確認在雲端壓縮整併同步包，驗證完整後刪除原始物件。此操作保留原同步紀錄。"};
+        let verb=if token.is_empty(){"連線預覽可整併的同步包，不會修改雲端。"}else{"確認整併同步包並發布到雲端，驗證完整後刪除原始物件。此操作保留原同步紀錄。"};
         format!("{verb}\n伺服器 {origin}\n資料集 {dataset}")
     }else{format!(
         "{action}\n{files}{policy}{sharing}{details}伺服器 {origin}\n資料集 {dataset}\n服務端可讀取同步內容。僅確認您信任的伺服器。"
@@ -191,6 +193,7 @@ pub(crate) async fn manual_sync(
     }
     verify(&store)?;
     let progress = progress::Progress::start(operation_id.clone(),id.clone());
+    let site_id=id.clone();
     let account = account(&origin, &dataset);
     let app = window.app_handle().clone();
     tauri::async_runtime::spawn_blocking(move || {
@@ -213,6 +216,7 @@ pub(crate) async fn manual_sync(
             .build()
             .map_err(|_| "transport")?;
         let mut provider = worker::Worker {
+            acceleration: config.acceleration,
             revision,
             origin: url,
             token: credential,
@@ -220,6 +224,7 @@ pub(crate) async fn manual_sync(
             progress: progress.clone(),
             upload: false,
         };
+        if !provider.acceleration && (checkpoint || compact_token.is_some()) {provider.legacy(&dataset)?;}
         if checkpoint {
             use crate::local_db::sync_provider::Provider;
             let head=provider.head(&dataset).map_err(|_|progress.error())?.ok_or("invalid")?;
@@ -228,15 +233,12 @@ pub(crate) async fn manual_sync(
             if plan["head"]!=head{return Err("conflict")}
             if plan["baseline"]==head{return Ok(json!({"kind":"current"}))}
             let data=download::build_checkpoint(&provider,&dataset,&head).map_err(status)?;
-            let reply=provider.request("checkpoint",&dataset,Some(&head),Some((&data,None))).map_err(|_|progress.error())?.ok_or("transport")?;
-            let ack:Value=serde_json::from_slice(&reply).map_err(|_|"invalid")?;
-            if ack["cursor"]!=head || ack["hash"]!=format!("{:x}",Sha256::digest(&data)){return Err("invalid")}
+            use crate::local_db::sync_provider::Objects;
+            provider.publish_checkpoint(&dataset,&head,&data).map_err(|_|progress.error())?;
             return Ok(json!({"kind":"published","bytes":data.len()}));
         }
         if let Some(token)=compact_token {
-            let id=(!token.is_empty()).then_some(token.as_str());
-            let bytes=provider.request("compact",&dataset,id,None).map_err(|_|progress.error())?.ok_or("transport")?;
-            return serde_json::from_slice(&bytes).map_err(|_|"invalid");
+            return packs::compact(&provider,&dataset,&site_id,&token);
         }
         let report = |e| if matches!(e,Error::Transport) {progress.error()} else {status(e)};
         let mut file_summary=String::new();
@@ -300,7 +302,6 @@ pub(crate) async fn manual_sync(
             if usage["percent"]!=limit{return Err("policy")}
             let pending=attachments::required(&store,&provider,&dataset)?;
             if pending>0 && usage["used"].as_u64().ok_or("metrics")?.saturating_add(pending)>limit*100_000_000{
-                attachments::clean(&store,&provider,&dataset)?;
                 return Err("capacity")
             }
             let n=attachments::exchange(&store,&provider,&dataset,true)?;
@@ -312,7 +313,7 @@ pub(crate) async fn manual_sync(
                 transfer::Outcome::Empty => ("empty", 0),
                 transfer::Outcome::DownloadRequired => return Err("download"),
                 transfer::Outcome::Unconfirmed => return Err(match progress.error() {
-                    "capacity"=>{if !legacy {attachments::clean(&store,&provider,&dataset)?;} "capacity"},"metrics"=>"metrics",_=>"pending"
+                    "capacity"=>"capacity","metrics"=>"metrics",_=>"pending"
                 }),
             }
         } else {

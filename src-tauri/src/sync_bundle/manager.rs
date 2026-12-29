@@ -6,7 +6,8 @@ use crate::local_db::{LocalStore, SyncConnection, sync_store::Scope};
 use transfer::Outcome;
 
 // Identity comes from the authenticated provider, never from the upload request.
-pub(crate) trait Site: Provider {
+use crate::local_db::sync_provider::{Objects, Vectors};
+pub(crate) trait Site: Provider + Objects + Vectors {
     fn identity(&self) -> Result<(&str, &str), Error>;
     fn ready(&self) -> bool;
 }
@@ -304,6 +305,56 @@ pub(crate) fn release_replay(
     recovery::recover_prefix(store, &s.endpoint, site, &s.dataset, true)
 }
 
+pub(crate) fn checkpoint(store: &LocalStore, id: &str, site: &impl Site) -> Result<usize, Error> {
+    let s = source(store, Some(id))?;
+    verify(store, &s, site)?;
+    let head = site
+        .head(&s.dataset)
+        .map_err(|_| Error::Transport)?
+        .ok_or(Error::Invalid)?;
+    let data = download::build_checkpoint(site, &s.dataset, &head)?;
+    verify(store, &s, site)?;
+    site.publish_checkpoint(&s.dataset, &head, &data)
+        .map_err(|_| Error::Transport)?;
+    Ok(data.len())
+}
+
+pub(crate) fn vectors_enabled(store: &LocalStore, id: &str) -> Result<bool, Error> {
+    Ok(lock(store)?
+        .prepare("SELECT 1 FROM sync_vector_sites WHERE connection_id=?")?
+        .exists([id])?)
+}
+pub(crate) fn set_vectors(store: &LocalStore, id: &str, enabled: bool) -> Result<(), Error> {
+    source(store, Some(id))?;
+    lock(store)?.execute(
+        if enabled {
+            "INSERT OR IGNORE INTO sync_vector_sites VALUES(?)"
+        } else {
+            "DELETE FROM sync_vector_sites WHERE connection_id=?"
+        },
+        [id],
+    )?;
+    Ok(())
+}
+
+fn fetch_missing(store: &LocalStore, site: &impl Site, dataset: &str) -> Result<(), Error> {
+    for f in store
+        .pending_files()
+        .map_err(|_| Error::Busy)?
+        .into_iter()
+        .filter(|f| f.state == "missing")
+    {
+        let data = site
+            .file(dataset, &f.key(), None)
+            .map_err(|_| Error::Transport)?;
+        store
+            .transfer_file(&f, Some(&data))
+            .map_err(|_| Error::Invalid)?;
+        store.file_done(&f).map_err(|_| Error::Busy)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn receive(
     store: &LocalStore,
     id: &str,
@@ -312,13 +363,19 @@ pub(crate) fn receive(
 ) -> Result<usize, Error> {
     let s = source(store, Some(id))?;
     verify(store, &s, site)?;
-    download::download(store, &s.endpoint, site, &s.dataset, choice)
+    let n = download::download(store, &s.endpoint, site, &s.dataset, choice)?;
+    fetch_missing(store, site, &s.dataset)?;
+    if vectors_enabled(store, id)? {
+        crate::manual_sync::vectors::run(store, site, &s.dataset, false);
+    }
+    Ok(n)
 }
 
 #[derive(Debug)]
 pub(crate) struct Report {
     pub id: String,
     pub received: usize,
+    pub vectors: String,
     pub outcome: Result<Outcome, Error>,
 }
 
@@ -337,6 +394,7 @@ pub(crate) fn batch<P: Site>(
     let mut blocked = false;
     for s in targets {
         let mut received = 0;
+        let mut vectors = String::new();
         let mut reviewing = false;
         let outcome = (|| {
             if blocked || cancelled() {
@@ -363,20 +421,59 @@ pub(crate) fn batch<P: Site>(
                 {
                     return Err(Error::Blocked("請先核對舊站版本鏈".into()));
                 }
-                // No simulation object store yet. Never report a metadata-only copy as complete.
-                if db.prepare("SELECT 1 FROM workspace_files WHERE deleted_at IS NULL
-                    UNION ALL SELECT 1 FROM sync_outbox WHERE resource_type='attachment_event'
-                    UNION ALL SELECT 1 FROM sync_replay WHERE json_extract(operation,'$.resourceType')='attachment_event'")?.exists([])?{
-                    return Err(Error::Unsupported)
+            }
+            if s.primary {
+                fetch_missing(store, site, &dataset)?;
+            }
+            if !s.primary {
+                let (cursor, pinned) = {
+                    let db = lock(store)?;
+                    let scope = Scope::open(&db, &dataset, &s.endpoint)?;
+                    (scope.progress(&db)?.cursor, scope.pending(&db)?.is_some())
+                };
+                if !pinned && site.head(&dataset).map_err(|_| Error::Transport)? != cursor {
+                    return Ok(Outcome::DownloadRequired);
                 }
             }
-            transfer::upload(store, &s.endpoint, site)
+            // A local transfer flag is never proof of delivery to another site.
+            for file in store.active_files().map_err(|_| Error::Busy)? {
+                if cancelled() {
+                    return Err(Error::Blocked("已取消".into()));
+                }
+                let bytes = store
+                    .transfer_file(&file, None)
+                    .map_err(|_| Error::Invalid)?;
+                let key = file.key();
+                if !site
+                    .has_file(&dataset, &key)
+                    .map_err(|_| Error::Transport)?
+                {
+                    site.file(&dataset, &key, Some(&bytes))
+                        .map_err(|_| Error::Transport)?;
+                }
+                if site
+                    .file(&dataset, &key, None)
+                    .map_err(|_| Error::Transport)?
+                    != bytes
+                {
+                    return Err(Error::Invalid);
+                }
+            }
+            verify(store, &s, site)?;
+            let result = transfer::upload(store, &s.endpoint, site)?;
+            if matches!(result, Outcome::Empty | Outcome::Uploaded(_))
+                && vectors_enabled(store, &s.connection_id)?
+            {
+                vectors = crate::manual_sync::vectors::run(store, site, &dataset, true);
+            }
+            Ok(result)
         })();
         blocked |= reviewing && !matches!(outcome, Err(Error::Transport));
         blocked |= s.primary && matches!(outcome, Ok(Outcome::DownloadRequired));
         reports.push(Report {
             id: s.connection_id,
             received,
+            vectors,
             outcome,
         });
     }
@@ -605,6 +702,13 @@ mod tests {
         assert!(send()[0].outcome.is_err());
         initialize(&cold, &aid, &sites[&aid]).unwrap();
         assert!(matches!(send()[0].outcome, Ok(Outcome::Uploaded(_))));
+        let backup = &sites[&bid];
+        assert!(checkpoint(&cold, &aid, backup).is_err());
+        let plan = backup.compact(&ds, None).unwrap();
+        assert!(backup.compact(&ds, Some("wrong")).is_err());
+        backup.compact(&ds, plan["token"].as_str()).unwrap();
+        checkpoint(&cold, &bid, backup).unwrap();
+        assert!(backup.publish_checkpoint(&ds, "0", b"stale").is_err());
         let copy = blank();
         download::download(&copy, "backup", &sites[&bid], &ds, None).unwrap();
         for table in [

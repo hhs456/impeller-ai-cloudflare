@@ -26,3 +26,8 @@ CREATE TABLE IF NOT EXISTS sync_bindings (
     account TEXT NOT NULL,
     authorized INTEGER NOT NULL CHECK(authorized IN (0,1))
 );
+
+-- Device preferences are deliberately absent from the portable archive.
+CREATE TABLE IF NOT EXISTS sync_vector_sites (
+    connection_id TEXT PRIMARY KEY REFERENCES sync_connections(connection_id) ON DELETE CASCADE
+);

@@ -220,6 +220,7 @@ mod tests {
             Some(&json!({"workspaceId":scope,"path":"marker.md","body":"test"}).to_string())).unwrap();
         let id = note["note"]["id"].as_str().unwrap();
         let config = crate::local_db::SyncSettings {
+            acceleration: true,
             origin:"test".into(), dataset:dataset.clone(), vectors:false, last_sync:None,
         };
         let path = format!("/api/workspaces/{scope}/note-markers");

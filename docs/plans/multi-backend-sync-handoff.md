@@ -1,10 +1,36 @@
 # Impeller AI 多後端統一手動同步架構與實作交接
 
-更新於 2026-12-29。完整目標見[多後端統一同步架構實作計畫](multi-backend-sync-plan.md)（原 PLAN.md）。本機 main 基準為 `060dfac`（0.3.4）。M1 已通過下列模擬 Provider 自動驗收。正式產品沿用單站 Cloudflare。兩份文件及新增原始碼尚未提交，另一個 checkout 不一定有這些檔案。
+更新於 2026-12-29。完整目標見[多後端統一同步架構實作計畫](multi-backend-sync-plan.md)（原 PLAN.md）。M1 本機提交為 `e4a80e1`，未推送或部署。M2 工作樹尚未提交、推送或部署。下方 M1 紀錄保留當時狀態。
+
+## M2 共用維護與隔離驗收（2026-12-29）
+
+### 操作及相容性
+
+- Windows、Android 共用頭像 → 同步設定 → 啟用雲端運算加速 → 儲存同步設定。既有設定缺欄位視為開啟，新連線預設關閉。設定只存在裝置的 sync_settings，以目前 Cloudflare 站的 origin、dataset 綁定。儲存與手動操作互斥，設定變更會清除原生整併預覽。切換不改連線 ID、游標、未決 manifest 或基準。正式入口仍只有原 Cloudflare 單站，新增真實多站是 M3。
+- **尚未部署新版 Worker**。加速開啟沿用 /compact、/fetch。關閉會先檢查 /head 的 localPacks=1，舊站提示升級或自行開啟加速，不自動切換。Worker CPU 可能計費。本機模式也有伺服器驗證成本，可能增加耗電與流量。每次只在使用者手動操作後連線。
+- 頭像 → 手動上傳 → 預覽雲端同步包整併 → 確認整併並回收舊物件。也可獨立建立雲端同步基準。兩模式均用 Rust 隔離重播已提交內容，沿用 32 MiB 限制與舊鏈。未上傳修改不在基準內，附件另取。保留 schema 12，匯出白名單不含裝置偏好、連線、憑證或向量快取。
+- 開發版多站同步演練 → 各站管理連線，可勾選同步語意向量、建立模擬站基準或預覽模擬站整併。模擬站使用獨立記憶體資料與原生確認，沒有真實帳號。附件與向量實際內容由合成測試覆蓋，介面樣本以筆記為主。
+- 核對 worker/capabilities.ts、worker/agent-operations.ts、native-tools、native-app-actions 和 Rust tool_dispatch。原生指引 sync.maintenance、sync.simulation 已更新。AI 只能引導維護、設定及選站，manual_sync 核准後僅開啟視窗。無代按、無背景同步、無模型呼叫。
+
+### 程式碼與復原
+
+- sync_bundle/history_pack.rs、manual_sync/packs.rs 和 worker/history-pack.ts 沿用 Gzip、原始雜湊及 offset。/pack-plan 只傳選中列與來源 ETag。Rust 最多 24 包合計 4 MiB，重算索引增量及節省量，確認時重新取包。/raw 回傳原物件或整併包與 x-pack-entry，Rust 核對游標、整包與切片摘要，限制解壓大小。
+- /pack-submit 只接收候選 Gzip 與來源版本。Worker 依現有完整索引自行選列、驗證切片、節省量、容量及物件回讀，保留 baseline。條件寫入並讀回索引後才透過原容量佇列核對引用、回收原物件。競爭須重新預覽。若本機提交回應遺失，依 /pack-receipt 核對各游標的 pack，再讀回首包，回收狀態另標未知。中斷可能留下未引用候選或未回收原件，占用容量，不主動清桶。
+- sync_provider.rs 提供 Objects、Vectors 契約及模擬儲存。manager.rs 依站核對身分、授權、版本，逐站建立基準、處理附件與向量。先確認有效附件可回讀才送出中繼資料，下載缺件可重試。模擬站保留舊物件，不自動清除。正式單站附件新增回讀，未決傳輸、附件或工作區尚待傳、多站或重播尚存時保守延後回收。容量不足時不提前刪檔，可能需另行處理容量。向量是選配快取，缺件不自動產生 embedding。
+
+### 已驗證
+
+- src-tauri 下 cargo test --offline --lib -- sync_ manual_sync backup::archive history_roundtrip lost_reply attachment_round_trip --skip sync_pack_measurement --test-threads=1，67 通過，1 略過（桌面 WebView2）。另跑 sync_pack_measurement 及新增的 sync_local_pack_lost_response_and_mode_switch，各 1 通過。涵蓋舊設定及未決封包切換、舊 Worker 明確拒絕、本機 HTTP 開→關→開、遺失回應核對、預覽重用拒絕、損毀與解壓上限、舊裝置追趕、兩站附件失敗補傳及逐站空白基準還原、兩站向量與中斷續傳。沿用 M1 資料列和備份檢查，未逐欄比對整庫。
+- tsc -b --pretty false 通過。Vitest storage-budget、native-guide、native-coverage、native-agent 共 42 通過。補充基準保留及兩平台指引斷言後複核 storage-budget、native-guide 與 TypeScript 通過。隔離 Worker 接收 Rust 產生的固定樣本，涵蓋過時來源、壞包、候選已寫但發布中斷、重試、舊版讀取及基準指標。Rust HTTP 測試與 Worker 記憶體測試分開執行。
+- Windows debug 單次合成量測，兩組測試同程序取樣尖峰工作集 21,868,544 bytes（含測試框架）。重複文字 3,300,000 → 9,659 bytes，編碼含建列及校驗約 220 ms，往返約 333 ms。已 Gzip 的合成資料 1,048,764 → 1,048,952 bytes，約 296 / 366 ms，重壓無益。實際附件獨立傳送，不重壓。按協定估算文字例預覽及確認兩次取回原包共 6,600,000 bytes，再傳候選 9,659 bytes，未計標頭、索引、回執及底層傳輸壓縮。相同整併包的不同切片可能重複下載。非實網流量或手機效能數據。
+
+### 未驗證與後續
+
+- 未安裝相依、未接觸正式資料、真實 R2、模型、付費服務、keyring，未打包、部署或實機操作。Windows WebView、Android、跨裝置、正式 Worker CPU 與記憶體限制、實際費用與網路流量仍需授權後使用隔離站驗收。M3 再接入多條真實連線，驗證分站憑證、容量及權限、刪除與保留策略。不可將演練當成真實備援。
 
 ## M1 收尾與驗收（2026-12-29）
 
-依完整計畫第七節，M1 的交付範圍是同類模擬 Provider 與既有單站 R2 相容。以下為最新狀態，第一輪及 060dfac 對照表保留作歷史參考。尚未提交、推送或部署。
+依完整計畫第七節，M1 的交付範圍是同類模擬 Provider 與既有單站 R2 相容。以下為 M1 驗收紀錄，第一輪及 060dfac 對照表保留作歷史參考。
 
 ### 操作入口與複驗方式
 

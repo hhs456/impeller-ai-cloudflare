@@ -37,6 +37,7 @@ pub(crate) async fn save_sync_settings(
     dataset: String,
     token: String,
     vectors: Option<bool>,
+    acceleration: Option<bool>,
 ) -> Result<(), &'static str> {
     validate(&origin, &dataset, &token)?;
     tauri::async_runtime::spawn_blocking(move || {
@@ -47,10 +48,12 @@ pub(crate) async fn save_sync_settings(
         if !store.endpoint_allowed(&origin)? {
             return Err("scope");
         }
-        let last_sync = store
+        let previous = store
             .sync_settings()?
-            .filter(|s| s.origin == origin && s.dataset == dataset)
-            .and_then(|s| s.last_sync);
+            .filter(|s| s.origin == origin && s.dataset == dataset);
+        let last_sync = previous.as_ref().and_then(|s| s.last_sync);
+        let acceleration = acceleration.unwrap_or_else(||previous.is_some_and(|s|s.acceleration));
+        super::invalidate_preview()?;
         let keyring = app.keyring();
         let key = account(&origin, &dataset);
         if token.is_empty() {
@@ -68,6 +71,7 @@ pub(crate) async fn save_sync_settings(
         store.put_sync_settings(&SyncSettings {
             origin,
             dataset,
+            acceleration,
             vectors: vectors.unwrap_or(false),
             last_sync,
         })

@@ -52,6 +52,8 @@ fn map_legacy(db: &Connection, config: &SyncSettings) -> rusqlite::Result<()> {
     Ok(())
 }
 
+fn legacy_acceleration() -> bool { true }
+
 impl LocalStore {
     pub(crate) fn sync_connections(&self) -> Result<Vec<SyncConnection>, &'static str> {
         let db = self.connection.lock().map_err(|_| "busy")?;
@@ -114,6 +116,8 @@ impl LocalStore {
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SyncSettings {
+    #[serde(default = "legacy_acceleration")]
+    pub acceleration: bool,
     pub origin: String,
     pub dataset: String,
     #[serde(default)]
@@ -188,6 +192,7 @@ fn sync_settings_survive_reopen() {
         assert!(store.sync_settings().unwrap().is_none());
         store
             .put_sync_settings(&SyncSettings {
+                acceleration: false,
                 origin: "https://sync.invalid".into(),
                 dataset: "demo".into(),
                 vectors: true,
@@ -201,6 +206,7 @@ fn sync_settings_survive_reopen() {
         .unwrap()
         .unwrap();
     assert!(config.vectors);
+    assert!(!config.acceleration);
     assert_eq!(config.origin, "https://sync.invalid");
     assert_eq!(config.dataset, "demo");
     assert_eq!(config.last_sync, Some(123));
@@ -226,6 +232,13 @@ fn sync_legacy_pending_migration() {
     drop(store);
     let store = open();
     let id = store.sync_connections().unwrap().remove(0).connection_id;
+    let mut config=store.sync_settings().unwrap().unwrap();
+    assert!(config.acceleration);
+    for enabled in [false,true] {
+        config.acceleration=enabled;
+        store.put_sync_settings(&config).unwrap();
+        assert_eq!(store.sync_settings().unwrap().unwrap().acceleration,enabled);
+    }
     let db = store.connection.lock().unwrap();
     let after = sync_bundle::prepare(&db, origin, None).unwrap().unwrap();
     assert_eq!(before.manifest, after.manifest);

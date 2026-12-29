@@ -37,6 +37,7 @@ impl futures_core::Stream for Upload {
 pub(super) struct Worker {
     pub progress: Arc<Progress>,
     pub upload: bool,
+    pub acceleration: bool,
     pub revision: u64,
     pub origin: Url,
     pub token: String,
@@ -58,6 +59,7 @@ impl Worker {
                         .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') => {}
             _ => return Err("transport"),
         }
+        if !self.acceleration && head["localPacks"] != 1 {return Err("packs")}
         if head["protocol"] == 2 {
             return Ok(false);
         }
@@ -89,8 +91,8 @@ impl Worker {
         let p = &self.progress;
         let vector = path == "vectors/object";
         let attachment = path == "files/object";
-        let payload = attachment || vector || path == "fetch" || path == "commit" || path=="checkpoint";
-        let can_cancel = path != "receipt" && !(self.upload && path == "fetch");
+        let payload = attachment || vector || matches!(path,"fetch"|"raw"|"pack-submit") || path == "commit" || path=="checkpoint";
+        let can_cancel = path != "receipt" && !(self.upload && matches!(path,"fetch"|"raw"));
         let phase = match path {
             "files/check" => "核對已上傳檔案",
             "files/object" if body.is_some() => "上傳工作區檔案",
@@ -99,6 +101,10 @@ impl Worker {
             "window"|"window-all"=>"檢查同步進度",
             "checkpoint" if body.is_some()=>"發布同步基準",
             "checkpoint"=>"下載同步基準",
+            "pack-receipt" => "核對整併回執",
+            "pack-plan" => "取得整併範圍",
+            "pack-submit" => "上傳整併包",
+            "raw" => "下載原始同步資料",
             "compact" => "整併雲端同步包",
             "policy" => "確認雲端容量政策",
             "usage" => "查詢雲端容量",
@@ -130,7 +136,7 @@ impl Worker {
             path
         });
         url.query_pairs_mut().append_pair("dataset", dataset);
-        if let Some(id) = id && path!="compact" {
+        if let Some(id) = id && !matches!(path,"compact"|"pack-submit") {
             url.query_pairs_mut().append_pair("id", id);
         }
         let request = if path == "files/delete" {
@@ -153,6 +159,7 @@ impl Worker {
                 url.query_pairs_mut().append_pair("parent", p);
             }
             let mut post = self.client.post(url);
+            if path=="pack-submit"{post=post.header("x-source-version",id.ok_or(())?);}
             if path=="checkpoint"{
                 post=post.header("x-confirm-checkpoint",id.ok_or(())?)
                     .header("x-checkpoint-sha256",format!("{:x}",Sha256::digest(data)));
@@ -174,6 +181,10 @@ impl Worker {
                     .map_err(|_| ())?;
                 if matches!(path,"vectors/check"|"window"|"window-all") && matches!(response.status().as_u16(), 400 | 404) {
                     return Ok(None);
+                }
+                if matches!(path,"pack-submit"|"compact") && matches!(response.status().as_u16(),409|412) {
+                    p.fail("stalePack");
+                    return Err(())
                 }
                 if response.status().as_u16() == 409 && path == "commit" {
                     return Ok(None);
@@ -206,7 +217,11 @@ impl Worker {
                     1024 * 1024
                 } else if path=="checkpoint" && body.is_none(){
                     32*1024*1024
-                } else if path == "fetch" {
+                } else if path=="pack-plan" {
+                    16384
+                } else if path=="raw" && response.headers().contains_key("x-pack-entry") {
+                    4*1024*1024
+                } else if matches!(path,"fetch"|"raw") {
                     64 * 1024 * 1024
                 } else {
                     1024
@@ -227,7 +242,13 @@ impl Worker {
                 if payload {
                     p.phase("驗證傳輸結果", None, can_cancel)?;
                 }
-                if (path == "fetch" || (path=="checkpoint" && body.is_none()))
+                if path=="raw" && let Some(meta)=response.headers().get("x-pack-entry"){
+                    use crate::local_db::sync_bundle::history_pack::{Decoded,Entry};
+                    let entry:Entry=serde_json::from_slice(meta.as_bytes()).map_err(|_|())?;
+                    if Some(entry.id.as_str())!=id{return Err(())}
+                    let pack=Decoded::open(&out,entry.pack.as_deref().ok_or(())?).map_err(|_|())?;
+                    out=pack.bundle(&entry).map_err(|_|())?.to_vec();
+                } else if (matches!(path,"fetch"|"raw") || (path=="checkpoint" && body.is_none()))
                     && response
                         .headers()
                         .get("x-bundle-sha256")
@@ -287,7 +308,7 @@ impl Provider for Worker {
         self.cursor("head", dataset, None)
     }
     fn fetch(&self, dataset: &str, cursor: &str) -> Result<Vec<u8>, ()> {
-        self.request("fetch", dataset, Some(cursor), None)?
+        self.request(if self.acceleration {"fetch"} else {"raw"}, dataset, Some(cursor), None)?
             .ok_or(())
     }
     fn commit(
@@ -321,6 +342,9 @@ mod tests {
     use std::io::{Read, Write};
 
     fn probe(head: &'static str, usage: u16, body: &'static str) -> Result<bool, &'static str> {
+        probe_mode(head,usage,body,true)
+    }
+    fn probe_mode(head:&'static str,usage:u16,body:&'static str,acceleration:bool)->Result<bool,&'static str>{
         let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let origin = Url::parse(&format!("http://{}", socket.local_addr().unwrap())).unwrap();
         std::thread::spawn(move || {
@@ -339,6 +363,7 @@ mod tests {
             origin,
             token: "synthetic".into(),
             upload: true,
+            acceleration,
             revision: 0,
             progress: Progress::start("test".into(), "site".into()),
             client: Client::builder()
@@ -353,6 +378,8 @@ mod tests {
     #[test]
     fn legacy_requires_valid_head_and_absent_usage() {
         let old = r#"{"cursor":null}"#;
+        assert_eq!(probe_mode(r#"{"cursor":null,"protocol":2}"#,404,"",false),Err("packs"));
+        assert_eq!(probe_mode(r#"{"cursor":null,"protocol":2,"localPacks":1}"#,404,"",false),Ok(false));
         for code in [400, 404] {
             assert_eq!(probe(old, code, ""), Ok(true));
         }
@@ -362,5 +389,21 @@ mod tests {
         assert!(probe(old, 404, "gateway error").is_err());
         assert!(probe("{}", 404, "").is_err());
         assert_eq!(probe(r#"{"cursor":null,"protocol":2}"#, 404, ""), Ok(false));
+    }
+}
+
+impl crate::local_db::sync_provider::Objects for Worker {
+    fn has_file(&self,dataset:&str,key:&str)->Result<bool,()>{
+        let raw=self.request("files/check",dataset,Some(key),None)?.ok_or(())?;
+        serde_json::from_slice::<serde_json::Value>(&raw).map_err(|_|())?["present"].as_bool().ok_or(())
+    }
+    fn file(&self,dataset:&str,key:&str,bytes:Option<&[u8]>)->Result<Vec<u8>,()>{
+        self.request("files/object",dataset,Some(key),bytes.map(|b|(b,None)))?.ok_or(())
+    }
+    fn publish_checkpoint(&self,dataset:&str,head:&str,data:&[u8])->Result<(),()>{
+        let reply=self.request("checkpoint",dataset,Some(head),Some((data,None)))?.ok_or(())?;
+        let ack:serde_json::Value=serde_json::from_slice(&reply).map_err(|_|())?;
+        if ack["cursor"]!=head || ack["hash"]!=format!("{:x}",Sha256::digest(data)){return Err(())}
+        Ok(())
     }
 }

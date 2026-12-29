@@ -1,4 +1,5 @@
 use super::{LocalStore, worker::Worker};
+use crate::local_db::sync_provider::Objects;
 pub(super) fn clean(
     store: &LocalStore,
     worker: &Worker,
@@ -9,6 +10,9 @@ pub(super) fn clean(
         .into_iter()
         .filter(|f| matches!(f.state.as_str(), "delete" | "orphan"))
     {
+        if !store.can_retire_file(&file)? {
+            continue;
+        }
         store.transfer_file(&file, None).map_err(|_| "storage")?;
         worker
             .request("files/delete", dataset, Some(&file.key()), None)
@@ -29,13 +33,16 @@ pub(super) fn required(
         .into_iter()
         .filter(|f| f.state == "local")
     {
-        let response = worker
-            .request("files/check", dataset, Some(&file.key()), None)
+        if worker
+            .has_file(dataset, &file.key())
             .map_err(|_| worker.progress.error())?
-            .ok_or("transport")?;
-        let value: serde_json::Value =
-            serde_json::from_slice(&response).map_err(|_| "transport")?;
-        if value["present"].as_bool().ok_or("transport")? {
+        {
+            let bytes = worker
+                .file(dataset, &file.key(), None)
+                .map_err(|_| worker.progress.error())?;
+            if bytes != store.transfer_file(&file, None).map_err(|_| "invalid")? {
+                return Err("invalid");
+            }
             store.file_done(&file)?;
         } else {
             bytes = bytes.checked_add(file.size).ok_or("capacity")?;
@@ -68,16 +75,13 @@ pub(super) fn exchange(
         match (upload, f.state.as_str()) {
             (true, "local") => {
                 let b = store.transfer_file(&f, None).map_err(|_| "invalid")?;
-                worker
-                    .request("files/object", dataset, Some(&key), Some((&b, None)))
-                    .map_err(|_| error())?
-                    .ok_or("transport")?;
+                worker.file(dataset, &key, Some(&b)).map_err(|_| error())?;
+                if worker.file(dataset, &key, None).map_err(|_| error())? != b {
+                    return Err("invalid");
+                }
             }
             (false, "missing") => {
-                let bytes = worker
-                    .request("files/object", dataset, Some(&key), None)
-                    .map_err(|_| error())?
-                    .ok_or("transport")?;
+                let bytes = worker.file(dataset, &key, None).map_err(|_| error())?;
                 store
                     .transfer_file(&f, Some(&bytes))
                     .map_err(|_| "invalid")?;

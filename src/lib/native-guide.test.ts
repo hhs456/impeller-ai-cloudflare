@@ -24,6 +24,8 @@ it("你能做什麼：只依本輪工具、設定和錨定", () => {
   expect(mode("web.search", { tavilyConfigured: true })).toBe("需確認後執行");
   expect(mode("notes.propose-edit")).toBe("目前不可用");
   expect(mode("notes.propose-edit", { conversation: { note_id: "a", notes_enabled: 1 } })).toBe("需確認後執行");
+  expect(mode("sync.maintenance")).toBe("僅能引導");
+  expect(mode("sync.maintenance", { availableTools: [] })).toBe("僅能引導");
   expect(mode("files.import")).toBe("目前不可用");
 });
 
@@ -35,6 +37,11 @@ it("怎麼做：離線查閱兩平台所有指南，保留共用工具覆蓋", (
   }
   for (const tool of Object.keys(TOOL_CATALOG)) {
     expect(nativeCatalog.some(op => op.toolName === tool), tool).toBe(true);
+  }
+  const maintenance=lookupNative("雲端運算加速").find(op=>op.id==="sync.maintenance");
+  for(const steps of [maintenance?.desktop,maintenance?.android]){
+    expect(steps).toContain("啟用雲端運算加速");
+    expect(steps).toContain("新版 Worker");
   }
   expect(nativeGuide("如何備份", state).operations.some(op => op.id === "data.backup")).toBe(true);
 });

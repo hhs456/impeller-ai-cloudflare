@@ -12,6 +12,17 @@ pub(crate) struct Window {
     pub checkpoint: Option<(String, Vec<u8>)>,
 }
 
+pub(crate) trait Vectors {
+    fn check(&self, dataset: &str, keys: &[&str]) -> Result<Option<Vec<bool>>, ()>;
+    fn object(&self, dataset: &str, key: &str, bytes: Option<&[u8]>) -> Result<Vec<u8>, ()>;
+}
+
+pub(crate) trait Objects {
+    fn has_file(&self, dataset: &str, key: &str) -> Result<bool, ()>;
+    fn file(&self, dataset: &str, key: &str, bytes: Option<&[u8]>) -> Result<Vec<u8>, ()>;
+    fn publish_checkpoint(&self, dataset: &str, head: &str, data: &[u8]) -> Result<(), ()>;
+}
+
 pub(crate) trait Provider {
     fn window(
         &self,
@@ -47,6 +58,7 @@ pub(crate) mod fake {
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum Fault {
+        Object,
         Head,
         Fetch,
         Commit,
@@ -57,6 +69,10 @@ pub(crate) mod fake {
     #[derive(Default)]
     struct State {
         fault: Option<Fault>,
+        packed: std::collections::HashMap<String, super::super::sync_bundle::history_pack::Entry>,
+        packs: std::collections::HashMap<String, Vec<u8>>,
+        files: std::collections::HashMap<String, Vec<u8>>,
+        vectors: std::collections::HashMap<String, Vec<u8>>,
         chain: Vec<(String, Vec<u8>)>,
         checkpoint: Option<(String, Vec<u8>)>,
     }
@@ -83,6 +99,60 @@ pub(crate) mod fake {
                 location: location.into(),
                 ..Self::new(dataset)
             }
+        }
+        pub fn compact(
+            &self,
+            dataset: &str,
+            expected: Option<&str>,
+        ) -> Result<serde_json::Value, ()> {
+            use super::super::sync_bundle::history_pack::{Decoded, Entry, build};
+            use sha2::{Digest, Sha256};
+            let mut s = self.access(dataset, Fault::Fetch).map_err(|_| ())?;
+            let chain: Vec<_> = s
+                .chain
+                .iter()
+                .enumerate()
+                .filter(|(_, (_, data))| !data.is_empty())
+                .map(|(i, (_, data))| Entry {
+                    id: (i + 1).to_string(),
+                    hash: format!("{:x}", Sha256::digest(data)),
+                    size: data.len(),
+                    pack: None,
+                    offset: None,
+                })
+                .collect();
+            let Some(c) = build(&chain, |e| {
+                Ok(s.chain[e.id.parse::<usize>().unwrap() - 1].1.clone())
+            })
+            .map_err(|_| ())?
+            else {
+                return Err(());
+            };
+            let hash = c.entries[0].pack.clone().ok_or(())?;
+            let token = format!(
+                "{:x}",
+                Sha256::digest(
+                    serde_json::to_vec(&(&self.location, dataset, s.chain.len(), &c.entries))
+                        .map_err(|_| ())?
+                )
+            );
+            let preview = serde_json::json!({"token":token,"before":c.before,"after":c.after,"count":c.entries.len()});
+            if let Some(proof) = expected {
+                if proof != token || c.after >= c.before {
+                    return Err(());
+                }
+                let decoded = Decoded::open(&c.bytes, &hash).map_err(|_| ())?;
+                for e in &c.entries {
+                    decoded.bundle(e).map_err(|_| ())?;
+                }
+                s.packs.insert(hash, c.bytes);
+                for e in c.entries {
+                    let i = e.id.parse::<usize>().unwrap() - 1;
+                    s.packed.insert(e.id.clone(), e);
+                    s.chain[i].1 = Vec::new();
+                }
+            }
+            Ok(preview)
         }
         pub fn publish(&self, at: String, raw: Vec<u8>) {
             self.state.lock().unwrap().checkpoint = Some((at, raw));
@@ -113,6 +183,50 @@ pub(crate) mod fake {
         }
         fn ready(&self) -> bool {
             !self.account.is_empty() && !self.location.is_empty()
+        }
+    }
+
+    impl Objects for Remote {
+        fn has_file(&self, dataset: &str, key: &str) -> Result<bool, ()> {
+            Ok(self
+                .access(dataset, Fault::Object)
+                .map_err(|_| ())?
+                .files
+                .contains_key(key))
+        }
+        fn file(&self, dataset: &str, key: &str, bytes: Option<&[u8]>) -> Result<Vec<u8>, ()> {
+            let mut s = self.access(dataset, Fault::Object).map_err(|_| ())?;
+            if let Some(data) = bytes {
+                s.files.entry(key.into()).or_insert_with(|| data.to_vec());
+                return Ok(Vec::new());
+            }
+            s.files.get(key).cloned().ok_or(())
+        }
+        fn publish_checkpoint(&self, dataset: &str, head: &str, data: &[u8]) -> Result<(), ()> {
+            let mut s = self.access(dataset, Fault::Commit).map_err(|_| ())?;
+            if s.chain.is_empty()
+                || head != s.chain.len().to_string()
+                || data.len() > 32 * 1024 * 1024
+            {
+                return Err(());
+            }
+            s.checkpoint = Some((head.into(), data.to_vec()));
+            Ok(())
+        }
+    }
+    impl Vectors for Remote {
+        fn check(&self, dataset: &str, keys: &[&str]) -> Result<Option<Vec<bool>>, ()> {
+            let s = self.access(dataset, Fault::Object).map_err(|_| ())?;
+            Ok(Some(
+                keys.iter().map(|k| s.vectors.contains_key(*k)).collect(),
+            ))
+        }
+        fn object(&self, dataset: &str, key: &str, bytes: Option<&[u8]>) -> Result<Vec<u8>, ()> {
+            let mut s = self.access(dataset, Fault::Object).map_err(|_| ())?;
+            if let Some(data) = bytes {
+                s.vectors.insert(key.into(), data.to_vec());
+            }
+            s.vectors.get(key).cloned().ok_or(())
         }
     }
 
@@ -150,6 +264,13 @@ pub(crate) mod fake {
         }
         fn fetch(&self, dataset: &str, cursor: &str) -> Result<Vec<u8>, Self::Error> {
             let s = self.access(dataset, Fault::Fetch)?;
+            if let Some(e) = s.packed.get(cursor) {
+                let hash = e.pack.as_ref().ok_or("missing hash")?;
+                let data = s.packs.get(hash).ok_or("missing pack")?;
+                let decoded = super::super::sync_bundle::history_pack::Decoded::open(data, hash)
+                    .map_err(|_| "corrupt")?;
+                return decoded.bundle(e).map(|b| b.to_vec()).map_err(|_| "invalid");
+            }
             s.chain
                 .iter()
                 .enumerate()

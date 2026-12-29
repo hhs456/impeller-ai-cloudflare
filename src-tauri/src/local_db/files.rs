@@ -375,6 +375,45 @@ pub(crate) async fn export_file(
 mod tests {
     use super::*;
     #[test]
+    fn sync_attachment_sites(){
+        use crate::local_db::{sync_bundle::manager,sync_provider::{Provider,fake::{Remote,Fault}}};
+        let dir=std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir(&dir).unwrap();
+        let root=dir.join("source.db");
+        let store=LocalStore::open(&root).unwrap();
+        let ds=store.sync_identity().unwrap();
+        let w=store.request("/api/workspaces","POST",Some(r#"{"name":"Test"}"#)).body["workspace"]["id"].as_str().unwrap().to_string();
+        let c=store.request("/api/conversations","POST",Some(&json!({"workspaceId":w}).to_string())).body["conversation"]["id"].as_str().unwrap().to_string();
+        let fid=insert(&store.connection.lock().unwrap(),&root,Import{workspace:w.clone(),conversation:c,name:"test.md".into(),count:1},b"abc").unwrap();
+        let a=Remote::at(&ds,"user","A");
+        let b=Remote::at(&ds,"user","B");
+        let ids=[manager::register(&store,&a,"A").unwrap(),manager::register(&store,&b,"B").unwrap()];
+        let sites=std::collections::HashMap::from([(ids[0].clone(),a),(ids[1].clone(),b)]);
+        let send=|ids:&[String]|manager::batch(&store,ids,&sites,||false,|_|{}).unwrap();
+        sites[&ids[1]].fail_once(Fault::Object);
+        let results=send(&ids);
+        assert!(results[0].outcome.is_ok() && results[1].outcome.is_err());
+        assert!(sites[&ids[1]].head(&ds).unwrap().is_none());
+        assert!(send(&ids[1..])[0].outcome.is_ok());
+        for id in &ids{
+            let site=&sites[id];
+            manager::checkpoint(&store,id,site).unwrap();
+            let dest=dir.join(id);
+            fs::create_dir(&dest).unwrap();
+            let path_db=dest.join("db");
+            let target=LocalStore::open(&path_db).unwrap();
+            let endpoint=if id==&ids[0] {"A"} else {"B"};
+            crate::local_db::sync_bundle::download::download(&target,endpoint,site,&ds,None).unwrap();
+            let key=manager::register(&target,site,endpoint).unwrap();
+            site.fail_once(Fault::Object);
+            assert!(manager::receive(&target,&key,site,None).is_err());
+            manager::receive(&target,&key,site,None).unwrap();
+            assert_eq!(fs::read(path(&path_db,&w,&fid).unwrap()).unwrap(),b"abc");
+        }
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
     fn attachment_round_trip() {
         use crate::local_db::{
             sync_bundle::{download, transfer},
@@ -724,9 +763,25 @@ impl LocalStore {
             .as_u64()
             .ok_or("storage")
     }
+    // Do not retire an object while deletion may still be queued, or a
+    // second endpoint depends on it. No filesystem or network I/O under lock.
+    pub(crate) fn can_retire_file(&self,file:&PendingFile)->std::result::Result<bool,&'static str>{
+        let db=self.connection.lock().map_err(|_|"busy")?;
+        db.query_row("SELECT NOT EXISTS(SELECT 1 FROM workspace_files WHERE id=? AND deleted_at IS NULL)
+            AND NOT EXISTS(SELECT 1 FROM sync_pending)
+            AND NOT EXISTS(SELECT 1 FROM sync_outbox WHERE resource_type='attachment_event' OR resource_type='workspace')
+            AND (SELECT count(*) FROM sync_connections)=1
+            AND NOT EXISTS(SELECT 1 FROM sync_replay)",[&file.id],|r|r.get(0)).map_err(|_|"storage")
+    }
+    pub(crate) fn active_files(&self) -> std::result::Result<Vec<PendingFile>, &'static str> {
+        self.list_transfer_files(true)
+    }
     pub(crate) fn pending_files(&self) -> std::result::Result<Vec<PendingFile>, &'static str> {
+        self.list_transfer_files(false)
+    }
+    fn list_transfer_files(&self, active:bool) -> std::result::Result<Vec<PendingFile>, &'static str> {
         let db = self.connection.lock().map_err(|_| "busy")?;
-        let mut stmt=db.prepare("SELECT f.workspace_id,f.id,f.sha256,f.size_bytes,s.state,f.display_name,f.mime_type FROM workspace_files f JOIN local_file_state s ON s.file_id=f.id WHERE s.state IN ('local','missing','delete','cleanup') UNION ALL SELECT workspace_id,file_id,sha256,0,'orphan','','' FROM orphan_files").map_err(|_|"storage")?;
+        let mut stmt=db.prepare(if active {"SELECT f.workspace_id,f.id,f.sha256,f.size_bytes,coalesce(s.state,'ready'),f.display_name,f.mime_type FROM workspace_files f LEFT JOIN local_file_state s ON s.file_id=f.id WHERE f.deleted_at IS NULL"}else{"SELECT f.workspace_id,f.id,f.sha256,f.size_bytes,s.state,f.display_name,f.mime_type FROM workspace_files f JOIN local_file_state s ON s.file_id=f.id WHERE s.state IN ('local','missing','delete','cleanup') UNION ALL SELECT workspace_id,file_id,sha256,0,'orphan','','' FROM orphan_files"}).map_err(|_|"storage")?;
         stmt.query_map([], |r| {
             Ok(PendingFile {
                 workspace: r.get(0)?,

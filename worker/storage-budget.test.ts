@@ -153,3 +153,50 @@ it("bounds catch-up pages by cursor, size and operation budget without splitting
   expect(await page(null)).toMatchObject({through:"1"});
   expect(await page("1")).toMatchObject({through:"2"});
 });
+
+it("publishes Rust gzip conditionally and serves both device modes",async()=>{
+  const token="r".repeat(43);
+  const {env:base,objects}=testBudget();
+  const env={...base,DEVICE_TOKENS:token,DATASET:"test"};
+  const call=(path:string,body?:Uint8Array<ArrayBuffer>,version="")=>worker.fetch(new Request("https://sync.invalid/"+path,{
+    method:body?"POST":"GET",body,headers:{authorization:"Bearer "+token,"x-source-version":version,...(body?{"content-length":String(body.length)}:{})}
+  }),env);
+  const source="hello".repeat(500);
+  expect((await call("commit?dataset=test&id=a",new TextEncoder().encode(source))).ok).toBe(true);
+  expect(await (await call("head?dataset=test")).json()).toMatchObject({localPacks:1});
+  const baseline=new TextEncoder().encode(JSON.stringify({version:1,dataset:"test",cursor:"a",rows:[]}));
+  const hash=Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",baseline)),x=>x.toString(16).padStart(2,"0")).join("");
+  const published=await worker.fetch(new Request("https://sync.invalid/checkpoint?dataset=test&id=a",{
+    method:"POST",body:baseline,headers:{authorization:"Bearer "+token,"content-length":String(baseline.length),
+      "x-confirm-checkpoint":"a","x-checkpoint-sha256":hash}
+  }),env);
+  expect(published.ok).toBe(true);
+  const {etag,entries}=await (await call("pack-plan?dataset=test")).json() as {etag:string;entries:{hash:string}[]};
+  // Rust history_pack::build over the source above.
+  const bytes=new Uint8Array([31,139,8,0,0,0,0,0,0,255,237,196,177,9,0,0,8,3,176,107,133,14,5,255,223,188,67,200,146,76,187,1,0,0,192,39,14,198,244,33,17,196,9,0,0]);
+  const submit="pack-submit?dataset=test";
+  expect((await call(submit,bytes,"stale")).status).toBe(409);
+  expect((await call(submit,bytes.slice(1),etag)).status).toBe(400);
+  expect(objects.has("v1/test/"+entries[0].hash)).toBe(true);
+  // Simulate an interrupted publication after persisting the candidate.
+  const put=env.SYNC.put.bind(env.SYNC);
+  env.SYNC.put=(async(key:string,...rest:unknown[])=>{
+    if(key.endsWith("/chain")) throw Error("interrupted");
+    return Reflect.apply(put,env.SYNC,[key,...rest]);
+  }) as R2Bucket["put"];
+  expect((await call(submit,bytes,etag)).status).toBe(503);
+  expect(await (await call("fetch?dataset=test&id=a")).text()).toBe(source);
+  expect(objects.has("v1/test/"+entries[0].hash)).toBe(true);
+  env.SYNC.put=put;
+  expect((await call(submit,bytes,etag)).ok).toBe(true);
+  expect((await call(submit,bytes,etag)).status).toBe(409);
+  expect(await (await call("fetch?dataset=test&id=a")).text()).toBe(source);
+  expect(await (await call("window?dataset=test")).json()).toMatchObject({baseline:"a"});
+  expect(new Uint8Array(await (await call("checkpoint?dataset=test&id=a")).arrayBuffer())).toEqual(baseline);
+  const raw=await call("raw?dataset=test&id=a");
+  expect(JSON.parse(raw.headers.get("x-pack-entry")!)).toMatchObject({id:"a",offset:0,size:2500});
+  expect(new Uint8Array(await raw.arrayBuffer())).toEqual(bytes);
+  expect(await (await call("pack-receipt?dataset=test&id=a")).json()).toMatchObject({pack:JSON.parse(raw.headers.get("x-pack-entry")!).pack});
+  expect(await (await call("receipt?dataset=test&id=a")).json()).toMatchObject({cursor:"a"});
+  expect(await (await call("fetch?dataset=test&id=a")).text()).toBe(source);
+});

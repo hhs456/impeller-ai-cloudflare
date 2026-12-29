@@ -7,6 +7,8 @@ pub(crate) mod download;
 mod apply;
 #[path = "sync_bundle/delivery.rs"]
 mod delivery;
+#[path = "sync_bundle/history_pack.rs"]
+pub(crate) mod history_pack;
 #[path = "sync_bundle/recovery.rs"]
 mod recovery;
 #[path = "sync_bundle/manager.rs"]

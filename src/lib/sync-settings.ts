@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 
-export type SyncConfig = { origin: string; dataset: string; vectors: boolean; lastSync: number | null };
+export type SyncConfig = { origin: string; dataset: string; vectors: boolean; acceleration: boolean; lastSync: number | null };
 export const loadSyncSettings = () => invoke<SyncConfig | null>("load_sync_settings");
 
 export const errors: Record<string, string> = {
@@ -12,8 +12,10 @@ export const errors: Record<string, string> = {
   policy: "本機與雲端容量設定不一致。請先下載最新偏好，再確認容量設定。",
   upgrade: "目前同步服務尚未支援容量檢查。請更新專用同步 Worker 後再上傳。",
   capacity: "超過雲端容量上限。請在「檔案」清理大型檔案，或前往「設定 → 檔案與引用」調整上限。本機資料仍保留。",
+  packs: "此 Worker 不支援本機整併與解壓。請更新 Worker，或在同步設定手動啟用雲端運算加速。",
+  stalePack: "同步包或設定已變更，請重新預覽整併。",
   metrics: "無法確認雲端容量，已暫停新增寫入。請稍後重試。",
-  timeout: "連續 60 秒沒有傳輸進度。請確認網路後重試。",
+  timeout: "連續 60 秒沒有傳輸進度。請確認網路後重試。若整併逾時，可更新 Worker 並關閉雲端運算加速。",
   transport: "連線或驗證失敗。請確認網址、權杖及資料集設定。",
   pending: "尚未取得上傳確認。請再按上傳以對帳。",
   download: "上傳期間雲端又有更新。請重試上傳以比較最新差異。",

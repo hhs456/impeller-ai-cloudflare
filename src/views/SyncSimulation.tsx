@@ -6,7 +6,7 @@ import { errors } from "../lib/sync-settings";
 
 type Site = {
   connectionId: string; name: string; account: string; endpoint: string;
-  selected: boolean; primary: boolean; authorized: boolean; pending: number;
+  vectors: boolean; selected: boolean; primary: boolean; authorized: boolean; pending: number;
 };
 type Result = { id: string; message: string; state: string; received: number };
 type Snapshot = {
@@ -79,6 +79,9 @@ export function SyncSimulation() {
           {result && <span role="status">{result.received > 0 && `已下載 ${result.received} 項。`}{result.message}</span>}
           <details>
             <summary>管理連線</summary>
+            <label><input type="checkbox" checked={s.vectors} onChange={e=>void run("vectors",{id,enabled:e.target.checked})}/> 同步語意向量</label>
+            <Button disabled={!s.authorized} onClick={()=>void run("checkpoint",{id})}>建立模擬站基準</Button>
+            <Button disabled={!s.authorized} onClick={()=>void run("compact",{id})}>預覽模擬站整併</Button>
             <label>站名<input value={names[id] ?? s.name} onChange={e => setNames({ ...names, [id]: e.target.value })} /></label>
             <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
               <Button onClick={() => edit(s.authorized)}>儲存名稱</Button>

@@ -20,6 +20,16 @@ static SESSION: tokio::sync::Mutex<Option<Session>> = tokio::sync::Mutex::const_
 #[serde(tag = "action", rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) enum Request {
     List,
+    Checkpoint {
+        id: String,
+    },
+    Compact {
+        id: String,
+    },
+    Vectors {
+        id: String,
+        enabled: bool,
+    },
     Replay {
         id: String,
         release: bool,
@@ -140,6 +150,7 @@ impl Session {
             let (account, _) = self.site(&s.connection_id)?.identity()?;
             let mut row = json!(s);
             row["account"] = json!(account);
+            row["vectors"] = json!(manager::vectors_enabled(&self.db, &s.connection_id)?);
             row["pending"] = json!(manager::pending_count(&self.db, &s)?);
             row["authorized"] = json!(manager::authorized(&self.db, &s.connection_id)?);
             list.push(row);
@@ -185,6 +196,7 @@ impl Session {
             if matches!(state, "failed" | "pending") {
                 self.failed.push(report.id.clone())
             }
+            let message = format!("{message} {}", report.vectors);
             results.push(
                 json!({"id":report.id,"state":state,"message":message,"received":report.received}),
             );
@@ -216,6 +228,48 @@ pub(crate) async fn simulate_sync(
     };
     match request {
         Request::List => {}
+        Request::Vectors { id, enabled } => {
+            manager::set_vectors(&session.db, &id, enabled).map_err(status)?
+        }
+        Request::Checkpoint { id } => {
+            let s = manager::source(&session.db, Some(&id)).map_err(status)?;
+            if !backup_preview::confirm_sync(
+                window,
+                format!("在模擬站 {} 建立已提交資料的同步基準？", s.name),
+            )
+            .await?
+            {
+                return Err("cancelled");
+            }
+            let n = manager::checkpoint(&session.db, &id, session.site(&id).map_err(status)?)
+                .map_err(status)?;
+            message = format!("已建立同步基準，共 {n} bytes。");
+        }
+        Request::Compact { id } => {
+            if !manager::authorized(&session.db, &id).map_err(status)? {
+                return Err("configuration");
+            }
+            let s = manager::source(&session.db, Some(&id)).map_err(status)?;
+            let site = session.site(&id).map_err(status)?;
+            let plan = site.compact(&s.dataset, None).map_err(|_| "stalePack")?;
+            if plan["before"].as_u64() <= plan["after"].as_u64() {
+                return Err("stalePack");
+            }
+            if !backup_preview::confirm_sync(
+                window,
+                format!(
+                    "整併模擬站 {} 的 {} 包，{} → {} bytes？",
+                    s.name, plan["count"], plan["before"], plan["after"]
+                ),
+            )
+            .await?
+            {
+                return Err("cancelled");
+            }
+            site.compact(&s.dataset, Some(plan["token"].as_str().ok_or("invalid")?))
+                .map_err(|_| "stalePack")?;
+            message = "已整併並驗證模擬站同步包。".into();
+        }
         Request::Replay { id, release } => {
             let s = manager::source(&session.db, Some(&id)).map_err(status)?;
             let action = if release {

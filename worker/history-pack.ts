@@ -10,6 +10,10 @@ async function unpack(env: BudgetEnv, key: string, hash: string) {
   if (!obj || obj.size > limit) throw Error("missing pack");
   const compressed = await new Response(obj.body).arrayBuffer();
   if (await sha(compressed) !== hash) throw Error("pack checksum");
+  return inflate(compressed);
+}
+
+async function inflate(compressed:ArrayBuffer) {
   const stream = new Response(compressed).body!.pipeThrough(new DecompressionStream("gzip"));
   const reader = stream.getReader();
   const out = new Uint8Array(limit);
@@ -33,7 +37,7 @@ export async function fetchPacked(env:BudgetEnv,prefix:string,entry:Entry) {
 }
 
 // Preserve every cursor and original byte sequence, including receipts for offline clients.
-export async function compact(env:BudgetEnv,prefix:string,entries:Entry[],etag:string,confirmation:string|null) {
+export async function compact(env:BudgetEnv,prefix:string,entries:Entry[],etag:string,confirmation:string|null, local?:Request) {
   const chosen:Entry[] = [];
   let before = 0;
   for (const e of entries) {
@@ -42,10 +46,25 @@ export async function compact(env:BudgetEnv,prefix:string,entries:Entry[],etag:s
     chosen.push(e);
     before += e.size;
   }
+  if (local?.method==="GET") return Response.json({etag,entries:chosen.map(({id,hash,size})=>({id,hash,size}))},{headers:{"cache-control":"no-store"}});
+  if (local && (!chosen.length || local.headers.get("x-source-version")!==etag)) return new Response(null,{status:409});
   if (!chosen.length) return Response.json({count:0,before:0,after:0});
-  const raw = new Uint8Array(before);
+  let candidate:ArrayBuffer|undefined;
+  if (local) {
+    const length=Number(local.headers.get("content-length"));
+    if (!(length>0 && length<before)) return new Response(null,{status:400});
+    candidate=await local.arrayBuffer();
+    if (candidate.byteLength!==length) return new Response(null,{status:400});
+  }
+  const raw = candidate ? await inflate(candidate).catch(()=>null) : new Uint8Array(before);
+  if (!raw || raw.length!==before) return new Response(null,{status:400});
   let offset = 0;
   for (const e of chosen) {
+    if (candidate) {
+      if (await sha(raw.slice(offset,offset+e.size).buffer)!==e.hash) return new Response(null,{status:400});
+      offset+=e.size;
+      continue;
+    }
     const obj = await env.SYNC.get(prefix+e.hash);
     if (!obj || obj.size !== e.size) return new Response(null,{status:409});
     const bytes = await new Response(obj.body).arrayBuffer();
@@ -53,7 +72,7 @@ export async function compact(env:BudgetEnv,prefix:string,entries:Entry[],etag:s
     raw.set(new Uint8Array(bytes),offset);
     offset += bytes.byteLength;
   }
-  const packed = await new Response(new Response(raw).body!.pipeThrough(new CompressionStream("gzip"))).arrayBuffer();
+  const packed = candidate ?? await new Response(new Response(raw).body!.pipeThrough(new CompressionStream("gzip"))).arrayBuffer();
   const pack = await sha(packed);
   const token = await sha(new TextEncoder().encode(JSON.stringify([prefix,etag,pack])).buffer);
   const prev = new TextEncoder().encode(JSON.stringify(entries)).length;
@@ -62,8 +81,8 @@ export async function compact(env:BudgetEnv,prefix:string,entries:Entry[],etag:s
   const index = JSON.stringify(entries);
   const after = packed.byteLength + new TextEncoder().encode(index).length - prev;
   const preview = {count:chosen.length,before,after,token};
-  if (confirmation === null) return Response.json(preview);
-  if (!confirmation || confirmation !== token || after>=before) return new Response(null,{status:409});
+  if (!local && confirmation === null) return Response.json(preview);
+  if ((!local && (!confirmation || confirmation !== token)) || after>=before) return new Response(null,{status:409});
   const key=prefix+"packs/"+pack;
   const saved=await write(env,key,packed);
   if (!saved.ok && saved.status!==412) return saved;
@@ -71,6 +90,8 @@ export async function compact(env:BudgetEnv,prefix:string,entries:Entry[],etag:s
   if (verified.length!==raw.length || !verified.every((v,i)=>v===raw[i])) return new Response(null,{status:502});
   const committed=await write(env,prefix+"chain",index,etag);
   if (!committed.ok) return committed;
+  const current=await env.SYNC.get(prefix+"chain");
+  if (!current || await new Response(current.body).text()!==index) return new Response(null,{status:409});
   // The new index is durable. Never delete a blob still referenced by an unpacked entry.
   let retained=0;
   for (const hash of new Set(chosen.map(e=>e.hash))) {
@@ -78,5 +99,5 @@ export async function compact(env:BudgetEnv,prefix:string,entries:Entry[],etag:s
     const result=await budget(env).fetch("https://budget/retire?key="+encodeURIComponent(prefix+hash),{method:"DELETE"});
     if (!result.ok) retained++;
   }
-  return Response.json({...preview,retained});
+  return Response.json({...preview,retained,pack});
 }

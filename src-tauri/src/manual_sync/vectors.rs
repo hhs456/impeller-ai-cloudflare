@@ -1,10 +1,7 @@
 use super::{LocalStore, worker::Worker};
 use crate::local_db::semantic::cache;
 
-trait Remote {
-    fn check(&self, dataset: &str, keys: &[&str]) -> Result<Option<Vec<bool>>, ()>;
-    fn object(&self, dataset: &str, key: &str, bytes: Option<&[u8]>) -> Result<Vec<u8>, ()>;
-}
+use crate::local_db::sync_provider::Vectors as Remote;
 impl Remote for Worker {
     fn check(&self, dataset: &str, keys: &[&str]) -> Result<Option<Vec<bool>>, ()> {
         let body = serde_json::to_vec(keys).map_err(|_| ())?;
@@ -27,7 +24,7 @@ pub(super) fn exchange(store: &LocalStore, worker: &Worker, dataset: &str, uploa
     run(store, worker, dataset, upload)
 }
 
-fn run(store: &LocalStore, remote: &impl Remote, dataset: &str, upload: bool) -> String {
+pub(crate) fn run(store: &LocalStore, remote: &impl Remote, dataset: &str, upload: bool) -> String {
     let Ok(items) = cache::candidates(store, upload) else {
         return "向量清單讀取失敗。".into();
     };
@@ -127,6 +124,14 @@ mod tests {
     #[tokio::test]
     async fn vector_cache_resume() {
         let (a, b, _) = cache::tests::pair().await;
+        let ds = a.sync_identity().unwrap();
+        let sites = ["A", "B"]
+            .map(|name| crate::local_db::sync_provider::fake::Remote::at(&ds, "user", name));
+        for site in &sites {
+            assert!(run(&a, site, &ds, true).contains("上傳 1 篇"));
+            assert!(run(&a, site, &ds, true).contains("略過 1 篇"));
+            assert!(site.check("wrong", &[]).is_err());
+        }
         let remote = Fake::default();
         let dataset = a.sync_identity().unwrap();
         assert!(run(&a, &remote, &dataset, true).contains("上傳 1 篇"));

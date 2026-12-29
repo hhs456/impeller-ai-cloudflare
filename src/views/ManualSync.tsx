@@ -73,15 +73,15 @@ export function ManualSync({ app, close, upload }: { upload: boolean; app: AppCo
     const operationId=crypto.randomUUID();
     setBusy(true); setOperation(operationId); setCompactToken(""); setMessage("等待原生確認…");
     try {
-      const result=await invoke<{kind?:string;token:string;count:number;before:number;after:number;retained?:number}>("manual_sync",{
+      const result=await invoke<{kind?:string;token:string;count:number;before:number;after:number;recovered?:boolean;retained?:number}>("manual_sync",{
         operationId, connectionId:primary?.connectionId, upload:true, compactToken:token
       });
       if (result.kind==="cancelled") { setMessage("已取消。"); return; }
       if (!result.count || result.after>=result.before) { setMessage("本批沒有可節省空間的同步包。"); return; }
       if (!token) setCompactToken(result.token);
       setMessage((token?"已整併 ":"可整併 ")+result.count+" 個同步包，約 "+result.before.toLocaleString()+" → "+result.after.toLocaleString()+" bytes。保留原同步紀錄。"+
-        (result.retained?"部分舊物件未能回收。":""));
-    } catch { setMessage("整併未確認完成。請檢查 Worker 版本及連線，再重新預覽。"); }
+        (result.recovered?"已從索引核對發布結果，舊物件回收狀態未知。":result.retained?"部分舊物件未能回收。":""));
+    } catch (cause) { setMessage(errors[String(cause)] ?? "請核對 Worker 版本及遠端狀態後重新預覽。Worker 逾時可關閉雲端運算加速。"); }
     finally {setBusy(false);}
   }
 
