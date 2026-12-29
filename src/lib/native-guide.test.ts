@@ -47,7 +47,13 @@ it("幫我做：拒絕、授權與寫入確認分開", () => {
     expect(mode(id, { denied: ["notes"] })).toBe("目前不可用");
     expect(mode(id, { availableTools: [] })).toBe("目前不可用");
   }
-  for (const id of ["sync.manual", "settings.credentials"]) {
+  for (const id of ["sync.manual", "settings.vectors"]) {
+    expect(mode(id)).toBe("需確認後執行");
+    expect(mode(id, { availableTools: [] })).toBe("目前不可用");
+  }
+  for (const id of ["ui.theme", "settings.open"]) expect(mode(id)).toBe("可直接執行");
+  expect(mode("settings.vectors", { denied: ["notes"] })).toBe("目前不可用");
+  for (const id of ["notes.index-status", "settings.credentials"]) {
     expect(mode(id)).toBe("僅能引導");
   }
 });

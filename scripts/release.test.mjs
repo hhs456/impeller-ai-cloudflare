@@ -1,0 +1,36 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { files, plan, notesFor, scan, verifyApk } from "./release-core.mjs";
+
+const sources = Object.fromEntries(files.map((f,i) => [f,[
+  '{\n  "version": "1.9.9"\n}',
+  '{\n  "version": "1.9.9",\n  "packages": {\n    "": {\n      "name": "test",\n      "version": "1.9.9"\n    }\n  }\n}',
+  '[package]\nname = "impeller-ai"\nversion = "1.9.9"\n[dependencies]\nexample = "1.9.9"',
+  '[[package]]\nname = "impeller-ai"\nversion = "1.9.9"\n[[package]]\nname = "other"\nversion = "1.9.9"',
+  '{\n  "version": "1.9.9",\n  "identifier": "com.impellerai.localfirst",\n  "bundle": {"android": {"versionCode": 8}}\n}'
+][i]]));
+test("updates only application versions and increments versionCode once",()=>{
+  assert.deepEqual(plan(sources).output,sources);
+  const next=plan(sources,"1.10.0");
+  assert.equal(next.newCode,9);
+  assert.deepEqual(plan(next.output).output,next.output);
+  assert.equal(plan(next.output).version,"1.10.0");
+  assert.ok(next.output[files[2]].endsWith('example = "1.9.9"'));
+  assert.ok(next.output[files[3]].endsWith('version = "1.9.9"'));
+});
+test("rejects mismatched, malformed and non-increasing versions",()=>{
+  for(const v of ["1.9.8","1.9.9","0.10.0","v2.0.0","2.01.1","../../x",""]) assert.throws(()=>plan(sources,v));
+  for(const f of files) assert.throws(()=>plan({...sources,[f]:sources[f].replace("1.9.9","1.9.8")},"2.0.0"));
+});
+test("blocks incomplete notes and common secret formats",()=>{
+  const text="## 本版更新\n測試\n## 安裝注意事項\nversionCode 9\n";
+  assert.equal(notesFor(text,9),text);
+  assert.throws(()=>notesFor(text,8));
+  assert.throws(()=>notesFor(text+"TODO",9));
+  assert.throws(()=>scan("ghp_"+"a".repeat(36)));
+});
+test("blocks stale APK metadata and an unrelated certificate",()=>{
+  const info="package: name='com.impellerai.localfirst' versionCode='9' versionName='1.10.0'\nnative-code: 'arm64-v8a'";
+  assert.throws(()=>verifyApk(info,"", "1.10.0",8),/APK/);
+  assert.throws(()=>verifyApk(info,"Signer #1 certificate SHA-256 digest: deadbeef","1.10.0",9),/簽章/);
+});

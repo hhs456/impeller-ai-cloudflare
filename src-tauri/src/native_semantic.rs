@@ -211,6 +211,25 @@ fn status(db: &Connection, workspace: &str, s: &Settings) -> rusqlite::Result<Va
     Ok(json!({ "enabled": s.enabled, "model": s.model, "dimensions": (s.dimensions != models::UNKNOWN).then_some(s.dimensions), "total": total, "indexed": indexed }))
 }
 
+// A saved ready flag can outlive the indexed revision, model or imported vectors.
+pub(super) fn refresh_list_status(db: &Connection, workspace: &str, notes: &mut [Value]) -> rusqlite::Result<()> {
+    let s = settings(db)?;
+    let mut stmt = db.prepare(&format!(
+        "SELECT n.id FROM notes n WHERE n.workspace_id = ?1
+         AND EXISTS(SELECT 1 FROM note_embedding_chunks c WHERE {CURRENT_VECTOR})"
+    ))?;
+    let ready = stmt.query_map(params![workspace,s.provider,s.model,s.dimensions,s.chunker],
+        |row| row.get::<_,String>(0))?.collect::<rusqlite::Result<std::collections::HashSet<_>>>()?;
+    for note in notes {
+        if s.chunker == CURRENT_CHUNKER && note["id"].as_str().is_some_and(|id|ready.contains(id)) {
+            note["embedding_status"] = json!("ready");
+        } else if note["embedding_status"] != "failed" {
+            note["embedding_status"] = json!("pending");
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn note_index_status(
     db: &Connection,
     workspace: &str,
@@ -1009,6 +1028,10 @@ mod tests {
         assert_eq!(state, "partial");
         assert_eq!(results.len(), 1);
         assert_eq!(results[0]["noteId"], current);
+        let list=store.request(&format!("/api/workspaces/{home}/notes"),"GET",None);
+        for row in list.body["notes"].as_array().unwrap() {
+            assert_eq!(row["embedding_status"], if row["id"]==current {"ready"} else {"pending"});
+        }
         let withdrawal = || {
             update(
                 &store,
@@ -1026,6 +1049,33 @@ mod tests {
             .unwrap();
         assert_eq!(state, "scope-changed");
         assert!(results.is_empty());
+    }
+
+    #[tokio::test]
+    async fn agent_semantic_approval() {
+        let store=LocalStore::open(Path::new(":memory:")).unwrap();
+        let ws=create(&store,"workspace",json!({"name":"Home"}));
+        let cid=create(&store,"conversation",json!({"workspaceId":ws,"notesEnabled":false}));
+        let id=note(&store,&ws,"A","private");
+        settings_request(&store,&ws,Some(true));
+        let (tx,rx)=tokio::sync::watch::channel(false);
+        let provider=fixed();
+        let args=r#"{"allPending":true}"#;
+        assert!(selection::agent_plan(&store,&cid,false,args).is_err());
+        let review=selection::run_agent_index(&store,&cid,true,args,&provider,None,&rx).await;
+        assert_eq!(review["pause"]["kind"],"action","{review}");
+        assert!(!review.to_string().contains("private"));
+        let plan=&review["pause"]["payload"]["nativeIndexPlan"];
+        tx.send(true).unwrap();
+        assert_eq!(selection::run_agent_index(&store,&cid,true,args,&provider,Some(plan),&rx).await["stateChanged"],false);
+        tx.send(false).unwrap();
+        note(&store,&ws,"B","other");
+        assert_eq!(selection::run_agent_index(&store,&cid,true,args,&provider,Some(plan),&rx).await["stateChanged"],false);
+        let args=json!({"noteIds":[id]}).to_string();
+        let preview=selection::run_agent_index(&store,&cid,true,&args,&provider,None,&rx).await;
+        let result=selection::run_agent_index(&store,&cid,true,&args,&provider,Some(&preview["pause"]["payload"]["nativeIndexPlan"]),&rx).await;
+        assert_eq!(result["stateChanged"],true,"{result}");
+        assert_eq!(local_status(&store.connection.lock().unwrap(),&ws).unwrap()["indexed"],1);
     }
 
     #[tokio::test]

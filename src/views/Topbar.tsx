@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { bindAppActions } from "../lib/native-app-actions";
+import { useLayoutEffect, useState } from "react";
 import { ManualSync } from "./ManualSync";
 import type { useBackupRestore } from "../lib/useBackupRestore";
 import { ArrowUpFromLine, ArrowDownToLine, Archive, FileSearch, CloudOff, FolderPlus, LogIn, Moon, RefreshCw, Search, Settings, Sun } from "lucide-react";
@@ -13,6 +14,22 @@ export function Topbar({ app, backup }: { app: AppController; backup: ReturnType
   const [syncMode, setSyncMode] = useState<"upload" | "download" | null>(() =>
     sessionStorage.getItem("impeller.sync.summary") ? "download" : null);
   const isNative = import.meta.env.MODE === "native";
+  useLayoutEffect(() => {
+    if (!isNative) return;
+    return bindAppActions({
+      theme: app.theme, toggleTheme: app.toggleTheme,
+      settings: tab => {
+        if (syncMode) throw new Error("請先關閉手動同步視窗。");
+        if (!app.settingsOpen) app.setCredentialKeys({ openrouter: "", tavily: "" });
+        app.setSettingsTab(tab);
+        app.setSettingsOpen(true);
+      },
+      sync: mode => {
+        if (syncMode || app.settingsOpen) throw new Error("請先關閉目前的同步或設定視窗。");
+        setSyncMode(mode);
+      }
+    });
+  }, [app, isNative, syncMode]);
   const workspaces = app.bootstrap?.workspaces ?? [];
   const options = workspaces.map((workspace) => ({
     value: workspace.id,

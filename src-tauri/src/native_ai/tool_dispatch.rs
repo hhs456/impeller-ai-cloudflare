@@ -41,7 +41,8 @@ pub(super) fn append_source(sources: &mut Vec<Value>, mut source: Value) {
     sources.push(source);
 }
 
-pub(super) const NATIVE_TOOL_NAMES: [&str; 32] = [
+pub(super) const NATIVE_TOOL_NAMES: [&str; 36] = [
+    "set_theme", "open_settings", "manual_sync", "build_semantic_index",
     "batch_move_notes",
     "manage_folder",
     "list_note_history",
@@ -98,7 +99,7 @@ pub(super) fn tool_capability(name: &str) -> Option<&'static str> {
         "search_notes_keyword" | "search_notes_by_tag" | "get_note_outline" | "read_note_section"
         | "search_notes" | "read_note" | "list_workspace_notes" | "propose_note_edit" | "create_note" | "rename_note"
         | "apply_note_edit" | "import_notes" | "preview_import" | "export_workspace"
-        | "transfer_notes" | "manage_folder" | "batch_move_notes"
+        | "transfer_notes" | "manage_folder" | "batch_move_notes" | "build_semantic_index"
         | "list_note_history" | "read_note_history" | "get_local_status" => Some("notes"),
         "search_web" => Some("web"),
         _ => None,
@@ -119,6 +120,8 @@ pub(super) fn is_write_tool(name: &str) -> bool {
             | "apply_note_edit"
             | "import_notes"
             | "transfer_notes"
+            | "manual_sync"
+            | "build_semantic_index"
             | "manage_folder"
             | "batch_move_notes"
             | "edit_user_message"
@@ -367,6 +370,7 @@ pub(super) fn handle_tool_pause(
     )?;
     let mut event = payload;
     if let Some(object) = event.as_object_mut() {
+        object.remove("nativeIndexPlan");
         object.remove("nativeLocalPlan");
         object.remove("nativeTransferPlan");
         object.remove("nativeRenamePlan");
@@ -406,6 +410,27 @@ pub(super) async fn dispatch_tool_call(
             json!({ "content": "工具名稱或參數不受支援；未執行。", "toolEvent": { "name": call.name, "status": "工具格式無效" } }),
         );
     }
+    if call.name == "manual_sync" && !action_approved {
+        let args:Value=serde_json::from_str(&call.arguments).unwrap_or_default();
+        let label = match args["mode"].as_str() {
+            Some("upload") => "手動上傳",
+            Some("download") => "手動下載",
+            Some("sync") => "同步（先下載再上傳一批）",
+            _ => return Ok(note_action_failed(call,"請指定上傳、下載或同步。")),
+        };
+        if args.as_object().is_none_or(|a|a.len()!=1) || *cancellation.borrow() {
+            return Ok(note_action_failed(call,"參數無效或已取消。"));
+        }
+        return Ok(json!({"pause":{"kind":"action","payload":{
+            "actionId":"sync.manual","label":"開啟手動同步","target":label,
+            "impact":"適用整份本機資料集。核准只開啟視窗，仍需手動按開始並確認。上傳會先下載，伺服器可讀取內容。"
+        }},"toolEvent":{"status":"等待操作確認"}}));
+    }
+    if call.name == "build_semantic_index" {
+        if !capability_approved || *cancellation.borrow() { return Ok(note_action_failed(call,"未授權或已取消。")); }
+        let once = run.approved_capabilities.iter().any(|s|s=="notes");
+        return Ok(semantic::selection::agent_index(store,&run.conversation_id,once,&call.arguments,key,None,cancellation).await);
+    }
     if matches!(call.name.as_str(), "batch_move_notes" | "manage_folder" | "list_note_history" | "read_note_history" | "get_local_status") {
         if *cancellation.borrow() { return Err("聊天請求已取消。".into()); }
         if !capability_approved {
@@ -413,14 +438,10 @@ pub(super) async fn dispatch_tool_call(
         }
         if is_write_tool(&call.name) {
             let args: Value = serde_json::from_str(&call.arguments).unwrap_or_default();
-            let words: &[&str] = match args["action"].as_str() {
-                Some("Create") => &["新增","建立","創建","create"],
-                Some("Rename") => &["改名","更名","重新命名","rename"],
-                Some("RemoveEmpty") => &["刪除","移除","delete","remove"],
-                _ => &["移動","移至","移到","搬移","搬到","move"],
-            };
             let text = run.user_content.to_lowercase();
-            if !words.iter().any(|w| text.contains(w)) {
+            // Deletion still requires a direct request. Other operations only build a preview.
+            let remove = args["action"] == "RemoveEmpty";
+            if text.trim().is_empty() || (remove && !["刪除","移除","delete","remove"].iter().any(|w| text.contains(w))) {
                 return Ok(json!({"content":"請先明確指定操作與目標。","toolEvent":{"status":"缺少明確指令，未執行"}}));
             }
         }
@@ -529,7 +550,7 @@ pub(super) async fn dispatch_tool_call(
         }
         let args = serde_json::from_str::<Value>(&call.arguments).unwrap_or(Value::Null);
         let once = run.approved_capabilities.iter().any(|item| item == "notes");
-        let preview = store.agent_note_action(&run.conversation_id, once, rename, &args, None);
+        let preview = store.agent_note_action(&run.conversation_id, &run.request_id, once, rename, &args, None);
         if preview.status != 200 {
             return Ok(note_action_failed(
                 call,
@@ -673,6 +694,7 @@ pub(super) fn commit_approved_note_action(
     let args = serde_json::from_str::<Value>(&call.arguments).unwrap_or(Value::Null);
     let reply = store.agent_note_action(
         conversation,
+        approval["requestId"].as_str().unwrap_or_default(),
         once,
         call.name == "rename_note",
         &args,

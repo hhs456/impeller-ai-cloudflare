@@ -1,3 +1,4 @@
+import { runAppAction } from "./native-app-actions";
 import { invoke } from "@tauri-apps/api/core";
 import JSZip from "jszip";
 import {
@@ -622,6 +623,10 @@ async function dispatchTool(payload: NativeToolCall): Promise<NativeToolResult> 
   } catch {
     return { content: "工具參數 JSON 格式無效；未執行任何操作。", toolEvent: { name: toolCall.name, status: "參數無效" } };
   }
+  if (["manual_sync", "open_settings", "set_theme"].includes(toolCall.name)) {
+    const content = runAppAction(toolCall.name, rawArgs, payload.actionApproved === true);
+    return { content, toolEvent: { name: toolCall.name, status: "完成", detail: content } };
+  }
   const args = validateToolArguments(toolCall.name, JSON.stringify(rawArgs));
   if (!args) return { content: "工具參數無效；未執行任何操作。", toolEvent: { name: toolCall.name, status: "參數無效" } };
 
@@ -637,15 +642,30 @@ async function dispatchTool(payload: NativeToolCall): Promise<NativeToolResult> 
 
   if (isAgentWriteTool(toolCall.name)) {
     const isNoteAction = capability === "notes";
-    const explicit = isNoteAction
+    // Native approval binds the preview to this call. A polite request need not repeat the tool name.
+    const previewable = ["propose_note_edit", "rename_note", "transfer_notes"].includes(toolCall.name)
+      && userContent.trim().length > 0
+      && !/(?:如何|怎麼|怎樣|教我|只想了解|不要執行|how to|how do I)/iu.test(userContent);
+    const allowed = previewable || (isNoteAction
       ? isExplicitAgentNoteIntent(toolCall.name, userContent)
-      : isExplicitAgentManagementIntent(toolCall.name, userContent);
-    if (!explicit) {
+      : isExplicitAgentManagementIntent(toolCall.name, userContent));
+    if (!allowed) {
       return { content: "缺少使用者對此項操作的明確指令；未執行。", toolEvent: { name: toolCall.name, status: "缺少明確指令，未執行" } };
     }
     if (!payload.actionApproved) {
       if (["rename_note", "transfer_notes"].includes(toolCall.name)) return actionPause(toolCall.name, args);
       let confirmation: AgentActionConfirmation | null = null;
+      if (toolCall.name === "propose_note_edit") {
+        if (String(args.instruction).length > 2000) return { content: "請將修改需求濃縮至 2000 字以內。", toolEvent: { name: toolCall.name, status: "參數無效" } };
+        if (!conversation.note_id || (args.target && args.target !== conversation.note_id)) {
+          return { content: "只能為目前錨定筆記提出修改，請核對錨定目標。", toolEvent: { name: toolCall.name, status: "參數無效" } };
+        }
+        return actionPause(toolCall.name, args, {
+          actionId: "notes.propose-edit", label: "產生筆記修改提案",
+          target: String(conversation.title || conversation.note_id) + "\n" + String(args.instruction),
+          impact: "核准後會呼叫模型產生差異提案。檢視並另外套用後才會修改筆記。"
+        });
+      }
       if (toolCall.name === "create_note") {
         if (args.anchorCurrentConversation === true && !isExplicitNoteAnchorIntent(userContent)) {
           return { content: "只有明確要求時才能錨定對話；未建立筆記。", toolEvent: { name: toolCall.name, status: "未要求錨定" } };

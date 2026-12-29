@@ -11,6 +11,7 @@ export type Item = {
   metadata?: "ai_preferences" | "workspace" | "tag"; revision?: string;
   deletion?: boolean; archiveOnly?: boolean; missingChat?: boolean;
   chatRevision?: string; deleteBase?: string; pendingChat?: boolean;
+  moveTarget?: string; moveName?: string; anchor?: string | null;
   conversation?: boolean; workspaceName?: string; device?: string;
 };
 export type Review = { kind: "review"; proof: string; items: Item[] };
@@ -106,19 +107,21 @@ export function SyncReview({ upload, review, apply, busy, close, message }: {
     </>}>
     {message && <p role="status">{message}</p>}
     {item ? <>
+      {item.moveTarget && <p>跨工作區移動　{item.workspaceName} → {item.moveName}
+        {item.anchor != null && <>（連同錨定對話「{item.anchor}」）</>}</p>}
       <Compare key={index} item={item} />
-      <div style={row}>{choices.filter(c => c !== "both" || (!item.conversation && !item.metadata)).map(c =>
+      <div style={row}>{choices.filter(c => c !== "both" || (!item.conversation && !item.metadata && !item.moveTarget)).map(c =>
         <label key={c}><input type="radio" name="sync-choice" checked={values[index] === c}
           onChange={() => setValues(values.map((old, i) => i === index ? c : old))} /> {choiceLabel(item, c)}</label>)}</div>
       {item.missingChat ? <p className="card-desc">兩端都已刪除。兩種選擇都會結清所列待上傳紀錄。保留的差異可在「本機衝突紀錄」查閱，無法還原已刪除的對話。</p> :
       item.deletion ? <p className="card-desc">{item.archiveOnly
         ? "兩種選擇都會刪除整個工作區。保留的文字只可在「本機衝突紀錄」查閱。"
         : "兩種選擇都會套用雲端刪除。副本保留本機問答及回覆分支，不複製用量、工具紀錄或提案。要維持現狀，請選「稍後處理」。"}</p> :
-      <p className="card-desc">{item.metadata ? "整筆採用所選版本。" : item.conversation ? "對話資料整組選擇，不自動合併。" : "保留兩份會在原路徑採用雲端版，將本機版另存副本。"}</p>}
+      <p className="card-desc">{item.moveTarget ? "保留本機會保留原工作區及本機內容。採用雲端會移至目標工作區並使用雲端內容。" : item.metadata ? "整筆採用所選版本。" : item.conversation ? "對話資料整組選擇，不自動合併。" : "保留兩份會在原路徑採用雲端版，將本機版另存副本。"}</p>}
       <p className="card-desc">{upload ? "確認後會繼續上傳一批本機變更。" : "保留的本機變更需稍後手動上傳。"}</p>
     </> : items.map((entry, i) => <div key={i} style={row}>
       <Button disabled={busy} onClick={() => setIndex(i)}>修改</Button>
-      <span style={{ overflowWrap: "anywhere" }}>{entry.workspaceName && entry.workspaceName + " / "}{entry.path} · {choiceLabel(entry, values[i]!)}</span>
+      <span style={{ overflowWrap: "anywhere" }}>{entry.workspaceName && entry.workspaceName + " / "}{entry.path}{entry.moveTarget && " → " + entry.moveName} · {choiceLabel(entry, values[i]!)}</span>
     </div>)}
   </Dialog>;
 }

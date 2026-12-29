@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo } from "react";
+import { useCallback, useEffect, useMemo, useRef } from "react";
 import { api } from "../api";
 import { mergeEmbeddingStatuses } from "../chat-state";
 import type { Conversation } from "../types";
@@ -7,7 +7,7 @@ import type { useAppState } from "./useAppState";
 import { type Backlink, INDEX_RETRY_MS } from "./shared";
 
 export function useNoteIndex(appState: Pick<ReturnType<typeof useAppState>,
-    "dialogs" | "setSettingsTab" | "setSettingsOpen" | "openrouterReady" | "versionRef" | "hasDirtyDraft" |
+    "settingsOpen" | "dialogs" | "setSettingsTab" | "setSettingsOpen" | "openrouterReady" | "versionRef" | "hasDirtyDraft" |
     "workspaceId" | "workspaceIdRef" | "tagRefresh" | "fail" | "setNotes" | "notesRef" |
     "canonicalNotesRef" | "setCanonicalNotes" | "activeCacheScopeRef" | "noteSyncedAtRef" | "noteIdRef" |
     "setIndexStatusRefreshing" | "loadCompleteNotesRef" | "hasPendingEmbeddings" | "lateEmbeddingChecks" |
@@ -20,6 +20,15 @@ export function useNoteIndex(appState: Pick<ReturnType<typeof useAppState>,
     conversationIdRef, preferredMoveConversationId, workspaceEntryRef, loginGenerationRef,
     noteConversationRequestRef, conversations, setConversationId, noteId, notes, backlinkResult,
     setBacklinkResult } = appState;
+
+  const wasInSettings = useRef(false);
+  useEffect(() => {
+    if (import.meta.env.MODE !== "native") return;
+    if (wasInSettings.current && !appState.settingsOpen && workspaceId) {
+      void loadCompleteNotesRef.current(workspaceId, true).catch(() => null);
+    }
+    wasInSettings.current = appState.settingsOpen;
+  }, [appState.settingsOpen, workspaceId, loadCompleteNotesRef]);
 
   const applyIndexStatuses = useCallback(async (targetWorkspaceId: string, statuses: Array<{ id: string; version: number; embedding_status: string }>) => {
     if (!statuses.length || workspaceIdRef.current !== targetWorkspaceId) return;

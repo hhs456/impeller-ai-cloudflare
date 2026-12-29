@@ -58,12 +58,12 @@ fn sql(v: &Value) -> Result<Sql, Error> {
 }
 
 pub(super) fn write(tx: &Transaction<'_>, op: &Operation) -> Result<(), Error> {
-    write_checked(tx,op,false)
+    write_checked(tx,op,false,None)
 }
 
-pub(super) fn write_checked(tx:&Transaction<'_>,op:&Operation,batch:bool)->Result<(),Error>{
+pub(super) fn write_checked(tx:&Transaction<'_>,op:&Operation,batch:bool,neighbors:Option<(Option<&Operation>,Option<&Operation>)>)->Result<(),Error>{
     let Some(h) = &op.note_history else {
-        return write_resource(tx, op,batch);
+        return write_resource(tx, op,batch,neighbors);
     };
     let base = op.base_revision_id.as_deref().ok_or(Error::Invalid)?;
     if op.resource_type != "note" || h.version < 1 || h.workspace_id.trim().is_empty()
@@ -79,7 +79,7 @@ pub(super) fn write_checked(tx:&Transaction<'_>,op:&Operation,batch:bool)->Resul
         _ => return Err(Error::Invalid),
     };
     let before: i64 = tx.query_row("SELECT coalesce(max(id),0) FROM note_history", [], |r| r.get(0))?;
-    write_resource(tx, op,batch)?;
+    write_resource(tx, op,batch,neighbors)?;
     // Keep a divergent local preimage during conflict resolution.
     let matched = tx.execute(
         "UPDATE note_history SET recorded_at=?1 WHERE note_id=?2 AND action=?3 AND workspace_id=?4
@@ -107,7 +107,7 @@ pub(super) fn write_checked(tx:&Transaction<'_>,op:&Operation,batch:bool)->Resul
     Ok(())
 }
 
-fn write_resource(tx: &Transaction<'_>, op: &Operation,batch:bool) -> Result<(), Error> {
+fn write_resource(tx: &Transaction<'_>, op: &Operation,batch:bool,neighbors:Option<(Option<&Operation>,Option<&Operation>)>) -> Result<(), Error> {
     let kind = op.resource_type.as_str();
     if kind=="folder_event" {
         let Change::Upsert(data)=&op.change else{return Err(Error::Invalid)};
@@ -151,12 +151,44 @@ fn write_resource(tx: &Transaction<'_>, op: &Operation,batch:bool) -> Result<(),
         )
         .optional()?;
     if existing.as_ref().map(|x| &x.0) != op.base_revision_id.as_ref()
-        || existing.as_ref().is_some_and(|x| x.1 != scope)
         || tx
             .prepare("SELECT 1 FROM sync_outbox WHERE resource_type=?1 AND resource_id=?2")?
             .exists([kind, id])?
     {
         return Err(Error::Conflict);
+    }
+    let moved = existing.as_ref().filter(|x| x.1 != scope);
+    if let Some((_, source)) = moved {
+        let (prev, next) = neighbors.ok_or(Error::Conflict)?;
+        let Change::Upsert(data) = &op.change else { return Err(Error::Conflict) };
+        if !op.group_id.as_deref().is_some_and(|g| g.starts_with("group_"))
+            || data["workspaceId"] != scope { return Err(Error::Conflict); }
+        match kind {
+            "note" => {
+                let (path, anchor): (String, Option<String>) = tx.query_row(
+                    "SELECT path,(SELECT id FROM conversations WHERE note_id=notes.id) FROM notes WHERE id=?1",
+                    [id], |r| Ok((r.get(0)?,r.get(1)?)))?;
+                if data["path"] != path || anchor.is_some_and(|cid| !next.is_some_and(|c|
+                    c.resource_type=="conversation" && c.resource_id==cid && c.group_id==op.group_id
+                    && c.scope_id==scope && matches!(&c.change,Change::Upsert(v) if v["noteId"]==id))) {
+                    return Err(Error::Conflict);
+                }
+            }
+            "conversation" => {
+                let n = prev.ok_or(Error::Conflict)?;
+                if n.resource_type!="note" || n.group_id!=op.group_id || n.scope_id!=scope
+                    || data["noteId"]!=n.resource_id || !tx.prepare(
+                    "SELECT 1 FROM conversations c JOIN notes n ON n.id=c.note_id
+                     WHERE c.id=?1 AND n.id=?2 AND n.workspace_id=?3 AND n.revision_id=?4")?
+                    .exists(params![id,n.resource_id,scope,n.new_revision_id])? {
+                    return Err(Error::Conflict);
+                }
+                check_chat_move(tx,id,&n.resource_id,scope)?;
+            }
+            _ => return Err(Error::Conflict),
+        }
+        invalidate_tag_page_index(tx,source).map_err(|_| Error::Invalid)?;
+        invalidate_tag_page_index(tx,scope).map_err(|_| Error::Invalid)?;
     }
     if matches!(kind, "conversation" | "message") {
         let cid = if kind == "conversation" { id } else { scope };
@@ -231,7 +263,7 @@ fn write_resource(tx: &Transaction<'_>, op: &Operation,batch:bool) -> Result<(),
     if kind == "note" {
         let mut candidate = data.clone();
         candidate["id"] = json!(id);
-        if !batch && existing.is_some() {
+        if !batch && existing.is_some() && moved.is_none() {
             crate::local_db::wiki::validate_sync_note(tx, scope, &candidate, false).map_err(
                 |(_, v)| Error::Blocked(v["error"].as_str().unwrap_or("Wiki 相依資料衝突").into()),
             )?;
@@ -256,6 +288,12 @@ fn write_resource(tx: &Transaction<'_>, op: &Operation,batch:bool) -> Result<(),
         updates.join(",")
     );
     tx.execute(&stmt, rusqlite::params_from_iter(values))?;
+    if kind == "note" && moved.is_some() {
+        let mut candidate = data.clone();
+        candidate["id"] = json!(id);
+        crate::local_db::wiki::validate_sync_note(tx,scope,&candidate,true)
+            .map_err(|(_,v)|Error::Blocked(v["error"].as_str().unwrap_or("Wiki 連結衝突").into()))?;
+    }
     if kind == "tag" {
         if data["status"] == "active" {
             let aliases = data["aliases"].as_array().ok_or(Error::Invalid)?;
@@ -335,5 +373,18 @@ pub(super) fn verify_move(tx:&Transaction<'_>,ops:&[Operation])->Result<(),Error
         if data["path"]!=row["path"] || data["body"]!=row["body"]{return Err(Error::Conflict)}
     }
     if !changes.is_empty(){return Err(Error::Invalid)}
+    Ok(())
+}
+
+pub(super) fn check_chat_move(tx:&Transaction<'_>,cid:&str,note:&str,target:&str)->Result<(),Error>{
+    if tx.prepare("SELECT 1 FROM native_agent_runs WHERE conversation_id=?1 AND state IN ('processing','waiting')
+        UNION ALL SELECT 1 FROM native_agent_approvals WHERE conversation_id=?1 AND status IN ('pending','approved')
+        UNION ALL SELECT 1 FROM conversation_note_sources WHERE conversation_id=?1 AND note_id IS NOT ?2
+        UNION ALL SELECT 1 FROM conversation_file_sources WHERE conversation_id=?1 AND file_id NOT IN (SELECT file_id FROM shared_files)
+        AND file_id NOT IN (SELECT id FROM workspace_files WHERE workspace_id=?3)
+        UNION ALL SELECT 1 FROM sync_outbox WHERE scope_id=?1 AND resource_type IN ('message','ai_call')")?
+        .exists(params![cid,note,target])? {
+        return Err(Error::Blocked("錨定對話有進行中的操作、未同步資料或無法移動的來源。".into()));
+    }
     Ok(())
 }

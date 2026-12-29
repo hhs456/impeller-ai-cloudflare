@@ -1,5 +1,6 @@
 import { expect, it, vi } from "vitest";
 import JSZip from "jszip";
+import { bindAppActions } from "./native-app-actions";
 import { TOOL_CATALOG } from "../../worker/capabilities";
 import { handleNativeToolCall, nativeAgentImportHandoffResponse } from "./native-agent";
 
@@ -63,6 +64,26 @@ it.each(Object.keys(tools))("%s dispatches through the renderer bridge", async n
   else expect(approved.stateChanged, approved.content).toBe(true);
 });
 
+it.each([
+  ["propose_note_edit", "可以幫我把第二段寫得更口語嗎？"],
+  ["transfer_notes", "能不能把這篇放到研究工作區？"],
+  ["rename_note", "請放到研究/草稿.md"]
+])("%s accepts natural requests for review only", async (name, text) => {
+  const result = await call(name, false, tools[name], text);
+  expect(result.pause?.kind).toBe("action");
+  expect(result.stateChanged).toBeUndefined();
+  expect(result.proposal).toBeUndefined();
+  expect((await call(name, false, tools[name], "如何操作筆記？")).pause).toBeUndefined();
+});
+
+it("binds proposal review to the active anchor", async () => {
+  const args = { instruction: "分成三段", target: "other" };
+  expect((await call("propose_note_edit", false, args, "分成三段")).pause).toBeUndefined();
+  const review = await call("propose_note_edit", false, { ...args, target: "n" }, "分成三段");
+  expect(review.pause.payload.target).toContain("分成三段");
+  expect(review.pause.payload.impact).toContain("另外套用");
+});
+
 it("rejects a stale proposal version before review and apply", async () => {
   for (const approved of [false,true]) {
     const result = await call("apply_note_edit",approved,{ ...tools.apply_note_edit, expectedVersion: 2 });
@@ -87,4 +108,25 @@ it("previews ZIP conflicts without content and only imports the bound plan", asy
   expect(review.pause.payload.target).toContain("A.md（略過 V1）");
   expect(review.pause.payload.target).toContain("B.md（新增）");
   expect((await run(true,["A.md@1"])).stateChanged).toBe(true);
+});
+
+it("routes local controls and only opens manual transfers after approval", async () => {
+  const toggleTheme = vi.fn(), settings = vi.fn(), sync = vi.fn();
+  const release = bindAppActions({ theme: "light", toggleTheme, settings, sync });
+  try {
+    await call("set_theme", false, { theme: "light" });
+    expect(toggleTheme).not.toHaveBeenCalled();
+    await call("set_theme", false, { theme: "dark" });
+    expect(toggleTheme).toHaveBeenCalledOnce();
+    await call("open_settings", false, { tab: "indexes" });
+    await call("open_settings", false, { tab: "sync", token: "invalid" });
+    expect(settings.mock.calls).toEqual([["indexes"]]);
+    await call("manual_sync", false, { mode: "upload" });
+    expect(sync).not.toHaveBeenCalled();
+    for (const mode of ["upload","download","sync"]) {
+      expect((await call("manual_sync", true, { mode })).content).toContain("尚未連線");
+    }
+    expect(sync.mock.calls).toEqual([["upload"],["download"],["upload"]]);
+  } finally { release(); }
+  expect((await call("set_theme", false, { theme: "toggle" })).toolEvent.status).toBe("失敗");
 });

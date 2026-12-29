@@ -2,7 +2,11 @@ import { AGENT_OPERATION_CATALOG, findAgentOperations, sanitizeAgentUIContext, t
 import { nativeTools, isNativeWriteTool } from "./native-tools";
 
 const entries = [
-  ["files.move", "批次移動筆記", "檔案", "筆記 → 管理 → 勾選筆記 → 移動 → 選目的地，預覽並確認。AI 限 20 篇，同名衝突整批取消。", "batch_move_notes"],
+  ["ui.theme", "切換深色或淺色主題", "頂欄", "頂欄或頭像選單 → 切換為深色主題或切換為淺色主題。只影響本機。", "set_theme"],
+  ["settings.open", "開啟設定分頁", "頂欄", "頂欄 → 設定 → 供應商憑證、模型與預設、生成偏好、檔案與引用、索引管理或同步。只開啟分頁，憑證請在本機輸入。", "open_settings"],
+  ["notes.index-status", "筆記圖示的黃點與紅點", "檔案", "筆記圖示右上黃點代表尚未建立語意索引，紅點代表失敗。開啟筆記 → 語意索引，或到設定 → 索引管理。"],
+
+  ["files.move", "批次移動筆記", "檔案", "筆記 → 管理 → 勾選筆記 → 移動 → 選目的地，預覽並確認。可請 AI 將單篇或多篇移到新路徑並保留檔名，預覽後確認。AI 限 20 篇，同名衝突整批取消。", "batch_move_notes"],
   ["history.list", "查詢筆記歷程", "編輯", "筆記操作 → 修改歷程，核對版本與日期。AI 每頁最多 30 筆。", "list_note_history"],
   ["history.read", "閱讀歷史版本", "編輯", "筆記操作 → 修改歷程 → 選版本預覽。AI 只讀舊版，還原須自行確認。", "read_note_history"],
   ["settings.status", "查詢向量索引、模型、用量與同步紀錄", "對話", "詢問本機狀態。可從頂欄設定 → 索引管理核對向量，展開訊息用量核對費用。上次同步紀錄不能代表雲端現況。", "get_local_status"],
@@ -16,7 +20,7 @@ const entries = [
   ["notes.format", "Markdown 格式、復原、重做及預覽", "編輯", "選取正文，用工具列套用標題、粗斜體、引用、程式碼或清單，使用復原、重做與縮排。按儲存或儲存並檢視。衝突先另存草稿副本。"],
   ["notes.wiki", "Wiki 連結、別名、反向連結與標籤", "編輯", "輸入 [[筆記名稱]]，儲存並檢視後點連結。同名請選路徑。展開連結與標籤查看反向連結或新增標籤。"],
   ["notes.history", "修改歷程與還原版本", "編輯", "先儲存，再開筆記操作 → 修改歷程，選版本核對內容後確認還原。AI 可查詢與閱讀，不能代為還原。過期時重新開啟歷程。"],
-  ["files.folder", "管理資料夾與路徑", "檔案", "筆記 → 新增路徑，可用 / 分層。管理 → 勾選資料夾 → 移動、改名或刪除。手動刪除會刪除內含筆記，AI 只可刪空目錄。", "manage_folder"],
+  ["files.folder", "管理資料夾與路徑", "檔案", "筆記 → 新增路徑，可用 / 分層。也可請 AI 建立資料夾並核對預覽。管理 → 勾選資料夾 → 移動、改名或刪除。手動刪除會刪除內含筆記，AI 只可刪空目錄。", "manage_folder"],
   ["files.batch", "批次移動、改名、匯出、標籤、索引、刪除", "檔案", "筆記 → 管理，勾選筆記或資料夾。移動先預覽再確認移動。匯出保留路徑，標籤可新增或移除，索引可選本機或付費向量。先儲存並核對隱藏選項，刪除無法復原。"],
   ["files.tags", "搜尋標籤、管理別名與合併", "檔案", "標籤 → 搜尋正名或別名 → 選取查看引用。依目前標籤頁可用選單操作，索引異常先重建。"],
   ["files.search", "搜尋筆記與動作、篩選", "頂欄", "搜尋 → 輸入關鍵字 → 選結果。也可在檔案面板輸入 #標籤 篩選，無結果先核對工作區。"],
@@ -28,7 +32,7 @@ const entries = [
   ["messages.inspect", "複製、推理、工具紀錄、用量與費用", "對話", "展開回答的推理或工具紀錄，歷史回答僅能讀取已保存的推理。等待生成結束後，按「重新產生」新增回答版本，用回答旁的箭頭切換版本。「編輯」或「回退」須先確認，會刪除該問題的舊回答與後續訊息，已發生的用量仍保留。訊息下方可複製原文、查看用量，底部顯示合計。未提供用量時無法確定實際費用。"],
   ["messages.approve", "本輪授權、確認與拒絕操作", "對話", "核對範圍後選允許本輪使用或本輪拒絕。寫入另展開檢視完整變更與影響，按確認並執行或拒絕操作。逾時需重新提出。"],
   ["chat.export", "匯出對話或移動對話", "對話", "對話操作 → 匯出 Markdown、匯出 JSON（原始資料）或移至其他工作區。先等待生成結束。Windows 和 Android 匯出時選擇儲存位置，取消不會存檔。移動前核對目標工作區，固定對話會連同筆記移動，先移除不相容的來源。"],
-  ["settings.vectors", "建立向量索引與暫停接續", "頂欄", "設定 → 索引管理，選工作區與模型，啟用語意搜尋後按開始建立，可暫停、接續建立或重試並接續。開關和模型跨工作區共用，會向 OpenRouter 傳送文字，可能收費。"],
+  ["settings.vectors", "建立向量索引與暫停接續", "頂欄", "設定 → 索引管理，選工作區與模型，啟用語意搜尋後按開始建立，可暫停、接續建立或重試並接續。開關和模型跨工作區共用，會向 OpenRouter 傳送文字，可能收費。", "build_semantic_index"],
   ["history.clean", "釘選版本與清理歷程", "編輯", "筆記操作 → 修改歷程 → 預覽 → 釘選版本或取消釘選。單篇可預覽清理。工作區整理在設定 → 索引管理 → 筆記歷史版本 → 統計容量並預覽。永久移除前先備份。"],
   ["sync.vectors", "同步語意向量", "頂欄", "設定 → 同步 → 勾選同步語意向量 → 儲存同步設定，之後手動上傳或下載。服務端可讀取，取消勾選不刪除已上傳快取。"],
   ["settings.index", "重建索引、語意向量模型與歷史保留", "頂欄", "設定 → 索引管理 → 選工作區。重建本機索引可離線。啟用語意搜尋前先設定 OpenRouter，核對模型與費用。筆記歷史版本區調整保留策略前先備份。"],
@@ -37,7 +41,7 @@ const entries = [
   ["data.backup", "備份全部資料", "頂欄", "頭像 → 備份全部資料，選擇安全位置儲存。取消或空間不足時重新備份，請另行保存憑證。"],
   ["data.restore", "預覽備份與還原全部資料", "頂欄", "先備份現況，再從頭像 → 預覽備份檔 → 選檔 → 還原全部資料…，核對覆蓋範圍再確認。檢查失敗請停止。"],
   ["sync.setup", "同步設定與裝置憑證", "頂欄", "頭像 → 同步設定，首台使用本機資料集 ID 上傳，第二台須空白，填入相同 ID 後下載。核對伺服器，每台分別輸入裝置權杖並儲存同步設定。不可在聊天提供密鑰。"],
-  ["sync.manual", "手動上傳、下載與衝突處理", "頂欄", "先儲存並設定同步。頭像 → 手動上傳或手動下載 → 開始並確認。上傳會先下載。逐項比較差異、選擇保留版本再確認，無法判斷請取消。"],
+  ["sync.manual", "手動上傳、下載與衝突處理", "頂欄", "先儲存並設定同步。頭像 → 手動上傳或手動下載 → 開始並確認。上傳會先下載。逐項比較差異、選擇保留版本再確認，雲端移動與本機正文編輯衝突時，核對來源、目的工作區與錨定對話。「保留本機」保留原位置與本機內容，「採用雲端」一起移動並採用雲端內容。檢視摘要後確認，無法判斷選「稍後處理」。", "manual_sync"],
   ["sync.maintenance", "建立同步基準與整併同步包", "頂欄", "頭像 → 手動上傳 → 建立雲端同步基準或預覽雲端同步包整併。確認所有裝置狀態與備份後才確認整併並回收舊物件。失敗先停止。"],
   ["ui.navigation", "介面導覽與操作指南", "頂欄", "設定 → 操作指南，可離線搜尋。Windows 使用檔案、編輯、對話面板，Android 使用底部導覽。", "get_ui_guide"]
 ] as const;
@@ -46,16 +50,19 @@ const positions: Record<string, string> = { 檔案: "左側", 編輯: "中央", 
 const local: AgentOperation[] = entries.map(([id, action, area, steps, toolName]) => ({
   id, area, action, toolName, intent: action, target: area, mode: toolName ? (isNativeWriteTool(toolName) ? "confirm" : "agent") : "ui-guide",
   status: toolName ? "available" : "excluded", scope: "本機", result: steps,
-  preconditions: toolName === "manage_folder" || toolName === "batch_move_notes"
+  preconditions: toolName === "manual_sync" ? "使用者核准後，AI 只開啟手動視窗。同步會先下載再上傳一批，仍須手動按開始並確認。"
+    : toolName === "build_semantic_index" ? "需筆記授權、啟用語意搜尋與 OpenRouter 憑證。逐次核對工作區、路徑、模型和費用。一次最多 500 篇，只補缺少的向量。"
+    : toolName === "manage_folder" || toolName === "batch_move_notes"
     ? "限目前工作區，需筆記授權，逐次核對預覽並確認。最多 20 篇，資料夾最多 50 個明確目錄。"
     : ["history.list", "history.read", "settings.status", "notes.keyword", "notes.tag", "notes.outline", "notes.section"].includes(id)
     ? "限目前工作區，模型須支援工具並有筆記授權。"
     : id === "notes.rename" ? "限目前工作區唯一、未錨定筆記。逐次確認版本與路徑，不能改變 Wiki 指向。"
-    : id === "notes.transfer" ? "從目前工作區選 1 至 20 篇，確認目的、版本、衝突及連結影響。衝突略過，移動會帶走錨定對話，複製只複製筆記。"
+    : id === "notes.transfer" ? "從目前工作區選 1 至 20 篇，確認目的、版本、衝突及連結影響。衝突略過，移動會帶走錨定對話，移動目前對話後本輪結束，複製只複製筆記。"
     : "請先核對操作目標。", desktop: positions[area] + area + " → " + steps,
   android: (area === "頂欄" ? "" : "底部") + area + " → " + steps
 }));
 const requirements: Record<string, string> = {
+  "notes.propose-edit": "在錨定對話直接描述想調整的內容。先授權產生提案，檢視差異後另外套用。",
   "ui.presentation": "僅變更本機檢視。",
   "notes.list-workspace": "僅目前工作區，需筆記授權，最多 100 篇摘要。",
   "workspaces.list": "每頁最多 50 筆，依 nextCursor 續讀，未讀完須說明清單不完整。",
@@ -85,6 +92,7 @@ function nativeOperation(op: AgentOperation): AgentOperation {
   const [area, steps] = control ?? ["", ""];
   return {
     ...op,
+    ...(op.id === "notes.propose-edit" ? { mode: "confirm" as const, intent: "依上下文提出錨定筆記的修改建議，先徵求授權" } : {}),
     result: op.result.replaceAll("伺服器", "本機").replace("瀏覽器下載", "下載"),
     preconditions: requirements[op.id] ?? op.preconditions,
     desktop: control ? positions[area] + area + " → " + steps : op.desktop.replace("與來源工作區", ""),

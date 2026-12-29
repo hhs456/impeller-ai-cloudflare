@@ -7,6 +7,13 @@
     "node": ">=22.12.0"
   },
   "scripts": {
+    "package:windows": "node scripts/release.mjs windows",
+    "package:android": "node scripts/release.mjs android",
+    "package:all": "node scripts/release.mjs all",
+    "release:dry": "node scripts/release.mjs dry",
+    "release": "node scripts/release.mjs publish",
+    "release:check": "node scripts/release.mjs check",
+    "release:test": "node --test scripts/release.test.mjs",
     "dev": "vite --host 0.0.0.0",
     "dev:native": "vite --mode native --port 5173 --strictPort",
     "dev:worker": "wrangler dev --local --ip 127.0.0.1 --port 8787",

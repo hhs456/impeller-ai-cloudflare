@@ -212,6 +212,9 @@
 .tree-copy b { overflow: hidden; font-weight: 550; text-overflow: ellipsis; white-space: nowrap; color: var(--text); font-size: var(--fs-sm); }
 .tree-copy small { overflow: hidden; color: var(--text-4); font-size: var(--fs-2xs); text-overflow: ellipsis; white-space: nowrap; }
 .tree-count { flex: 0 0 auto; color: var(--text-4); font-family: var(--font-mono); font-size: var(--fs-2xs); }
+.tree-index-icon { display: inline-flex; flex: none; position: relative; }
+.tree-index-icon > span { position: absolute; top: -2px; right: -2px; width: 6px; height: 6px; border-radius: 50%; background: #f5bc19; box-shadow: 0 0 0 1px var(--surface, Canvas); }
+.tree-index-icon > .is-failed { background: var(--danger); }
 .tree-flag { flex: 0 0 auto; width: 5px; height: 5px; border-radius: 50%; background: var(--warn); animation: pulse 1.6s var(--ease) infinite; }
 .tree-flag.is-failed { background: var(--danger); animation: none; }
 .tree-empty { display: grid; gap: 7px; padding: var(--sp-5) var(--sp-3); color: var(--text-3); font-size: var(--fs-sm); text-align: center; }

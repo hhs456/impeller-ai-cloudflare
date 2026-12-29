@@ -40,6 +40,7 @@ describe("Agent capability catalog", () => {
     expect(supported).toContain("search_notes");
     expect(supported).toContain("介面指引");
     expect(supported).toContain("get_ui_guide");
+    expect(supported).toContain("Hanson (TinkerPump)");
     const unsupported = buildCapabilityDescription({ notesEnabled: true, webEnabled: false, supportsTools: false, hasAnchor: true, tavilyConfigured: true });
     expect(unsupported).toContain("不能執行多步 Agent");
     expect(unsupported).toContain("無法查詢可信 UI 目錄或即時狀態");

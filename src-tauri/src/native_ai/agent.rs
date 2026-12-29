@@ -50,6 +50,7 @@ pub(super) async fn drive_agent(
         if *cancellation.borrow() {
             return Err("聊天請求已取消。".into());
         }
+        if run.finish_after_move { return Ok(true); }
         check_run_scope(store, run)?;
         if let Some(call) = run.queued_calls.pop_front() {
             if !dispatch_queued(store, cancellations, cancellation, channel, key, run, call).await?

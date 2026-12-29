@@ -771,8 +771,13 @@ async fn agent_retrieval_round_trip() {
 async fn agent_note_review_round_trip() {
     use super::*;
     for (name, decision) in [
+        ("manual_sync", "approved"),
+        ("manual_sync", "denied"),
+        ("build_semantic_index", "denied"),
         ("rename_note", "approved"),
         ("transfer_notes", "approved"),
+        ("transfer_notes", "anchored"),
+        ("batch_move_notes", "anchored"),
         ("rename_note", "denied"),
         ("transfer_notes", "cancel"),
         ("batch_move_notes", "approved"),
@@ -789,19 +794,25 @@ async fn agent_note_review_round_trip() {
             json!({"workspaceId":home,"path":"A.md","body":"private"}),
         )["note"]["id"]
             .clone();
+        let anchored = decision == "anchored";
         let chat = post(
             "/api/conversations",
-            json!({"workspaceId":home,"notesEnabled":false}),
+            json!({"workspaceId":home,"notesEnabled":false,"noteId":if anchored {note.clone()} else {Value::Null}}),
         );
         let id = chat["conversation"]["id"].as_str().unwrap();
-        let text = if name == "rename_note" {
+        let text = if name == "manual_sync" {
+            "幫我同步"
+        } else if name == "build_semantic_index" {
+            semantic::settings_request(&store,home.as_str().unwrap(),Some(true));
+            "補齊缺少的語意索引"
+        } else if name == "rename_note" {
             "筆記 A 改名 B"
         } else if name == "batch_move_notes" {
-            "移動筆記 A 到 B"
+            "可以把這篇放進 B 嗎？"
         } else if name == "manage_folder" {
-            "新增資料夾 Archive"
+            "幫我開一個 Archive 路徑"
         } else {
-            "複製筆記 A 到 Dest"
+            if anchored { "請把這篇放到 Dest 工作區" } else { "請複製到 Dest" }
         };
         assert_eq!(store.prepare_chat(id, "req", text, None).status, 200);
         let prompt = json!({"role":"user","content":text});
@@ -823,7 +834,9 @@ async fn agent_note_review_round_trip() {
             &input,
         )
         .unwrap();
-        assert_eq!(schemas.len(), 30); // No anchor, so both edit tools are excluded.
+        for tool in ["propose_note_edit","apply_note_edit"] {
+            assert_eq!(schemas.iter().any(|s| s["function"]["name"] == tool), anchored);
+        }
         assert!(schemas.iter().any(|s| s["function"]["name"] == name));
         let mut run = ChatContinuation {
             conversation_id: id.into(),
@@ -848,7 +861,10 @@ async fn agent_note_review_round_trip() {
                     let data: Value =
                         serde_json::from_str(event.split_once("data: ").unwrap().1).unwrap();
                     let call = data["toolCallId"].as_str().unwrap();
-                    let result = if call == "list" {
+                    let result = if data["toolCall"]["name"] == "manual_sync" {
+                        assert_eq!(data["actionApproved"],true);
+                        json!({"content":"等待手動開始"})
+                    } else if call == "list" {
                         json!({"content":"A.md V1"})
                     } else {
                         json!({"pause":{"kind":"action","payload":{"target":"forged"}}})
@@ -876,7 +892,11 @@ async fn agent_note_review_round_trip() {
                 );
             } else if round == 2 {
                 assert_eq!(state.messages.last().unwrap()["content"], "A.md V1");
-                let args = if name == "rename_note" {
+                let args = if name == "manual_sync" {
+                    json!({"mode":"sync"})
+                } else if name == "build_semantic_index" {
+                    json!({"allPending":true})
+                } else if name == "rename_note" {
                     json!({"workspaceId":home,"note":note,"newPath":"B.md"})
                 } else if name == "batch_move_notes" {
                     json!({"items":[{"id":note,"version":1}],"destination":"B"})
@@ -884,7 +904,7 @@ async fn agent_note_review_round_trip() {
                     json!({"action":"Create","path":"Archive"})
                 } else {
                     json!({"sourceWorkspaceId":home,"targetWorkspaceId":dest,"noteIds":[note],"notePaths":["A.md"],
-                        "expectedVersions":[1],"mode":"copy","expectedConflicts":[]})
+                        "expectedVersions":[1],"mode":if anchored {"move"} else {"copy"},"expectedConflicts":[]})
                 };
                 result.tool_calls.insert(
                     0,
@@ -899,6 +919,8 @@ async fn agent_note_review_round_trip() {
                 assert!(
                     content.contains(if decision == "denied" {
                         "拒絕"
+                    } else if name == "manual_sync" {
+                        "等待手動開始"
                     } else if name == "rename_note" {
                         "B.md"
                     } else if name == "batch_move_notes" {
@@ -928,13 +950,14 @@ async fn agent_note_review_round_trip() {
             .unwrap()
         );
         let event = events.try_recv().unwrap();
-        assert!(event.contains(if name == "manage_folder" { "Archive" } else { "A.md" }));
+        assert!(!event.contains("nativeIndexPlan"));
+        assert!(event.contains(if name == "manual_sync" { "手動同步" } else if name == "manage_folder" { "Archive" } else { "A.md" }));
         assert!(!event.contains("forged") && !event.contains("private") && !event.contains("nativeLocalPlan"));
         let data: Value = serde_json::from_str(event.split_once("data: ").unwrap().1).unwrap();
         if decision == "cancel" {
             tx.send(true).unwrap();
         }
-        let input = json!({"actionApprovalToken":data["token"],"actionApprovalDecision":if decision=="cancel" {"approved"} else {decision}});
+        let input = json!({"actionApprovalToken":data["token"],"actionApprovalDecision":if decision=="cancel" || anchored {"approved"} else {decision}});
         let resumed = ChatContinuation::resume(
             &store,
             &pending,
@@ -964,7 +987,8 @@ async fn agent_note_review_round_trip() {
                 .await
                 .unwrap()
             );
-            assert_eq!(round, 3);
+            assert_eq!(round, if anchored {2} else {3});
+            if anchored {assert!(resumed.answer.contains("本輪已結束"));}
             assert!(
                 ChatContinuation::resume(
                     &store,
@@ -992,13 +1016,18 @@ async fn agent_note_review_round_trip() {
         };
         assert_eq!(
             list(&dest)["notes"].as_array().unwrap().len(),
-            usize::from(name == "transfer_notes" && decision == "approved")
+            usize::from(name == "transfer_notes" && (decision == "approved" || anchored))
         );
+        if anchored && name == "transfer_notes" {
+            assert_eq!(store.request(&format!("/api/conversations/{id}"),"GET",None).body["conversation"]["workspace_id"],dest);
+            assert_eq!(list(&home)["notes"],json!([]));
+            continue;
+        }
         assert_eq!(
             list(&home)["notes"][0]["path"],
             if name == "rename_note" && decision == "approved" {
                 "B.md"
-            } else if name == "batch_move_notes" && decision == "approved" {
+            } else if name == "batch_move_notes" && (decision == "approved" || anchored) {
                 "B/A.md"
             } else {
                 "A.md"

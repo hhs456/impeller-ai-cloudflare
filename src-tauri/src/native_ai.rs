@@ -498,6 +498,10 @@ impl ChatContinuation {
         }
         let result = if decision == "denied" {
             json!({ "content": "使用者拒絕此工具授權／操作；沒有執行該工具。", "toolEvent": { "name": pending_call.name, "status": "使用者拒絕，未執行" } })
+        } else if expected_type == "action" && pending_call.name == "build_semantic_index" {
+            semantic::selection::agent_index(store, conversation_id,
+                run.approved_capabilities.iter().any(|s|s=="notes"), &pending_call.arguments,
+                key, Some(&approval["payload"]["nativeIndexPlan"]), cancellation).await
         } else if expected_type == "action" && pending_call.name == "create_note" {
             if *cancellation.borrow() {
                 return Err("聊天請求已取消。".to_string());
@@ -544,6 +548,18 @@ impl ChatContinuation {
             run.tools_stopped = true;
         }
         apply_tool_result(store, &mut run, &pending_call, &result, channel)?;
+        // A successful move can invalidate the anchor or explicit source snapshot.
+        // Finish locally without sending the previous workspace context to another model round.
+        if approved_note_action && result["stateChanged"] == true
+            && !semantic::chat::permitted(store, conversation_id, &run.context_scope) {
+            run.finish_after_move = true;
+            run.queued_calls.clear();
+            let detail = result["toolEvent"]["detail"].as_str().unwrap_or("已完成操作");
+            let suffix = format!("\n\n{detail}。筆記或工作區已變更，本輪已結束。");
+            run.answer.push_str(&suffix);
+            let chunk = json!({"choices":[{"delta":{"content":suffix}}]});
+            send_event(channel,&format!("data: {chunk}\n\n"))?;
+        }
         run.pending_tool_call = ProviderToolCall::default();
         run.pending_approval_token = None;
         run.pending_approval_decision = None;
@@ -568,6 +584,8 @@ struct ProviderToolCall {
 
 #[derive(Clone, Deserialize, Serialize, Default)]
 struct ChatContinuation {
+    #[serde(skip)]
+    finish_after_move: bool,
     conversation_id: String,
     request_id: String,
     target_message_id: String,

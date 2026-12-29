@@ -46,10 +46,13 @@ impl Edits {
             if base.is_none() || base != op.base_revision_id || tx.prepare(grouped)?.exists([id])? {
                 return Err(blocked(tx, op)?);
             }
+            let source:String=tx.query_row("SELECT workspace_id FROM notes WHERE id=?1",[id],|r|r.get(0))
+                .optional()?.ok_or(blocked(tx,op)?)?;
+            let mut current_scope = source.as_str();
             let mut row = tx.query_row(
                 "SELECT path,title,body,version,revision_id,updated_at FROM notes WHERE id=?1 AND workspace_id=?2",
-                params![id,op.scope_id], |r| Ok(json!({
-                    "id":id, "workspace_id":op.scope_id, "path":r.get::<_,String>(0)?,
+                params![id,source], |r| Ok(json!({
+                    "id":id, "workspace_id":source, "path":r.get::<_,String>(0)?,
                     "title":r.get::<_,String>(1)?, "body":r.get::<_,String>(2)?,
                     "version":r.get::<_,i64>(3)?, "revision":r.get::<_,String>(4)?, "updated":r.get::<_,String>(5)?
                 })),
@@ -58,8 +61,22 @@ impl Edits {
                 .iter()
                 .filter(|o| o.resource_type == "note" && o.resource_id == *id)
             {
-                if change.group_id.is_some()
-                    || !matches!(&change.change,Change::Upsert(v) if v["path"]==row["path"] && v["workspaceId"]==row["workspace_id"])
+                if change.scope_id != current_scope && !row["moveTarget"].is_string()
+                    && change.group_id.as_deref().is_some_and(|g|g.starts_with("group_")) {
+                    let op = change;
+                    current_scope = &op.scope_id;
+                    let Change::Upsert(v)=&change.change else{return Err(blocked(tx,op)?)};
+                    if v["path"] != row["path"] || v["workspaceId"]!=op.scope_id ||
+                        ops.iter().any(|o| o.group_id==op.group_id && o.op_id!=op.op_id &&
+                            !(o.resource_type=="conversation" && matches!(&o.change,Change::Upsert(c) if c["noteId"]==*id))) {
+                        return Err(blocked(tx,op)?);
+                    }
+                    row["moveTarget"]=json!(op.scope_id);
+                    row["moveName"]=tx.query_row("SELECT name FROM workspaces WHERE id=?1",[&op.scope_id],|r|r.get::<_,String>(0))
+                        .optional()?.map_or_else(||json!(op.scope_id),|name|json!(name));
+                    row["anchor"]=json!(tx.query_row("SELECT title FROM conversations WHERE note_id=?1",[id],|r|r.get::<_,String>(0)).optional()?);
+                } else if change.group_id.is_some()
+                    || !matches!(&change.change,Change::Upsert(v) if v["path"]==row["path"] && v["workspaceId"]==current_scope)
                 {
                     return Err(blocked(tx, change)?);
                 }
@@ -103,6 +120,7 @@ impl Edits {
             return Err(Error::Conflict);
         }
         for (row, decision) in originals.iter().zip(choice.map_or(&[][..], |(_, c)| c)) {
+            if row["moveTarget"].is_string() && *decision == Choice::Both { return Err(Error::Conflict); }
             if row["deletion"] == true {
                 deletions::resolve(tx, row, *decision, &token)?;
                 // resolve() has already copied the chat for Local or returned an error.
@@ -158,7 +176,7 @@ impl Edits {
                 finish_conversation(tx, &row, *choice, &self.token)?;
                 continue;
             }
-            let (body, version, base): (String, i64, String) = tx.query_row(
+            let (body, mut version, mut base): (String, i64, String) = tx.query_row(
                 "SELECT body,version,revision_id FROM notes WHERE id=?1",
                 [&id],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
@@ -184,6 +202,19 @@ impl Edits {
                 copy_note(tx, &row, row["body"].as_str().ok_or(Error::Invalid)?)?;
             }
             if *choice == Choice::Local {
+                if let Some(target)=row["moveTarget"].as_str() {
+                    let args=json!({"targetWorkspaceId":row["workspace_id"],"mode":"move","noteIds":[id],
+                        "notePaths":[row["path"]],"expectedVersions":[version],"expectedConflicts":[]});
+                    let plan=crate::local_db::agent_transfer_plan(tx,target,&args).map_err(|_|Error::Conflict)?;
+                    if plan["blocked"]!=json!([]) || plan["conflicts"]!=json!([]) {return Err(Error::Conflict);}
+                    if let Some(cid)=plan["notes"][0]["anchor"]["id"].as_str(){
+                        super::apply::check_chat_move(tx,cid,&id,row["workspace_id"].as_str().ok_or(Error::Invalid)?)?;
+                    }
+                    crate::local_db::apply_transfer(tx,target,&args,&plan).map_err(|_|Error::Conflict)?;
+                    (version,base)=tx.query_row("SELECT version,revision_id FROM notes WHERE id=?1 AND workspace_id=?2",
+                        params![id,row["workspace_id"].as_str()],|r|Ok((r.get(0)?,r.get(1)?)))?;
+                    for key in ["moveTarget","moveName","anchor"] {row.as_object_mut().unwrap().remove(key);}
+                }
                 let rev = new_id("rev");
                 let next = version
                     .max(row["version"].as_i64().ok_or(Error::Invalid)?)

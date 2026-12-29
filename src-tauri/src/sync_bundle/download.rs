@@ -227,7 +227,7 @@ pub(crate) fn download(
             }
             super::apply::verify_move(&tx, group)?;
         }
-        if let Err(error) = super::apply::write_checked(&tx, op, batch) {
+        if let Err(error) = super::apply::write_checked(&tx, op, batch, Some((i.checked_sub(1).and_then(|j| ops.get(j)),ops.get(i+1)))) {
             return Err(match error {
                 Error::Conflict => super::conflicts::blocked(&tx, &op)?,
                 Error::Storage(rusqlite::Error::SqliteFailure(ref e, _))

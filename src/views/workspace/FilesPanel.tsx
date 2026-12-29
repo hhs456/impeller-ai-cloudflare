@@ -1,3 +1,4 @@
+import { NoteIcon } from "./NoteIcon";
 import {
   ListChecks, Tags, RefreshCw, FolderInput, ChevronRight, Download, FileText, Folder, FolderOpen, FolderPlus,
   MessagesSquare, MoreHorizontal, Pencil, Plus, Search, Trash2, Upload, X
@@ -204,7 +205,7 @@ export function FilesPanel({ app }: { app: AppController }) {
             className={`tree-note is-flat ${note.id === app.noteId ? "is-active" : ""}`}
             onClick={() => void app.selectNote(note)}
           >
-            <FileText size={15} strokeWidth={1.8} aria-hidden="true" className="tree-icon" />
+            <NoteIcon status={note.embedding_status} />
             <span className="tree-copy">
               <b>{note.title}</b>
               <small>{note.path}</small>
@@ -328,7 +329,7 @@ function TreeNode({
         style={{ paddingLeft: 10 + depth * 13 }}
         onClick={() => void app.selectNote(node.note)}
       >
-        <FileText size={15} strokeWidth={1.8} aria-hidden="true" className="tree-icon" />
+        <NoteIcon status={node.note.embedding_status} />
         <span className="tree-copy">
           <b>{node.note.title || fileNameOf(node.note.path)}</b>
           {depth === 0 && node.note.path.toLowerCase().endsWith(".md") && node.note.title
@@ -337,7 +338,7 @@ function TreeNode({
         </span>
         {app.noteTargetIds.has(node.note.id) && <Badge tone="neutral" className="tree-note-target-badge">標籤筆記</Badge>}
         {node.note.embedding_status === "pending" && import.meta.env.MODE !== "native" && <span className="tree-flag" title="索引重建中" />}
-        {node.note.embedding_status === "failed" && <span className="tree-flag is-failed" title="索引建立失敗，儲存筆記可重新建立索引" />}
+        {import.meta.env.MODE !== "native" && node.note.embedding_status === "failed" && <span className="tree-flag is-failed" title="索引建立失敗，儲存筆記可重新建立索引" />}
       </button></div>
     );
   }

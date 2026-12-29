@@ -768,3 +768,62 @@ fn batch_move_wiki_sync(){
     assert_eq!(db.query_row("SELECT count(*) FROM note_history",[],|r|r.get::<_,i64>(0)).unwrap(),3);
     assert_eq!(db.query_row("SELECT sum(pinned) FROM history_meta",[],|r|r.get::<_,i64>(0)).unwrap(),1);
 }
+
+#[cfg(test)]
+#[test]
+fn workspace_move_sync() {
+    use crate::local_db::{sync_provider::fake::Remote, update_note};
+    let open = || LocalStore::open(std::path::Path::new(":memory:")).unwrap();
+    let a = open();
+    let b = open();
+    let c = open();
+    let d = open();
+    let post = |path: &str, data: Value| {
+        let r = a.ui_request(path,"POST",Some(&data.to_string()),false);
+        assert_eq!(r.status,200,"{:?}",r.body);
+        r.body
+    };
+    let src = post("/api/workspaces",json!({"name":"Source"}))["workspace"]["id"].clone();
+    let dst = post("/api/workspaces",json!({"name":"Target"}))["workspace"]["id"].clone();
+    let id = post("/api/notes",json!({"workspaceId":src,"path":"move.md","body":"cloud"}))["note"]["id"].clone();
+    post("/api/conversations",json!({"workspaceId":src,"noteId":id}));
+    let dataset:String=a.connection.lock().unwrap().query_row("SELECT value FROM local_meta WHERE key='dataset_id'",[],|r|r.get(0)).unwrap();
+    let remote=Remote::new(&dataset);
+    upload(&a,"test",&remote).unwrap();
+    for device in [&b,&c,&d] {
+        download::download(device,"test",&remote,&dataset,None).unwrap();
+    }
+    for device in [&c,&d] {
+        update_note(&device.connection.lock().unwrap(),id.as_str().unwrap(),Some(r#"{"version":1,"body":"local"}"#)).unwrap();
+    }
+    let mut input=json!({"kind":"note","itemId":id,"sourceWorkspaceId":src,"targetWorkspaceId":dst});
+    let preview=post("/api/workspace-moves/preview",input.clone());
+    input["snapshot"]=preview["snapshot"].clone();
+    input["expectedVersion"]=preview["snapshot"]["version"].clone();
+    post("/api/workspace-moves",input);
+    upload(&a,"test",&remote).unwrap();
+    let check=|device:&LocalStore,ws:&Value,body:&str| {
+        assert!(device.connection.lock().unwrap().prepare("SELECT 1 FROM notes n JOIN conversations c ON c.note_id=n.id AND n.workspace_id=c.workspace_id WHERE n.workspace_id=?1 AND n.body=?2").unwrap().exists([ws.as_str().unwrap(),body]).unwrap());
+    };
+    download::download(&b,"test",&remote,&dataset,None).unwrap();
+    check(&b,&dst,"cloud");
+    let Err(Error::NoteConflict(proof,_))=download::download(&d,"test",&remote,&dataset,None) else {panic!("missing preview")};
+    let accept=||download::download(&d,"test",&remote,&dataset,Some((&proof,&[super::conflicts::Choice::Remote])));
+    d.connection.lock().unwrap().execute_batch("CREATE TEMP TRIGGER fail_anchor BEFORE UPDATE ON conversations BEGIN SELECT RAISE(ABORT,'rollback'); END;").unwrap();
+    assert!(accept().is_err());
+    check(&d,&src,"local");
+    d.connection.lock().unwrap().execute_batch("DROP TRIGGER fail_anchor").unwrap();
+    accept().unwrap();
+    check(&d,&dst,"cloud");
+    use super::conflicts::Choice;
+    let review=|choice|download::download(&c,"test",&remote,&dataset,choice);
+    let Err(Error::NoteConflict(token,items))=review(None) else {panic!("missing move")};
+    assert_eq!(items[0]["moveName"],"Target");
+    assert!(review(Some((&token,&[Choice::Both]))).is_err());
+    check(&c,&src,"local");
+    review(Some((&token,&[Choice::Local]))).unwrap();
+    check(&c,&src,"local");
+    upload(&c,"test",&remote).unwrap();
+    download::download(&b,"test",&remote,&dataset,None).unwrap();
+    check(&b,&src,"local");
+}

@@ -1869,10 +1869,10 @@ fn agent_rename_rechecks_scope_target_version_anchor_and_wiki() {
     add("Ref.md", "[[Else]]");
     let args = json!({"workspaceId":ws,"note":id,"newPath":"New.md"});
     let action =
-        |a: &Value, plan: Option<&Value>| store.agent_note_action(cid, true, true, a, plan);
+        |a: &Value, plan: Option<&Value>| store.agent_note_action(cid, "test", true, true, a, plan);
     assert_eq!(
         store
-            .agent_note_action(cid, false, true, &args, None)
+            .agent_note_action(cid, "test", false, true, &args, None)
             .status,
         403
     );

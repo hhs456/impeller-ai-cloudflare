@@ -5,6 +5,13 @@ pub(super) fn agent_transfer_plan(
     source_workspace_id: &str,
     input: &Value,
 ) -> Result<Value, (u16, Value)> {
+    transfer_plan_for_run(connection,source_workspace_id,input,None)
+}
+
+pub(super) fn transfer_plan_for_run(
+    connection: &Connection, source_workspace_id: &str, input: &Value,
+    caller: Option<(&str, &str)>,
+) -> Result<Value, (u16, Value)> {
     let target_workspace_id = input["targetWorkspaceId"].as_str().unwrap_or("");
     let mode = input["mode"].as_str().unwrap_or("");
     let note_ids = input["noteIds"]
@@ -82,11 +89,23 @@ pub(super) fn agent_transfer_plan(
                 blocked.push(format!("{}：錨定對話工作區不一致。", note.path));
             }
             if mode == "move" && !conflict_paths.contains(&note.path) {
+                let cid = anchor["id"].as_str().unwrap_or("");
+                let own_request = caller.filter(|(chat,_)| *chat == cid).map(|(_,req)| req);
                 let pending: bool = connection.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM native_agent_runs WHERE conversation_id = ?1 AND state IN ('processing','waiting'))
+                    "SELECT EXISTS(SELECT 1 FROM native_agent_runs WHERE conversation_id = ?1 AND request_id IS NOT ?2 AND state IN ('processing','waiting'))
                      OR EXISTS(SELECT 1 FROM native_agent_approvals WHERE conversation_id = ?1 AND status IN ('pending','approved'))",
-                    [anchor["id"].as_str().unwrap_or("")], |row| row.get(0),
+                    params![cid, own_request], |row| row.get(0),
                 ).map_err(database_error)?;
+                let incompatible: bool = connection.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM conversation_note_sources WHERE conversation_id=?1 AND note_id IS NOT ?2)
+                     OR EXISTS(SELECT 1 FROM conversation_file_sources WHERE conversation_id=?1
+                     AND file_id NOT IN (SELECT file_id FROM shared_files)
+                     AND file_id NOT IN (SELECT id FROM workspace_files WHERE workspace_id=?3))",
+                    params![cid,id,target_workspace_id], |r| r.get(0),
+                ).map_err(database_error)?;
+                if incompatible {
+                    blocked.push(format!("{}：請先移除錨定對話中無法跨區的筆記或非共用檔案來源。",note.path));
+                }
                 if pending {
                     blocked.push(format!("{}：錨定對話有等待中的 Agent 核准。", note.path));
                 }
@@ -225,9 +244,10 @@ pub(super) fn execute_agent_transfer(
     source_workspace_id: &str,
     input: &Value,
     expected_plan: &Value,
+    caller: Option<(&str,&str)>,
 ) -> Result<Value, (u16, Value)> {
     let transaction = connection.unchecked_transaction().map_err(database_error)?;
-    let result = apply_transfer(&transaction, source_workspace_id, input, expected_plan)?;
+    let result = apply_transfer_for_run(&transaction, source_workspace_id, input, expected_plan, caller)?;
     transaction.commit().map_err(database_error)?;
     Ok(result)
 }
@@ -236,7 +256,14 @@ pub(super) fn apply_transfer(
     transaction: &rusqlite::Transaction<'_>, source_workspace_id: &str,
     input: &Value, expected_plan: &Value,
 ) -> Result<Value, (u16, Value)> {
-    let plan = agent_transfer_plan(transaction, source_workspace_id, input)?;
+    apply_transfer_for_run(transaction,source_workspace_id,input,expected_plan,None)
+}
+
+fn apply_transfer_for_run(
+    transaction: &rusqlite::Transaction<'_>, source_workspace_id: &str,
+    input: &Value, expected_plan: &Value, caller: Option<(&str,&str)>,
+) -> Result<Value, (u16, Value)> {
+    let plan = transfer_plan_for_run(transaction, source_workspace_id, input, caller)?;
     if &plan != expected_plan {
         return Err(failure_value(
             409,

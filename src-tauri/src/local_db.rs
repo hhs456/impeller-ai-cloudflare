@@ -215,6 +215,7 @@ impl LocalStore {
     pub(crate) fn agent_note_action(
         &self,
         conversation: &str,
+        request_id: &str,
         once: bool,
         rename: bool,
         args: &Value,
@@ -241,7 +242,7 @@ impl LocalStore {
                 Err((status, body)) => ApiReply { status, body },
             };
         }
-        Self::transfer_reply(&connection, args, approved_plan)
+        Self::transfer_reply(&connection, args, approved_plan, Some((conversation,request_id)))
     }
 
     #[cfg(test)]
@@ -250,14 +251,14 @@ impl LocalStore {
             Ok(connection) => connection,
             Err(_) => return failure(500, "本機資料庫目前無法使用。"),
         };
-        Self::transfer_reply(&connection,args,approved_plan)
+        Self::transfer_reply(&connection,args,approved_plan,None)
     }
 
-    fn transfer_reply(connection: &Connection, args: &Value, approved_plan: Option<&Value>) -> ApiReply {
+    fn transfer_reply(connection: &Connection, args: &Value, approved_plan: Option<&Value>, caller: Option<(&str,&str)>) -> ApiReply {
         let source_id = args["sourceWorkspaceId"].as_str().unwrap_or_default();
         let result = match approved_plan {
-            Some(plan) => execute_agent_transfer(&connection, source_id, args, plan),
-            None => agent_transfer_plan(&connection, source_id, args)
+            Some(plan) => execute_agent_transfer(connection, source_id, args, plan,caller),
+            None => transfer_plan_for_run(connection, source_id, args, caller)
                 .map(|plan| json!({ "plan": plan })),
         };
         match result {
@@ -575,6 +576,7 @@ impl LocalStore {
                 params![token, conversation_id, request_id, message_id, now],
                 |row| {
                     Ok(json!({
+                        "requestId": request_id,
                         "approvalType": row.get::<_, String>(0)?,
                         "toolCallId": row.get::<_, String>(1)?,
                         "toolName": row.get::<_, String>(2)?,
@@ -796,7 +798,11 @@ fn route(
     if segments.len() == 4 && segments[0] == "api" && segments[1] == "workspaces" {
         let workspace_id = segments[2];
         if method == "GET" && segments[3] == "notes" {
-            return list_notes(connection, workspace_id);
+            let mut list = list_notes(connection, workspace_id)?;
+            if let Some(notes) = list["notes"].as_array_mut() {
+                semantic::refresh_list_status(connection,workspace_id,notes).map_err(database_error)?;
+            }
+            return Ok(list);
         }
         if segments[3] == "indexes" && matches!(method, "GET" | "POST") {
             return indexes::maintain(connection, workspace_id, method == "POST");
