@@ -67,7 +67,7 @@ UNION ALL SELECT 1 FROM shared_files s JOIN workspace_files f ON s.file_id=f.id 
 UNION ALL SELECT 1 FROM sync_processed WHERE trim(op_id)=''
 UNION ALL SELECT 1 FROM sync_progress WHERE trim(cursor)=''
 UNION ALL SELECT 1 FROM local_meta m WHERE m.key GLOB 'pending_upload:*' AND
-  (json_extract(value,'$.version') NOT IN (1,2) OR json_extract(value,'$.count') NOT BETWEEN 1 AND (SELECT count(*) FROM sync_outbox)
+  (json_extract(value,'$.version') NOT IN (1,2) OR json_extract(value,'$.count') NOT BETWEEN 1 AND (SELECT count(*) FROM sync_outbox)+(SELECT count(*) FROM sync_replay)
    OR length(json_extract(value,'$.digest'))<>64 OR json_extract(value,'$.digest') GLOB '*[^0-9a-f]*'
    OR trim(json_extract(value,'$.id'))='')
 LIMIT 1

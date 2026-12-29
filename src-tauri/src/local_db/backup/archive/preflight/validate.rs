@@ -11,6 +11,9 @@ pub(super) fn check(db: &Connection, dataset: &str) -> Result<u64> {
         return Err("invalid scope, reference or revision chain".into());
     }
     sync_bundle::validate_backup_references(db).map_err(|_| "invalid historical references")?;
+    if db.table_exists(None,"sync_replay")? {
+        sync_bundle::validate_replay(db,dataset).map_err(|_|"invalid replay")?;
+    }
     let mut endpoints = db.prepare("SELECT endpoint_id,parent_cursor FROM sync_pending")?;
     let mut rows = endpoints.query([])?;
     let mut pending = 0;

@@ -5,6 +5,12 @@ pub(crate) mod transfer;
 pub(crate) mod download;
 #[path = "sync_bundle/apply.rs"]
 mod apply;
+#[path = "sync_bundle/delivery.rs"]
+mod delivery;
+#[path = "sync_bundle/recovery.rs"]
+mod recovery;
+#[path = "sync_bundle/manager.rs"]
+pub(crate) mod manager;
 #[path = "sync_bundle/conflicts.rs"]
 pub(crate) mod conflicts;
 use super::{new_id, validate_snapshot_path};
@@ -241,16 +247,23 @@ fn prepare_mode(db:&Connection, endpoint_id:&str, parent:Option<&str>, legacy:bo
     let mut saw_row = false;
     let mut complete = 0;
     let mut group_end = i64::MIN;
-    {
+    let multi = delivery::enrolled(&tx,&bundle.dataset_id)?;
+    if multi {
+        delivery::replay(&tx,endpoint_id,&mut bundle,limit,scope.pending(&tx)?.as_ref())?;
+        complete=bundle.operations.len();
+    }
+    if complete == 0 {
         // Groups can be interleaved. Only cut after every opened group ends.
         let mut stmt = tx.prepare(
             "SELECT o.rowid,op_id,resource_type,resource_id,scope_id,
             base_revision_id,new_revision_id,group_id,payload_json,
             CASE WHEN group_id IS NOT NULL THEN
               (SELECT max(g.rowid) FROM sync_outbox g WHERE g.group_id=o.group_id)
-            ELSE o.rowid END FROM sync_outbox o WHERE ?2=0 OR (o.resource_type<>'attachment_event' AND (o.group_id IS NULL OR NOT EXISTS (SELECT 1 FROM sync_outbox f WHERE f.group_id=o.group_id AND f.resource_type='attachment_event'))) ORDER BY o.rowid LIMIT ?1",
+            ELSE o.rowid END FROM sync_outbox o WHERE NOT EXISTS (
+              SELECT 1 FROM sync_processed p WHERE p.dataset_id=?3 AND p.endpoint_id=?4 AND p.op_id=o.op_id
+            ) AND (?2=0 OR (o.resource_type<>'attachment_event' AND (o.group_id IS NULL OR NOT EXISTS (SELECT 1 FROM sync_outbox f WHERE f.group_id=o.group_id AND f.resource_type='attachment_event')))) ORDER BY o.rowid LIMIT ?1",
         )?;
-        let mut rows = stmt.query(params![limit as i64,skip_files])?;
+        let mut rows = stmt.query(params![limit as i64,skip_files,bundle.dataset_id,endpoint_id])?;
         while let Some(r) = rows.next()? {
             let seq: i64 = r.get(0)?;
             let raw = r.get_ref(8)?.as_str().map_err(|_| Error::Invalid)?;
@@ -470,4 +483,16 @@ fn decode_history<T:serde::de::DeserializeOwned>(bytes:&[u8])->Result<T,Error>{
         value["formatVersion"]=json!(1);
     }
     serde_json::from_value(value).map_err(|_|Error::Invalid)
+}
+
+pub(super) fn validate_replay(db:&Connection,dataset:&str)->Result<(),Error>{
+    let mut query=db.prepare("SELECT op_id,operation FROM sync_replay WHERE dataset=?")?;
+    let mut rows=query.query([dataset])?;
+    while let Some(row)=rows.next()? {
+        let raw:String=row.get(1)?;
+        let op:Operation=serde_json::from_str(&raw).map_err(|_|Error::Invalid)?;
+        if op.op_id!=row.get::<_,String>(0)? || !db.prepare("SELECT 1 FROM sync_processed WHERE dataset_id=? AND op_id=? AND digest=?")?
+            .exists(params![dataset,op.op_id,Sha256::digest(&raw).as_slice()])? {return Err(Error::Invalid)}
+    }
+    Ok(())
 }

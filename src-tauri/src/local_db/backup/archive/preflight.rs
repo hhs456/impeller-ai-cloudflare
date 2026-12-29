@@ -245,6 +245,12 @@ fn insert(
                 return Err("nonportable metadata".into());
             }
         }
+        "sync_replay" => {
+            if h.schema != 12 || data["dataset"] != h.dataset_id || text(&data,"chunk")?.trim().is_empty()
+                || !data["seq"].is_i64() {
+                return Err("invalid replay scope".into());
+            }
+        }
         "sync_processed" | "sync_progress" | "sync_pending" => {
             if h.schema < 12
                 || data["dataset_id"] != h.dataset_id
@@ -297,7 +303,7 @@ fn insert(
             return Err("invalid identifier".into());
         }
         let valid = match name {
-            "size_bytes" | "rowid" | "version" | "notes_enabled" | "web_enabled" | "is_primary" | "max_tokens"
+            "seq" | "size_bytes" | "rowid" | "version" | "notes_enabled" | "web_enabled" | "is_primary" | "max_tokens"
             | "max_tool_calls" => value.is_i64(),
             "input_tokens" | "output_tokens" | "cached_tokens" => {
                 value.is_null() || value.as_i64().is_some_and(|n| n >= 0)

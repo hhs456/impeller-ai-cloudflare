@@ -5,13 +5,13 @@ use serde::Deserialize;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Incoming {
-    format_version: u32,
-    dataset_id: String,
-    device_id: String,
-    bundle_id: String,
-    parent_cursor: Option<String>,
-    operations: Vec<Operation>,
+pub(super) struct Incoming {
+    pub(super) format_version: u32,
+    pub(super) dataset_id: String,
+    pub(super) device_id: String,
+    pub(super) bundle_id: String,
+    pub(super) parent_cursor: Option<String>,
+    pub(super) operations: Vec<Operation>,
 }
 
 fn empty(db: &Connection) -> Result<bool, Error> {
@@ -50,7 +50,8 @@ pub(crate) fn download(
         )?;
         let scope = Scope::open(&db, &dataset, endpoint)?;
         let base = scope.progress(&db)?.cursor;
-        (dataset, base, empty(&db)?)
+        let vacant=empty(&db)? && !delivery::enrolled(&db,requested)?;
+        (dataset, base, vacant)
     };
     let dataset = requested.to_owned();
     let join = current != dataset;
@@ -191,8 +192,49 @@ pub(crate) fn download(
         tx.execute("INSERT OR REPLACE INTO local_meta(key,value)
             SELECT 'unread_note:' || id, revision_id FROM notes", [])?;
     }
-    let mut ops: Vec<_> = chain.into_iter().rev().flatten().collect();
-    let edits = super::conflicts::Edits::prepare(&tx, &ops, &devices, head.as_deref(), choice)?;
+    let ops = chain.into_iter().rev();
+    // Filter before conflict detection and unread markers, in the apply transaction.
+    let multi=delivery::enrolled(&tx,&dataset)?;
+    let mut fresh=Vec::new();
+    let mut identities=HashMap::new();
+    for chunk in ops {
+      let chunk_id=new_id("replay");
+      let mut groups=HashMap::new();
+      for op in chunk {
+        let value=serde_json::to_value(&op).map_err(|_|Error::Invalid)?;
+        let digest:[u8;32]=Sha256::digest(value.to_string()).into();
+        if let Some(prior)=identities.insert(op.op_id.clone(),digest) {
+            if prior!=digest {return Err(Error::Invalid)}
+            continue;
+        }
+        if tx.prepare("SELECT 1 FROM sync_processed WHERE dataset_id=?1 AND op_id=?2 AND digest<>?3")?
+            .exists(params![dataset,op.op_id,digest])? { return Err(Error::Invalid); }
+        let known=tx.prepare("SELECT 1 FROM sync_processed WHERE dataset_id=?1 AND op_id=?2")?
+            .exists(params![dataset,op.op_id])?;
+        if multi && let Some(group)=&op.group_id {
+            if groups.insert(group.clone(),known).is_some_and(|prior|prior!=known){return Err(Error::Conflict)}
+        }
+        if known {
+            if multi && !delivery::backup(&tx,&dataset,endpoint)? {
+                tx.execute("DELETE FROM sync_outbox WHERE op_id=? AND new_revision_id=?",params![op.op_id,op.new_revision_id])?;
+            }
+            scope.remember(&tx,&op.op_id,&digest)?;
+            continue;
+        }
+        if multi {
+            // A local branch already committed on another site cannot be
+            // silently rebased by the single-site conflict resolver.
+            if tx.prepare("SELECT 1 FROM sync_outbox o JOIN sync_replay r ON r.op_id=o.op_id
+                WHERE r.dataset=? AND o.resource_type=? AND o.resource_id=?")?
+                .exists(params![dataset,op.resource_type,op.resource_id])? {return Err(Error::Conflict)}
+            delivery::record(&tx,&dataset,&chunk_id,&value)?;
+        }
+        fresh.push(op);
+      }
+    }
+    let review_scope=serde_json::to_string(&(dataset.as_str(),endpoint,&head)).map_err(|_|Error::Invalid)?;
+    let mut ops=fresh;
+    let edits = super::conflicts::Edits::prepare(&tx, &ops, &devices, Some(&review_scope), choice)?;
     super::conflicts::deletions::order(&tx, &mut ops)?;
     let mut received_notes = Vec::new();
     let mut verified_end = 0;

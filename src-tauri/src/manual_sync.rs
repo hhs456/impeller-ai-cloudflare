@@ -12,6 +12,8 @@ use sha2::{Digest, Sha256};
 use std::time::Duration;
 use tauri::{Manager, WebviewWindow};
 use tauri_plugin_keyring_store::KeyringExt;
+#[cfg(debug_assertions)]
+pub(crate) mod simulation;
 mod attachments;
 pub(crate) mod progress;
 mod vectors;
@@ -67,6 +69,8 @@ pub(crate) async fn manual_sync(
     window: WebviewWindow,
     upload: bool,
     operation_id: String,
+    connection_ids: Option<Vec<String>>,
+    connection_id: Option<String>,
     choices: Option<Vec<Choice>>,
     proof: Option<String>,
     compact_token: Option<String>,
@@ -92,6 +96,20 @@ pub(crate) async fn manual_sync(
     if let Some(token)=&compact_token {
         if !upload || choices.is_some() || proof.is_some() || (!token.is_empty() && (token.len()!=64 || !token.bytes().all(|b|b.is_ascii_hexdigit()))){return Err("configuration")}
     }
+    let sending = upload && !checkpoint && compact_token.is_none();
+    let id = match (sending,connection_ids,connection_id) {
+        (true,Some(mut ids),None) if ids.len()==1 => ids.remove(0),
+        (false,None,Some(id)) => id,
+        _ => return Err("configuration"),
+    };
+    let verify = |store:&LocalStore| {
+        let sites = if sending {store.upload_targets(&dataset,std::slice::from_ref(&id))?}
+            else {store.sync_connections()?};
+        sites.into_iter().find(|c| c.connection_id==id && c.primary
+            && c.endpoint==origin && c.dataset==dataset && c.provider=="cloudflare"
+            && (!sending || c.selected)).ok_or("scope").map(|_| ())
+    };
+    verify(&store)?;
     let review = REVIEW.lock().map_err(|_| "busy")?.take();
     let mut decision = None;
     let mut details = String::new();
@@ -169,9 +187,10 @@ pub(crate) async fn manual_sync(
         "{action}\n{files}{policy}{sharing}{details}伺服器 {origin}\n資料集 {dataset}\n服務端可讀取同步內容。僅確認您信任的伺服器。"
     )};
     if !backup_preview::confirm_sync(window.clone(), message).await? {
-        return Ok(json!({"kind":"cancelled"}));
+        return Ok(json!({"kind":"cancelled","operationId":operation_id,"connectionId":id}));
     }
-    let progress = progress::Progress::start(operation_id);
+    verify(&store)?;
+    let progress = progress::Progress::start(operation_id.clone(),id.clone());
     let account = account(&origin, &dataset);
     let app = window.app_handle().clone();
     tauri::async_runtime::spawn_blocking(move || {
@@ -344,5 +363,9 @@ pub(crate) async fn manual_sync(
         }
     })
     .await
-    .map_err(|_| "unknown")?
+    .map_err(|_| "unknown")?.map(|mut result| {
+        result["operationId"]=json!(operation_id);
+        result["connectionId"]=json!(id);
+        result
+    })
 }

@@ -193,6 +193,7 @@ const TABLES: &[(&str,&str,&str)] = &[
     ("sync_outbox","rowid AS sequence,op_id,resource_type,resource_id,scope_id,base_revision_id,new_revision_id,group_id,created_at,payload_json","ORDER BY rowid"),
     ("sync_progress","dataset_id,endpoint_id,cursor,uploaded_at,downloaded_at",""),
     ("sync_pending","dataset_id,endpoint_id,bundle_id,parent_cursor,op_ids",""),
+    ("sync_replay","seq,dataset,op_id,chunk,operation","ORDER BY seq"),
     ("sync_processed","dataset_id,endpoint_id,op_id,hex(digest) AS digest",""),
     ("local_meta","key,value","WHERE key GLOB 'pending_upload:*' OR key='file_limits'"),
 ];

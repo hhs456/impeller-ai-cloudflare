@@ -17,7 +17,8 @@ pub(super) fn read(db: &Connection, input: Value) -> Result<Value, (u16, Value)>
 pub(super) fn list(db: &Connection, scope: &str) -> Result<Value, (u16, Value)> {
     let mut result = json!({});
     if !db
-        .prepare("SELECT 1 FROM local_meta WHERE key='sync_settings'")
+        .prepare("SELECT 1 FROM local_meta WHERE key='sync_settings'
+            UNION ALL SELECT 1 FROM sync_connections WHERE is_primary=1")
         .and_then(|mut s| s.exists([]))
         .map_err(database_error)?
     {
@@ -27,7 +28,11 @@ pub(super) fn list(db: &Connection, scope: &str) -> Result<Value, (u16, Value)> 
         .prepare(
             "SELECT n.id,n.version,CASE WHEN pending.resource_id IS NOT NULL THEN 'upload'
            ELSE 'download' END,n.revision_id FROM notes n
-         LEFT JOIN (SELECT DISTINCT resource_id FROM sync_outbox WHERE resource_type='note')
+         LEFT JOIN (SELECT DISTINCT resource_id FROM sync_outbox WHERE resource_type='note'
+           UNION SELECT json_extract(r.operation,'$.resourceId') FROM sync_replay r
+           JOIN sync_connections c ON c.dataset=r.dataset AND c.is_primary=1
+           WHERE json_extract(r.operation,'$.resourceType')='note' AND NOT EXISTS(
+             SELECT 1 FROM sync_processed p WHERE p.dataset_id=c.dataset AND p.endpoint_id=c.endpoint AND p.op_id=r.op_id))
            pending ON pending.resource_id=n.id
          LEFT JOIN local_meta m ON m.key='unread_note:' || n.id AND m.value=n.revision_id
          WHERE n.workspace_id=?1 AND (pending.resource_id IS NOT NULL OR m.key IS NOT NULL)",

@@ -1,3 +1,4 @@
+import { bindAppActions, runAppAction } from "./native-app-actions";
 import { expect, it } from "vitest";
 import { nativeTools as TOOL_CATALOG } from "./native-tools";
 import { availability, lookupNative, nativeCatalog, nativeGuide } from "./native-guide";
@@ -56,4 +57,20 @@ it("幫我做：拒絕、授權與寫入確認分開", () => {
   for (const id of ["notes.index-status", "notes.sync-markers", "settings.credentials"]) {
     expect(mode(id)).toBe("僅能引導");
   }
+});
+
+it("手動同步只開視窗，拒絕或沒有介面時不觸發操作", () => {
+  const opened: string[] = [];
+  const release = bindAppActions({
+    theme: "light", toggleTheme() {}, settings() {}, sync(mode) { opened.push(mode); },
+  });
+  try {
+    expect(() => runAppAction("manual_sync", { mode: "upload" }, false)).toThrow();
+    expect(opened).toEqual([]);
+    for (const mode of ["upload", "download"]) {
+      expect(runAppAction("manual_sync", { mode }, true)).toContain("尚未連線");
+    }
+    expect(opened).toEqual(["upload", "download"]);
+  } finally { release(); }
+  expect(() => runAppAction("manual_sync", { mode: "sync" }, true)).toThrow();
 });

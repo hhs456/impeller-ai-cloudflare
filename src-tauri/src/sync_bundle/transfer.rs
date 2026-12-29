@@ -40,6 +40,13 @@ pub(crate) fn reconcile_before_upload(
             return if decision.is_some() { Err(Error::Conflict) } else { Ok(0) };
         }
     }
+    {
+        let db=store.connection.lock().map_err(|_|Error::Busy)?;
+        if delivery::backup(&db,dataset,endpoint)? {
+            // Backup uploads may inspect head/receipt in upload_mode, never pull.
+            return if decision.is_some(){ Err(Error::Conflict) } else { Ok(0) };
+        }
+    }
     super::download::download(store, endpoint, remote, dataset, decision)
 }
 
@@ -131,12 +138,17 @@ pub(crate) fn upload_mode(store:&LocalStore,endpoint:&str,remote:&impl Provider,
     {
         return Err(Error::PendingMismatch);
     }
+    let multi=delivery::enrolled(&tx,&dataset)?;
+    let backup=delivery::backup(&tx,&dataset,endpoint)?;
     for (key, op) in batch.ops.iter().zip(ops) {
+        let replayed = multi && tx.prepare("SELECT 1 FROM sync_replay WHERE dataset=?1 AND op_id=?2")?
+            .exists(params![dataset,key])?;
+        if multi { delivery::record(&tx,&dataset,id,op)?; }
         if op["opId"] != *key
-            || tx.execute(
+            || (!backup && tx.execute(
                 "DELETE FROM sync_outbox WHERE op_id=?1 AND new_revision_id=?2",
                 params![key, op["newRevisionId"].as_str().ok_or(Error::Invalid)?],
-            )? != 1
+            )? != 1 && !replayed)
         {
             return Err(Error::PendingMismatch);
         }

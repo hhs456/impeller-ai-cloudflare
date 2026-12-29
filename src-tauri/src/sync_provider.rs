@@ -40,8 +40,8 @@ pub(crate) trait Provider {
     fn receipt(&self, dataset: &str, bundle_id: &str) -> Result<Receipt, Self::Error>;
 }
 
-#[cfg(test)]
-pub(super) mod fake {
+#[cfg(any(test, debug_assertions))]
+pub(crate) mod fake {
     use super::*;
     use std::sync::Mutex;
 
@@ -62,6 +62,8 @@ pub(super) mod fake {
     }
 
     pub struct Remote {
+        account: String,
+        location: String,
         dataset: String,
         state: Mutex<State>,
     }
@@ -69,8 +71,17 @@ pub(super) mod fake {
     impl Remote {
         pub fn new(dataset: &str) -> Self {
             Self {
+                account: String::new(),
+                location: String::new(),
                 dataset: dataset.into(),
                 state: Mutex::default(),
+            }
+        }
+        pub fn at(dataset: &str, account: &str, location: &str) -> Self {
+            Self {
+                account: account.into(),
+                location: location.into(),
+                ..Self::new(dataset)
             }
         }
         pub fn publish(&self, at: String, raw: Vec<u8>) {
@@ -93,6 +104,15 @@ pub(super) mod fake {
                 return Err("injected failure");
             }
             Ok(state)
+        }
+    }
+
+    impl super::super::sync_bundle::manager::Site for Remote {
+        fn identity(&self) -> Result<(&str, &str), super::super::sync_bundle::Error> {
+            Ok((&self.account, &self.location))
+        }
+        fn ready(&self) -> bool {
+            !self.account.is_empty() && !self.location.is_empty()
         }
     }
 
@@ -171,4 +191,32 @@ pub(super) mod fake {
             })
         }
     }
+}
+
+#[test]
+fn sync_competing_writers_and_late_receipt() {
+    let remote = fake::Remote::new("ds");
+    let race = |parent: Option<&str>, a: &str, b: &str| {
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| remote.commit("ds", parent, a, b"one").unwrap());
+            let second = scope.spawn(|| remote.commit("ds", parent, b, b"two").unwrap());
+            match (first.join().unwrap(), second.join().unwrap()) {
+                (Commit::Accepted { cursor }, Commit::StaleHead)
+                | (Commit::StaleHead, Commit::Accepted { cursor }) => cursor,
+                _ => panic!("expected one winner"),
+            }
+        })
+    };
+    let head = race(None, "a", "b");
+    remote.fail_once(fake::Fault::LostReply);
+    assert!(remote.commit("ds", Some(&head), "lost", b"reply").is_err());
+    let accepted = remote.head("ds").unwrap().unwrap();
+    race(Some(&accepted), "c", "d");
+    assert!(
+        matches!(remote.receipt("ds","lost").unwrap(),Receipt::Committed{cursor} if cursor==accepted)
+    );
+    assert!(matches!(
+        remote.receipt("ds", "orphan").unwrap(),
+        Receipt::Unconfirmed
+    ));
 }

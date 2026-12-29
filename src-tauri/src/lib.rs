@@ -79,9 +79,13 @@ pub fn run() {
             local_db::files::import_file,
             local_db::files::workspace_files,
             local_db::files::export_file,
+            #[cfg(debug_assertions)]
+            manual_sync::simulation::simulate_sync,
             manual_sync::manual_sync,
             manual_sync::progress::sync_progress,
             local_db::sync_bundle::conflicts::sync_history,
+            manual_sync::settings::sync_connections,
+            manual_sync::settings::select_sync_upload,
             manual_sync::settings::load_sync_settings,
             manual_sync::settings::save_sync_settings,
             backup_export::export_backup,

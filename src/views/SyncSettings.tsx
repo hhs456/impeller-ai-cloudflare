@@ -1,3 +1,4 @@
+import { SyncSimulation } from "./SyncSimulation";
 import { SyncHistory } from "./SyncReview";
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
@@ -53,6 +54,7 @@ export function SyncSettings({ datasetId }: { datasetId: string }) {
       <Button variant="primary" disabled={busy || !origin.trim() || !dataset.trim()} onClick={() => void save()}>儲存同步設定</Button>
       <span role="status">{message}</span>
       <SyncHistory />
+      {import.meta.env.DEV && <SyncSimulation />}
     </section>
   );
 }

@@ -4,6 +4,25 @@ use tauri::{AppHandle, Manager};
 use tauri_plugin_keyring_store::KeyringExt;
 
 #[tauri::command]
+pub(crate) fn sync_connections(store: tauri::State<'_,LocalStore>)
+    -> Result<Vec<crate::local_db::SyncConnection>, &'static str> {
+    let _gate=GATE.operation()?;
+    // Publish only providers that can actually be opened by this build.
+    let Some(config)=store.sync_settings()? else {return Ok(vec![])};
+    Ok(store.sync_connections()?.into_iter().filter(|site|
+        site.provider=="cloudflare" && site.primary && site.dataset==config.dataset
+        && site.endpoint==config.origin).collect())
+}
+
+#[tauri::command]
+pub(crate) fn select_sync_upload(store: tauri::State<'_,LocalStore>, connection_id:String,
+    selected:bool) -> Result<(), &'static str> {
+    let _active=ACTIVE.try_lock().map_err(|_| "busy")?;
+    let _gate=GATE.operation()?;
+    store.select_upload(&connection_id,selected)
+}
+
+#[tauri::command]
 pub(crate) fn load_sync_settings(
     store: tauri::State<'_, LocalStore>,
 ) -> Result<Option<SyncSettings>, &'static str> {

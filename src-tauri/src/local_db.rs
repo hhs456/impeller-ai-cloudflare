@@ -29,7 +29,7 @@ pub(crate) mod files;
 mod file_events;
 mod sync_settings;
 mod note_markers;
-pub(crate) use sync_settings::SyncSettings;
+pub(crate) use sync_settings::{SyncConnection, SyncSettings};
 mod tags;
 mod wiki;
 mod workspace;

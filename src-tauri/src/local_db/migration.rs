@@ -19,6 +19,7 @@ pub(super) fn migrate(connection: &Connection) -> Result<(), rusqlite::Error> {
             tx.execute_batch(include_str!("sharing.sql"))?;
             tx.execute_batch(include_str!("restrict_legacy_sources.sql"))?;
         }
+        super::sync_settings::migrate_connections(&tx)?;
         tx.commit()?;
         return Ok(());
     }
@@ -30,6 +31,7 @@ pub(super) fn migrate(connection: &Connection) -> Result<(), rusqlite::Error> {
     tx.execute_batch(include_str!("note_history.sql"))?;
     tx.execute_batch(include_str!("files_v1.sql"))?;
     tx.execute_batch(include_str!("sharing.sql"))?;
+    super::sync_settings::migrate_connections(&tx)?;
     tx.commit()
 }
 

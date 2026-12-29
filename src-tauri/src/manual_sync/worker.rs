@@ -340,7 +340,7 @@ mod tests {
             token: "synthetic".into(),
             upload: true,
             revision: 0,
-            progress: Progress::start("test".into()),
+            progress: Progress::start("test".into(), "site".into()),
             client: Client::builder()
                 .no_proxy()
                 .timeout(Duration::from_secs(3))

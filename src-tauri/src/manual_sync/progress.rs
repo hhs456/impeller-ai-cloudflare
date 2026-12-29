@@ -7,6 +7,7 @@ use std::{
 static CURRENT: Mutex<Weak<Progress>> = Mutex::new(Weak::new());
 pub(super) struct Progress {
     id: String,
+    connection_id: Mutex<String>,
     started: Instant,
     state: Mutex<State>,
 }
@@ -23,10 +24,11 @@ struct State {
     error: Option<&'static str>,
 }
 impl Progress {
-    pub fn start(id: String) -> Arc<Self> {
+    pub fn start(id: String, connection_id: String) -> Arc<Self> {
         let now = Instant::now();
         let p = Arc::new(Self {
             id,
+            connection_id: Mutex::new(connection_id),
             started: now,
             state: Mutex::new(State {
                 phase: "準備同步",
@@ -43,6 +45,11 @@ impl Progress {
         });
         *CURRENT.lock().unwrap() = Arc::downgrade(&p);
         p
+    }
+    #[cfg(debug_assertions)]
+    pub fn site(&self, id:&str, position:usize, total:usize, name:String) {
+        *self.connection_id.lock().unwrap()=id.to_owned();
+        self.item(Some((position,total,name)));
     }
     pub fn phase(
         &self,
@@ -100,7 +107,7 @@ impl Progress {
     }
     pub fn snapshot(&self) -> Value {
         let s = self.state.lock().unwrap();
-        json!({"id":self.id,"phase":s.phase,"bytes":s.bytes,"total":s.total,
+        json!({"id":self.id,"operationId":self.id,"connectionId":*self.connection_id.lock().unwrap(),"phase":s.phase,"bytes":s.bytes,"total":s.total,
         "transferred":s.transferred,"count":s.count,"item":s.item,"elapsed":self.started.elapsed().as_millis() as u64,
         "idle":s.last.elapsed().as_secs(),"canCancel":s.cancellable && !s.cancelled,"cancelled":s.cancelled})
     }
@@ -128,7 +135,7 @@ mod tests {
     use super::*;
     #[test]
     fn phase_boundaries() {
-        let p = Progress::start("test".into());
+        let p = Progress::start("test".into(), "site".into());
         p.phase("download", Some(100), true).unwrap();
         p.add(40);
         assert_eq!(p.snapshot()["bytes"], 40);
