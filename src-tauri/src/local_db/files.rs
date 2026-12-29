@@ -950,3 +950,30 @@ impl LocalStore {
         tx.commit().map_err(|_| "storage")
     }
 }
+
+#[cfg(test)]
+pub(crate) fn cloud_fixture(root:&Path)->LocalStore{
+    let (conn,conversation)=super::sync_bundle::tests::history_fixture();
+    let (workspace,note):(String,String)=conn.query_row("SELECT workspace_id,id FROM notes LIMIT 1",[],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+    super::update_note(&conn,&note,Some(r#"{"version":1,"body":"[[test.md]] new"}"#)).unwrap();
+    conn.backup("main",root,None).unwrap();
+    let store=LocalStore::open(root).unwrap();
+    insert(&store.connection.lock().unwrap(),root,Import{workspace,conversation,name:"test.md".into(),count:1},b"fixture file bytes").unwrap();
+    store
+}
+
+#[cfg(test)]
+pub(crate) fn cloud_snapshot(store:&LocalStore)->Vec<Vec<String>>{
+    let conn=store.connection.lock().unwrap();
+    ["SELECT json_array(id,path,body,revision_id) FROM notes ORDER BY id",
+     "SELECT json_array(note_id,body,version) FROM note_history ORDER BY note_id,version",
+     "SELECT json_array(id,role,content) FROM messages ORDER BY id",
+     "SELECT json_array(id,model,input_tokens,output_tokens) FROM ai_calls ORDER BY id",
+     "SELECT json_array(default_model,system_instructions,max_tokens) FROM ai_preferences",
+     "SELECT json_array(id,sha256,size_bytes) FROM workspace_files ORDER BY id"]
+    .iter().map(|sql|{
+        let rows=conn.prepare(sql).unwrap().query_map([],|r|r.get::<_,String>(0)).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
+        assert!(!rows.is_empty(),"{sql}");
+        rows
+    }).collect()
+}

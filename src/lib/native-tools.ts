@@ -32,7 +32,7 @@ export const nativeTools: typeof TOOL_CATALOG = {
   ...TOOL_CATALOG,
   set_theme: uiTool("set_theme", "切換主題", "使用者要求時切換本機外觀，指定深色、淺色或切換。", "theme", ["dark", "light", "toggle"]),
   open_settings: uiTool("open_settings", "開啟設定", "開啟指定設定分頁，不讀取憑證、不儲存。偏好修改另用 update_ai_preferences。", "tab", ["providers", "models", "generation", "files", "indexes", "sync"]),
-  manual_sync: uiTool("manual_sync", "開啟手動同步", "上傳 upload、下載 download、同步 sync（先下載再上傳一批）。核准後只開啟手動流程，使用者仍須按開始並確認。", "mode", ["upload", "download", "sync"]),
+  manual_sync: uiTool("manual_sync", "開啟手動同步", "上傳 upload、下載 download、同步 sync（開啟複選上傳，勾選主站時先比對下載）。核准後只開啟手動流程，使用者仍須按開始並確認。", "mode", ["upload", "download", "sync"]),
   build_semantic_index: noteTool("build_semantic_index", "建立語意索引",
     "補齊缺少的語意向量，需啟用語意搜尋。指定 noteIds 或要求整個目前工作區時傳 allPending=true，二者擇一。會將文字送至 OpenRouter，可能收費。",
     { noteIds: { type: "array", items: text, minItems: 1, maxItems: 500, uniqueItems: true }, allPending: { type: "boolean" } }, []),

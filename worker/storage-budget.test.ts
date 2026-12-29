@@ -200,3 +200,16 @@ it("publishes Rust gzip conditionally and serves both device modes",async()=>{
   expect(await (await call("receipt?dataset=test&id=a")).json()).toMatchObject({cursor:"a"});
   expect(await (await call("fetch?dataset=test&id=a")).text()).toBe(source);
 });
+
+it("binds authenticated heads to a location across aliases and token rotation",async()=>{
+  const env={...testBudget().env,DEVICE_TOKENS:"x".repeat(43)+","+"y".repeat(43),DATASET:"isolated",R2_ACCOUNT_ID:"synthetic"};
+  const head=async(host:string,token:string,bucket?:string)=>{
+    const res=await worker.fetch(new Request("https://"+host+"/head?dataset=isolated",{headers:{authorization:"Bearer "+token.repeat(43)}}),{...env,R2_BUCKET_NAME:bucket});
+    expect(res.status).toBe(200);
+    return (await res.json() as {locationId:string}).locationId;
+  };
+  const a=await head("a.invalid","x");
+  expect(a).toMatch(/^[a-f0-9]{64}$/);
+  expect(await head("alias.invalid","y")).toBe(a);
+  expect(await head("a.invalid","x","one")).not.toBe(await head("b.invalid","y","two"));
+});

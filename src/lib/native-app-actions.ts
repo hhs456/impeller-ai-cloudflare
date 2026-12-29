@@ -36,7 +36,7 @@ export function runAppAction(name: string, args: Record<string, unknown>, approv
   if (name === "manual_sync" && approved && ["sync", "download", "upload"].includes(String(args.mode)) && typeof args.mode === "string") {
     const download = args.mode === "download";
     app.sync(download ? "download" : "upload");
-    return "已開啟手動" + (download ? "下載" : "上傳（先下載）") + "。尚未連線，請按「開始」並確認。";
+    return "已開啟手動" + (download ? "下載" : "上傳（勾選主站時先比對下載）") + "。尚未連線，請按「開始」並確認。";
   }
   throw new Error("未核准或操作參數無效。");
 }

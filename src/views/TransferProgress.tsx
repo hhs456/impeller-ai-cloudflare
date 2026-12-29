@@ -4,7 +4,7 @@ import { Button } from "../ui/primitives";
 
 export type Stats = { elapsed: number; transferred: number };
 type Snapshot = Stats & {
-  item?: [number,number,string]; phase: string; bytes: number; total: number | null; count: number;
+  connectionId:string; item?: [number,number,string]; phase: string; bytes: number; total: number | null; count: number;
   canCancel: boolean; cancelled: boolean; idle: number;
 };
 const bytes = (n: number) => n >= 1e6 ? (n / 1e6).toFixed(2) + " MB" :
@@ -12,18 +12,20 @@ const bytes = (n: number) => n >= 1e6 ? (n / 1e6).toFixed(2) + " MB" :
 const elapsed = (ms: number) => Math.floor(ms / 60000) + ":" + String(Math.floor(ms / 1000) % 60).padStart(2, "0");
 export const summaryText = (s: Stats) => "合計收送 " + bytes(s.transferred) + "，耗時 " + elapsed(s.elapsed) + "。";
 
-export function TransferProgress({ id }: { id: string }) {
+export function TransferProgress({ id, sites }: { id: string; sites?: {connectionId:string;name:string}[] }) {
   const [state, setState] = useState<Snapshot>();
   const [rate, setRate] = useState(0);
   const [warning, setWarning] = useState("");
   useEffect(() => {
     let active = true;
     let timer: ReturnType<typeof setTimeout>;
-    const samples: Stats[] = [];
+    const samples: Snapshot[] = [];
     async function poll() {
       try {
         const next = await invoke<Snapshot | null>("sync_progress", { id, cancel: false });
-        if (!next || !active) return;
+        if (!active) return;
+        if (!next) {setState(undefined);return;}
+        if(samples[0]?.connectionId!==next.connectionId)samples.length=0;
         setWarning("");
         samples.push(next);
         while (samples.length > 1 && samples[0].elapsed < next.elapsed - 5000) samples.shift();
@@ -44,6 +46,7 @@ export function TransferProgress({ id }: { id: string }) {
   const known = total !== null && total > 0;
   const percent = known ? Math.min(100, Math.floor(state.bytes * 100 / total)) : undefined;
   return <div style={{ display: "grid", gap: 8, fontVariantNumeric: "tabular-nums" }}>
+    {sites && <span>{sites.find(s=>s.connectionId===state.connectionId)?.name}</span>}
     <strong role="status">{cancelled ? "正在停止同步…" : phase}{known && " · " + percent + "%"}</strong>
     {state.item && <span style={{overflowWrap:"anywhere"}}>已處理 {state.item[0]} / {state.item[1]} · {state.item[2]}</span>}
     <progress aria-label={phase} style={{ width: "100%", accentColor: "var(--accent)" }} max={known ? total : 1} value={known ? state.bytes : undefined} />

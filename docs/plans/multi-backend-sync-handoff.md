@@ -1,6 +1,30 @@
 # Impeller AI 多後端統一手動同步架構與實作交接
 
-更新於 2026-12-29。完整目標見[多後端統一同步架構實作計畫](multi-backend-sync-plan.md)（原 PLAN.md）。M1 本機提交為 `e4a80e1`，未推送或部署。M2 工作樹尚未提交、推送或部署。下方 M1 紀錄保留當時狀態。
+更新於 2026-12-30。完整目標見[多後端統一同步架構實作計畫](multi-backend-sync-plan.md)。M1 `e4a80e1`、M2 `5ff6cdb` 為本機提交。M3-1 在工作樹，未提交、推送、部署或連線真實 R2。下方 M1、M2 保留當時紀錄。
+
+## M3-1 Cloudflare R2 多連線（2026-12-30）
+
+### 正式入口與操作
+
+- Windows、Android 共用頭像 → 同步設定 → Cloudflare R2 連線 → 新增連線。每站一個 HTTPS Worker 來源，使用同一資料集 ID、各站自己的裝置權杖。第二台須為空白，先填相同 ID 再手動下載。儲存、勾選和開啟視窗不連線。首站為主站，其後為備援。選既有站可改名、換權杖及調整本機向量與加速偏好，改位置須另建。初次填錯可移除未同步主站。帳號撤權需由 Worker 管理者撤銷權杖，移除連線只刪本機設定及憑證，保留遠端。
+- 頭像 → 手動上傳。勾選立即保存，可全取消。原生端固定選定 ID，每站各自原生確認、一次一批。主站若有勾選會優先比對、處理差異；衝突或取消會暫停後續站。未選主站不查主站。備援只查自己的進度與回執，未知更新請改用手動下載單選來源。一般網路失敗繼續其他站。可按「只重試未完成站」，每站仍有待傳數時再次手動上傳。結果於批次結束彙整，已套用本機資料時再重新載入。重試清單僅供本次介面使用，重啟以 SQLite 進度、未決封包及勾選為準。
+- 頭像 → 手動下載。每次預選主站，無主站時明選，改選不切換主站。沿用來源綁定、逐項差異及原生確認。舊站缺重播內容時，先到同步設定選已確認的完整原站 → 重建重播資料，再手動補傳。只讀原站已接受的前綴，需保留舊鏈，沿用 64 MiB、16,384 包及待確認限制。無法核對時停止，不能把空白新站視作已有完整備援。
+- 完成同步及附件補齊後，在同步設定選目標 → 預覽切換主站，或選現主站 → 預覽停用主站。先確認連線，再核對各站自己的 head、未決傳輸、操作與摘要。確認後複查位置、有效附件內容及版本，通過才交易切換。移除備援受未決及重建依據保護，不自動提升其他站。已失聯主站若無法核對，仍禁止直接切換。
+- 頭像 → 手動上傳 → 維護站（獨立操作）可指定基準、整併。舊站加速預設開，新站預設關。尚未部署 M2、M3-1 Worker，關閉加速需支援 localPacks 的版本。Worker CPU、容量、請求與流量可能計費。多站上傳會檢查並回讀有效附件，切換主站亦回讀，資料量大時成本較高。備援按自己的 usage 檢查容量，不改其上限。設定中的容量快取及變更意圖只給主站，切換清除。多站或有重播資料時保守延後遠端附件回收。向量是逐站選配快取，不自動產生 embedding。
+
+### 程式、相容性與邊界
+
+- `local_db/connections.sql`、`sync_settings.rs` 新增裝置端 sync_cloud、sync_cloud_locations。覆蓋舊單站及已設 M2 mapping flag 的升級。保留 connection_id、原 origin/dataset 的 keyring 查找、游標、manifest、上傳選擇及 schema 12 備份白名單。sync_settings 保留主站投影供既有狀態查詢。未更動 R2 同步包、索引、基準或附件格式。維持還原離線保護。
+- `manual_sync.rs` 負責正式批次、原生提示及傳輸結果。`manual_sync/settings.rs` 管理憑證與角色。`sync_bundle/manager.rs` 共用核對、重建、移除及切換。`delivery.rs` 在有備援或已有重播資料時啟用跨站重播及去重，原先只設單站的空白裝置仍可安裝基準。多站空白裝置走完整舊鏈。既已在其他站提交的同筆分歧仍可能保守阻擋。
+- 新 Worker 在通過權杖、資料集及權限檢查的 /head 回傳 locationId。預設取 CAPACITY 協調器識別及資料集前綴的摘要，可識別同部署別名。若跨部署需辨認同桶，請在首次綁定前一致設定既有 R2_ACCOUNT_ID 和新增選配 R2_BUCKET_NAME，使用帳號、桶名及前綴的摘要。這依賴部署者正確設定，無法直接從 R2 binding 證明實體桶或擁有人。舊 Worker 只能按來源與資料集辨認。首次手動連線才可比對別名，已綁定後識別改變或消失會拒絕。勿在既有綁定任意變更識別來源。共用帳號可能同時失效。
+- 核對 worker/capabilities.ts、worker/agent-operations.ts、native-guide、native-tools、native-app-actions 及 Rust tool_dispatch。AI 經核准只能開啟視窗，無工具時仍有操作指南。選站、設定、維護、同步與切換均由使用者操作，不向模型提供權杖。沒有背景同步。
+
+### 隔離驗收及後續
+
+- src-tauri 執行 `cargo test --offline --lib -- sync_ manual_sync backup::archive history_roundtrip lost_reply attachment_round_trip --skip sync_pack_measurement --test-threads=1`，71 通過、1 略過（需 Windows 桌面與 WebView2）。另增雙站內容復原測試通過。最後針對 sync_cloud、manual_sync::worker、sync_batch_roles、sync_conflict_stops 複核 7 項通過。涵蓋舊未決升級、M2 重開、全取消、去重、競爭與回執、演練衝突、舊 Worker、加速切換及備份預檢。
+- `manual_sync/cloud_tests.rs` 以兩個 loopback HTTP 模擬站和正式 Worker adapter、transfer_site，驗證不同合成權杖、別名與位置變更拒絕、提交回應遺失、未選主站零請求、重播補傳、容量設定隔離、切換、刪除重加、備援未知變更與兩站分別復原。另以合成磁碟資料庫比對筆記、歷史、聊天訊息、AI 用量、可攜設定及檔案指定欄位，逐位元組比對附件，檢查 Wiki 索引狀態和涵蓋數量。未逐欄比較整庫。
+- `tsc -b --pretty false` 通過。Vitest storage-budget、vector-cache、native-guide、native-coverage、native-agent 共 44 通過，最後調整 AI 文案後再核對其中三組原生測試共 34 通過。Worker 記憶體測試與 Rust HTTP 測試分開，向量內容沿用模擬 Provider 及 Worker 測試。
+- 未安裝相依、打包或使用正式資料、真實 R2、付費服務、模型或系統 keyring。原生對話框與 React 操作、真實 TLS、Windows 和 Android 實機、實際撤權、跨裝置、正式 Worker 費用與資源限制未驗證。下次取得授權後用隔離 Worker 和測試桶驗收，勿以正式資料試跑。後續依計畫接本機資料夾、Google Drive、OneDrive。
 
 ## M2 共用維護與隔離驗收（2026-12-29）
 

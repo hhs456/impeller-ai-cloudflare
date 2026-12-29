@@ -13,6 +13,23 @@ pub(crate) enum Outcome {
     Unconfirmed,
 }
 
+// Check a backup before writing files or vectors. Only a confirmed pending
+// receipt can explain an advanced head without an explicit download.
+pub(crate) fn backup_ready(
+    store:&LocalStore, endpoint:&str, dataset:&str, remote:&impl Provider,
+) -> Result<bool,Error>{
+    let (cursor,pending)={
+        let db=store.connection.lock().map_err(|_|Error::Busy)?;
+        let scope=Scope::open(&db,dataset,endpoint)?;
+        (scope.progress(&db)?.cursor,scope.pending(&db)?)
+    };
+    if remote.head(dataset).map_err(|_|Error::Transport)?==cursor {
+        return Ok(true);
+    }
+    let Some(batch)=pending else{return Ok(false)};
+    Ok(matches!(remote.receipt(dataset,&batch.id).map_err(|_|Error::Transport)?,Receipt::Committed{..}))
+}
+
 pub(crate) fn upload(
     store: &LocalStore,
     endpoint: &str,

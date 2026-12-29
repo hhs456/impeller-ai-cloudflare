@@ -1,9 +1,18 @@
 import { invoke } from "@tauri-apps/api/core";
 
 export type SyncConfig = { origin: string; dataset: string; vectors: boolean; acceleration: boolean; lastSync: number | null };
+export type CloudSite = { connectionId: string; primary: boolean; selected: boolean; name: string; dataset: string; endpoint: string; pending: number; config: SyncConfig };
+export const loadCloudSites = () => invoke<CloudSite[]>("sync_connections");
 export const loadSyncSettings = () => invoke<SyncConfig | null>("load_sync_settings");
 
 export const errors: Record<string, string> = {
+  used: "此站已有同步紀錄。請先完成同步，再預覽切換或停用主站。",
+  alias: "此遠端位置已綁定另一條連線，已停止傳輸。請核對 Worker 與儲存桶。",
+  location: "遠端位置識別已變更或消失，已停止傳輸。請核對原 Worker 設定，不要沿用舊進度。",
+  replay: "缺少已確認的舊操作。請到同步設定選完整原站，按「重建重播資料」後再上傳。",
+  duplicate: "同一裝置的各站須使用相同資料集及不同伺服器。請編輯現有站或核對網址。",
+  keyCleanup: "已移除連線，但系統憑證未能清除。請撤銷舊權杖。",
+  missingFile: "本機缺少附件，請從有完整附件的站手動下載後重試。",
   storage: "無法讀寫本機同步設定。",
   configuration: "請填入 HTTPS 伺服器來源、資料集 ID 及有效的裝置權杖。",
   scope: "資料集或伺服器不符。只有空白裝置可下載另一個資料集。",
@@ -18,7 +27,7 @@ export const errors: Record<string, string> = {
   timeout: "連續 60 秒沒有傳輸進度。請確認網路後重試。若整併逾時，可更新 Worker 並關閉雲端運算加速。",
   transport: "連線或驗證失敗。請確認網址、權杖及資料集設定。",
   pending: "尚未取得上傳確認。請再按上傳以對帳。",
-  download: "上傳期間雲端又有更新。請重試上傳以比較最新差異。",
+  download: "此站有未知變更。請先單選該站手動下載並比較差異。",
   conflict: "版本或相依資料衝突，已停止套用。兩端資料均保留。",
   restore_offline: "還原後的資料集保持離線，目前無法同步。",
   limit: "變更超過單次接收上限，已停止套用。",

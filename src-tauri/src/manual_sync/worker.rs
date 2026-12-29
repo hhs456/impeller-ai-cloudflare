@@ -45,7 +45,11 @@ pub(super) struct Worker {
 }
 
 impl Worker {
-    pub(super) fn legacy(&self, dataset: &str) -> Result<bool, &'static str> {
+    #[cfg(test)]
+    fn legacy(&self, dataset:&str)->Result<bool,&'static str>{
+        self.probe(dataset,None)
+    }
+    pub(super) fn probe(&self, dataset:&str, binding:Option<(&super::LocalStore,&str)>)->Result<bool,&'static str>{
         let bytes = self
             .request("head", dataset, None, None)
             .map_err(|_| self.progress.error())?
@@ -60,6 +64,10 @@ impl Worker {
             _ => return Err("transport"),
         }
         if !self.acceleration && head["localPacks"] != 1 {return Err("packs")}
+        if let Some((store,id))=binding {
+            let location=head.get("locationId").map(|v|v.as_str().ok_or("location")).transpose()?;
+            store.check_location(id,location)?;
+        }
         if head["protocol"] == 2 {
             return Ok(false);
         }

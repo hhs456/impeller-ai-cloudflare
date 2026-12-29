@@ -153,13 +153,6 @@ impl LocalStore {
             .map_err(|_| "scope")
     }
 
-    pub(crate) fn endpoint_allowed(&self, endpoint: &str) -> Result<bool, &'static str> {
-        let db = self.connection.lock().map_err(|_| "busy")?;
-        db.query_row("SELECT NOT EXISTS(SELECT endpoint_id FROM sync_progress WHERE endpoint_id<>?1
-            UNION ALL SELECT endpoint_id FROM sync_pending WHERE endpoint_id<>?1)", [endpoint], |r| r.get(0))
-            .map_err(|_| "scope")
-    }
-
     pub fn open(path: &Path) -> Result<Self, rusqlite::Error> {
         let connection = Connection::open(path)?;
         configure(&connection)?;

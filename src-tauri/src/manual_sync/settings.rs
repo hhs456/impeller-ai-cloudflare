@@ -3,23 +3,45 @@ use crate::local_db::SyncSettings;
 use tauri::{AppHandle, Manager};
 use tauri_plugin_keyring_store::KeyringExt;
 
+use super::{backup_preview, progress::Progress, status, worker::Worker};
+use crate::local_db::sync_bundle::manager;
+use tauri::WebviewWindow;
+
 #[tauri::command]
-pub(crate) fn sync_connections(store: tauri::State<'_,LocalStore>)
-    -> Result<Vec<crate::local_db::SyncConnection>, &'static str> {
-    let _gate=GATE.operation()?;
-    // Publish only providers that can actually be opened by this build.
-    let Some(config)=store.sync_settings()? else {return Ok(vec![])};
-    Ok(store.sync_connections()?.into_iter().filter(|site|
-        site.provider=="cloudflare" && site.primary && site.dataset==config.dataset
-        && site.endpoint==config.origin).collect())
+pub(crate) fn sync_connections(
+    store: tauri::State<'_, LocalStore>,
+) -> Result<Vec<serde_json::Value>, &'static str> {
+    let _gate = GATE.operation()?;
+    store
+        .sync_connections()?
+        .into_iter()
+        .filter(|s| s.provider == "cloudflare")
+        .map(|site| {
+            let mut value = serde_json::json!(site);
+            value["config"] = serde_json::json!(store.cloud_config(&site.connection_id)?);
+            value["pending"] =
+                serde_json::json!(manager::pending_count(&store, &site).map_err(status)?);
+            Ok(value)
+        })
+        .collect()
+}
+
+fn invalidate() -> Result<(), &'static str> {
+    super::invalidate_preview()?;
+    super::REVIEW.lock().map_err(|_| "busy")?.take();
+    Ok(())
 }
 
 #[tauri::command]
-pub(crate) fn select_sync_upload(store: tauri::State<'_,LocalStore>, connection_id:String,
-    selected:bool) -> Result<(), &'static str> {
-    let _active=ACTIVE.try_lock().map_err(|_| "busy")?;
-    let _gate=GATE.operation()?;
-    store.select_upload(&connection_id,selected)
+pub(crate) fn select_sync_upload(
+    store: tauri::State<'_, LocalStore>,
+    connection_id: String,
+    selected: bool,
+) -> Result<(), &'static str> {
+    let _active = ACTIVE.try_lock().map_err(|_| "busy")?;
+    let _gate = GATE.operation()?;
+    invalidate()?;
+    store.select_upload(&connection_id, selected)
 }
 
 #[tauri::command]
@@ -33,6 +55,8 @@ pub(crate) fn load_sync_settings(
 #[tauri::command]
 pub(crate) async fn save_sync_settings(
     app: AppHandle,
+    connection_id: Option<String>,
+    name: Option<String>,
     origin: String,
     dataset: String,
     token: String,
@@ -45,37 +69,242 @@ pub(crate) async fn save_sync_settings(
         let _gate = GATE.operation()?;
         let store = app.state::<LocalStore>();
         store.require_remote_access()?;
-        if !store.endpoint_allowed(&origin)? {
+
+        let name = name
+            .as_deref()
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .unwrap_or(&origin);
+        if name.chars().any(char::is_control) || name.len() > 512 {
+            return Err("configuration");
+        }
+        let sites = store.sync_connections()?;
+        if sites.iter().any(|s| {
+            s.dataset != dataset
+                || (s.endpoint == origin && Some(&s.connection_id) != connection_id.as_ref())
+        }) {
+            return Err("duplicate");
+        }
+        let previous = connection_id
+            .as_deref()
+            .map(|id| store.cloud_config(id))
+            .transpose()?;
+        if previous
+            .as_ref()
+            .is_some_and(|c| c.origin != origin || c.dataset != dataset)
+        {
             return Err("scope");
         }
-        let previous = store
-            .sync_settings()?
-            .filter(|s| s.origin == origin && s.dataset == dataset);
-        let last_sync = previous.as_ref().and_then(|s| s.last_sync);
-        let acceleration = acceleration.unwrap_or_else(||previous.is_some_and(|s|s.acceleration));
-        super::invalidate_preview()?;
+        let config = SyncSettings {
+            acceleration: acceleration
+                .unwrap_or_else(|| previous.as_ref().is_some_and(|s| s.acceleration)),
+            vectors: vectors.unwrap_or(false),
+            last_sync: previous.as_ref().and_then(|c| c.last_sync),
+            origin: origin.clone(),
+            dataset: dataset.clone(),
+        };
+        invalidate()?;
         let keyring = app.keyring();
         let key = account(&origin, &dataset);
+        let old = keyring.store.get_password(&key).map_err(|_| "credential")?;
         if token.is_empty() {
-            keyring
-                .store
-                .get_password(&key)
-                .map_err(|_| "credential")?
-                .ok_or("credential")?;
+            if previous.is_none() || old.is_none() {
+                return Err("credential");
+            }
         } else {
             keyring
                 .store
                 .set_password(&key, &token)
                 .map_err(|_| "credential")?;
         }
-        store.put_sync_settings(&SyncSettings {
-            origin,
-            dataset,
-            acceleration,
-            vectors: vectors.unwrap_or(false),
-            last_sync,
-        })
+        let result = store.save_cloud(connection_id.as_deref(), name, &config);
+        if result.is_err() && !token.is_empty() {
+            if let Some(old) = old {
+                keyring
+                    .store
+                    .set_password(&key, &old)
+                    .map_err(|_| "credential")?
+            } else {
+                keyring.store.delete(&key).map_err(|_| "credential")?
+            }
+        }
+        result
     })
     .await
     .map_err(|_| "storage")?
+}
+
+impl manager::Site for Worker {
+    fn identity(&self) -> Result<(&str, &str), super::Error> {
+        let endpoint = self.origin.as_str().trim_end_matches('/');
+        Ok((endpoint, endpoint))
+    }
+    fn ready(&self) -> bool {
+        !self.token.is_empty()
+    }
+}
+
+pub(super) fn open(
+    app: &AppHandle,
+    config: &SyncSettings,
+    progress: std::sync::Arc<Progress>,
+    revision: u64,
+) -> Result<Worker, &'static str> {
+    let token = app
+        .keyring()
+        .store
+        .get_password(&account(&config.origin, &config.dataset))
+        .map_err(|_| "credential")?
+        .ok_or("credential")?;
+    let origin = validate(&config.origin, &config.dataset, &token)?;
+    if token.is_empty() {
+        return Err("credential");
+    }
+    let client = reqwest::Client::builder()
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(super::Duration::from_secs(20))
+        .timeout(super::Duration::from_secs(1800))
+        .build()
+        .map_err(|_| "transport")?;
+    Ok(Worker {
+        token,
+        origin,
+        client,
+        progress,
+        revision,
+        upload: false,
+        acceleration: config.acceleration,
+    })
+}
+
+#[tauri::command]
+pub(crate) async fn manage_cloud(
+    window: WebviewWindow,
+    action: String,
+    connection_id: String,
+) -> Result<String, &'static str> {
+    let _active = ACTIVE.try_lock().map_err(|_| "busy")?;
+    let _gate = GATE.operation()?;
+    let store = window.state::<LocalStore>();
+    store.require_remote_access()?;
+    let sites = store.sync_connections()?;
+    let site = sites
+        .iter()
+        .find(|s| s.connection_id == connection_id && s.provider == "cloudflare")
+        .ok_or("scope")?;
+    let label = match action.as_str() {
+        "forget" if site.primary => "移除尚無同步紀錄的主站設定與憑證？不會自動指定替代站。",
+        "remove" if !site.primary => "移除本機連線與裝置憑證？保留遠端資料。",
+        "initialize" => "讀取此站已確認的舊鏈，重建本機重播資料？",
+        "switch" if !site.primary => "連線核對原主站與此站，預覽切換主站？",
+        "disable" if site.primary => "連線核對並預覽停用主站？",
+        _ => return Err("configuration"),
+    };
+    let target = format!(
+        "{}（{}）\n資料集 {}",
+        site.name, site.endpoint, site.dataset
+    );
+    let current = sites
+        .iter()
+        .find(|s| s.primary)
+        .map(|s| s.endpoint.as_str())
+        .unwrap_or("無");
+    if !backup_preview::confirm_sync(
+        window.clone(),
+        format!("{label}\n{target}\n目前主站 {current}"),
+    )
+    .await?
+    {
+        return Ok("已取消".into());
+    }
+    invalidate()?;
+    let app = window.app_handle().clone();
+    let next = (action == "switch").then_some(connection_id.clone());
+    let prepared = tauri::async_runtime::spawn_blocking(move || {
+        let store = app.state::<LocalStore>();
+        let mut providers = std::collections::HashMap::new();
+        if action == "remove" || action == "forget" {
+            let config = store.cloud_config(&connection_id)?;
+            if action == "forget" || config.dataset != store.sync_identity()? {
+                store.forget_unused(&connection_id, action == "forget")?;
+            } else {
+                manager::remove(&store, &connection_id).map_err(status)?;
+            }
+            app.keyring()
+                .store
+                .delete(&account(&config.origin, &config.dataset))
+                .map_err(|_| "keyCleanup")?;
+            return Ok(None);
+        }
+        for s in sites
+            .into_iter()
+            .filter(|s| s.connection_id == connection_id || (action == "switch" && s.primary))
+        {
+            let config = store.cloud_config(&s.connection_id)?;
+            let provider = open(
+                &app,
+                &config,
+                Progress::start("manage".into(), s.connection_id.clone()),
+                0,
+            )?;
+            if provider.probe(&config.dataset, Some((&store, &s.connection_id)))? {
+                return Err("upgrade");
+            }
+            if action == "initialize" {
+                manager::initialize(&store, &connection_id, &provider).map_err(status)?;
+                return Ok(None);
+            }
+            providers.insert(s.connection_id, provider);
+        }
+        let plan = manager::preview(&store, next.as_deref(), &providers).map_err(status)?;
+        Ok(Some((plan, providers)))
+    })
+    .await
+    .map_err(|_| "storage")??;
+    let Some((plan, providers)) = prepared else {
+        return Ok("操作完成".into());
+    };
+    if !plan.consistent() {
+        return Ok(format!("{}，請先完成同步再切換。", plan.summary()));
+    }
+    if !backup_preview::confirm_sync(
+        window.clone(),
+        format!(
+            "確認回讀相關站的有效附件並變更主站設定？可能增加流量。\n{target}\n{}",
+            plan.summary()
+        ),
+    )
+    .await?
+    {
+        return Ok("已取消".into());
+    }
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        use crate::local_db::sync_provider::Objects;
+        let store = app.state::<LocalStore>();
+        store.require_remote_access()?;
+        let dataset = store.sync_identity()?;
+        for (id, provider) in &providers {
+            if provider.probe(&dataset, Some((&store, id)))? {
+                return Err("upgrade");
+            }
+            for file in store.active_files()? {
+                let bytes = store
+                    .transfer_file(&file, None)
+                    .map_err(|_| "missingFile")?;
+                if provider
+                    .file(&dataset, &file.key(), None)
+                    .map_err(|_| provider.progress.error())?
+                    != bytes
+                {
+                    return Err("invalid");
+                }
+            }
+        }
+        manager::switch(&store, &plan, &providers, |_| true).map_err(status)
+    })
+    .await
+    .map_err(|_| "storage")??;
+    Ok("已變更主站設定".into())
 }

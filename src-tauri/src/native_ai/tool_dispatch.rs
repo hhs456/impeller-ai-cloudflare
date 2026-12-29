@@ -415,7 +415,7 @@ pub(super) async fn dispatch_tool_call(
         let label = match args["mode"].as_str() {
             Some("upload") => "手動上傳",
             Some("download") => "手動下載",
-            Some("sync") => "同步（先下載再上傳一批）",
+            Some("sync") => "同步（開啟複選上傳，勾選主站時先比對下載）",
             _ => return Ok(note_action_failed(call,"請指定上傳、下載或同步。")),
         };
         if args.as_object().is_none_or(|a|a.len()!=1) || *cancellation.borrow() {

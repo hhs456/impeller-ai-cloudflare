@@ -1,11 +1,11 @@
 use super::*;
 
-// Only the simulated provider is enrolled for multi-site replay in M1.
+// Keep single-site checkpoint bootstrap until a backup is configured.
 // Legacy installations may have digests without reconstructible operations.
 pub(super) fn enrolled(db: &Connection, dataset: &str) -> Result<bool, Error> {
     Ok(db
         .prepare(
-            "SELECT 1 FROM sync_connections WHERE dataset=?1 AND provider='simulation'
+            "SELECT 1 FROM sync_connections WHERE dataset=?1 AND (provider='simulation' OR is_primary=0)
         UNION ALL SELECT 1 FROM sync_replay WHERE dataset=?1",
         )?
         .exists([dataset])?)

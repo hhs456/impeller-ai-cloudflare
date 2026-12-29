@@ -1,7 +1,7 @@
 use super::LocalStore;
 use rusqlite::{Connection, OptionalExtension, params};
 
-#[derive(serde::Serialize, Debug)]
+#[derive(serde::Serialize, Debug, Clone)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SyncConnection {
     pub connection_id: String,
@@ -18,6 +18,11 @@ pub(super) fn migrate_connections(db: &Connection) -> rusqlite::Result<()> {
     if !db.table_exists(None, "local_meta")? {
         return Ok(());
     }
+    // M2 already set the mapping flag. Backfill the existing ID in place.
+    db.execute_batch("INSERT OR IGNORE INTO sync_cloud
+        SELECT connection_id,value FROM sync_connections JOIN local_meta ON key='sync_settings'
+        WHERE provider='cloudflare' AND endpoint=json_extract(value,'$.origin') AND dataset=json_extract(value,'$.dataset');
+        INSERT OR IGNORE INTO sync_bindings SELECT connection_id,endpoint,1 FROM sync_connections WHERE provider='cloudflare';")?;
     if db
         .prepare("SELECT 1 FROM local_meta WHERE key='sync_connections_mapped'")?
         .exists([])?
@@ -49,10 +54,14 @@ fn map_legacy(db: &Connection, config: &SyncSettings) -> rusqlite::Result<()> {
         VALUES(?1,?2,?3,'cloudflare',?3,1) ON CONFLICT(dataset,endpoint) DO NOTHING",
         params![super::new_id("connection"), config.dataset, config.origin],
     )?;
+    db.execute("INSERT OR IGNORE INTO sync_bindings SELECT connection_id,endpoint,1 FROM sync_connections WHERE provider='cloudflare'",[])?;
+    db.execute("INSERT OR IGNORE INTO sync_cloud SELECT connection_id,value FROM sync_connections JOIN local_meta ON key='sync_settings' WHERE provider='cloudflare' AND is_primary=1",[])?;
     Ok(())
 }
 
-fn legacy_acceleration() -> bool { true }
+fn legacy_acceleration() -> bool {
+    true
+}
 
 impl LocalStore {
     pub(crate) fn sync_connections(&self) -> Result<Vec<SyncConnection>, &'static str> {
@@ -113,7 +122,7 @@ impl LocalStore {
     }
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SyncSettings {
     #[serde(default = "legacy_acceleration")]
@@ -141,46 +150,122 @@ impl LocalStore {
             .transpose()
     }
 
-    pub(crate) fn put_sync_settings(&self, config: &SyncSettings) -> Result<(), &'static str> {
-        let value = serde_json::to_string(config).map_err(|_| "storage")?;
+    pub(crate) fn cloud_config(&self, id: &str) -> Result<SyncSettings, &'static str> {
+        let db = self.connection.lock().map_err(|_| "busy")?;
+        let raw:String=db.query_row("SELECT config FROM sync_cloud JOIN sync_connections USING(connection_id)
+          JOIN sync_bindings USING(connection_id) WHERE connection_id=? AND authorized=1 AND account=endpoint
+          AND provider='cloudflare' AND endpoint=json_extract(config,'$.origin') AND dataset=json_extract(config,'$.dataset')",
+          [id],|r|r.get(0)).map_err(|_|"scope")?;
+        serde_json::from_str(&raw).map_err(|_| "storage")
+    }
+
+    // A typo in the first setup must be correctable even before joining a dataset.
+    // Only detach a primary locally if this endpoint has never participated.
+    pub(crate) fn forget_unused(&self, id: &str, primary: bool) -> Result<(), &'static str> {
         let mut lock = self.connection.lock().map_err(|_| "busy")?;
         let db = lock.transaction().map_err(|_| "storage")?;
-        let previous = db
+        let changed=db.execute("DELETE FROM sync_connections AS c WHERE connection_id=? AND provider='cloudflare' AND is_primary=?
+          AND NOT EXISTS(SELECT 1 FROM sync_progress WHERE dataset_id=c.dataset AND endpoint_id=c.endpoint)
+          AND NOT EXISTS(SELECT 1 FROM sync_pending WHERE dataset_id=c.dataset AND endpoint_id=c.endpoint)
+          AND NOT EXISTS(SELECT 1 FROM sync_processed WHERE dataset_id=c.dataset AND endpoint_id=c.endpoint)
+          AND NOT EXISTS(SELECT 1 FROM local_meta WHERE key GLOB 'pending_upload:*')",params![id,primary]).map_err(|_|"storage")?;
+        if changed != 1 {
+            return Err("used");
+        }
+        if primary {
+            db.execute_batch("DELETE FROM local_meta WHERE key IN ('sync_settings','storage_usage','storage_intent')").map_err(|_|"storage")?;
+        }
+        db.commit().map_err(|_| "storage")
+    }
+
+    pub(crate) fn check_location(
+        &self,
+        id: &str,
+        location: Option<&str>,
+    ) -> Result<(), &'static str> {
+        let db = self.connection.lock().map_err(|_| "busy")?;
+        let prior: Option<String> = db
             .query_row(
-                "SELECT value FROM local_meta WHERE key='sync_settings'",
-                [],
-                |r| r.get::<_, String>(0),
+                "SELECT location FROM sync_cloud_locations WHERE connection_id=?",
+                [id],
+                |r| r.get(0),
             )
             .optional()
-            .map_err(|_| "storage")?
-            .map(|s| serde_json::from_str::<SyncSettings>(&s))
-            .transpose()
             .map_err(|_| "storage")?;
-        if let Some(old) = &previous {
-            if old.origin != config.origin || old.dataset != config.dataset {
-                db.execute("DELETE FROM sync_connections WHERE provider='cloudflare' AND dataset=?1 AND endpoint=?2 AND is_primary=1", params![old.dataset, old.origin]).map_err(|_|"storage")?;
-            }
+        if prior.as_deref() == location {
+            return Ok(());
         }
-        map_legacy(&db, config).map_err(|_| "storage")?;
+        if prior.is_some() {
+            return Err("location");
+        }
+        let location = location
+            .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .ok_or("location")?;
+        let inserted = db
+            .execute(
+                "INSERT OR IGNORE INTO sync_cloud_locations VALUES(?,?)",
+                params![id, location.to_ascii_lowercase()],
+            )
+            .map_err(|_| "storage")?;
+        if inserted != 1 {
+            return Err("alias");
+        }
+        Ok(())
+    }
+
+    pub(crate) fn save_cloud(
+        &self,
+        id: Option<&str>,
+        name: &str,
+        config: &SyncSettings,
+    ) -> Result<(), &'static str> {
+        let mut lock = self.connection.lock().map_err(|_| "busy")?;
+        let db = lock.transaction().map_err(|_| "storage")?;
+        let key = id
+            .map(str::to_owned)
+            .unwrap_or_else(|| super::new_id("connection"));
+        let value = serde_json::to_string(config).map_err(|_| "storage")?;
+        let args = params![key, config.dataset, config.origin, name];
+        let changed=if id.is_some(){
+            db.execute("UPDATE sync_connections SET name=?4 WHERE connection_id=?1 AND dataset=?2 AND endpoint=?3 AND provider='cloudflare'",args)
+        }else{
+            db.execute("INSERT INTO sync_connections(connection_id,dataset,endpoint,name,provider,is_primary)
+            SELECT ?1,?2,?3,?4,'cloudflare',NOT EXISTS(SELECT 1 FROM sync_connections)
+            WHERE NOT EXISTS(SELECT 1 FROM sync_connections WHERE dataset<>?2 OR endpoint=?3 OR provider<>'cloudflare')",args)
+        }.map_err(|_|"storage")?;
+        if changed != 1 {
+            return Err("scope");
+        }
         db.execute(
-            "INSERT OR IGNORE INTO local_meta(key,value) VALUES('sync_connections_mapped','1')",
+            "INSERT OR IGNORE INTO sync_bindings VALUES(?,?,1)",
+            params![key, config.origin],
+        )
+        .map_err(|_| "storage")?;
+        db.execute(
+            "INSERT OR REPLACE INTO sync_cloud VALUES(?,?)",
+            params![key, value],
+        )
+        .map_err(|_| "storage")?;
+        db.execute(
+            "INSERT OR IGNORE INTO local_meta VALUES('sync_connections_mapped','1')",
             [],
         )
         .map_err(|_| "storage")?;
-        if previous.is_some_and(|old| old.origin != config.origin || old.dataset != config.dataset)
-        {
-            db.execute(
-                "DELETE FROM local_meta WHERE key IN ('storage_usage','storage_intent')",
-                [],
-            )
-            .map_err(|_| "storage")?;
-        }
-        db.execute(
-            "INSERT OR REPLACE INTO local_meta(key,value) VALUES('sync_settings',?1)",
-            [value],
-        )
-        .map_err(|_| "storage")?;
+        db.execute("INSERT OR REPLACE INTO local_meta(key,value) SELECT 'sync_settings',config FROM sync_cloud JOIN sync_connections USING(connection_id) WHERE connection_id=? AND is_primary=1",[key]).map_err(|_|"storage")?;
         db.commit().map_err(|_| "storage")
+    }
+
+    #[cfg(test)]
+    pub(crate) fn put_sync_settings(&self, config: &SyncSettings) -> Result<(), &'static str> {
+        let sites = self.sync_connections()?;
+        let old = sites
+            .iter()
+            .find(|s| s.endpoint == config.origin && s.dataset == config.dataset);
+        self.save_cloud(
+            old.map(|s| s.connection_id.as_str()),
+            &config.origin,
+            config,
+        )
     }
 }
 
@@ -232,12 +317,15 @@ fn sync_legacy_pending_migration() {
     drop(store);
     let store = open();
     let id = store.sync_connections().unwrap().remove(0).connection_id;
-    let mut config=store.sync_settings().unwrap().unwrap();
+    let mut config = store.sync_settings().unwrap().unwrap();
     assert!(config.acceleration);
-    for enabled in [false,true] {
-        config.acceleration=enabled;
+    for enabled in [false, true] {
+        config.acceleration = enabled;
         store.put_sync_settings(&config).unwrap();
-        assert_eq!(store.sync_settings().unwrap().unwrap().acceleration,enabled);
+        assert_eq!(
+            store.sync_settings().unwrap().unwrap().acceleration,
+            enabled
+        );
     }
     let db = store.connection.lock().unwrap();
     let after = sync_bundle::prepare(&db, origin, None).unwrap().unwrap();
@@ -276,4 +364,49 @@ fn sync_mapping_rolls_back_on_error() {
             .unwrap(),
         "invalid"
     );
+}
+
+#[test]
+fn sync_cloud_m2_reopen_and_no_primary() {
+    let path = std::env::temp_dir().join(format!("{}.sqlite", uuid::Uuid::new_v4()));
+    let open = || LocalStore::open(&path).unwrap();
+    let db = open();
+    let ds = db.sync_identity().unwrap();
+    let mut config = SyncSettings {
+        origin: "https://one.invalid".into(),
+        dataset: ds.clone(),
+        vectors: true,
+        acceleration: true,
+        last_sync: Some(9),
+    };
+    db.save_cloud(None, "first", &config).unwrap();
+    let id = db.sync_connections().unwrap().remove(0).connection_id;
+    db.select_upload(&id, false).unwrap();
+    // Recreate the state after M2 had already marked migration complete.
+    db.connection
+        .lock()
+        .unwrap()
+        .execute_batch("DELETE FROM sync_cloud;DELETE FROM sync_bindings;")
+        .unwrap();
+    drop(db);
+    let db = open();
+    assert_eq!(db.cloud_config(&id).unwrap().last_sync, Some(9));
+    db.save_cloud(Some(&id), "renamed", &config).unwrap();
+    config.origin = "https://two.invalid".into();
+    config.acceleration = false;
+    config.vectors = false;
+    assert!(db.save_cloud(Some(&id), "repoint", &config).is_err());
+    db.save_cloud(None, "second", &config).unwrap();
+    let b = db.sync_connections().unwrap().remove(1);
+    assert!(b.selected && !b.primary);
+    assert!(db.cloud_config(&id).unwrap().vectors);
+    db.select_upload(&b.connection_id, false).unwrap();
+    drop(db);
+    let db = open();
+    assert!(db.sync_connections().unwrap().iter().all(|s| !s.selected));
+    db.forget_unused(&id, true).unwrap();
+    assert!(db.sync_settings().unwrap().is_none());
+    assert!(!db.sync_connections().unwrap()[0].primary);
+    drop(db);
+    std::fs::remove_file(path).unwrap();
 }

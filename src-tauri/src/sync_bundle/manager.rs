@@ -1,5 +1,5 @@
 //! Native orchestration for providers enrolled in the multi-site protocol.
-//! Cloudflare continues through manual_sync until the object contract is available.
+//! Transport-specific prompts and policy checks remain in manual_sync.
 
 use super::*;
 use crate::local_db::{LocalStore, SyncConnection, sync_store::Scope};
@@ -93,7 +93,7 @@ pub(crate) fn remove(store: &LocalStore, id: &str) -> Result<(), Error> {
     let (dataset, endpoint): (String, String) = tx
         .query_row(
             "SELECT dataset,endpoint FROM sync_connections
-        WHERE connection_id=? AND provider='simulation' AND is_primary=0",
+        WHERE connection_id=? AND provider IN ('simulation','cloudflare') AND is_primary=0",
             [id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
@@ -134,8 +134,8 @@ fn verify(store: &LocalStore, s: &SyncConnection, site: &impl Site) -> Result<()
     let db = lock(store)?;
     Scope::open(&db, &s.dataset, endpoint)?;
     if endpoint!=s.endpoint || !site.ready() || !db.prepare("SELECT 1 FROM sync_connections JOIN sync_bindings USING(connection_id)
-        WHERE connection_id=? AND dataset=? AND endpoint=? AND is_primary=? AND authorized=1 AND account=? AND provider='simulation'")?
-        .exists(params![s.connection_id,s.dataset,endpoint,s.primary,account])?{return Err(Error::Unsupported)}
+        WHERE connection_id=? AND dataset=? AND endpoint=? AND is_primary=? AND authorized=1 AND account=? AND provider=?")?
+        .exists(params![s.connection_id,s.dataset,endpoint,s.primary,account,s.provider])?{return Err(Error::Unsupported)}
     Ok(())
 }
 
@@ -181,7 +181,7 @@ pub(crate) fn pending_count(store: &LocalStore, s: &SyncConnection) -> Result<i6
     )?)
 }
 
-#[cfg(debug_assertions)]
+#[cfg(any(test,debug_assertions))]
 pub(crate) fn sample(store: &LocalStore) -> Result<(), Error> {
     let db = lock(store)?;
     let name = new_id("sample");
@@ -269,11 +269,15 @@ pub(crate) fn switch<P: Site>(
         return Err(Error::Conflict);
     }
     tx.execute(
-        "UPDATE sync_connections SET is_primary=0 WHERE dataset=? AND provider='simulation'",
+        "UPDATE sync_connections SET is_primary=0 WHERE dataset=?",
         [&plan.dataset],
     )?;
     if let Some(id) = &plan.next {
-        if tx.execute("UPDATE sync_connections SET is_primary=1 WHERE dataset=? AND connection_id=? AND provider='simulation'",params![plan.dataset,id])?!=1{return Err(Error::Invalid)}
+        if tx.execute("UPDATE sync_connections SET is_primary=1 WHERE dataset=? AND connection_id=?",params![plan.dataset,id])?!=1{return Err(Error::Invalid)}
+    }
+    if tx.prepare("SELECT 1 FROM sync_cloud")?.exists([])? {
+        tx.execute_batch("DELETE FROM local_meta WHERE key IN ('sync_settings','storage_usage','storage_intent');
+          INSERT INTO local_meta(key,value) SELECT 'sync_settings',config FROM sync_cloud JOIN sync_connections USING(connection_id) WHERE is_primary=1;")?;
     }
     tx.commit()?;
     Ok(())

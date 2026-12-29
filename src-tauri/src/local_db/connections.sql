@@ -11,7 +11,7 @@ CREATE TABLE IF NOT EXISTS sync_connections (
 CREATE UNIQUE INDEX IF NOT EXISTS sync_one_primary
     ON sync_connections(dataset) WHERE is_primary=1;
 CREATE INDEX IF NOT EXISTS sync_processed_identity ON sync_processed(dataset_id,op_id);
--- Ordered operations for replay across enrolled simulation endpoints.
+-- Ordered operations for replay across enrolled endpoints.
 CREATE TABLE IF NOT EXISTS sync_replay (
     seq INTEGER PRIMARY KEY,
     dataset TEXT NOT NULL,
@@ -30,4 +30,14 @@ CREATE TABLE IF NOT EXISTS sync_bindings (
 -- Device preferences are deliberately absent from the portable archive.
 CREATE TABLE IF NOT EXISTS sync_vector_sites (
     connection_id TEXT PRIMARY KEY REFERENCES sync_connections(connection_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS sync_cloud (
+    connection_id TEXT PRIMARY KEY REFERENCES sync_connections(connection_id) ON DELETE CASCADE,
+    config TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS sync_cloud_locations (
+    connection_id TEXT PRIMARY KEY REFERENCES sync_connections(connection_id) ON DELETE CASCADE,
+    location TEXT NOT NULL UNIQUE
 );

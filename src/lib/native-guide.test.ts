@@ -38,6 +38,13 @@ it("怎麼做：離線查閱兩平台所有指南，保留共用工具覆蓋", (
   for (const tool of Object.keys(TOOL_CATALOG)) {
     expect(nativeCatalog.some(op => op.toolName === tool), tool).toBe(true);
   }
+  const setup=lookupNative("同步設定").find(op=>op.id==="sync.setup");
+  const manual=lookupNative("手動上傳").find(op=>op.id==="sync.manual");
+  for(const platform of ["desktop","android"] as const){
+    expect(setup?.[platform]).toContain("預覽切換主站");
+    expect(manual?.[platform]).toContain("未選主站不連線");
+    expect(manual?.[platform]).toContain("單選該站下載");
+  }
   const maintenance=lookupNative("雲端運算加速").find(op=>op.id==="sync.maintenance");
   for(const steps of [maintenance?.desktop,maintenance?.android]){
     expect(steps).toContain("啟用雲端運算加速");

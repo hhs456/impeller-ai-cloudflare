@@ -1,3 +1,4 @@
+use crate::local_db::SyncConnection;
 use crate::local_db::sync_bundle::conflicts::Choice;
 use crate::{
     backup_preview,
@@ -11,22 +12,29 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::time::Duration;
 use tauri::{Manager, WebviewWindow};
-use tauri_plugin_keyring_store::KeyringExt;
-#[cfg(debug_assertions)]
-pub(crate) mod simulation;
 mod attachments;
 mod packs;
+#[cfg(debug_assertions)]
+pub(crate) mod simulation;
 use packs::invalidate_preview;
 pub(crate) mod progress;
 pub(crate) mod vectors;
 mod worker;
-static REVIEW: std::sync::Mutex<Option<(String, String, String, bool, Vec<(String, bool, bool, bool)>)>> =
-    std::sync::Mutex::new(None);
+static REVIEW: std::sync::Mutex<
+    Option<(
+        String,
+        String,
+        String,
+        bool,
+        Vec<(String, bool, bool, bool)>,
+    )>,
+> = std::sync::Mutex::new(None);
 
 fn status(error: Error) -> &'static str {
     match error {
         Error::Transport => "transport",
         Error::Busy => "busy",
+        Error::Blocked(_) => "replay",
         Error::Conflict => "conflict",
         Error::PendingMismatch => "pending",
         Error::Limit => "limit",
@@ -80,36 +88,167 @@ pub(crate) async fn manual_sync(
 ) -> Result<Value, &'static str> {
     let _active = ACTIVE.try_lock().map_err(|_| "busy")?;
     let _gate = GATE.operation()?;
-    let mut config = window
-        .state::<LocalStore>()
-        .sync_settings()?
-        .ok_or("configuration")?;
-    let origin = config.origin.clone();
-    let dataset = config.dataset.clone();
-    let url = validate(&origin, &dataset, "")?;
+
     let store = window.state::<LocalStore>();
     store.require_remote_access()?;
-    let current = store.sync_identity()?;
-    if (upload && current != dataset) || !store.endpoint_allowed(&origin)? {
+    let sending = upload && checkpoint != Some(true) && compact_token.is_none();
+    if !sending {
+        if connection_ids.is_some() {
+            return Err("configuration");
+        }
+        let site = store
+            .sync_connections()?
+            .into_iter()
+            .find(|s| Some(&s.connection_id) == connection_id.as_ref())
+            .ok_or("scope")?;
+        return run_site(
+            window.clone(),
+            upload,
+            operation_id,
+            site,
+            choices,
+            proof,
+            compact_token,
+            checkpoint,
+        )
+        .await;
+    }
+    if connection_id.is_some() {
+        return Err("configuration");
+    }
+    let ids = connection_ids.ok_or("configuration")?;
+    let targets = store.upload_targets(&store.sync_identity()?, &ids)?;
+    if targets.iter().any(|s| s.provider != "cloudflare") {
         return Err("scope");
     }
-    let checkpoint=checkpoint.unwrap_or(false);
-    if checkpoint && (!upload || compact_token.is_some() || choices.is_some() || proof.is_some()){return Err("configuration")}
-    if let Some(token)=&compact_token {
-        if !upload || choices.is_some() || proof.is_some() || (!token.is_empty() && (token.len()!=64 || !token.bytes().all(|b|b.is_ascii_hexdigit()))){return Err("configuration")}
+    if targets.len() == 1 {
+        return run_site(
+            window.clone(),
+            true,
+            operation_id,
+            targets.into_iter().next().unwrap(),
+            choices,
+            proof,
+            None,
+            None,
+        )
+        .await;
+    }
+    let mut results = vec![];
+    let mut stop = false;
+    let mut choices = choices;
+    let mut proof = proof;
+    for site in targets {
+        let id = site.connection_id.clone();
+        let primary = site.primary;
+        let result = if stop {
+            json!({"kind":"skipped"})
+        } else {
+            match run_site(
+                window.clone(),
+                true,
+                operation_id.clone(),
+                site,
+                choices.take(),
+                proof.take(),
+                None,
+                None,
+            )
+            .await
+            {
+                Ok(v) => v,
+                Err(code) => json!({"kind":"failed","code":code}),
+            }
+        };
+        if result["kind"] == "review" {
+            return Ok(result);
+        }
+        stop |= halt_batch(primary, &result);
+        results.push(json!({"id":id,"result":result}));
+    }
+    Ok(json!({"kind":"batch","results":results}))
+}
+
+fn halt_batch(primary: bool, v: &Value) -> bool {
+    v["kind"] == "cancelled"
+        || v["code"] == "cancelled"
+        || v["stopped"] == true
+        || (primary
+            && (v["kind"] == "blocked"
+                || v["action"] == "downloaded"
+                || matches!(v["kind"].as_str(), Some("failed" | "partial"))
+                    && !matches!(
+                        v["code"].as_str(),
+                        Some(
+                            "transport"
+                                | "timeout"
+                                | "credential"
+                                | "alias"
+                                | "location"
+                                | "capacity"
+                                | "policy"
+                                | "metrics"
+                                | "packs"
+                        )
+                    )))
+}
+
+async fn run_site(
+    window: WebviewWindow,
+    upload: bool,
+    operation_id: String,
+    site: SyncConnection,
+    choices: Option<Vec<Choice>>,
+    proof: Option<String>,
+    compact_token: Option<String>,
+    checkpoint: Option<bool>,
+) -> Result<Value, &'static str> {
+    let store = window.state::<LocalStore>();
+    let id = site.connection_id;
+    let primary = site.primary;
+    let config = store.cloud_config(&id)?;
+    let origin = config.origin.clone();
+    let dataset = config.dataset.clone();
+    validate(&origin, &dataset, "")?;
+
+    store.require_remote_access()?;
+    let current = store.sync_identity()?;
+    if upload && current != dataset {
+        return Err("scope");
+    }
+    let checkpoint = checkpoint.unwrap_or(false);
+    if checkpoint && (!upload || compact_token.is_some() || choices.is_some() || proof.is_some()) {
+        return Err("configuration");
+    }
+    if let Some(token) = &compact_token {
+        if !upload
+            || choices.is_some()
+            || proof.is_some()
+            || (!token.is_empty()
+                && (token.len() != 64 || !token.bytes().all(|b| b.is_ascii_hexdigit())))
+        {
+            return Err("configuration");
+        }
     }
     let sending = upload && !checkpoint && compact_token.is_none();
-    let id = match (sending,connection_ids,connection_id) {
-        (true,Some(mut ids),None) if ids.len()==1 => ids.remove(0),
-        (false,None,Some(id)) => id,
-        _ => return Err("configuration"),
-    };
-    let verify = |store:&LocalStore| {
-        let sites = if sending {store.upload_targets(&dataset,std::slice::from_ref(&id))?}
-            else {store.sync_connections()?};
-        sites.into_iter().find(|c| c.connection_id==id && c.primary
-            && c.endpoint==origin && c.dataset==dataset && c.provider=="cloudflare"
-            && (!sending || c.selected)).ok_or("scope").map(|_| ())
+    let verify = |store: &LocalStore| {
+        let sites = if sending {
+            store.upload_targets(&dataset, std::slice::from_ref(&id))?
+        } else {
+            store.sync_connections()?
+        };
+        sites
+            .into_iter()
+            .find(|c| {
+                c.connection_id == id
+                    && c.primary == primary
+                    && c.endpoint == origin
+                    && c.dataset == dataset
+                    && c.provider == "cloudflare"
+                    && (!sending || c.selected)
+            })
+            .ok_or("scope")
+            .map(|_| ())
     };
     verify(&store)?;
     let review = REVIEW.lock().map_err(|_| "busy")?.take();
@@ -118,7 +257,7 @@ pub(crate) async fn manual_sync(
     if let Some(choices) = choices {
         let (server, scope, token, reviewed_upload, paths) = review.ok_or("conflict")?;
         if upload != reviewed_upload
-            || server != origin
+            || server != id
             || scope != dataset
             || choices.len() != paths.len()
             || proof.as_ref() != Some(&token)
@@ -141,7 +280,9 @@ pub(crate) async fn manual_sync(
         }
         decision = Some((token, choices));
     }
-    let action = if upload {
+    let action = if upload && !primary {
+        "上傳一批至備援。發現未知變更會暫停，請另行單選下載。"
+    } else if upload {
         "先下載並套用雲端資料，再上傳一批本機變更。若有衝突，會先列出差異供您選擇。歷史差異、釘選及批量移動需要其他裝置也更新版本。"
     } else if current != dataset {
         "將空白裝置加入資料集並下載"
@@ -154,10 +295,12 @@ pub(crate) async fn manual_sync(
         ""
     };
     let limit = store.storage_limit()?;
-    let revision=store.policy_revision()?;
-    let pending_policy = store.policy_pending(limit)?;
+    let revision = store.policy_revision()?;
+    let pending_policy = primary && store.policy_pending(limit)?;
     let pending = store.pending_files()?;
-    let files = if upload {
+    let files = if upload && (store.sync_connections()?.len() > 1 || !primary) {
+        format!("將檢查所有有效附件並補傳缺件，依該站容量計費。\n")
+    } else if upload {
         let local = pending.iter().filter(|f| f.state == "local");
         let bytes: u64 = local.clone().map(|f| f.size).sum();
         let remove = pending
@@ -181,192 +324,332 @@ pub(crate) async fn manual_sync(
         String::new()
     };
     let message = if checkpoint {
-        format!("建立同步基準？將下載已提交的雲端資料，在隔離資料庫重建並驗證後發布。將保留舊同步包和離線裝置的進度，未上傳的本機修改不會加入。基準每篇保留最近 30 版及額外的重要、釘選、月度版本。此操作會增加封存用量。\n伺服器 {origin}\n資料集 {dataset}")
-    }else if let Some(token)=&compact_token {
-        let verb=if token.is_empty(){"連線預覽可整併的同步包，不會修改雲端。"}else{"確認整併同步包並發布到雲端，驗證完整後刪除原始物件。此操作保留原同步紀錄。"};
+        format!(
+            "建立同步基準？將下載已提交的雲端資料，在隔離資料庫重建並驗證後發布。將保留舊同步包和離線裝置的進度，未上傳的本機修改不會加入。基準每篇保留最近 30 版及額外的重要、釘選、月度版本。此操作會增加封存用量。\n伺服器 {origin}\n資料集 {dataset}"
+        )
+    } else if let Some(token) = &compact_token {
+        let verb = if token.is_empty() {
+            "連線預覽可整併的同步包，不會修改雲端。"
+        } else {
+            "確認整併同步包並發布到雲端，驗證完整後刪除原始物件。此操作保留原同步紀錄。"
+        };
         format!("{verb}\n伺服器 {origin}\n資料集 {dataset}")
-    }else{format!(
-        "{action}\n{files}{policy}{sharing}{details}伺服器 {origin}\n資料集 {dataset}\n服務端可讀取同步內容。僅確認您信任的伺服器。"
-    )};
-    if !backup_preview::confirm_sync(window.clone(), message).await? {
+    } else {
+        format!(
+            "{action}\n{files}{policy}{sharing}{details}伺服器 {origin}\n資料集 {dataset}\n服務端可讀取同步內容。僅確認您信任的伺服器。"
+        )
+    };
+    if !backup_preview::confirm_sync(
+        window.clone(),
+        format!(
+            "{} · {}\n{message}",
+            if primary { "主站" } else { "備援" },
+            site.name
+        ),
+    )
+    .await?
+    {
         return Ok(json!({"kind":"cancelled","operationId":operation_id,"connectionId":id}));
     }
     verify(&store)?;
-    let progress = progress::Progress::start(operation_id.clone(),id.clone());
-    let site_id=id.clone();
-    let account = account(&origin, &dataset);
+    let progress = progress::Progress::start(operation_id.clone(), id.clone());
+    let site_id = id.clone();
+    let name = site.name;
     let app = window.app_handle().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let store = app.state::<LocalStore>();
         let _guard = GATE.operation()?;
-        if store.sync_identity()? != current || !store.endpoint_allowed(&origin)? {
+        if store.sync_identity()? != current {
             return Err("scope");
         }
-        let keyring = app.keyring();
-        let credential = keyring
-            .store
-            .get_password(&account)
-            .map_err(|_| "credential")?
-            .ok_or("credential")?;
-        let client = reqwest::Client::builder()
-            .https_only(true)
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(20))
-            .timeout(Duration::from_secs(1800))
-            .build()
-            .map_err(|_| "transport")?;
-        let mut provider = worker::Worker {
-            acceleration: config.acceleration,
-            revision,
-            origin: url,
-            token: credential,
-            client,
-            progress: progress.clone(),
-            upload: false,
-        };
-        if !provider.acceleration && (checkpoint || compact_token.is_some()) {provider.legacy(&dataset)?;}
+        let provider = settings::open(&app, &config, progress.clone(), revision)?;
+        if checkpoint || compact_token.is_some() {
+            provider.probe(&dataset, Some((&store, &site_id)))?;
+        }
         if checkpoint {
             use crate::local_db::sync_provider::Provider;
-            let head=provider.head(&dataset).map_err(|_|progress.error())?.ok_or("invalid")?;
-            let info=provider.request("window",&dataset,None,None).map_err(|_|progress.error())?.ok_or("transport")?;
-            let plan:Value=serde_json::from_slice(&info).map_err(|_|"invalid")?;
-            if plan["head"]!=head{return Err("conflict")}
-            if plan["baseline"]==head{return Ok(json!({"kind":"current"}))}
-            let data=download::build_checkpoint(&provider,&dataset,&head).map_err(status)?;
+            let head = provider
+                .head(&dataset)
+                .map_err(|_| progress.error())?
+                .ok_or("invalid")?;
+            let info = provider
+                .request("window", &dataset, None, None)
+                .map_err(|_| progress.error())?
+                .ok_or("transport")?;
+            let plan: Value = serde_json::from_slice(&info).map_err(|_| "invalid")?;
+            if plan["head"] != head {
+                return Err("conflict");
+            }
+            if plan["baseline"] == head {
+                return Ok(json!({"kind":"current"}));
+            }
+            let data = download::build_checkpoint(&provider, &dataset, &head).map_err(status)?;
             use crate::local_db::sync_provider::Objects;
-            provider.publish_checkpoint(&dataset,&head,&data).map_err(|_|progress.error())?;
+            provider
+                .publish_checkpoint(&dataset, &head, &data)
+                .map_err(|_| progress.error())?;
             return Ok(json!({"kind":"published","bytes":data.len()}));
         }
-        if let Some(token)=compact_token {
-            return packs::compact(&provider,&dataset,&site_id,&token);
+        if let Some(token) = compact_token {
+            return packs::compact(&provider, &dataset, &site_id, &token);
         }
-        let report = |e| if matches!(e,Error::Transport) {progress.error()} else {status(e)};
-        let mut file_summary=String::new();
-        let legacy=provider.legacy(&dataset)?;
-        let choices = decision.as_ref().map(|(p,l)| (p.as_str(),l.as_slice()));
-        let received = match if upload {
-            transfer::reconcile_before_upload(&store,&origin,&provider,&dataset,choices)
-        } else {
-            download::download(&store,&origin,&provider,&dataset,choices)
-        } {
-                Err(Error::NoteConflict(token, items)) => {
-                    let paths = items
-                        .iter()
-                        .map(|row| {
-                            (
-                                format!(
-                                    "{} / {}",
-                                    row["workspaceName"].as_str().unwrap_or(""),
-                                    row["path"].as_str().unwrap_or("")
-                                )
-                                .escape_debug()
-                                .to_string(),
-                                row["deletion"] == true,
-                                row["archiveOnly"] == true,
-                                row["missingChat"] == true,
-                            )
-                        })
-                        .collect();
-                    *REVIEW.lock().map_err(|_| "busy")? =
-                        Some((origin, dataset, token.clone(), upload, paths));
-                    return Ok(json!({"kind":"review","proof":token,"items":items}));
-                }
-                Err(Error::Blocked(message)) => {
-                    return Ok(json!({"kind":"blocked","message":message}));
-                }
-                other => other.map_err(report)?,
-            };
+        transfer_site(
+            &store,
+            provider,
+            Confirmed {
+                site_id,
+                name,
+                primary,
+                upload,
+                limit,
+                pending_policy,
+                decision,
+                config,
+            },
+        )
+    })
+    .await
+    .map_err(|_| "unknown")?
+    .map(|mut result| {
+        result["operationId"] = json!(operation_id);
+        result["connectionId"] = json!(id);
+        result
+    })
+}
 
-        if received>0 {
-            use crate::local_db::sync_provider::Provider;
-            let at=download::cursor(&store,&origin,&dataset);
-            if !matches!((at,provider.head(&dataset)),(Ok(Some(local)),Ok(Some(remote))) if local==remote){
-                return Ok(json!({"kind":"done","received":received,"action":"downloaded","count":0,
-                    "summary":"已保存這批同步進度。請再次手動同步以繼續，本次沒有上傳。","unsaved":false,"stats":progress.snapshot()}));
-            }
+struct Confirmed {
+    site_id: String,
+    name: String,
+    primary: bool,
+    upload: bool,
+    limit: u64,
+    pending_policy: bool,
+    decision: Option<(String, Vec<Choice>)>,
+    config: crate::local_db::SyncSettings,
+}
+
+fn transfer_site(
+    store: &LocalStore,
+    mut provider: worker::Worker,
+    request: Confirmed,
+) -> Result<Value, &'static str> {
+    let Confirmed {
+        site_id,
+        name,
+        primary,
+        upload,
+        limit,
+        pending_policy,
+        decision,
+        mut config,
+    } = request;
+    let progress = provider.progress.clone();
+    let revision = provider.revision;
+    let origin = config.origin.clone();
+    let dataset = config.dataset.clone();
+    let report = |e| {
+        if matches!(e, Error::Transport) {
+            progress.error()
+        } else {
+            status(e)
         }
-        provider.upload = upload;
-        // A later network failure must not leave the editor showing stale data.
-        let mut finish = || -> Result<Value, &'static str> {
-        if upload && !legacy{
-            if store.storage_limit()?!=limit{return Err("conflict")}
-            let initial=provider.usage(&dataset)?;
-            let current=initial["revision"].as_u64().ok_or("transport")?;
-            if pending_policy && initial["percent"]!=limit {
-            if current!=revision {store.cache_capacity(&initial)?;return Err("policy")}
-            let bytes=provider.request("policy",&dataset,Some(&limit.to_string()),None).map_err(|_|progress.error())?.ok_or("transport")?;
-            if serde_json::from_slice::<Value>(&bytes).map_err(|_|"transport")?["percent"]!=limit{return Err("transport")}
+    };
+    let mut file_summary = String::new();
+    let legacy = provider.probe(&dataset, Some((store, &site_id)))?;
+    let multi = store.sync_connections()?.len() > 1 || !primary;
+    if legacy && multi && upload {
+        return Err("upgrade");
+    }
+    if upload
+        && !primary
+        && !transfer::backup_ready(store, &origin, &dataset, &provider).map_err(report)?
+    {
+        return Err("download");
+    }
+    let choices = decision.as_ref().map(|(p, l)| (p.as_str(), l.as_slice()));
+    let received = match if upload {
+        transfer::reconcile_before_upload(store, &origin, &provider, &dataset, choices)
+    } else {
+        download::download(store, &origin, &provider, &dataset, choices)
+    } {
+        Err(Error::NoteConflict(token, items)) => {
+            let paths = items
+                .iter()
+                .map(|row| {
+                    (
+                        format!(
+                            "{} / {}",
+                            row["workspaceName"].as_str().unwrap_or(""),
+                            row["path"].as_str().unwrap_or("")
+                        )
+                        .escape_debug()
+                        .to_string(),
+                        row["deletion"] == true,
+                        row["archiveOnly"] == true,
+                        row["missingChat"] == true,
+                    )
+                })
+                .collect();
+            *REVIEW.lock().map_err(|_| "busy")? =
+                Some((site_id.clone(), dataset, token.clone(), upload, paths));
+            return Ok(json!({"kind":"review","proof":token,"items":items}));
+        }
+        Err(Error::Blocked(message)) => {
+            return Ok(json!({"kind":"blocked","message":message}));
+        }
+        other => other.map_err(report)?,
+    };
+
+    if received > 0 {
+        use crate::local_db::sync_provider::Provider;
+        let at = download::cursor(store, &origin, &dataset);
+        if !matches!((at,provider.head(&dataset)),(Ok(Some(local)),Ok(Some(remote))) if local==remote)
+        {
+            return Ok(
+                json!({"kind":"done","received":received,"action":"downloaded","count":0,
+                    "summary":"已保存這批同步進度。請再次手動同步以繼續，本次沒有上傳。","unsaved":false,"stats":progress.snapshot()}),
+            );
+        }
+    }
+    provider.upload = upload;
+    // A later network failure must not leave the editor showing stale data.
+    let mut finish = || -> Result<Value, &'static str> {
+        if upload && !legacy {
+            if primary && store.storage_limit()? != limit {
+                return Err("conflict");
             }
-            let usage=if pending_policy && initial["percent"]!=limit {provider.usage(&dataset)?} else {initial};
-            store.cache_capacity(&usage)?;
-            if usage["percent"]!=limit{return Err("policy")}
-            let pending=attachments::required(&store,&provider,&dataset)?;
-            if pending>0 && usage["used"].as_u64().ok_or("metrics")?.saturating_add(pending)>limit*100_000_000{
-                return Err("capacity")
+            let initial = provider.usage(&dataset)?;
+            let current = initial["revision"].as_u64().ok_or("transport")?;
+            if pending_policy && initial["percent"] != limit {
+                if current != revision {
+                    store.cache_capacity(&initial)?;
+                    return Err("policy");
+                }
+                let bytes = provider
+                    .request("policy", &dataset, Some(&limit.to_string()), None)
+                    .map_err(|_| progress.error())?
+                    .ok_or("transport")?;
+                if serde_json::from_slice::<Value>(&bytes).map_err(|_| "transport")?["percent"]
+                    != limit
+                {
+                    return Err("transport");
+                }
             }
-            let n=attachments::exchange(&store,&provider,&dataset,true)?;
-            if n>0{file_summary=format!("已處理 {n} 個檔案。");}
+            let usage = if pending_policy && initial["percent"] != limit {
+                provider.usage(&dataset)?
+            } else {
+                initial
+            };
+            if primary {
+                store.cache_capacity(&usage)?;
+                if usage["percent"] != limit {
+                    return Err("policy");
+                }
+            }
+            let limit = usage["percent"]
+                .as_u64()
+                .filter(|v| (1..=1000).contains(v))
+                .ok_or("metrics")?;
+            if multi && primary {
+                attachments::exchange(store, &provider, &dataset, false)?;
+            }
+            let pending = attachments::required(store, &provider, &dataset, multi)?;
+            if pending > 0
+                && usage["used"]
+                    .as_u64()
+                    .ok_or("metrics")?
+                    .saturating_add(pending)
+                    > limit * 100_000_000
+            {
+                return Err("capacity");
+            }
+            let n = if multi {
+                attachments::send_active(store, &provider, &dataset, primary)?
+            } else {
+                attachments::exchange(store, &provider, &dataset, true)?
+            };
+            if n > 0 {
+                file_summary = format!("已處理 {n} 個檔案。");
+            }
         }
         let (action, count) = if upload {
-            match transfer::upload_mode(&store, &origin, &provider,legacy).map_err(report)? {
+            match transfer::upload_mode(store, &origin, &provider, legacy).map_err(report)? {
                 transfer::Outcome::Uploaded(n) => ("uploaded", n),
                 transfer::Outcome::Empty => ("empty", 0),
                 transfer::Outcome::DownloadRequired => return Err("download"),
-                transfer::Outcome::Unconfirmed => return Err(match progress.error() {
-                    "capacity"=>"capacity","metrics"=>"metrics",_=>"pending"
-                }),
+                transfer::Outcome::Unconfirmed => {
+                    return Err(match progress.error() {
+                        "capacity" => "capacity",
+                        "metrics" => "metrics",
+                        _ => "pending",
+                    });
+                }
             }
         } else {
             ("downloaded", received)
         };
-        if upload && !legacy {
-            attachments::clean(&store,&provider,&dataset)?;
-            if received > 0 && store.pending_files()?.iter().any(|f| f.state=="missing") {
+        if upload && primary && !legacy {
+            attachments::clean(store, &provider, &dataset)?;
+            if received > 0 && store.pending_files()?.iter().any(|f| f.state == "missing") {
                 file_summary.push_str("雲端附件尚未下載，請使用手動下載取得檔案。");
             }
         }
-        let mut incomplete=legacy && upload;
+        let mut incomplete = legacy && upload;
         if legacy {
-            file_summary="舊版同步服務僅支援一般資料。檔案與引用仍留在本機，服務更新後可再同步。".into();
-        } else if !upload{
-            match attachments::exchange(&store,&provider,&dataset,false){
-                Ok(n) if n>0=>file_summary=format!("已處理 {n} 個檔案。"),
-                Err(_)=>{incomplete=true;file_summary="已套用同步資料，檔案尚未完整下載，請再次手動下載。".into();},
-                _=>{}
+            file_summary =
+                "舊版同步服務僅支援一般資料。檔案與引用仍留在本機，服務更新後可再同步。".into();
+        } else if !upload {
+            match attachments::exchange(store, &provider, &dataset, false) {
+                Ok(n) if n > 0 => file_summary = format!("已處理 {n} 個檔案。"),
+                Err(_) => {
+                    incomplete = true;
+                    file_summary = "已套用同步資料，檔案尚未完整下載，請再次手動下載。".into();
+                }
+                _ => {}
             }
         }
         let mut summary = if config.vectors && !progress.stopped() {
-            vectors::exchange(&store, &provider, &dataset, upload)
+            vectors::exchange(store, &provider, &dataset, upload)
         } else {
             String::new()
         };
         summary.push_str(&file_summary);
-        if !legacy && !progress.stopped() && (upload || count>0 || !summary.is_empty()) {
-            if let Ok(usage)=provider.usage(&dataset){
-                let _=store.cache_capacity(&usage);
-                summary.push_str(&format!(" 雲端 {:.2} / {:.2} GB。",usage["used"].as_f64().unwrap_or_default()/1e9,usage["percent"].as_f64().unwrap_or_default()/10.0));
+        if !legacy && !progress.stopped() && (upload || count > 0 || !summary.is_empty()) {
+            if let Ok(usage) = provider.usage(&dataset) {
+                if primary {
+                    let _ = store.cache_capacity(&usage);
+                }
+                summary.push_str(&format!(
+                    " 雲端 {:.2} / {:.2} GB。",
+                    usage["used"].as_f64().unwrap_or_default() / 1e9,
+                    usage["percent"].as_f64().unwrap_or_default() / 10.0
+                ));
             }
         }
-        if progress.stopped(){incomplete=true;summary.push_str(" 已停止後續傳輸，已完成的變更保留。");}
-        if !incomplete {config.last_sync = Some(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis() as u64,
-        );
+        if progress.stopped() {
+            incomplete = true;
+            summary.push_str(" 已停止後續傳輸，已完成的變更保留。");
         }
-        let unsaved = !incomplete && store.put_sync_settings(&config).is_err();
-        Ok(json!({"kind":"done","received":received,"action":action,"count":count,"summary":summary,"unsaved":unsaved,"stats":progress.snapshot()}))
-        };
-        match finish() {
-            Err(code) if upload && received > 0 => Ok(json!({"kind":"partial","received":received,"code":code})),
-            result => result,
+        if !incomplete {
+            config.last_sync = Some(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis() as u64,
+            );
         }
-    })
-    .await
-    .map_err(|_| "unknown")?.map(|mut result| {
-        result["operationId"]=json!(operation_id);
-        result["connectionId"]=json!(id);
-        result
-    })
+        let unsaved = !incomplete && store.save_cloud(Some(&site_id), &name, &config).is_err();
+        Ok(
+            json!({"kind":"done","received":received,"action":action,"count":count,"summary":summary,"stopped":progress.stopped(),"incomplete":incomplete,"unsaved":unsaved,"stats":progress.snapshot()}),
+        )
+    };
+    match finish() {
+        Err(code) if upload && received > 0 => {
+            Ok(json!({"kind":"partial","received":received,"code":code}))
+        }
+        result => result,
+    }
 }
+
+#[cfg(test)]
+mod cloud_tests;

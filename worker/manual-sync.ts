@@ -8,6 +8,8 @@ interface Env extends BudgetEnv {
   DATASET: string;
   DEVICE_TOKENS: string;
   FILE_ACCESS?: string;
+  // Optional physical location for distinct deployments sharing a bucket.
+  R2_BUCKET_NAME?: string;
 }
 import { prefixEntries, publish, windowPlan } from "./checkpoint";
 import { compact, fetchPacked, type Entry } from "./history-pack";
@@ -97,7 +99,15 @@ export default {
       return compact(env,prefix,chain,index.etag,token);
     }
     const head = chain.at(-1)?.id ?? null;
-    if (request.method === "GET" && url.pathname === "/head") return Response.json({cursor:head,protocol:2,windows:true,localPacks:1},{headers:{"cache-control":"no-store"}});
+    if (request.method === "GET" && url.pathname === "/head") {
+      // A namespace identifies aliases of this Worker even in exclusive mode.
+      const location = env.R2_ACCOUNT_ID && env.R2_BUCKET_NAME
+        ? ["bucket",env.R2_ACCOUNT_ID,env.R2_BUCKET_NAME,prefix]
+        : ["coordinator",String(env.CAPACITY.idFromName("account")),prefix];
+      const digest = await crypto.subtle.digest("SHA-256",new TextEncoder().encode(JSON.stringify(location)));
+      const locationId = Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2,"0")).join("");
+      return Response.json({cursor:head,protocol:2,windows:true,localPacks:1,locationId},{headers:{"cache-control":"no-store"}});
+    }
     if (!id || !/^[A-Za-z0-9_-]{1,100}$/.test(id)) return deny(400);
     const entry = chain.find(item => item.id === id) ??
       (await prefixEntries(env,prefix,chain)).find(item=>item.id===id);

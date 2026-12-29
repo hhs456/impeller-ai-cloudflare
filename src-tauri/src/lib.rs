@@ -88,6 +88,7 @@ pub fn run() {
             manual_sync::settings::select_sync_upload,
             manual_sync::settings::load_sync_settings,
             manual_sync::settings::save_sync_settings,
+            manual_sync::settings::manage_cloud,
             backup_export::export_backup,
             backup_export::save_export,
             backup_preview::preview_backup,

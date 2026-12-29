@@ -26,17 +26,22 @@ pub(super) fn required(
     store: &LocalStore,
     worker: &Worker,
     dataset: &str,
+    multi: bool,
 ) -> Result<u64, &'static str> {
     let mut bytes = 0u64;
-    for file in store
-        .pending_files()?
-        .into_iter()
-        .filter(|f| f.state == "local")
-    {
+    let files = if multi {
+        store.active_files()?
+    } else {
+        store.pending_files()?
+    };
+    for file in files.into_iter().filter(|f| multi || f.state == "local") {
         if worker
             .has_file(dataset, &file.key())
             .map_err(|_| worker.progress.error())?
         {
+            if multi {
+                continue;
+            }
             let bytes = worker
                 .file(dataset, &file.key(), None)
                 .map_err(|_| worker.progress.error())?;
@@ -96,4 +101,43 @@ pub(super) fn exchange(
     }
     worker.progress.item(None);
     Ok(n)
+}
+
+// Local file state alone cannot prove a second destination has the bytes.
+pub(super) fn send_active(
+    store: &LocalStore,
+    worker: &Worker,
+    dataset: &str,
+    primary: bool,
+) -> Result<usize, &'static str> {
+    let mut sent = 0;
+    let files = store.active_files()?;
+    for (i, file) in files.iter().enumerate() {
+        worker
+            .progress
+            .item(Some((i, files.len(), file.name.clone())));
+        let key = file.key();
+        let bytes = store.transfer_file(file, None).map_err(|_| "missingFile")?;
+        if !worker
+            .has_file(dataset, &key)
+            .map_err(|_| worker.progress.error())?
+        {
+            sent += 1;
+            worker
+                .file(dataset, &key, Some(&bytes))
+                .map_err(|_| worker.progress.error())?;
+        }
+        if worker
+            .file(dataset, &key, None)
+            .map_err(|_| worker.progress.error())?
+            != bytes
+        {
+            return Err("invalid");
+        }
+        if primary && file.state == "local" {
+            store.file_done(file)?;
+        }
+    }
+    worker.progress.item(None);
+    Ok(sent)
 }

@@ -12,7 +12,7 @@ import type { AppController } from "../lib/useApp";
 
 export function Topbar({ app, backup }: { app: AppController; backup: ReturnType<typeof useBackupRestore> }) {
   const [syncMode, setSyncMode] = useState<"upload" | "download" | null>(() =>
-    sessionStorage.getItem("impeller.sync.summary") ? "download" : null);
+    sessionStorage.getItem("impeller.sync.summary") ? (sessionStorage.getItem("impeller.sync.retry") ? "upload" : "download") : null);
   const isNative = import.meta.env.MODE === "native";
   useLayoutEffect(() => {
     if (!isNative) return;
