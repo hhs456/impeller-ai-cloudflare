@@ -107,6 +107,7 @@ fn validate(bundle: &[u8], ds: &str, parent: Option<&str>) -> Result<String> {
     Ok(id.into())
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Chain {
     head: Option<String>,
     slot: String,
@@ -140,7 +141,13 @@ impl<T: Transport> Drive<T> {
             return Err(Error::Invalid);
         }
         self.verify_binding()?;
-        let mut chain = Chain {
+        let cached = if self.backend == Backend::Google {
+            self.validated_prefix()?
+        } else {
+            None
+        };
+        let prefix_len = cached.as_ref().map_or(0, |c| c.frames.len());
+        let mut chain = cached.unwrap_or(Chain {
             head: None,
             slot: self.binding.first.clone(),
             slots: HashSet::from([self.binding.marker.clone()]),
@@ -149,13 +156,16 @@ impl<T: Transport> Drive<T> {
             history: vec![format!("{:x}", Sha256::digest(self.marker_bytes()?))],
             remaining: MAX_SCAN,
             files: Files::new(),
-        };
+        });
         loop {
             if !chain.slots.insert(chain.slot.clone()) {
                 return Err(Error::Invalid);
             }
             let Some(bytes) = self.backend.read(&self.transport, &chain.slot)? else {
                 self.remember(&chain.history)?;
+                if self.backend == Backend::Google && chain.frames.len() > prefix_len {
+                    self.save_prefix(&chain)?;
+                }
                 let chain = std::sync::Arc::new(chain);
                 *index = Some(chain.clone());
                 return Ok(chain);
@@ -186,8 +196,7 @@ impl<T: Transport> Drive<T> {
                 pack: None,
                 offset: None,
             });
-            // decode already verified the trailing SHA-256 over header and payload.
-            let digest = bytes[bytes.len() - 32..].try_into().map_err(|_| Error::Invalid)?;
+            let digest = Sha256::digest(&bytes).into();
             chain.frames.insert(id.clone(), (chain.slot.clone(), digest));
             for (key, slot) in h.files {
                 if !valid_id(&slot)
@@ -221,6 +230,29 @@ impl From<Error> for ObjectError {
 }
 
 impl<T: Transport> Provider for Drive<T> {
+    fn retire_part(&self, ds: &str, root: &str, key: &str) -> std::result::Result<(), ObjectError> {
+        if self.backend != Backend::Google { return Err(ObjectError::Invalid); }
+        let chain = self.scan(ds)?;
+        if chain.entries.first().map(|e| e.id.as_str()) != Some(root) { return Err(ObjectError::Invalid); }
+        let raw = self.fetch(ds, root)?;
+        let manifest: Value = serde_json::from_slice(&raw).map_err(|_| ObjectError::Invalid)?;
+        if manifest["formatVersion"] != 3 || manifest["bundleId"] != root ||
+            manifest["operations"].as_array().ok_or(ObjectError::Invalid)?.iter().any(|id| id == key) {
+            return Err(ObjectError::Invalid);
+        }
+        let label = self.label_for("bootstrap", key);
+        let slot = api::discover(&self.transport, &label)?.ok_or(ObjectError::Incomplete)?;
+        if chain.slots.contains(&slot) { return Err(ObjectError::Invalid); }
+        let bytes = self.lookup(&label)?.ok_or(ObjectError::Incomplete)?;
+        if format!("{:x}", Sha256::digest(&bytes)) != key ||
+            api::discover(&self.transport, &label)?.as_ref() != Some(&slot) {
+            return Err(ObjectError::Invalid);
+        }
+        api::retire_google_part(&self.transport, &slot)?;
+        if api::discover(&self.transport, &label)?.is_some() { return Err(ObjectError::Incomplete); }
+        Ok(())
+    }
+
     fn checks_on_write(&self) -> bool {
         true
     }
@@ -259,7 +291,7 @@ impl<T: Transport> Provider for Drive<T> {
         let result = (|| {
             let bytes = self.backend.read(&self.transport, slot)?.ok_or(Error::Invalid)?;
             let (_, bundle) = decode(&bytes)?;
-            if !bytes.ends_with(digest) {
+            if Sha256::digest(&bytes)[..] != *digest {
                 return Err(Error::Invalid);
             }
             Ok(bundle.to_vec())

@@ -21,7 +21,7 @@ struct Store {
     no_checksum: bool,
 }
 #[derive(Clone, Default)]
-struct Mock {
+pub(crate) struct Mock {
     store: Arc<Mutex<Store>>,
     other_account: bool,
     race: Option<Arc<Barrier>>,
@@ -57,11 +57,19 @@ impl Transport for Mock {
         }
         let mut label = None;
         let (id, data) = match (host, r.method) {
+            ("www.googleapis.com", Method::DELETE) => {
+                let id = path.strip_prefix("/drive/v3/files/").unwrap();
+                assert!(store.files.remove(id).is_some());
+                store.labels.remove(id);
+                return reply(204, vec![]);
+            }
             ("www.googleapis.com", Method::GET) => {
                 if path == "/drive/v3/files" {
                     let q = r.url.query_pairs().find(|(k, _)| k == "q").unwrap().1;
-                    if q == "trashed = false and name contains 'impeller-'" {
+                    let prefix = q.starts_with("trashed = false and (");
+                    if prefix || q == "trashed = false and name contains 'impeller-'" {
                         let files=store.labels.iter().filter_map(|(id,name)|{
+                            if prefix && !q.contains(&format!("name = '{name}'")) { return None; }
                             let bytes=store.files.get(id)?;
                             let mut file=json!({"id":id,"name":name,"description":store.descriptions.get(id)});
                             if !store.no_checksum{file["sha256Checksum"]=json!(format!("{:x}",Sha256::digest(bytes)));}
@@ -745,12 +753,86 @@ fn sync_drive_history_budget() {
     assert_eq!(d.probe_index("ds"), Ok(()));
     assert!(matches!(d.receipt("ds", "b31"), Ok(Receipt::Committed { .. })));
     assert_eq!(t.store.lock().unwrap().requests, requests);
-    assert!(requests <= 102);
+    assert!(requests <= 40);
+    // Drop the in-memory index and reopen using the device-local continuity DB.
+    let marker = d.binding.marker.clone();
+    let d = Drive::open_root(Backend::Google, t.clone(), "ds", false, Some(&marker), d.pin).unwrap();
+    let start = t.store.lock().unwrap().requests;
+    assert_eq!(d.head("ds").unwrap(), parent);
+    assert_eq!(t.store.lock().unwrap().requests - start, 4);
+    let raw = serde_json::to_vec(&json!({"bundleId":"added","datasetId":"ds","parentCursor":parent,"operations":[1]})).unwrap();
+    let other = drive(Backend::Google, t.clone(), &d.binding, "ds");
+    other.commit("ds", parent.as_deref(), "added", &raw).unwrap();
+    let start = t.store.lock().unwrap().requests;
+    let parent = Some("added".to_owned());
+    assert_eq!(d.head("ds").unwrap(), parent);
+    assert_eq!(t.store.lock().unwrap().requests - start, 5);
+    t.store.lock().unwrap().partial_listing = true;
+    assert_eq!(d.head("ds"), Err(Error::Conflict));
+    t.store.lock().unwrap().partial_listing = false;
+    t.store.lock().unwrap().no_checksum = true;
+    assert_eq!(d.head("ds").unwrap(), parent);
+    t.store.lock().unwrap().no_checksum = false;
     t.store.lock().unwrap().files.get_mut(&d.binding.first).unwrap()[0] ^= 1;
     assert_eq!(d.fetch("ds", "b0"), Err(Error::Invalid));
     assert!(d.before_apply().is_err());
 }
 
-pub(crate) fn google_test_site(ds: &str) -> impl Provider + crate::local_db::sync_provider::Objects {
+pub(crate) fn google_test_site(ds: &str) -> Drive<Mock> {
     google_pack_site(&Mock::default(), ds)
+}
+
+#[test]
+fn sync_drive_cold_warm_and_incremental() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct Meter {
+        inner: Mock,
+        calls: AtomicUsize,
+        sent: AtomicUsize,
+        received: AtomicUsize,
+    }
+    impl Transport for Meter {
+        fn account(&self) -> &str { self.inner.account() }
+        fn send(&self, req: Request<'_>) -> Result<Response> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            self.sent.fetch_add(req.body.len(), Ordering::Relaxed);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            let reply = self.inner.send(req)?;
+            self.received.fetch_add(reply.body.len(), Ordering::Relaxed);
+            Ok(reply)
+        }
+    }
+    let t = Mock::default();
+    let writer = google_pack_site(&t, "ds");
+    let append = |i: usize| {
+        let parent = i.checked_sub(1).map(|n| format!("b{n}"));
+        let id = format!("b{i}");
+        let raw = serde_json::to_vec(&json!({"bundleId":id,"datasetId":"ds","parentCursor":parent,"operations":["x".repeat(16384)]})).unwrap();
+        writer.commit("ds", parent.as_deref(), &id, &raw).unwrap();
+    };
+    for i in 0..32 { append(i); }
+    let path = std::env::temp_dir().join(format!("drive-{}.sqlite", uuid::Uuid::new_v4()));
+    let open = || Drive {
+        backend: Backend::Google, binding: writer.binding.clone(), dataset: "ds".into(),
+        transport: Meter { inner: t.clone(), calls: Default::default(), sent: Default::default(), received: Default::default() },
+        pin: Continuity::open(rusqlite::Connection::open(&path).unwrap()).unwrap(),
+        index: Mutex::default(), staged: Mutex::default(),
+    };
+    for (stage, expected, count) in [("cold", "b31", 35), ("warm", "b31", 4), ("increment", "b32", 5)] {
+        if stage == "increment" { append(32); }
+        let d = open();
+        let start = std::time::Instant::now();
+        assert_eq!(d.head("ds").unwrap().as_deref(), Some(expected));
+        let m = &d.transport;
+        assert_eq!(m.calls.load(Ordering::Relaxed), count);
+        eprintln!("{stage}: {count} requests, {:?}, sent={} received={} body bytes, sidecar={} bytes",
+            start.elapsed(), m.sent.load(Ordering::Relaxed), m.received.load(Ordering::Relaxed),
+            std::fs::metadata(&path).unwrap().len());
+    }
+    rusqlite::Connection::open(&path).unwrap().execute("UPDATE drive_prefix SET data=x'00'", []).unwrap();
+    let d = open();
+    assert_eq!(d.head("ds").unwrap().as_deref(), Some("b32"));
+    assert_eq!(d.transport.calls.load(Ordering::Relaxed), 36);
+    drop(d);
+    std::fs::remove_file(path).unwrap();
 }

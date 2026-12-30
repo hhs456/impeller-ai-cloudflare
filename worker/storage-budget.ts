@@ -96,6 +96,28 @@ export class StorageBudget {
     if (!key) return new Response(null,{status:400});
     const old = await this.env.SYNC.head(key);
     if (req.method === "DELETE") {
+      if (u.pathname === "/retire-part") {
+        // Serialize the reference check with commits. Refuse archives, packed
+        // roots and legacy chains when we cannot independently prove safety.
+        const match = key.match(/^(v1\/[^/]+\/)bootstrap\/v1\/([a-f0-9]{64})$/);
+        const root = req.headers.get("x-root");
+        const conflict = () => new Response(null, {status:409});
+        if (!match || !root || !/^init_[a-f0-9]{64}$/.test(root) || !old) return conflict();
+        const index = await this.env.SYNC.get(match[1]+"chain");
+        const first = index && (await index.json<{id:string;hash:string;pack?:string;baseline?:unknown}[]>())[0];
+        if (!first || first.id !== root || first.pack || first.baseline || !/^[a-f0-9]{64}$/.test(first.hash)) return conflict();
+        const blob = await this.env.SYNC.get(match[1]+first.hash);
+        if (!blob || blob.size > 65536) return conflict();
+        const raw = await new Response(blob.body).arrayBuffer();
+        const digest = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",raw)), b=>b.toString(16).padStart(2,"0")).join("");
+        if (digest !== first.hash) return conflict();
+        const manifest = JSON.parse(new TextDecoder().decode(raw));
+        if (manifest.formatVersion !== 3 || manifest.bundleId !== root || manifest.parentCursor !== null ||
+            manifest.datasetId !== decodeURIComponent(match[1].slice(3,-1)) || root !== "init_"+manifest.digest ||
+            !Number.isSafeInteger(manifest.size) || manifest.size < 1 || manifest.size > 128*1024*1024 ||
+            !Array.isArray(manifest.operations) || manifest.operations.length !== Math.ceil(manifest.size / 2097152) ||
+            manifest.operations.some((id:unknown) => typeof id !== "string" || !/^[a-f0-9]{64}$/.test(id) || id === match[2])) return conflict();
+      }
       if (u.pathname === "/retire") {
         // Re-read the newly published index inside the same queue as commits.
         const slash = key.lastIndexOf("/");

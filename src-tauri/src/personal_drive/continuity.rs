@@ -8,7 +8,9 @@ impl Continuity {
         db.execute_batch(
             "CREATE TABLE IF NOT EXISTS drive_pin(
           site TEXT PRIMARY KEY, marker TEXT NOT NULL, first_slot TEXT NOT NULL,
-          depth INTEGER NOT NULL, digest TEXT NOT NULL)",
+          depth INTEGER NOT NULL, digest TEXT NOT NULL);
+          CREATE TABLE IF NOT EXISTS drive_prefix(
+          site TEXT PRIMARY KEY, data BLOB NOT NULL, checksum BLOB NOT NULL)",
         )
         .map_err(|_| Error::Unknown)?;
         Ok(Self(Mutex::new(db)))
@@ -85,4 +87,48 @@ pub(super) fn site_id(backend: Backend, t: &impl Transport, ds: &str) -> Result<
             serde_json::json!(["impeller-drive", 1, service, t.account(), ds]).to_string()
         )
     ))
+}
+
+const MAX_INDEX: usize = 16 << 20;
+
+impl<T: Transport> Drive<T> {
+    // The continuity pin remains authoritative. Never use the index to
+    // prove the end of the chain, or when the listing lacks checksums.
+    pub(super) fn validated_prefix(&self) -> Result<Option<Chain>> {
+        let site = site_id(self.backend, &self.transport, &self.dataset)?;
+        let saved = self.pin.0.lock().map_err(|_| Error::Unknown)?.query_row(
+            "SELECT data,checksum,depth,digest FROM drive_prefix JOIN drive_pin USING(site)
+             WHERE site=? AND marker=? AND first_slot=? AND length(data)<=?",
+            params![site, self.binding.marker, self.binding.first, MAX_INDEX],
+            |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?,
+                row.get::<_, usize>(2)?, row.get::<_, String>(3)?)),
+        ).optional().map_err(|_| Error::Unknown)?;
+        let Some((data, checksum, depth, digest)) = saved else { return Ok(None) };
+        if Sha256::new().chain_update(&site).chain_update(&data).finalize()[..] != checksum {
+            return Ok(None);
+        }
+        let Ok(mut chain) = serde_json::from_slice::<Chain>(&data) else { return Ok(None) };
+        if chain.frames.len() != depth || chain.history.len() != depth + 1
+            || chain.history.last() != Some(&digest) || !chain.slots.remove(&chain.slot)
+        {
+            return Ok(None);
+        }
+        if !api::verify_prefix(&self.transport, &chain.frames)? {
+            return Ok(None);
+        }
+        Ok(Some(chain))
+    }
+
+    pub(super) fn save_prefix(&self, chain: &Chain) -> Result<()> {
+        if chain.frames.len() < 4 { return Ok(()) }
+        let site = site_id(self.backend, &self.transport, &self.dataset)?;
+        let data = serde_json::to_vec(chain).map_err(|_| Error::Invalid)?;
+        if data.len() > MAX_INDEX { return Ok(()) }
+        let checksum = Sha256::new().chain_update(&site).chain_update(&data).finalize();
+        self.pin.0.lock().map_err(|_| Error::Unknown)?.execute(
+            "INSERT OR REPLACE INTO drive_prefix(site,data,checksum) VALUES(?,?,?)",
+            params![site, data, &checksum[..]],
+        ).map_err(|_| Error::Unknown)?;
+        Ok(())
+    }
 }

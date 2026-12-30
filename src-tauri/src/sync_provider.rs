@@ -48,6 +48,9 @@ impl Content<'_> {
 }
 
 pub(crate) trait Provider {
+    fn retire_part(&self, _ds: &str, _root: &str, _key: &str) -> Result<(), ObjectError> {
+        Err(ObjectError::Invalid)
+    }
     // None means no batch capability. An incomplete answer must never imply absence.
     fn check_parts(&self, _ds: &str, _keys: &[String]) -> Result<Option<Vec<bool>>, ObjectError> {
         Ok(None)

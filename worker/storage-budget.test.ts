@@ -61,6 +61,9 @@ it("denies foreign datasets, tokens and unassigned workspaces", async()=>{
   const token="a".repeat(43);
   const env={...testBudget().env, DEVICE_TOKENS:token, DATASET:"home", FILE_ACCESS:"{}"};
   const call=(dataset:string,auth:string,method:string)=>worker.fetch(new Request("https://sync.invalid/files/object?dataset="+dataset+"&id=w/"+"a".repeat(36)+"/"+"b".repeat(64),{method,headers:{Authorization:"Bearer "+auth}}),env);
+  const denied = await worker.fetch(new Request("https://sync.invalid/objects/retire?dataset=home&id=init_"+"a".repeat(64)+"/"+"b".repeat(64),
+    {method:"DELETE",headers:{Authorization:"Bearer "+token}}),env);
+  expect(denied.status).toBe(403);
   for(const path of ["objects/check","objects/content","bootstrap/object"]){
     const response = await worker.fetch(new Request("https://sync.invalid/"+path+"?dataset=home&id=snapshot/"+"a".repeat(64),
       {headers:{Authorization:"Bearer "+token}}),env);
@@ -230,4 +233,24 @@ it("binds authenticated heads to a location across aliases and token rotation",a
   expect(a).toMatch(/^[a-f0-9]{64}$/);
   expect(await head("alias.invalid","y")).toBe(a);
   expect(await head("a.invalid","x","one")).not.toBe(await head("b.invalid","y","two"));
+});
+
+it("retires only unreferenced snapshot blocks behind a verified first commit", async () => {
+  const token = "s".repeat(43);
+  const env = {...testBudget().env, DEVICE_TOKENS:token, DATASET:"isolated"};
+  const call = (route:string, id:string, method:string, body?:string) => worker.fetch(
+    new Request("https://sync.invalid/"+route+"?dataset=isolated&id="+id, {
+      method,body,headers:{authorization:"Bearer "+token,"content-length":String(body?.length??0)}
+    }),env);
+  const hash = async (s:string) => Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",new TextEncoder().encode(s))), b=>b.toString(16).padStart(2,"0")).join("");
+  const live = await hash("abc"), abandoned = await hash("def"), root = "init_"+live;
+  for (const data of ["abc","def"]) expect((await call("bootstrap/object",await hash(data),"PUT",data)).ok).toBe(true);
+  const retire = (key:string) => call("objects/retire",root+"/"+key,"DELETE");
+  expect((await retire(abandoned)).status).toBe(409);
+  const raw = JSON.stringify({formatVersion:3,bundleId:root,datasetId:"isolated",parentCursor:null,digest:live,size:3,operations:[live]});
+  expect((await call("commit",root,"POST",raw)).ok).toBe(true);
+  expect((await retire(live)).status).toBe(409);
+  expect((await retire(abandoned)).status).toBe(204);
+  expect((await call("bootstrap/object",abandoned,"GET")).status).toBe(404);
+  expect(await (await call("bootstrap/object",live,"GET")).text()).toBe("abc");
 });

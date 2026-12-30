@@ -120,7 +120,12 @@ export function SyncSettings({ datasetId }: { datasetId: string }) {
         <p className="card-desc">選取空白新站並手動上傳，系統會從本機準備資料。中斷後再次手動上傳即可繼續。變更主站會連線核對進度。移除只清除此裝置的設定與憑證。</p>
         {!current.primary && <Button disabled={busy} onClick={()=>void manage("takeover")}>原主站失效時接管</Button>}
         <details><summary>進階修復</summary><Button disabled={busy} onClick={()=>void manage("initialize")}>核對舊站歷史</Button>
-          <Button disabled={busy} onClick={()=>void manage("restartBootstrap")}>重新準備未完成的初始化</Button></details>
+          <Button disabled={busy} onClick={()=>void manage("restartBootstrap")}>重新準備未完成的初始化</Button>
+          {(current.provider==="cloudflare" || current.provider==="google") && <>
+            <Button disabled={busy} onClick={()=>void manage("cleanupBootstrap")}>預覽清理未引用的初始化分塊</Button>
+            <p className="card-desc">僅檢查本版起在此裝置重新準備時放棄的分塊。新快照發布後可預覽數量與大小，需另行確認才會永久刪除。查驗可能增加流量費用。</p>
+          </>}
+        </details>
         <Button disabled={busy} onClick={()=>void manage(current.primary?"disable":"switch")}>{current.primary?"預覽停用主站":"預覽切換主站"}</Button>
         {current.primary && !current.config.lastSync && <Button disabled={busy} onClick={()=>void manage("forget")}>移除未同步主站</Button>}
         {!current.primary && <Button disabled={busy} onClick={()=>void manage("remove")}>移除備援</Button>}

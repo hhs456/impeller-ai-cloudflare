@@ -115,3 +115,11 @@ it("個人雲端僅引導並說明平台限制", () => {
     expect(op?.Android).toContain("請勿傳送");
   }
 });
+it("初始化分塊清理僅提供雙平台操作指引", () => {
+  for (const q of ["孤立分塊能做什麼", "怎麼清理未引用的初始化分塊", "幫我清理孤立分塊"]) {
+    const op = nativeGuide(q, state).operations.find(o => o.id === "sync.cleanup");
+    expect(op?.mode).toBe("僅能引導");
+    expect(op?.Windows).toContain("進階修復");
+    expect(op?.Android).toContain("再次於原生視窗確認");
+  }
+});

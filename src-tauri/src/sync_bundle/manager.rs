@@ -850,3 +850,19 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+pub(crate) fn retire_fixture(store: &LocalStore) -> String {
+    let db = lock(store).unwrap();
+    let w = crate::local_db::create_workspace(&db, Some(r#"{"name":"retired"}"#)).unwrap();
+    let id = w["workspace"]["id"].as_str().unwrap();
+    crate::local_db::delete_workspace(&db, id).unwrap();
+    id.into()
+}
+
+#[cfg(test)]
+pub(crate) fn assert_retired_fixture(store: &LocalStore, id: &str) {
+    let db = lock(store).unwrap();
+    assert!(bootstrap::retired(&db).unwrap().contains(&("workspace".into(), id.into())));
+    assert!(!db.prepare("SELECT 1 FROM workspaces WHERE id=?").unwrap().exists([id]).unwrap());
+}

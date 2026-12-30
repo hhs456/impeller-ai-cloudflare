@@ -283,25 +283,55 @@ impl Snapshot {
         Ok(())
     }
 }
-fn pack(s: &Snapshot) -> Result<Vec<u8>, Error> {
-    let raw = encode(s)?;
-    if raw.len() > LIMIT {
-        return Err(Error::Limit);
+// Stream JSON into gzip and bound the uncompressed input without a second
+// snapshot-sized serialization buffer. The on-disk v3 format is unchanged.
+struct LimitedWriter<W> {
+    inner: W,
+    remaining: usize,
+}
+impl<W: Write> Write for LimitedWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if buf.len() > self.remaining {
+            return Err(std::io::ErrorKind::FileTooLarge.into());
+        }
+        let n = self.inner.write(buf)?;
+        self.remaining -= n;
+        Ok(n)
     }
-    let mut gzip = GzEncoder::new(Vec::new(), Compression::fast());
-    gzip.write_all(&raw).map_err(|_| Error::Invalid)?;
-    gzip.finish().map_err(|_| Error::Invalid)
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+fn pack(s: &Snapshot) -> Result<Vec<u8>, Error> {
+    let mut writer = LimitedWriter {
+        inner: std::io::BufWriter::with_capacity(65536, GzEncoder::new(Vec::new(), Compression::fast())),
+        remaining: LIMIT,
+    };
+    serde_json::to_writer(&mut writer, s).map_err(|e| {
+        if e.io_error_kind() == Some(std::io::ErrorKind::FileTooLarge) { Error::Limit } else { Error::Invalid }
+    })?;
+    writer.inner.into_inner().map_err(|_| Error::Invalid)?.finish().map_err(|_| Error::Invalid)
 }
 fn unpack(data: &[u8]) -> Result<Snapshot, Error> {
-    let mut raw = Vec::new();
-    GzDecoder::new(data)
-        .take(LIMIT as u64 + 1)
-        .read_to_end(&mut raw)
-        .map_err(|_| Error::Invalid)?;
-    if raw.len() > LIMIT {
-        return Err(Error::Limit);
+    let mut reader = GzDecoder::new(data).take(LIMIT as u64 + 1);
+    let snap = serde_json::from_reader(std::io::BufReader::new(&mut reader));
+    if reader.limit() == 0 { return Err(Error::Limit); }
+    snap.map_err(|_| Error::Invalid)
+}
+
+// Compare the pinned SQLite value in place, without allocating two full
+// base64 strings while holding the final write transaction.
+fn matches_job(db: &Connection, job: &str, data: &[u8]) -> Result<bool, Error> {
+    let mut stmt = db.prepare("SELECT value FROM local_meta WHERE key=?")?;
+    let mut rows = stmt.query([job])?;
+    let Some(row) = rows.next()? else { return Ok(false) };
+    let rusqlite::types::ValueRef::Text(mut saved) = row.get_ref(0)? else { return Ok(false) };
+    for chunk in data.chunks(3 * 16384) {
+        let encoded = STANDARD.encode(chunk);
+        let Some(rest) = saved.strip_prefix(encoded.as_bytes()) else { return Ok(false) };
+        saved = rest;
     }
-    decode(&raw)
+    Ok(saved.is_empty())
 }
 fn manifest(ds: &str, data: &[u8]) -> Root {
     let digest = hash(data);
@@ -336,7 +366,7 @@ pub(super) fn receive(
     if root.digest.len() != 64 || !root.digest.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(Error::Invalid);
     }
-    let mut data = Vec::new();
+    let mut data = Vec::with_capacity(root.size);
     for (i, k) in root.operations.iter().enumerate() {
         remote
             .bootstrap_progress(i, root.operations.len())
@@ -442,12 +472,94 @@ pub(crate) fn restart(
     {
         return Err(Error::Conflict);
     }
+    let text = meta(&tx, &key(ds, ep))?.ok_or(Error::Conflict)?;
+    let bytes = STANDARD.decode(text).map_err(|_| Error::Invalid)?;
+    let abandoned = manifest(ds, &bytes);
+    if abandoned.bundle_id != id { return Err(Error::Conflict); }
+    let mut candidates = abandoned_parts(&tx, ds, ep)?;
+    candidates.extend(abandoned.operations);
+    save_parts(&tx, ds, ep, &candidates)?;
     if tx.execute("DELETE FROM local_meta WHERE key=?", [key(ds, ep)])? != 1 {
         return Err(Error::Conflict);
     }
     tx.commit()?;
     Ok(())
 }
+type Parts = std::collections::BTreeSet<String>;
+
+fn abandoned_parts(db: &Connection, ds: &str, ep: &str) -> Result<Parts, Error> {
+    let saved = meta(db, &format!("abandoned:{}", key(ds, ep)))?;
+    let parts: Parts = saved.map(|s| decode(s.as_bytes())).transpose()?.unwrap_or_default();
+    if parts.iter().any(|k| k.len() != 64 || !k.bytes().all(|b| b.is_ascii_hexdigit())) {
+        return Err(Error::Invalid);
+    }
+    Ok(parts)
+}
+
+fn save_parts(db: &Connection, ds: &str, ep: &str, parts: &Parts) -> Result<(), Error> {
+    db.execute("INSERT OR REPLACE INTO local_meta(key,value) VALUES(?,?)",
+        params![format!("abandoned:{}", key(ds, ep)), serde_json::to_string(parts).map_err(|_| Error::Invalid)?])?;
+    Ok(())
+}
+
+// The plan stays in the native command across the confirmation dialog.
+// Never infer ownership from a filename or an incomplete remote listing.
+#[derive(PartialEq, Eq)]
+pub(crate) struct Cleanup {
+    root: String,
+    head: String,
+    checked: Parts,
+    pub count: usize,
+    pub bytes: usize,
+    eligible: Parts,
+}
+
+pub(crate) fn preview_cleanup(store: &LocalStore, ds: &str, ep: &str, remote: &impl Provider) -> Result<Option<Cleanup>, Error> {
+    if frozen(store, ds, ep)? { return Err(Error::Conflict); }
+    let (root, checked) = {
+        let db = store.connection.lock().map_err(|_| Error::Busy)?;
+        let checked = abandoned_parts(&db, ds, ep)?;
+        if checked.is_empty() { return Ok(None); }
+        if pending(&db, ds, ep)? || super::super::restore_offline(&db)? {
+            return Err(Error::Conflict);
+        }
+        let root = meta(&db, &format!("bootstrap_root:{ep}"))?.ok_or(Error::Conflict)?;
+        (root, checked)
+    };
+    let head = remote.head(ds).map_err(|_| Error::Transport)?.ok_or(Error::Conflict)?;
+    let raw = remote.fetch(ds, &root).map_err(|_| Error::Transport)?;
+    verify_root(remote, ds, &root, &raw, &root)?;
+    let live: Parts = decode::<Root>(&raw)?.operations.into_iter().collect();
+    let mut eligible = Parts::new();
+    let mut bytes = 0usize;
+    for k in checked.difference(&live) {
+        if let Some(part) = remote.bootstrap_part(ds, k, None).map_err(object_error)? {
+            if part.is_empty() || part.len() > BLOCK || hash(&part) != *k { return Err(Error::Invalid); }
+            bytes = bytes.checked_add(part.len()).ok_or(Error::Limit)?;
+            eligible.insert(k.clone());
+        }
+    }
+    if remote.head(ds).map_err(|_| Error::Transport)?.as_ref() != Some(&head) {
+        return Err(Error::Conflict);
+    }
+    Ok(Some(Cleanup { root, head, checked, count: eligible.len(), bytes, eligible }))
+}
+
+pub(crate) fn apply_cleanup(store: &LocalStore, ds: &str, ep: &str, remote: &impl Provider, approved: &Cleanup) -> Result<(), Error> {
+    let _guard = transfer::TRANSFER.try_lock().map_err(|_| Error::Busy)?;
+    if preview_cleanup(store, ds, ep, remote)?.as_ref() != Some(approved) { return Err(Error::Conflict); }
+    for k in &approved.eligible {
+        remote.retire_part(ds, &approved.root, k).map_err(object_error)?;
+    }
+    let mut db = store.connection.lock().map_err(|_| Error::Busy)?;
+    let tx = db.transaction()?;
+    let mut remaining = abandoned_parts(&tx, ds, ep)?;
+    remaining.retain(|k| !approved.checked.contains(k));
+    save_parts(&tx, ds, ep, &remaining)?;
+    tx.commit()?;
+    Ok(())
+}
+
 fn needed(db: &Connection, ds: &str, ep: &str) -> Result<bool, Error> {
     let scope = Scope::open(db, ds, ep)?;
     if scope.progress(db)?.cursor.is_some() || scope.pending(db)?.is_some() {
@@ -521,8 +633,11 @@ pub(crate) fn initialize(
     };
     let head = remote.head(ds).map_err(|_| Error::Transport)?;
     let resuming = staged.is_some();
-    let data = if let Some(s) = staged {
-        STANDARD.decode(s).map_err(|_| Error::Invalid)?
+    let (data, mut snap) = if let Some(s) = staged {
+        let data = STANDARD.decode(s).map_err(|_| Error::Invalid)?;
+        let snap = unpack(&data)?;
+        snap.verify(ds)?;
+        (data, snap)
     } else {
         if head.is_some() {
             return Err(Error::Conflict);
@@ -553,15 +668,12 @@ pub(crate) fn initialize(
             params![job, STANDARD.encode(&data)],
         )?;
         tx.commit()?;
-        data
+        (data, snap)
     };
     let root = manifest(ds, &data);
     let id = &root.bundle_id;
     let raw = encode(&root)?;
-    let snap = unpack(&data)?;
-    if resuming {
-        snap.verify(ds)?;
-    }
+
     let receipt = || remote.receipt(ds, id).map_err(|_| Error::Transport);
     let cursor = match receipt()? {
         Receipt::Committed { cursor } => cursor,
@@ -590,6 +702,8 @@ pub(crate) fn initialize(
                     size: f["size_bytes"].as_u64().and_then(|n| n.try_into().ok()).ok_or(Error::Invalid)?,
                 }.verify(&b).map_err(object_error)?;
             }
+            drop(files);
+            drop(std::mem::take(&mut snap.rows));
             let mut parts = data.chunks(BLOCK).enumerate();
             for keys in root.operations.chunks(32) {
                 // A resumed job may already have every part. Avoid an extra
@@ -630,7 +744,7 @@ pub(crate) fn initialize(
     if progress.cursor.is_some()
         || scope.pending(&tx)?.is_some()
         || super::super::restore_offline(&tx)?
-        || meta(&tx, &job)?.as_deref() != Some(STANDARD.encode(&data).as_str())
+        || !matches_job(&tx, &job, &data)?
         || meta(&tx, "bootstrap_generation")?.is_some_and(|g| g != snap.generation)
     {
         return Err(Error::PendingMismatch);
@@ -681,6 +795,27 @@ mod tests {
     use super::*;
     use crate::local_db::sync_provider::fake::Remote;
     #[test]
+    fn sync_bootstrap_stream_compatibility() {
+        let snap = Snapshot {
+            version: 1, generation: "generation_fixture".into(),
+            rows: "sample\n\"".repeat(400_000), covered: BTreeMap::new(), deleted: BTreeMap::new(),
+        };
+        let raw = encode(&snap).unwrap();
+        let mut old = GzEncoder::new(Vec::new(), Compression::fast());
+        old.write_all(&raw).unwrap();
+        assert_eq!(unpack(&old.finish().unwrap()).unwrap().rows, snap.rows);
+        let packed = pack(&snap).unwrap();
+        let mut plain = Vec::new();
+        GzDecoder::new(packed.as_slice()).read_to_end(&mut plain).unwrap();
+        assert_eq!(plain, raw);
+        assert!(unpack(&packed[..packed.len()-1]).is_err());
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE local_meta(key TEXT,value TEXT)").unwrap();
+        db.execute("INSERT INTO local_meta VALUES('job',?)", [STANDARD.encode(&raw)]).unwrap();
+        assert!(matches_job(&db, "job", &raw).unwrap());
+        assert!(!matches_job(&db, "job", &raw[..raw.len()-1]).unwrap());
+    }
+    #[test]
     fn sync_bootstrap_rejects_incomplete_and_corrupted_parts() {
         let remote = Remote::new("ds");
         let data = vec![7; BLOCK + 123];
@@ -706,4 +841,49 @@ mod tests {
         assert!(download::download(&db, "source", &remote, "ds", None).is_err());
         assert_eq!(db.sync_identity().unwrap(), original);
     }
+}
+
+#[cfg(test)]
+pub(crate) fn cleanup_contract(
+    store: &LocalStore, ds: &str, site: &(impl Provider + crate::local_db::sync_provider::Objects),
+) {
+    use crate::local_db::sync_provider::fake::Remote;
+    manager::sample(store).unwrap();
+    transfer::upload(store, "origin", &Remote::new(ds)).unwrap();
+    let old = b"abandoned snapshot bytes";
+    let digest = hash(old);
+    site.bootstrap_part(ds, &digest, Some(old)).unwrap();
+    store.connection.lock().unwrap().execute(
+        "INSERT INTO local_meta(key,value) VALUES(?,?)", params![key(ds,"site"), STANDARD.encode(old)]
+    ).unwrap();
+    restart(store,ds,"site",site).unwrap();
+    assert!(preview_cleanup(store,ds,"site",site).is_err());
+    assert_eq!(initialize(store,ds,"site",site).unwrap(),Some(2));
+    let root = site.head(ds).ok().flatten().unwrap();
+    let raw = site.fetch(ds,&root).ok().unwrap();
+    let live = decode::<Root>(&raw).unwrap().operations[0].clone();
+    {
+        let db = store.connection.lock().unwrap();
+        let mut parts = abandoned_parts(&db, ds, "site").unwrap();
+        parts.insert(live.clone());
+        save_parts(&db, ds, "site", &parts).unwrap();
+    }
+    let preview = || preview_cleanup(store,ds,"site",site).unwrap().unwrap();
+    let first = preview();
+    assert_eq!((first.count,first.bytes),(1,old.len()));
+    // Closing the preview cannot mutate any remote object.
+    assert_eq!(site.bootstrap_part(ds,&digest,None).unwrap().unwrap(),old);
+    {
+        let db = store.connection.lock().unwrap();
+        let mut parts = abandoned_parts(&db, ds, "site").unwrap();
+        parts.insert(hash(b"absent"));
+        save_parts(&db, ds, "site", &parts).unwrap();
+    }
+    assert!(apply_cleanup(store,ds,"site",site,&first).is_err());
+    assert!(site.bootstrap_part(ds,&digest,None).unwrap().is_some());
+    apply_cleanup(store,ds,"site",site,&preview()).unwrap();
+    assert!(site.bootstrap_part(ds,&digest,None).unwrap().is_none());
+    assert!(site.bootstrap_part(ds,&live,None).unwrap().is_some());
+    assert!(preview_cleanup(store,ds,"site",site).unwrap().is_none());
+    verify_root(site,ds,&root,&raw,&root).unwrap();
 }

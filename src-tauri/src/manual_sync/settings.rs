@@ -258,6 +258,7 @@ pub(crate) async fn manage_cloud(
     let label = match action.as_str() {
         "forget" if site.primary => "移除尚無同步紀錄的主站設定與憑證？不會自動指定替代站。",
         "remove" if !site.primary => "移除本機連線與裝置憑證？保留遠端資料。",
+        "cleanupBootstrap" if matches!(site.provider.as_str(), "cloudflare" | "google") => "連線預覽本機放棄的初始化分塊？將下載查驗快照與候選分塊，可能產生流量費用。此步驟不會刪除資料。",
         "restartBootstrap" => "核對此站後放棄尚未發布的本機初始化進度？保留筆記、附件與遠端物件，下次手動上傳會重新準備。已發布的版本不會移除。",
         "initialize" => "讀取此站已確認的舊鏈，重建本機重播資料？",
         "takeover" if !site.primary => "原主站無法使用？將只核對此站及本機。原站和其他裝置未傳回的內容無法核對。接管後將暫停原站同步，請保留其他裝置備份。",
@@ -284,6 +285,45 @@ pub(crate) async fn manage_cloud(
     }
     invalidate()?;
     let app = window.app_handle().clone();
+    if action == "cleanupBootstrap" {
+        use crate::local_db::sync_bundle::bootstrap;
+        let id = connection_id.clone();
+        let expected = (site.endpoint.clone(), site.dataset.clone());
+        let (config, provider, plan) = tauri::async_runtime::spawn_blocking(move || {
+            let store = app.state::<LocalStore>();
+            let config = store.cloud_config(&id)?;
+            if config.origin != expected.0 || config.dataset != expected.1 || config.dataset != store.sync_identity()? {
+                return Err("scope");
+            }
+            let provider = open(&app, &config, Progress::start("cleanup".into(), id.clone()), 0)?;
+            if provider.probe(&config.dataset, Some((&store, &id)))? ||
+                (provider.drive.is_none() && provider.object_protocol.load(std::sync::atomic::Ordering::Relaxed) != 3) {
+                return Err("bootstrapUpgrade");
+            }
+            let plan = bootstrap::preview_cleanup(&store, &config.dataset, &config.origin, &provider)
+                .map_err(|_| "cleanupBlocked")?;
+            Ok((config, provider, plan))
+        }).await.map_err(|_| "storage")??;
+        let Some(plan) = plan.filter(|p| p.count > 0) else {
+            return Ok("沒有可安全清理的分塊。僅檢查本版起在此裝置重新準備時記錄的分塊。".into());
+        };
+        let count = plan.count;
+        let message = format!("{}\n預覽結果：可清理 {} 個未引用的初始化分塊，共 {} 位元組。\n將再次查驗並永久刪除這批遠端分塊，無法復原。保留已發布快照、筆記、附件及向量。是否確認刪除？", target, count, plan.bytes);
+        if !backup_preview::confirm_sync(window.clone(), message).await? { return Ok("已取消，沒有刪除分塊".into()); }
+        let app = window.app_handle().clone();
+        return tauri::async_runtime::spawn_blocking(move || {
+            let store = app.state::<LocalStore>();
+            store.require_remote_access()?;
+            let fresh = store.cloud_config(&connection_id)?;
+            if fresh.origin != config.origin || fresh.dataset != config.dataset || fresh.dataset != store.sync_identity()? {
+                return Err("scope");
+            }
+            if provider.probe(&config.dataset, Some((&store, &connection_id)))? { return Err("upgrade"); }
+            bootstrap::apply_cleanup(&store, &config.dataset, &config.origin, &provider, &plan)
+                .map_err(|_| "cleanupInterrupted")?;
+            Ok(format!("已清理並核對 {count} 個未引用的初始化分塊。"))
+        }).await.map_err(|_| "storage")?;
+    }
     let takeover=action=="takeover";
     let next = (action == "switch" || takeover).then_some(connection_id.clone());
     let prepared = tauri::async_runtime::spawn_blocking(move || {

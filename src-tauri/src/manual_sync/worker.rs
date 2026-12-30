@@ -71,7 +71,7 @@ impl Worker {
             let location=head.get("locationId").map(|v|v.as_str().ok_or("location")).transpose()?;
             store.check_location(id,location)?;
         }
-        self.object_protocol.store(if head["objects"] == 1 { 2 } else if head["bootstrap"] == 1 { 1 } else { 0 }, std::sync::atomic::Ordering::Relaxed);
+        self.object_protocol.store(if head["objects"] == 1 && head["retireParts"] == 1 { 3 } else if head["objects"] == 1 { 2 } else if head["bootstrap"] == 1 { 1 } else { 0 }, std::sync::atomic::Ordering::Relaxed);
         if head["protocol"] == 2 {
             return Ok(false);
         }
@@ -133,6 +133,7 @@ impl Worker {
             "files/check" => "核對已上傳檔案",
             "files/object" if body.is_some() => "上傳工作區檔案",
             "files/object" => "下載工作區檔案",
+            "objects/retire" => "清理未引用的初始化分塊",
             "files/delete" => "清理該站檔案",
             "window"|"window-all"=>"檢查同步進度",
             "checkpoint" if body.is_some()=>"發布同步基準",
@@ -186,7 +187,7 @@ impl Worker {
         if let Some(id) = id && !matches!(path,"compact"|"pack-submit") {
             url.query_pairs_mut().append_pair("id", id);
         }
-        let request = if path == "files/delete" {
+        let request = if matches!(path, "files/delete" | "objects/retire") {
             self.client.delete(url)
         } else if path=="compact" && id.is_some(){
             self.client.post(url).header("x-confirm-compact",id.ok_or(())?)
@@ -236,7 +237,7 @@ impl Worker {
                 if response.status().as_u16() == 409 && path == "commit" {
                     return Ok(None);
                 }
-                if path == "files/delete" && response.status().as_u16() == 204 {
+                if matches!(path, "files/delete" | "objects/retire") && response.status().as_u16() == 204 {
                     return Ok(Some(vec![]));
                 }
                 if matches!(path,"bootstrap/object"|"objects/content") && body.is_none() && response.status().as_u16()==404 {return Ok(None)}
@@ -350,7 +351,7 @@ impl Provider for Worker {
         Ok(())
     }
     fn check_parts(&self, ds: &str, keys: &[String]) -> Result<Option<Vec<bool>>, ObjectError> {
-        if self.object_protocol.load(std::sync::atomic::Ordering::Relaxed) != 2 || keys.len() < 2 {
+        if self.object_protocol.load(std::sync::atomic::Ordering::Relaxed) < 2 || keys.len() < 2 {
             return Ok(None);
         }
         if keys.len() > 32 { return Err(ObjectError::Invalid); }
@@ -361,6 +362,15 @@ impl Provider for Worker {
         Ok(Some(flags))
     }
 
+    fn retire_part(&self, ds: &str, root: &str, key: &str) -> Result<(), ObjectError> {
+        if let Some(d) = &self.drive { return d.retire_part(ds, root, key); }
+        if self.object_protocol.load(std::sync::atomic::Ordering::Relaxed) != 3 { return Err(ObjectError::Invalid); }
+        self.object_request("objects/retire", ds, Some(&format!("{root}/{key}")), None)?
+            .ok_or(ObjectError::Incomplete)?;
+        if self.bootstrap_part(ds, key, None)?.is_some() { return Err(ObjectError::Incomplete); }
+        Ok(())
+    }
+
     fn checks_on_write(&self) -> bool {
         self.drive.is_some()
     }
@@ -369,7 +379,7 @@ impl Provider for Worker {
         self.progress.phase("驗證同步站初始化資料",None,true).map_err(|_| ObjectError::Transport)?;
         if let Some(d)=&self.drive {return d.bootstrap_part(ds,key,bytes).inspect_err(|_|self.progress.fail("drive"))}
         let name;
-        let (path, id) = if self.object_protocol.load(std::sync::atomic::Ordering::Relaxed) == 2 {
+        let (path, id) = if self.object_protocol.load(std::sync::atomic::Ordering::Relaxed) >= 2 {
             name = format!("snapshot/{key}");
             ("objects/content", name.as_str())
         } else {

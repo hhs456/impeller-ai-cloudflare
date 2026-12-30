@@ -43,6 +43,15 @@ export default {
       return budget(env).fetch("https://budget/policy?percent="+percent, {method:"POST",
         headers:{"x-policy-version":request.headers.get("x-policy-version") ?? "", "x-confirm-policy":request.headers.get("x-confirm-policy") ?? ""}});
     }
+    if (url.pathname === "/objects/retire") {
+      if (request.method !== "DELETE") return deny(405);
+      const parts = (url.searchParams.get("id") ?? "").match(/^(init_[a-f0-9]{64})\/([a-f0-9]{64})$/);
+      if (!parts) return deny(400);
+      const key = prefix + "bootstrap/v1/" + parts[2];
+      return budget(env).fetch("https://budget/retire-part?key="+encodeURIComponent(key), {
+        method:"DELETE", headers:{"x-root":parts[1]}
+      });
+    }
     if (url.pathname === "/objects/check") {
       if (request.method !== "GET") return deny(405);
       const ids = (url.searchParams.get("id") ?? "").split(",");
@@ -136,7 +145,7 @@ export default {
         : ["coordinator",String(env.CAPACITY.idFromName("account")),prefix];
       const digest = await crypto.subtle.digest("SHA-256",new TextEncoder().encode(JSON.stringify(location)));
       const locationId = Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2,"0")).join("");
-      return Response.json({cursor:head,protocol:2,windows:true,bootstrap:1,objects:1,localPacks:1,locationId},{headers:{"cache-control":"no-store"}});
+      return Response.json({cursor:head,protocol:2,windows:true,bootstrap:1,objects:1,retireParts:1,localPacks:1,locationId},{headers:{"cache-control":"no-store"}});
     }
     if (!id || !/^[A-Za-z0-9_-]{1,100}$/.test(id)) return deny(400);
     const entry = chain.find(item => item.id === id) ??

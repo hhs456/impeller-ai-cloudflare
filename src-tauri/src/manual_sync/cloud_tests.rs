@@ -72,6 +72,14 @@ impl Mock {
                     vec![]
                 } else {
                     match url.path() {
+                        "/objects/retire" => {
+                            assert!(lines[0].starts_with("DELETE "));
+                            let (root,digest) = id.split_once('/').unwrap();
+                            assert_eq!(head.as_deref(), Some(root));
+                            assert!(data.remove(&format!("snapshot/{digest}")).is_some());
+                            status = 204;
+                            vec![]
+                        }
                         "/objects/check" => serde_json::to_vec(&id.split(',').map(|k| data.contains_key(k)).collect::<Vec<_>>()).unwrap(),
                         "/objects/content" | "/bootstrap/object" if lines[0].starts_with("PUT ")=>{
                             assert_eq!(id.trim_start_matches("snapshot/"),format!("{:x}",Sha256::digest(&input)));
@@ -80,6 +88,11 @@ impl Mock {
                             vec![]
                         }
                         "/objects/content" | "/bootstrap/object"=>data.get(&id).cloned().unwrap_or_else(||{status=404;vec![]}),
+                        "/vectors/object" if lines[0].starts_with("PUT ") => {
+                            data.entry(id).or_insert(input);
+                            vec![]
+                        }
+                        "/vectors/object" => data[&id].clone(),
                         "/files/check" => json!({"present":data.contains_key(&id)})
                             .to_string()
                             .into_bytes(),
@@ -89,7 +102,7 @@ impl Mock {
                         }
                         "/files/object" => data[&id].clone(),
                         "/head" => {
-                            json!({"cursor":head,"protocol":2,"bootstrap":1,"objects":1,"localPacks":1,"locationId":location})
+                            json!({"cursor":head,"protocol":2,"bootstrap":1,"objects":1,"retireParts":1,"localPacks":1,"locationId":location})
                                 .to_string()
                                 .into_bytes()
                         }
@@ -494,6 +507,7 @@ fn sync_cloud_drive_offline_relay() {
     };
     let source = cloud_fixture(&file("source"));
     let ds = source.sync_identity().unwrap();
+    let retired = manager::retire_fixture(&source);
     let expected = cloud_snapshot(&source);
     let via = LocalStore::open(&file("via")).unwrap();
     {
@@ -504,6 +518,9 @@ fn sync_cloud_drive_offline_relay() {
         a.run(&via, &target, false).unwrap();
         assert_eq!(cloud_snapshot(&via), expected);
     }
+    manager::assert_retired_fixture(&via, &retired);
+    manager::sample(&via).unwrap();
+    let expected = cloud_snapshot(&via);
     let relay = LocalStore::open(&file("relay")).unwrap();
     {
         let drive = google_test_site(&ds);
@@ -528,6 +545,7 @@ fn sync_cloud_drive_offline_relay() {
     let target = b.add(&copy, &ds, false);
     b.run(&copy, &target, false).unwrap();
     assert_eq!(cloud_snapshot(&copy), expected);
+    manager::assert_retired_fixture(&copy, &retired);
     let files = copy.active_files().unwrap();
     assert_eq!(files.len(), 1);
     assert_eq!(copy.transfer_file(&files[0], None).unwrap(), b"fixture file bytes");
@@ -552,4 +570,53 @@ fn sync_cloud_daily_budget() {
             assert_eq!(requests, if changed { 7 } else { 5 }, "accelerated={accelerated}");
         }
     }
+}
+
+#[test]
+fn sync_cloud_vector_relay() {
+    use crate::local_db::{
+        personal_drive::{google_test_site, vector_pack::Batch},
+        semantic::cache, sync_provider::Vectors,
+    };
+    let (source, target, _) = tauri::async_runtime::block_on(cache::tests::pair());
+    let ds = source.sync_identity().unwrap();
+    let item = cache::candidates(&source, true).unwrap().pop().unwrap();
+    let bytes = cache::export(&source, &item).unwrap();
+    let key = &item.key;
+    let drive = google_test_site(&ds);
+    let label = drive.vector_label(key);
+    {
+        let a = Mock::new(ds.clone(), "token_a", 80);
+        let worker = a.worker();
+        worker.object(&ds, key, Some(&bytes)).unwrap();
+        let mut batch = Batch::default();
+        batch.push(label.clone(), &worker.object(&ds, key, None).unwrap()).unwrap();
+        drive.put_vectors(&batch).unwrap();
+    }
+    let catalog = drive.vector_catalog(&ds, &[label.clone()].into_iter().collect()).unwrap();
+    let packed = drive.read_vectors(&catalog, catalog.find(&label).unwrap()).unwrap();
+    drop(drive);
+    let b = Mock::new(ds.clone(), "token_b", 80);
+    let worker = b.worker();
+    worker.object(&ds, key, Some(&packed[&label])).unwrap();
+    let restored = worker.object(&ds, key, None).unwrap();
+    assert_eq!(restored, bytes);
+    let pending = cache::candidates(&target, false).unwrap().pop().unwrap();
+    assert!(cache::import(&target, &pending, &restored).unwrap());
+    assert_eq!(cache::pending(&target).unwrap(), 0);
+}
+
+#[test]
+fn sync_cloud_cleanup_contract() {
+    use crate::local_db::{personal_drive::google_test_site, sync_bundle::bootstrap::cleanup_contract};
+    let blank = || LocalStore::open(std::path::Path::new(":memory:")).unwrap();
+    let store = blank();
+    let ds = store.sync_identity().unwrap();
+    let a = Mock::new(ds.clone(), "token", 80);
+    let w = a.worker();
+    w.probe(&ds,None).unwrap();
+    cleanup_contract(&store, &ds, &w);
+    let store = blank();
+    let ds = store.sync_identity().unwrap();
+    cleanup_contract(&store, &ds, &google_test_site(&ds));
 }

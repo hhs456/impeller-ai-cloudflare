@@ -258,3 +258,53 @@ pub(super) fn vector_pages(
         }
     }
 }
+
+// Restrict lookups to the pinned slots. A short or ambiguous result is
+// never evidence of an empty tail. Missing metadata forces a full read.
+pub(super) fn verify_prefix(
+    t: &impl Transport,
+    frames: &std::collections::BTreeMap<String, (String, [u8; 32])>,
+) -> Result<bool> {
+    let slots: Vec<_> = frames.values().collect();
+    for chunk in slots.chunks(32) {
+        let mut expected = std::collections::HashMap::new();
+        let mut names = Vec::new();
+        for (slot, digest) in chunk.iter().copied() {
+            if !valid_id(slot) { return Err(Error::Invalid); }
+            let name = format!("impeller-{slot}.bin");
+            names.push(format!("name = '{name}'"));
+            expected.insert(name, (slot.as_str(), digest));
+        }
+        let mut r = request(Method::GET, GOOGLE, true, &[])?;
+        r.url.query_pairs_mut()
+            .append_pair("spaces", "appDataFolder")
+            .append_pair("q", &format!("trashed = false and ({})", names.join(" or ")))
+            .append_pair("fields", "nextPageToken,incompleteSearch,files(id,name,sha256Checksum)")
+            .append_pair("pageSize", "100");
+        let response = send(t, r)?;
+        if matches!(response.status, 400 | 414) { return Ok(false); }
+        let v = metadata(response)?;
+        if v["incompleteSearch"] != false || !v["nextPageToken"].is_null() {
+            return Err(Error::Conflict);
+        }
+        let mut complete = true;
+        for f in v["files"].as_array().ok_or(Error::Invalid)? {
+            let (slot, digest) = expected.remove(f["name"].as_str().ok_or(Error::Invalid)?)
+                .ok_or(Error::Conflict)?;
+            if f["id"] != slot { return Err(Error::Conflict); }
+            let Some(checksum) = f["sha256Checksum"].as_str() else { complete = false; continue };
+            if checksum != digest.iter().map(|b| format!("{b:02x}")).collect::<String>() {
+                return Err(Error::Invalid);
+            }
+        }
+        if !complete || !expected.is_empty() { return Ok(false); }
+    }
+    Ok(true)
+}
+
+pub(super) fn retire_google_part(t: &impl Transport, slot: &str) -> Result<()> {
+    if !valid_id(slot) { return Err(Error::Invalid); }
+    let req = request(Method::DELETE, &format!("{GOOGLE}/{slot}"), true, &[])?;
+    if send(t, req)?.status != 204 { return Err(Error::Unknown); }
+    Ok(())
+}
