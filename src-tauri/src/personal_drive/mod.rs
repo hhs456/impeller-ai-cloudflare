@@ -10,6 +10,7 @@ use continuity::{Continuity, site_id};
 mod attachments;
 mod credentials;
 mod derived;
+pub(crate) mod vector_pack;
 use crate::local_db::sync_bundle::history_pack::Entry;
 pub(crate) mod oauth;
 mod pairing;

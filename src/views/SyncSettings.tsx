@@ -115,7 +115,7 @@ export function SyncSettings({ datasetId }: { datasetId: string }) {
       <label><input type="checkbox" checked={acceleration} disabled={busy} onChange={e => setAcceleration(e.target.checked)} /> 啟用雲端運算加速</label>
       <p className="card-desc">只套用於本裝置此連線。開啟會使用 Worker CPU，可能收費。關閉需新版 Worker，由裝置整併和解壓，可能增加耗電及流量。儲存後請重新預覽整併。</p></>}
       <label><input type="checkbox" checked={vectors} disabled={busy} onChange={e => setVectors(e.target.checked)} /> 同步語意向量</label>
-      <p className="card-desc">手動同步時交換所有工作區目前模型的向量，減少重複建立索引的費用。可存取該站的人能讀取向量，關閉後仍會保留已上傳的快取。</p>
+      <p className="card-desc">Google Drive 上傳會先處理一般資料，待傳項目清空後再比對清單，分批上傳缺少的向量。舊版無法讀取新向量包，請先更新其他裝置。手動同步時交換所有工作區目前模型的向量，減少重複建立索引的費用。可存取該站的人能讀取向量，關閉後仍會保留已上傳的快取。</p>
       <Button variant="primary" disabled={busy || (drive ? !options.includes(drive) : !origin.trim()) || !dataset.trim()} onClick={() => void save()}>{drive?"登入並儲存連線":"儲存同步設定"}</Button>
       {current && <>
         <p className="card-desc">舊站已同步過的內容若缺少重播資料，請選取完整原站重建後，再上傳到新站。變更主站會連線核對進度。移除只清除此裝置的設定與憑證。</p>

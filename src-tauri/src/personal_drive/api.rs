@@ -113,6 +113,16 @@ impl Backend {
         bytes: &[u8],
         label: &str,
     ) -> Result<()> {
+        self.create_described(t, slot, bytes, label, None)
+    }
+    pub(super) fn create_described(
+        self,
+        t: &impl Transport,
+        slot: &str,
+        bytes: &[u8],
+        label: &str,
+        description: Option<&str>,
+    ) -> Result<()> {
         if !valid_id(label) || !valid_id(slot) || bytes.is_empty() || bytes.len() > MAX_FILE {
             return Err(Error::Invalid);
         }
@@ -121,7 +131,10 @@ impl Backend {
         let result = match self {
             Self::Google => {
                 let boundary = uuid::Uuid::new_v4().simple().to_string();
-                let meta = json!({"id":slot,"name":name,"parents":["appDataFolder"]});
+                let mut meta = json!({"id":slot,"name":name,"parents":["appDataFolder"]});
+                if let Some(index) = description {
+                    meta["description"] = json!(index);
+                }
                 let mut body=format!("--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{meta}\r\n--{boundary}\r\nContent-Type: application/octet-stream\r\n\r\n").into_bytes();
                 body.extend_from_slice(bytes);
                 body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
@@ -193,5 +206,55 @@ pub(crate) fn discover(t: &impl Transport, label: &str) -> Result<Option<String>
                 .into(),
         )),
         _ => Err(Error::Conflict),
+    }
+}
+
+// A complete listing is required before deciding that an object is missing.
+pub(super) fn vector_pages(
+    t: &impl Transport,
+    mut visit: impl FnMut(&Value) -> Result<()>,
+) -> Result<()> {
+    let mut page = String::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut budget = super::MAX_SCAN;
+    loop {
+        let mut r = request(Method::GET, GOOGLE, true, &[])?;
+        r.url
+            .query_pairs_mut()
+            .append_pair("spaces", "appDataFolder")
+            .append_pair("q", "trashed = false and name contains 'impeller-'")
+            .append_pair(
+                "fields",
+                "nextPageToken,incompleteSearch,files(id,name,description,sha256Checksum)",
+            )
+            .append_pair("pageSize", "200");
+        if !page.is_empty() {
+            r.url.query_pairs_mut().append_pair("pageToken", &page);
+        }
+        let response = send(t, r)?;
+        if response.status != 200 {
+            return Err(Error::Unknown);
+        }
+        budget = budget
+            .checked_sub(response.body.len())
+            .ok_or(Error::Limit)?;
+        let v: Value = serde_json::from_slice(&response.body).map_err(|_| Error::Invalid)?;
+        if v["incompleteSearch"] != false {
+            return Err(Error::Conflict);
+        }
+        for file in v["files"].as_array().ok_or(Error::Invalid)? {
+            visit(file)?;
+        }
+        if v["nextPageToken"].is_null() {
+            return Ok(());
+        }
+        page = v["nextPageToken"]
+            .as_str()
+            .filter(|s| !s.is_empty() && s.len() <= 4096)
+            .ok_or(Error::Invalid)?
+            .to_owned();
+        if seen.len() >= 1024 || !seen.insert(page.clone()) {
+            return Err(Error::Conflict);
+        }
     }
 }

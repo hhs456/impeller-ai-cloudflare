@@ -189,10 +189,10 @@ pub(crate) fn prepare(
     endpoint_id: &str,
     parent: Option<&str>,
 ) -> Result<Option<Upload>, Error> {
-    prepare_mode(db, endpoint_id, parent, false)
+    prepare_mode(db, endpoint_id, parent, false,None)
 }
 
-fn prepare_mode(db:&Connection, endpoint_id:&str, parent:Option<&str>, legacy:bool) -> Result<Option<Upload>,Error> {
+fn prepare_mode(db:&Connection, endpoint_id:&str, parent:Option<&str>, legacy:bool, allowed:Option<&HashSet<String>>) -> Result<Option<Upload>,Error> {
     if endpoint_id.trim().is_empty() || parent == Some("") {
         return Err(Error::Invalid);
     }
@@ -280,6 +280,11 @@ fn prepare_mode(db:&Connection, endpoint_id:&str, parent:Option<&str>, legacy:bo
             let rev: String = r.get(6)?;
             let mut group: Option<String> = r.get(7)?;
             let op: String = r.get(1)?;
+            if allowed.is_some_and(|ids| !ids.contains(&op)) {
+                // Never split a group or silently append edits made during this run.
+                if complete==0 {return Err(Error::Conflict)}
+                break;
+            }
             let change = match project(&kind, &id, &scope, raw) {
                 Err(Error::Unsupported) if complete > 0 => break,
                 result => result?,
@@ -389,6 +394,9 @@ fn prepare_mode(db:&Connection, endpoint_id:&str, parent:Option<&str>, legacy:bo
         return Err(Error::Limit);
     }
     bundle.operations.truncate(complete);
+    if allowed.is_some_and(|ids|bundle.operations.iter().any(|op|!ids.contains(&op.op_id))) {
+        return Err(Error::Conflict);
+    }
     validate_references(&bundle.operations, parent.is_none())?;
     let reverse_history = pending.as_ref().map_or(!legacy,|p|p.reverse_history);
     let encoded = if reverse_history { encode_history(&bundle)? }

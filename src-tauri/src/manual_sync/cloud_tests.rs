@@ -410,3 +410,37 @@ fn sync_folder_shared_writer_contract() {
     std::fs::remove_file(dir.join("Impeller.sync")).unwrap();
     std::fs::remove_dir(dir).unwrap();
 }
+
+#[test]
+fn sync_cloud_manual_upload_drains_primary_and_backup() {
+    let db=LocalStore::open(std::path::Path::new(":memory:")).unwrap();
+    let ds=db.sync_identity().unwrap();
+    let a=Mock::new(ds.clone(),"token_a",db.storage_limit().unwrap());
+    let b=Mock::new(ds.clone(),"token_b",17);
+    let aid=a.add(&db,&ds,true);
+    let bid=b.add(&db,&ds,false);
+    for _ in 0..1050{manager::sample(&db).unwrap();}
+    for (remote,id) in [(&a,&aid),(&b,&bid)]{
+        let result=remote.run(&db,id,true).unwrap();
+        assert_eq!(result["count"],2100,"{result}");
+        let sites=db.sync_connections().unwrap();
+        let site=sites.iter().find(|s|&s.connection_id==id).unwrap();
+        assert_eq!(manager::pending_count(&db,site).unwrap(),0);
+    }
+}
+
+#[test]
+fn sync_cloud_manual_queue_excludes_later_edits(){
+    let db=LocalStore::open(std::path::Path::new(":memory:")).unwrap();
+    let ds=db.sync_identity().unwrap();
+    let a=Mock::new(ds.clone(),"token_a",db.storage_limit().unwrap());
+    a.add(&db,&ds,true);
+    for _ in 0..130{manager::sample(&db).unwrap();}
+    let mut q=transfer::UploadQueue::capture(&db,&ds,&a.origin).unwrap();
+    let worker=a.worker();
+    assert_eq!(q.next(&db,&worker,false).unwrap(),transfer::Outcome::Uploaded(256));
+    manager::sample(&db).unwrap();
+    assert_eq!(q.next(&db,&worker,false).unwrap(),transfer::Outcome::Uploaded(4));
+    assert_eq!(q.len(),0);
+    assert_eq!(manager::pending_count(&db,&db.sync_connections().unwrap()[0]).unwrap(),2);
+}

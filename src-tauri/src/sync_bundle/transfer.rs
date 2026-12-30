@@ -68,6 +68,37 @@ pub(crate) fn reconcile_before_upload(
 }
 
 pub(crate) fn upload_mode(store:&LocalStore,endpoint:&str,remote:&impl Provider,legacy:bool)->Result<Outcome,Error>{
+    upload_batch(store,endpoint,remote,legacy,None)
+}
+
+// Bound one user-triggered run to the operations present after reconciliation.
+// Each batch still pins, verifies and commits independently. No lock across calls.
+pub(crate) struct UploadQueue {
+    dataset:String,
+    endpoint:String,
+    remaining:HashSet<String>,
+}
+impl UploadQueue {
+    pub(crate) fn capture(store:&LocalStore,dataset:&str,endpoint:&str)->Result<Self,Error>{
+        let db=store.connection.lock().map_err(|_|Error::Busy)?;
+        let remaining=db.prepare(manager::PENDING_OPS)?
+            .query_map(params![dataset,endpoint],|r|r.get::<_,String>(0))?
+            .collect::<rusqlite::Result<HashSet<_>>>()?;
+        Ok(Self{dataset:dataset.into(),endpoint:endpoint.into(),remaining})
+    }
+    pub(crate) fn len(&self)->usize{self.remaining.len()}
+    pub(crate) fn next(&mut self,store:&LocalStore,remote:&impl Provider,legacy:bool)->Result<Outcome,Error>{
+        if store.sync_identity().map_err(|_|Error::Busy)?!=self.dataset{return Err(Error::PendingMismatch)}
+        let before=self.len();
+        let result=upload_batch(store,&self.endpoint,remote,legacy,Some(&mut self.remaining))?;
+        match result {
+            Outcome::Uploaded(n) if n==0 || before.checked_sub(n)!=Some(self.len())=>Err(Error::PendingMismatch),
+            Outcome::Empty if before>0 && !legacy=>Err(Error::Conflict),
+            other=>Ok(other)
+        }
+    }
+}
+fn upload_batch(store:&LocalStore,endpoint:&str,remote:&impl Provider,legacy:bool,remaining:Option<&mut HashSet<String>>)->Result<Outcome,Error>{
     let _transfer = TRANSFER.try_lock().map_err(|_| Error::Busy)?;
     let _live = crate::restore_gate::GATE
         .operation()
@@ -96,7 +127,7 @@ pub(crate) fn upload_mode(store:&LocalStore,endpoint:&str,remote:&impl Provider,
         if scope.progress(&db)?.cursor != parent {
             return Err(Error::PendingMismatch);
         }
-        let Some(batch) = prepare_mode(&db, endpoint, parent.as_deref(),legacy)? else {
+        let Some(batch) = prepare_mode(&db, endpoint, parent.as_deref(),legacy,remaining.as_deref())? else {
             return Ok(Outcome::Empty);
         };
         batch
@@ -187,6 +218,9 @@ pub(crate) fn upload_mode(store:&LocalStore,endpoint:&str,remote:&impl Provider,
     )?);
     scope.save(&tx, &progress)?;
     tx.commit()?;
+    if let Some(ids)=remaining {
+        for id in &batch.ops {ids.remove(id);}
+    }
     Ok(Outcome::Uploaded(ops.len()))
 }
 

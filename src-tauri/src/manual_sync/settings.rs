@@ -198,7 +198,8 @@ pub(super) fn open(
     progress: std::sync::Arc<Progress>,
     revision: u64,
 ) -> Result<Worker, &'static str> {
-    let drive = crate::local_db::personal_drive::oauth::resume_site(app, config)?;
+    let drive = crate::local_db::personal_drive::oauth::resume_site(app, config, progress.clone())
+        .map_err(|e| if progress.stopped() { "cancelled" } else { e })?;
     let folder = drive.is_some() || config.origin.starts_with("file:");
     let token = if folder {
         String::new()

@@ -12,39 +12,7 @@ impl<T: Transport> Objects for Drive<T> {
     }
 
     fn file(&self, ds: &str, key: &str, bytes: Option<&[u8]>) -> std::result::Result<Vec<u8>, ()> {
-        let digest = key.rsplit_once('/').ok_or(())?.1;
-        let verify = |data: &[u8]| format!("{:x}", Sha256::digest(data)) == digest;
-        let chain = self.scan(ds, None).map_err(|_| ())?;
-        // A writer must be able to verify its own staged object before commit.
-        let staged = self.staged.lock().map_err(|_| ())?.get(key).cloned();
-        let slot = if let Some(slot) = chain.files.get(key).or(staged.as_ref()) {
-            slot.clone()
-        } else {
-            let data = bytes.ok_or(())?;
-            if !verify(data) {
-                return Err(());
-            }
-            let slot = self.backend.reserve(&self.transport).map_err(|_| ())?;
-            if chain.slots.contains(&slot) {
-                return Err(());
-            }
-            self.backend
-                .create(&self.transport, &slot, data)
-                .map_err(|_| ())?;
-            slot
-        };
-        let stored = self
-            .backend
-            .read(&self.transport, &slot)
-            .map_err(|_| ())?
-            .ok_or(())?;
-        if !verify(&stored) || bytes.is_some_and(|b| b != stored) {
-            return Err(());
-        }
-        if bytes.is_some() {
-            self.staged.lock().map_err(|_| ())?.insert(key.into(), slot);
-        }
-        Ok(stored)
+        self.upload_index(ds)?.transfer(key, bytes)
     }
     fn publish_checkpoint(
         &self,
@@ -68,5 +36,70 @@ impl<T: Transport> Drive<T> {
             }
         }
         Ok(())
+    }
+}
+
+// One immutable lookup for a single attachment pass. Commit still rescans
+// the remote chain and verifies staged objects before publishing references.
+pub(crate) struct UploadIndex<'a, T> {
+    drive: &'a Drive<T>,
+    chain: Chain,
+}
+impl<T: Transport> Drive<T> {
+    pub(crate) fn upload_index(&self, ds: &str) -> std::result::Result<UploadIndex<'_, T>, ()> {
+        Ok(UploadIndex {
+            drive: self,
+            chain: self.scan(ds, None).map_err(|_| ())?,
+        })
+    }
+}
+impl<T: Transport> UploadIndex<'_, T> {
+    pub(crate) fn contains(&self, key: &str) -> bool {
+        self.chain.files.contains_key(key)
+    }
+    pub(crate) fn transfer(
+        &self,
+        key: &str,
+        bytes: Option<&[u8]>,
+    ) -> std::result::Result<Vec<u8>, ()> {
+        let chain = &self.chain;
+        let drive = self.drive;
+        let digest = key.rsplit_once('/').ok_or(())?.1;
+        let verify = |data: &[u8]| format!("{:x}", Sha256::digest(data)) == digest;
+        // A writer must be able to verify its own staged object before commit.
+        let staged = drive.staged.lock().map_err(|_| ())?.get(key).cloned();
+        let slot = if let Some(slot) = chain.files.get(key).or(staged.as_ref()) {
+            slot.clone()
+        } else {
+            let data = bytes.ok_or(())?;
+            if !verify(data) {
+                return Err(());
+            }
+            let slot = drive.backend.reserve(&drive.transport).map_err(|_| ())?;
+            if chain.slots.contains(&slot) {
+                return Err(());
+            }
+            drive
+                .backend
+                .create(&drive.transport, &slot, data)
+                .map_err(|_| ())?;
+            slot
+        };
+        let stored = drive
+            .backend
+            .read(&drive.transport, &slot)
+            .map_err(|_| ())?
+            .ok_or(())?;
+        if !verify(&stored) || bytes.is_some_and(|b| b != stored) {
+            return Err(());
+        }
+        if bytes.is_some() {
+            drive
+                .staged
+                .lock()
+                .map_err(|_| ())?
+                .insert(key.into(), slot);
+        }
+        Ok(stored)
     }
 }

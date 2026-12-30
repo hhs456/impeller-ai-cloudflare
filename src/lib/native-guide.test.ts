@@ -44,6 +44,7 @@ it("怎麼做：離線查閱兩平台所有指南，保留共用工具覆蓋", (
     expect(setup?.[platform]).toContain("預覽切換主站");
     expect(manual?.[platform]).toContain("未選主站不連線");
     expect(manual?.[platform]).toContain("單選該站下載");
+    expect(manual?.[platform]).toContain("每站確認一次後連續分批上傳");
   }
   const maintenance=lookupNative("雲端運算加速").find(op=>op.id==="sync.maintenance");
   for(const steps of [maintenance?.desktop,maintenance?.android]){
@@ -106,6 +107,8 @@ it("個人雲端僅引導並說明平台限制", () => {
     expect(op?.Android).toContain("Google Play 服務");
     expect(op?.Android).toContain("選錯會停止");
     expect(op?.Windows).toContain("OneDrive 暫未開放");
+    expect(op?.Android).toContain("批次同步向量");
+    expect(op?.Windows).toContain("停止本站向量同步");
     expect(op?.Android).toContain("請勿傳送");
   }
 });

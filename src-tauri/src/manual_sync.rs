@@ -308,9 +308,9 @@ async fn run_site(
         "服務端可讀取同步內容。僅確認您信任的伺服器。"
     };
     let action = if upload && !primary {
-        "上傳一批至備援。發現未知變更會暫停，請另行單選下載。"
+        "連續分批上傳至備援，直到本次待傳項目完成或取消。發現未知變更會暫停，請另行單選下載。"
     } else if upload {
-        "先下載並套用該站資料，再上傳一批本機變更。若有衝突，會先列出差異供您選擇。歷史差異、釘選及批量移動需要其他裝置也更新版本。"
+        "先下載並套用該站資料，再連續分批上傳本機變更，直到本次待傳項目完成或取消。若有衝突，會先列出差異供您選擇。歷史差異、釘選及批量移動需要其他裝置也更新版本。"
     } else if current != dataset {
         "將空白裝置加入資料集並下載"
     } else {
@@ -553,7 +553,12 @@ fn transfer_site(
     provider.upload = upload;
     // A later network failure must not leave the editor showing stale data.
     let folder = provider.origin.scheme() == "file";
+    let mut sent=0usize;
+    let mut batches=0usize;
     let mut finish = || -> Result<Value, &'static str> {
+        let mut queue=if upload {
+            Some(transfer::UploadQueue::capture(store,&dataset,&origin).map_err(report)?)
+        }else{None};
         if upload && !legacy {
             let capacity = if let Some(d)=&provider.drive {d.remaining()?} else if folder {
                 folder::available(&provider.origin)?
@@ -598,32 +603,41 @@ fn transfer_site(
             if multi && primary {
                 attachments::exchange(store, &provider, &dataset, false)?;
             }
-            let pending = attachments::required(store, &provider, &dataset, multi)?;
-            if pending > capacity {
-                return Err("capacity");
-            }
-            let n = if multi {
-                attachments::send_active(store, &provider, &dataset, primary)?
+            let n = if provider.drive.is_some() {
+                attachments::drive_upload(store,&provider,&dataset,primary,capacity)?
             } else {
-                attachments::exchange(store, &provider, &dataset, true)?
+                let pending = attachments::required(store, &provider, &dataset, multi)?;
+                if pending > capacity {return Err("capacity");}
+                if multi {
+                    attachments::send_active(store, &provider, &dataset, primary)?
+                } else {
+                    attachments::exchange(store, &provider, &dataset, true)?
+                }
             };
             if n > 0 {
                 file_summary = format!("已處理 {n} 個檔案。");
             }
         }
-        let (action, count) = if upload {
-            match transfer::upload_mode(store, &origin, &provider, legacy).map_err(report)? {
-                transfer::Outcome::Uploaded(n) => ("uploaded", n),
-                transfer::Outcome::Empty => ("empty", 0),
-                transfer::Outcome::DownloadRequired => return Err("download"),
-                transfer::Outcome::Unconfirmed => {
-                    return Err(match progress.error() {
-                        "capacity" => "capacity",
-                        "metrics" => "metrics",
-                        _ => "pending",
-                    });
+        let (action, count) = if let Some(queue)=queue.as_mut() {
+            let total=queue.len();
+            loop {
+                progress.phase("準備上傳同步包",None,true).map_err(|_|"cancelled")?;
+                progress.item(Some((sent,total,format!("一般資料 · 第 {} 批",batches+1))));
+                match queue.next(store,&provider,legacy).map_err(report)? {
+                    transfer::Outcome::Uploaded(n)=>{
+                        sent+=n;
+                        batches+=1;
+                        if queue.len()==0{break}
+                    }
+                    transfer::Outcome::Empty=>break,
+                    transfer::Outcome::DownloadRequired=>return Err("download"),
+                    transfer::Outcome::Unconfirmed=>return Err(match progress.error(){
+                        "capacity"=>"capacity","metrics"=>"metrics",_=>"pending"
+                    }),
                 }
             }
+            progress.item(None);
+            if sent>0{("uploaded",sent)}else{("empty",0)}
         } else {
             ("downloaded", received)
         };
@@ -648,10 +662,22 @@ fn transfer_site(
             }
         }
         let mut summary = if config.vectors && !progress.stopped() {
-            vectors::exchange(store, &provider, &dataset, upload)
+            let pending = if upload && provider.drive.is_some() {
+                let sites=store.sync_connections()?;
+                let site=sites.iter().find(|s|s.connection_id==site_id).ok_or("scope")?;
+                crate::local_db::sync_bundle::manager::pending_count(store,site).map_err(status)?
+            } else {0};
+            if pending>0 {
+                format!("本站另有 {pending} 項變更，留待下次手動上傳。一般資料傳完後才會同步語意向量。")
+            } else {
+                let (message,vector_incomplete)=vectors::exchange(store,&provider,&dataset,upload);
+                incomplete |= vector_incomplete;
+                message
+            }
         } else {
             String::new()
         };
+        if batches>1 {summary.push_str(&format!("已確認 {batches} 批。"));}
         summary.push_str(&file_summary);
         if provider.drive.is_none() && !folder && !legacy && !progress.stopped() && (upload || count > 0 || !summary.is_empty()) {
             if let Ok(usage) = provider.usage(&dataset) {
@@ -683,8 +709,8 @@ fn transfer_site(
         )
     };
     match finish() {
-        Err(code) if upload && received > 0 => {
-            Ok(json!({"kind":"partial","received":received,"code":code}))
+        Err(code) if upload && (received > 0 || sent > 0) => {
+            Ok(json!({"kind":"partial","received":received,"sent":sent,"code":code}))
         }
         result => result,
     }

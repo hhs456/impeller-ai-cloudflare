@@ -118,7 +118,7 @@ export function SyncReview({ upload, review, apply, busy, close, message }: {
         ? "兩種選擇都會刪除整個工作區。保留的文字只可在「本機衝突紀錄」查閱。"
         : "兩種選擇都會套用雲端刪除。副本保留本機問答及回覆分支，不複製用量、工具紀錄或提案。要維持現狀，請選「稍後處理」。"}</p> :
       <p className="card-desc">{item.moveTarget ? "保留本機會保留原工作區及本機內容。採用雲端會移至目標工作區並使用雲端內容。" : item.metadata ? "整筆採用所選版本。" : item.conversation ? "對話資料整組選擇，不自動合併。" : "保留兩份會在原路徑採用雲端版，將本機版另存副本。"}</p>}
-      <p className="card-desc">{upload ? "確認後會繼續上傳一批本機變更。" : "保留的本機變更需稍後手動上傳。"}</p>
+      <p className="card-desc">{upload ? "確認後會連續分批上傳本機變更。" : "保留的本機變更需稍後手動上傳。"}</p>
     </> : items.map((entry, i) => <div key={i} style={row}>
       <Button disabled={busy} onClick={() => setIndex(i)}>修改</Button>
       <span style={{ overflowWrap: "anywhere" }}>{entry.workspaceName && entry.workspaceName + " / "}{entry.path}{entry.moveTarget && " → " + entry.moveName} · {choiceLabel(entry, values[i]!)}</span>

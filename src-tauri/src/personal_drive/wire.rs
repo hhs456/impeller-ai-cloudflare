@@ -7,7 +7,9 @@ use std::time::Duration;
 pub(crate) trait Wire {
     fn execute(&self, request: reqwest::Request, limit: usize) -> Result<Response>;
 }
-pub(crate) struct Http(Client);
+use crate::manual_sync::progress::Progress;
+use std::sync::Arc;
+pub(crate) struct Http(Client, pub(super) Option<Arc<Progress>>);
 impl Http {
     pub(crate) fn new() -> Result<Self> {
         Client::builder()
@@ -16,14 +18,26 @@ impl Http {
             .timeout(Duration::from_secs(60))
             .connect_timeout(Duration::from_secs(10))
             .build()
-            .map(Self)
+            .map(|client| Self(client, None))
             .map_err(|_| Error::Unknown)
     }
 }
 impl Wire for Http {
     fn execute(&self, request: reqwest::Request, limit: usize) -> Result<Response> {
-        tauri::async_runtime::block_on(async {
+        let progress = self.1.as_deref();
+        if let Some(p) = progress {
+            p.drive_start().map_err(|_| Error::Unknown)?;
+        }
+        let sent = request
+            .body()
+            .and_then(|b| b.as_bytes())
+            .map_or(0, |b| b.len());
+        let read = request.method() == reqwest::Method::GET;
+        let transfer = async {
             let mut response = self.0.execute(request).await.map_err(|_| Error::Unknown)?;
+            if let Some(p) = progress {
+                p.add(sent);
+            }
             let status = response.status().as_u16();
             let location = response
                 .headers()
@@ -38,13 +52,30 @@ impl Wire for Http {
                 if chunk.len() > limit - body.len() {
                     return Err(Error::Limit);
                 }
+                if let Some(p) = progress {
+                    p.add(chunk.len());
+                }
                 body.extend_from_slice(&chunk);
+            }
+            if let Some(p) = progress {
+                p.drive_done();
             }
             Ok(Response {
                 status,
                 location,
                 body,
             })
+        };
+        tauri::async_runtime::block_on(async {
+            // Never interrupt an in-flight write with an uncertain outcome.
+            if let Some(p) = progress.filter(|_| read) {
+                tokio::select! {
+                    result=transfer=>result,
+                    _=async {while !p.drive_stopped(){tokio::time::sleep(Duration::from_millis(200)).await;}}=>Err(Error::Unknown)
+                }
+            } else {
+                transfer.await
+            }
         })
     }
 }

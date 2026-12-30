@@ -4,14 +4,24 @@ use crate::local_db::semantic::cache;
 use crate::local_db::sync_provider::Vectors as Remote;
 impl Remote for Worker {
     fn check(&self, dataset: &str, keys: &[&str]) -> Result<Option<Vec<bool>>, ()> {
-        if let Some(d)=&self.drive {self.progress.phase("個人雲端同步",None,true)?;return d.check(dataset,keys).map_err(|_|self.progress.fail("drive"))}
+        if let Some(d) = &self.drive {
+            self.progress.phase("檢查語意向量", None, true)?;
+            return d
+                .check(dataset, keys)
+                .map_err(|_| self.progress.fail("drive"));
+        }
         let body = serde_json::to_vec(keys).map_err(|_| ())?;
         self.request("vectors/check", dataset, None, Some((&body, None)))?
             .map(|data| serde_json::from_slice(&data).map_err(|_| ()))
             .transpose()
     }
     fn object(&self, dataset: &str, key: &str, bytes: Option<&[u8]>) -> Result<Vec<u8>, ()> {
-        if let Some(d)=&self.drive {self.progress.phase("個人雲端同步",None,true)?;return d.object(dataset,key,bytes).map_err(|_|self.progress.fail("drive"))}
+        if let Some(d) = &self.drive {
+            self.progress.phase("傳輸語意向量", None, true)?;
+            return d
+                .object(dataset, key, bytes)
+                .map_err(|_| self.progress.fail("drive"));
+        }
         self.request(
             "vectors/object",
             dataset,
@@ -22,17 +32,72 @@ impl Remote for Worker {
     }
 }
 
-pub(super) fn exchange(store: &LocalStore, worker: &Worker, dataset: &str, upload: bool) -> String {
-    run(store, worker, dataset, upload)
+pub(super) fn exchange(
+    store: &LocalStore,
+    worker: &Worker,
+    dataset: &str,
+    upload: bool,
+) -> (String, bool) {
+    let p = &worker.progress;
+    let Some(d) = &worker.drive else {
+        return (run(store, worker, dataset, upload), false);
+    };
+    if p.phase("準備語意向量", None, true).is_err() {
+        return (String::new(), true);
+    }
+    let result = if d.uses_vector_packs() {
+        p.begin_vectors();
+        let mut previous = "";
+        let result = d.exchange_vectors(store, dataset, upload, |phase, n, total| {
+            if p.drive_stopped() {
+                return false;
+            }
+            if previous != phase {
+                if p.phase(phase, None, true).is_err() {
+                    return false;
+                }
+                previous = phase;
+            }
+            p.item(Some((n, total, "語意向量".into())));
+            true
+        });
+        if p.end_vectors() {
+            (
+                "已停止本站向量同步，保留已完成的資料。下次手動同步會重新核對向量包。".into(),
+                true,
+            )
+        } else {
+            result
+        }
+    } else {
+        (
+            run_with_progress(store, worker, dataset, upload, Some(p)),
+            false,
+        )
+    };
+    p.item(None);
+    result
 }
 
 pub(crate) fn run(store: &LocalStore, remote: &impl Remote, dataset: &str, upload: bool) -> String {
+    run_with_progress(store, remote, dataset, upload, None)
+}
+fn run_with_progress(
+    store: &LocalStore,
+    remote: &impl Remote,
+    dataset: &str,
+    upload: bool,
+    progress: Option<&super::progress::Progress>,
+) -> String {
     let Ok(items) = cache::candidates(store, upload) else {
         return "向量清單讀取失敗。".into();
     };
     let (mut done, mut skipped, mut failed) = (0, 0, 0);
     let mut warning = "";
     'batches: for batch in items.chunks(32) {
+        if let Some(p) = progress {
+            p.item(Some((done + skipped, items.len(), "語意向量".into())));
+        }
         let keys: Vec<_> = batch.iter().map(|item| item.key.as_str()).collect();
         let exists = match remote.check(dataset, &keys) {
             Ok(Some(flags)) if flags.len() == batch.len() => flags,
@@ -46,6 +111,9 @@ pub(crate) fn run(store: &LocalStore, remote: &impl Remote, dataset: &str, uploa
             }
         };
         for (item, exists) in batch.iter().zip(exists) {
+            if let Some(p) = progress {
+                p.item(Some((done + skipped, items.len(), "語意向量".into())));
+            }
             if exists == upload {
                 skipped += 1;
                 continue;

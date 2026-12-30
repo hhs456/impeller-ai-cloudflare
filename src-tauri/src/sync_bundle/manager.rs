@@ -170,12 +170,13 @@ pub(crate) fn authorized(store: &LocalStore, id: &str) -> Result<bool, Error> {
     )?)
 }
 
+pub(super) const PENDING_OPS: &str = "SELECT op_id FROM sync_processed WHERE dataset_id=?1 UNION SELECT op_id FROM sync_outbox
+        EXCEPT SELECT op_id FROM sync_processed WHERE dataset_id=?1 AND endpoint_id=?2";
+
 pub(crate) fn pending_count(store: &LocalStore, s: &SyncConnection) -> Result<i64, Error> {
     let db = lock(store)?;
     Ok(db.query_row(
-        "SELECT count(*) FROM (
-        SELECT op_id FROM sync_processed WHERE dataset_id=?1 UNION SELECT op_id FROM sync_outbox
-        EXCEPT SELECT op_id FROM sync_processed WHERE dataset_id=?1 AND endpoint_id=?2)",
+        &format!("SELECT count(*) FROM ({PENDING_OPS})"),
         params![s.dataset, s.endpoint],
         |r| r.get(0),
     )?)

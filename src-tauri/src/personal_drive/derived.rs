@@ -11,7 +11,7 @@ fn hash(b: &[u8]) -> String {
     format!("{:x}", Sha256::digest(b))
 }
 impl<T: Transport> Drive<T> {
-    fn label_for(&self, kind: &str, key: &str) -> String {
+    pub(super) fn label_for(&self, kind: &str, key: &str) -> String {
         hash(
             serde_json::json!([1, self.binding.marker, self.dataset, kind, key])
                 .to_string()

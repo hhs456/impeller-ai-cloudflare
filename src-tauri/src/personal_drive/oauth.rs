@@ -255,7 +255,32 @@ fn json_response(wire: &impl Wire, request: reqwest::Request) -> Result<Value> {
     }
 }
 
-fn identify(wire: &impl Wire, backend: Backend, token: &Value) -> Result<String> {
+// Use only allowlisted reason codes, never a remote message or credential.
+fn drive_forbidden(bytes: &[u8]) -> &'static str {
+    let body = serde_json::from_slice::<Value>(bytes).unwrap_or(Value::Null);
+    for field in ["details", "errors"] {
+        for entry in body["error"][field].as_array().into_iter().flatten() {
+            match entry["reason"].as_str().unwrap_or_default() {
+                "SERVICE_DISABLED" | "accessNotConfigured" => return "driveApiDisabled",
+                "ACCESS_TOKEN_SCOPE_INSUFFICIENT" | "insufficientPermissions" => {
+                    return "driveScope";
+                }
+                "domainPolicy" | "ORG_RESTRICTION_VIOLATION" => return "drivePolicy",
+                "rateLimitExceeded" | "userRateLimitExceeded" | "RATE_LIMIT_EXCEEDED" => {
+                    return "driveRetry";
+                }
+                "dailyLimitExceeded" | "QUOTA_EXCEEDED" => return "driveQuota",
+                _ => {}
+            }
+        }
+    }
+    "driveIdentityDenied"
+}
+fn identify(
+    wire: &impl Wire,
+    backend: Backend,
+    token: &Value,
+) -> std::result::Result<String, &'static str> {
     let endpoint = match backend {
         Backend::Google => "https://www.googleapis.com/drive/v3/about?fields=user(permissionId)",
         Backend::OneDrive => {
@@ -264,19 +289,29 @@ fn identify(wire: &impl Wire, backend: Backend, token: &Value) -> Result<String>
     };
     let mut req = reqwest::Request::new(
         reqwest::Method::GET,
-        Url::parse(endpoint).map_err(|_| Error::Invalid)?,
+        Url::parse(endpoint).map_err(|_| "driveIdentity")?,
     );
     authorize(
         &mut req,
-        token["access_token"].as_str().ok_or(Error::Authorization)?,
-    )?;
-    let v = json_response(wire, req)?;
+        token["access_token"].as_str().ok_or("googleAuth")?,
+    )
+    .map_err(|_| "googleAuth")?;
+    let reply = wire
+        .execute(req, 65536)
+        .map_err(|_| "driveIdentityNetwork")?;
+    let v: Value = match reply.status {
+        200 => serde_json::from_slice(&reply.body).map_err(|_| "driveIdentity")?,
+        401 => return Err("driveUnauthorized"),
+        403 => return Err(drive_forbidden(&reply.body)),
+        429 | 500..=599 => return Err("driveRetry"),
+        _ => return Err("driveIdentity"),
+    };
     let id = |value: &Value| {
         value
             .as_str()
             .filter(|s| !s.is_empty() && s.len() <= 512 && !s.chars().any(char::is_control))
             .map(str::to_owned)
-            .ok_or(Error::Authorization)
+            .ok_or("driveIdentity")
     };
     match backend {
         Backend::Google => id(&v["user"]["permissionId"]),
@@ -288,6 +323,29 @@ fn identify(wire: &impl Wire, backend: Backend, token: &Value) -> Result<String>
         }
     }
 }
+// Only fixed diagnostic codes may cross the native boundary.
+fn token_response(
+    wire: &impl Wire,
+    request: reqwest::Request,
+) -> std::result::Result<Value, &'static str> {
+    let r = wire
+        .execute(request, 65536)
+        .map_err(|_| "driveTokenNetwork")?;
+    let body = serde_json::from_slice::<Value>(&r.body).unwrap_or(Value::Null);
+    if r.status == 200 {
+        if !body["access_token"].as_str().is_some_and(|s| !s.is_empty()) {
+            return Err("driveTokenFormat");
+        }
+        return Ok(body);
+    }
+    Err(match body["error"].as_str() {
+        Some("invalid_client" | "unauthorized_client") => "driveClient",
+        Some("invalid_grant") => "driveGrant",
+        Some("redirect_uri_mismatch") => "driveRedirect",
+        _ if r.status == 429 || r.status >= 500 => "driveRetry",
+        _ => "driveTokenRejected",
+    })
+}
 impl Login {
     fn finish<W: Wire>(
         self,
@@ -296,20 +354,34 @@ impl Login {
         vault: &impl Vault,
         ds: &str,
         expected: Option<&str>,
-    ) -> Result<Session<W>> {
+    ) -> std::result::Result<Session<W>, &'static str> {
         let backend = self.backend;
         let client = self.client.clone();
-        let response = json_response(&wire, self.exchange(callback)?)?;
+        let denied = callback
+            .query_pairs()
+            .any(|(k, v)| k == "error" && v == "access_denied");
+        let request = self
+            .exchange(callback)
+            .map_err(|_| if denied { "driveDenied" } else { "callback" })?;
+        let response = token_response(&wire, request)?;
         let account = identify(&wire, backend, &response)?;
         if expected.is_some_and(|id| id != account) {
-            return Err(Error::Authorization);
+            return Err("driveAccount");
         }
-        let name = key(backend, &client, &account, ds)?;
+        let refresh = if response.get("refresh_token").is_some() {
+            String::new()
+        } else {
+            let name = key(backend, &client, &account, ds).map_err(|_| "configuration")?;
+            vault
+                .load(&name)
+                .map_err(|_| "driveVaultRead")?
+                .unwrap_or_default()
+        };
         let grant = Grant {
             backend,
             client,
             account: account.clone(),
-            refresh: vault.load(&name)?.unwrap_or_default(),
+            refresh,
             access: String::new(),
         };
         grant.bind(wire, vault, ds, &account, &response)
@@ -323,13 +395,20 @@ impl Grant {
         ds: &str,
         account: &str,
         response: &Value,
-    ) -> Result<Session<W>> {
-        self.rotate(account, response)?;
-        if self.refresh.is_empty() {
-            return Err(Error::Authorization);
+    ) -> std::result::Result<Session<W>, &'static str> {
+        if self.account != account {
+            return Err("driveAccount");
         }
-        let name = key(self.backend, &self.client, &self.account, ds)?;
-        vault.save(&name, &self.refresh)?;
+        self.rotate(account, response)
+            .map_err(|_| "driveTokenFormat")?;
+        if self.refresh.is_empty() {
+            return Err("driveNoRefresh");
+        }
+        let name =
+            key(self.backend, &self.client, &self.account, ds).map_err(|_| "configuration")?;
+        vault
+            .save(&name, &self.refresh)
+            .map_err(|_| "driveVaultWrite")?;
         Ok(Session {
             backend: self.backend,
             identity: self.account,
@@ -344,12 +423,13 @@ impl Grant {
         ds: &str,
         wire: W,
         vault: &impl Vault,
-    ) -> Result<Session<W>> {
-        let name = key(backend, client, account, ds)?;
+    ) -> std::result::Result<Session<W>, &'static str> {
+        let name = key(backend, client, account, ds).map_err(|_| "configuration")?;
         let refresh = vault
-            .load(&name)?
+            .load(&name)
+            .map_err(|_| "driveVaultRead")?
             .filter(|s| !s.is_empty())
-            .ok_or(Error::Authorization)?;
+            .ok_or("driveNoRefresh")?;
         let grant = Grant {
             backend,
             client: client.into(),
@@ -357,7 +437,7 @@ impl Grant {
             refresh,
             access: String::new(),
         };
-        let response = json_response(&wire, grant.refresh_request()?)?;
+        let response = token_response(&wire, grant.refresh_request().map_err(|_| "driveConfig")?)?;
         let current = identify(&wire, backend, &response)?;
         grant.bind(wire, vault, ds, &current, &response)
     }
@@ -422,6 +502,73 @@ mod isolated {
         for invalid in ["failed", "access:", "access:bad token"] {
             assert_eq!(open(invalid, None).err(), Some("googleAuth"));
         }
+    }
+    #[test]
+    fn sync_drive_identity_denials() {
+        for (field, reason, expected) in [
+            ("details", "SERVICE_DISABLED", "driveApiDisabled"),
+            ("errors", "accessNotConfigured", "driveApiDisabled"),
+            ("details", "ACCESS_TOKEN_SCOPE_INSUFFICIENT", "driveScope"),
+            ("errors", "domainPolicy", "drivePolicy"),
+            ("errors", "userRateLimitExceeded", "driveRetry"),
+            ("errors", "dailyLimitExceeded", "driveQuota"),
+            ("details", "unknown", "driveIdentityDenied"),
+        ] {
+            let payload = json!({"error":{(field):[{"reason":reason}],"message":"private"}});
+            assert_eq!(drive_forbidden(payload.to_string().as_bytes()), expected);
+        }
+        assert_eq!(drive_forbidden(b"private"), "driveIdentityDenied");
+    }
+    #[test]
+    fn sync_drive_signin_diagnostics() {
+        struct Reply(u16, &'static str);
+        impl Wire for Reply {
+            fn execute(&self, _: reqwest::Request, _: usize) -> Result<api::Response> {
+                Ok(api::Response {
+                    status: self.0,
+                    body: self.1.as_bytes().to_vec(),
+                    location: None,
+                })
+            }
+        }
+        let attempt = |wire, suffix: &str| {
+            let (login, _) = Login::start(
+                Backend::Google,
+                "client",
+                Url::parse("http://127.0.0.1:5050/").unwrap(),
+                false,
+            )
+            .unwrap();
+            let cb = Url::parse(&format!(
+                "{}?state={}&{}",
+                login.redirect, login.state, suffix
+            ))
+            .unwrap();
+            login.finish(cb, wire, &Memory::default(), "ds", None).err()
+        };
+        assert_eq!(
+            attempt(Reply(400, ""), "error=access_denied"),
+            Some("driveDenied")
+        );
+        assert_eq!(
+            attempt(
+                Reply(
+                    400,
+                    r#"{"error":"invalid_grant","error_description":"private"}"#
+                ),
+                "code=x"
+            ),
+            Some("driveGrant")
+        );
+        assert_eq!(
+            attempt(Reply(401, r#"{"error":"invalid_client"}"#), "code=x"),
+            Some("driveClient")
+        );
+        assert_eq!(
+            attempt(Reply(200, r#"{"access_token":"token"}"#), "code=x"),
+            Some("driveIdentity")
+        );
+        assert_eq!(attempt(Reply(503, ""), "code=x"), Some("driveRetry"));
     }
     #[test]
     fn sync_drive_native_sessions() {

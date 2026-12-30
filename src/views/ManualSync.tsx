@@ -12,7 +12,7 @@ import { errors, siteLocation, loadCloudSites, type CloudSite as Connection } fr
 import { SyncReview, type Choice, type Review } from "./SyncReview";
 
 type Result = Review | { kind: "blocked"; message: string } | { kind: "cancelled" }
-  | { kind: "partial"; received: number; code: string }
+  | { kind: "partial"; received: number; sent:number; code: string }
   | { kind: "done"; received: number; action: "uploaded" | "downloaded" | "empty"; count: number; summary: string; unsaved: boolean; stats: Stats; incomplete?: boolean };
 type Batch = { kind:"batch"; results:{id:string; result:Result | {kind:"failed";code:string} | {kind:"skipped"}}[] };
 
@@ -114,13 +114,13 @@ export function ManualSync({ app, close, upload }: { upload: boolean; app: AppCo
           if("received" in r && r.received>0)reload=true;
           if(r.kind!=="done" || r.incomplete || r.action==="downloaded")failed.push(id);
           const text=r.kind==="done" ? ("已下載 "+r.received+" 項，已上傳 "+r.count+" 項。"+r.summary+(r.unsaved?" 時間未儲存。":""))
-            : r.kind==="partial" ? "已套用 "+r.received+" 項。"+(errors[r.code] ?? "上傳未完成")
+            : r.kind==="partial" ? "已套用 "+r.received+" 項，已確認上傳 "+r.sent+" 項。"+(errors[r.code] ?? "上傳未完成")
             : r.kind==="failed" ? (errors[r.code] ?? "未完成，請核對資料及連線。")
             : r.kind==="blocked" ? r.message : r.kind==="cancelled"?"已取消":"已略過";
           return label+"　"+text;
         }).join("\n");
         setRetry(failed);
-        const summary=lines+"\n每站一次上傳一批，仍有待傳項目時請再次手動上傳。";
+        const summary=lines;
         if(reload){
           try{sessionStorage.setItem("impeller.sync.retry",JSON.stringify(failed));}catch{/* reload still required */}
           await reloadAfterSync(summary);
@@ -141,7 +141,9 @@ export function ManualSync({ app, close, upload }: { upload: boolean; app: AppCo
       if (result.kind === "blocked") { setMessage(result.message); return; }
       await loadCloudSites().then(setSites).catch(()=>{});
       if (result.kind === "partial") {
-        await reloadAfterSync(`已套用 ${result.received} 項雲端變更，上傳流程未完成。` + (errors[result.code] ?? "請重試手動上傳。"));
+        const text="已套用 "+result.received+" 項雲端變更，已確認上傳 "+result.sent+" 項。"+(errors[result.code] ?? "請重試手動上傳。");
+        if(result.received>0)await reloadAfterSync(text);
+        else {setMessage(text);setRetry(ids);}
         return;
       }
       if(upload && !result.incomplete && result.action!=="downloaded")setRetry(current=>current.filter(id=>!ids.includes(id)));
@@ -153,7 +155,7 @@ export function ManualSync({ app, close, upload }: { upload: boolean; app: AppCo
         await reloadAfterSync("已下載 " + result.received + " 項變更。" + sent + details);
         return;
       }
-      setMessage((action === "uploaded" ? `已上傳一批，共 ${count} 項變更。可再次上傳剩餘批次。`
+      setMessage((action === "uploaded" ? `已上傳 ${count} 項變更。`
         : upload ? "本次沒有可上傳的變更。" : "沒有新的雲端變更。") + details);
     } catch (cause) {
       setReview(undefined);
@@ -177,6 +179,7 @@ export function ManualSync({ app, close, upload }: { upload: boolean; app: AppCo
       <Button variant="primary" disabled={!site || saving || busy || frozen} onClick={() => void sync()}>{failure ? "重試" : "開始"}</Button>
     </>}>
     <div style={{ display: "grid", gap: 12 }}>
+      {upload && !busy && <p className="card-desc">每站確認一次後，會連續分批上傳本次待傳資料。可隨時要求取消，已確認的批次會保留。</p>}
       {sites.map(s => <label key={s.connectionId} style={{ overflowWrap: "anywhere" }}>
         {upload
           ? <input type="checkbox" disabled={busy || frozen || saving} checked={s.selected}

@@ -56,7 +56,7 @@ fn account_for(db: &Connection, origin: &str) -> Native<String> {
         [origin],
         |r| r.get(0),
     )
-    .map_err(|_| "credential")
+    .map_err(|_| "driveAccountRecord")
 }
 pub(crate) fn forget(app: tauri::AppHandle, c: &SyncSettings) -> Native<()> {
     // Google Play services owns Android grants. Removal is local only.
@@ -68,7 +68,11 @@ pub(crate) fn forget(app: tauri::AppHandle, c: &SyncSettings) -> Native<()> {
     app.forget(&key(b, id, &account, &c.dataset).map_err(|_| "keyCleanup")?)
         .map_err(|_| "keyCleanup")
 }
-pub(crate) fn resume_site(app: &tauri::AppHandle, c: &SyncSettings) -> Native<Option<Site>> {
+pub(crate) fn resume_site(
+    app: &tauri::AppHandle,
+    c: &SyncSettings,
+    progress: std::sync::Arc<crate::manual_sync::progress::Progress>,
+) -> Native<Option<Site>> {
     if !personal(&c.origin) {
         return Ok(None);
     }
@@ -76,7 +80,10 @@ pub(crate) fn resume_site(app: &tauri::AppHandle, c: &SyncSettings) -> Native<Op
     let account = account_for(&db, &c.origin)?;
     let service = c.origin.split(':').next().unwrap();
     let (b, id) = registration(service)?;
-    let t = if cfg!(target_os = "android") && b == Backend::Google {
+    progress
+        .phase("核對個人雲端帳號", None, true)
+        .map_err(|_| "cancelled")?;
+    let mut t = if cfg!(target_os = "android") && b == Backend::Google {
         platform_session(&app, Some(&account))?
     } else {
         Grant::resume(
@@ -86,8 +93,7 @@ pub(crate) fn resume_site(app: &tauri::AppHandle, c: &SyncSettings) -> Native<Op
             &c.dataset,
             Http::new().map_err(|_| "transport")?,
             app,
-        )
-        .map_err(|_| "credential")?
+        )?
     };
     if format!(
         "{service}:{}",
@@ -96,6 +102,10 @@ pub(crate) fn resume_site(app: &tauri::AppHandle, c: &SyncSettings) -> Native<Op
     {
         return Err("scope");
     }
+    progress
+        .phase("核對雲端資料集", None, true)
+        .map_err(|_| "cancelled")?;
+    t.wire.1 = Some(progress);
     t.open_site(
         &c.dataset,
         false,
@@ -158,15 +168,13 @@ pub(crate) async fn login(
         let expected = prior.as_deref().map(|s| account_for(&db, s)).transpose()?;
         let pending = PendingVault(&app, Mutex::new(None));
         let t = if let Some((request, callback)) = browser_login {
-            request
-                .finish(
-                    callback,
-                    Http::new().map_err(|_| "transport")?,
-                    &pending,
-                    &ds,
-                    expected.as_deref(),
-                )
-                .map_err(|_| "credential")?
+            request.finish(
+                callback,
+                Http::new().map_err(|_| "transport")?,
+                &pending,
+                &ds,
+                expected.as_deref(),
+            )?
         } else {
             platform_session(&app, expected.as_deref())?
         };
@@ -207,8 +215,8 @@ pub(crate) async fn login(
             )
             .map_err(|_| "drive")?;
         d.head(&ds).map_err(|_| "drive")?;
-        if let Some((key, value)) = pending.1.into_inner().map_err(|_| "credential")? {
-            app.save(&key, &value).map_err(|_| "credential")?;
+        if let Some((key, value)) = pending.1.into_inner().map_err(|_| "driveVaultWrite")? {
+            app.save(&key, &value).map_err(|_| "driveVaultWrite")?;
         }
         Ok((endpoint, marker.unwrap_or_default()))
     })
@@ -217,7 +225,6 @@ pub(crate) async fn login(
 }
 #[cfg(windows)]
 async fn browser(window: tauri::WebviewWindow, b: Backend, id: &str) -> Native<(Login, Url)> {
-    use std::io::{Read, Write};
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).map_err(|_| "callback")?;
     listener.set_nonblocking(true).map_err(|_| "callback")?;
     let redirect = Url::parse(&format!(
@@ -229,30 +236,106 @@ async fn browser(window: tauri::WebviewWindow, b: Backend, id: &str) -> Native<(
     crate::open_web_url(window, url.into())
         .await
         .map_err(|_| "callback")?;
-    tauri::async_runtime::spawn_blocking(move || {
-        let deadline=login.started+Duration::from_secs(300);
-        while Instant::now()<deadline {
-            let (mut socket,_) = match listener.accept() {
-                Ok(pair)=>pair,
-                Err(e) if e.kind()==std::io::ErrorKind::WouldBlock=>{
-                    std::thread::sleep(Duration::from_millis(80));
-                    continue;
-                }
-                Err(_)=>return Err("callback"),
-            };
-            socket.set_read_timeout(Some(Duration::from_secs(2))).map_err(|_|"callback")?;
-            let mut buf=Vec::new();
-            for byte in (&mut socket).take(8192).bytes(){
-                let Ok(byte)=byte else {break};
-                buf.push(byte);
-                if byte==b'\n' || Instant::now()>=deadline {break}
+    tauri::async_runtime::spawn_blocking(move || receive_callback(listener, login))
+        .await
+        .map_err(|_| "callback")?
+}
+
+#[cfg(windows)]
+fn receive_callback(listener: std::net::TcpListener, login: Login) -> Native<(Login, Url)> {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let deadline = login.started + Duration::from_secs(300);
+    while Instant::now() < deadline {
+        let (mut socket, _) = match listener.accept() {
+            Ok(pair) => pair,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(50));
+                continue;
             }
-            let Some(cb)=loopback_callback(&login,&buf) else {continue};
-            let _=socket.write_all(b"HTTP/1.1 200 OK\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Type: text/plain\r\n\r\nReturn to Impeller AI.");
-            return Ok((login,cb))
+            Err(_) => return Err("callback"),
+        };
+        // Winsock can inherit nonblocking mode from the listening socket.
+        // Consume the entire header before closing so the browser sees a clean EOF.
+        let read = || -> Option<Url> {
+            socket.set_nonblocking(false).ok()?;
+            let until = deadline.min(Instant::now() + Duration::from_secs(3));
+            let mut reader = BufReader::new((&socket).take(32768));
+            let mut headers = Vec::new();
+            loop {
+                let left = until.checked_duration_since(Instant::now())?;
+                socket.set_read_timeout(Some(left)).ok()?;
+                let chunk = reader.fill_buf().ok()?;
+                if chunk.is_empty() {
+                    return None;
+                }
+                let n = chunk.len();
+                headers.extend_from_slice(chunk);
+                reader.consume(n);
+                if headers.ends_with(b"\r\n\r\n") {
+                    let end = headers.iter().position(|b| *b == b'\n')? + 1;
+                    return loopback_callback(&login, headers.get(..end.min(8192))?);
+                }
+            }
+        };
+        let cb = read();
+        let (status, body) = if cb.is_some() {
+            (
+                "200 OK",
+                "Return to Impeller AI to check the sign-in result. You may close this tab.",
+            )
+        } else {
+            ("400 Bad Request", "Invalid request. Return to Impeller AI.")
+        };
+        let _ = socket.set_write_timeout(Some(Duration::from_secs(2)));
+        let _ = write!(
+            socket,
+            "HTTP/1.1 {status}\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = socket.shutdown(std::net::Shutdown::Write);
+        if let Some(cb) = cb {
+            return Ok((login, cb));
         }
-        Err("callback")
-    }).await.map_err(|_|"callback")?
+    }
+    Err("callback")
+}
+
+#[cfg(windows)]
+#[test]
+fn sync_drive_loopback_delayed_headers() {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (login, _) = Login::start(
+        Backend::Google,
+        "test",
+        Url::parse(&format!("http://{addr}/")).unwrap(),
+        false,
+    )
+    .unwrap();
+    let state = login.state.clone();
+    let server = std::thread::spawn(move || receive_callback(listener, login).unwrap());
+    for (value, status) in [("bad", "400"), (state.as_str(), "200")] {
+        let mut socket = std::net::TcpStream::connect(addr).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(120));
+        write!(
+            socket,
+            "GET /?code=fake&state={value} HTTP/1.1\r\nHost: {addr}\r\n"
+        )
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        socket.write_all(b"User-Agent: synthetic\r\n\r\n").unwrap();
+        let mut response = String::new();
+        socket.read_to_string(&mut response).unwrap();
+        assert!(response.starts_with(&format!("HTTP/1.1 {status}")));
+        assert!(!response.contains("fake"));
+    }
+    let (login, cb) = server.join().unwrap();
+    login.exchange(cb).unwrap();
 }
 
 #[cfg(any(windows, test))]
@@ -361,7 +444,7 @@ impl Site {
             )
             .map_err(|_| "configuration")?,
         );
-        authorize(&mut req, &self.transport.access).map_err(|_| "credential")?;
+        authorize(&mut req, &self.transport.access).map_err(|_| "driveTokenFormat")?;
         let response = json_response(&self.transport.wire, req).map_err(|_| "drive")?;
         let quota = &response["storageQuota"];
         if !quota.is_object() {
@@ -421,8 +504,7 @@ pub(super) fn google_session<W: Wire>(
         &wire,
         Backend::Google,
         &serde_json::json!({"access_token":access}),
-    )
-    .map_err(|_| "googleAuth")?;
+    )?;
     if expected.is_some_and(|prior| prior != identity) {
         return Err("googleAccount");
     }

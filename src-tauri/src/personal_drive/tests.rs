@@ -15,6 +15,10 @@ struct Store {
     status: Option<u16>,
     labels: HashMap<String, String>,
     writes: usize,
+    requests: usize,
+    descriptions: HashMap<String, String>,
+    partial_listing: bool,
+    no_checksum: bool,
 }
 #[derive(Clone, Default)]
 struct Mock {
@@ -47,6 +51,7 @@ impl Transport for Mock {
         let host = r.url.host_str().unwrap();
         assert_eq!(r.bearer, host != "session.files.1drv.com");
         let mut store = self.store.lock().unwrap();
+        store.requests += 1;
         if let Some(code) = store.status.take() {
             return reply(code, vec![]);
         }
@@ -55,6 +60,17 @@ impl Transport for Mock {
             ("www.googleapis.com", Method::GET) => {
                 if path == "/drive/v3/files" {
                     let q = r.url.query_pairs().find(|(k, _)| k == "q").unwrap().1;
+                    if q == "trashed = false and name contains 'impeller-'" {
+                        let files=store.labels.iter().filter_map(|(id,name)|{
+                            let bytes=store.files.get(id)?;
+                            let mut file=json!({"id":id,"name":name,"description":store.descriptions.get(id)});
+                            if !store.no_checksum{file["sha256Checksum"]=json!(format!("{:x}",Sha256::digest(bytes)));}
+                            Some(file)
+                        }).collect::<Vec<_>>();
+                        return metadata(
+                            json!({"files":files,"incompleteSearch":store.partial_listing}),
+                        );
+                    }
                     let files: Vec<_> = store
                         .labels
                         .iter()
@@ -97,6 +113,11 @@ impl Transport for Mock {
                     .unwrap()
                     .strip_suffix(format!("\r\n--{b}--\r\n").as_bytes())
                     .unwrap();
+                if let Some(index) = v["description"].as_str() {
+                    store
+                        .descriptions
+                        .insert(v["id"].as_str().unwrap().to_owned(), index.to_owned());
+                }
                 label = Some(v["name"].as_str().unwrap().to_owned());
                 (v["id"].as_str().unwrap().to_owned(), data)
             }
@@ -449,7 +470,9 @@ fn sync_drive_missing_staged_attachment() {
         )
         .unwrap();
         let key = format!("file/{:x}", Sha256::digest(b"bytes"));
-        d.file("ds", &key, Some(b"bytes")).unwrap();
+        let index = d.upload_index("ds").unwrap();
+        assert!(!index.contains(&key));
+        assert_eq!(index.transfer(&key, Some(b"bytes")).unwrap(), b"bytes");
         let slot = d.staged.lock().unwrap()[&key].clone();
         t.store.lock().unwrap().files.remove(&slot);
         let bundle =
@@ -460,7 +483,9 @@ fn sync_drive_missing_staged_attachment() {
             Drive::open_root(backend, t, "ds", false, marker.as_deref(), memory_pin()).unwrap();
         retry.file("ds", &key, Some(b"bytes")).unwrap();
         retry.commit("ds", None, "a", bundle).unwrap();
-        assert_eq!(retry.file("ds", &key, None).unwrap(), b"bytes");
+        let index = retry.upload_index("ds").unwrap();
+        assert!(index.contains(&key));
+        assert_eq!(index.transfer(&key, None).unwrap(), b"bytes");
     }
 }
 
@@ -541,4 +566,143 @@ fn sync_drive_session_provider() {
             .unwrap();
         assert_eq!(b.fetch("ds", "x").unwrap(), bytes);
     }
+}
+
+fn google_pack_site(t: &Mock, ds: &str) -> Drive<Mock> {
+    let marker = Backend::Google.reserve(t).unwrap();
+    Drive::open_root(
+        Backend::Google,
+        t.clone(),
+        ds,
+        true,
+        Some(&marker),
+        memory_pin(),
+    )
+    .unwrap()
+}
+#[test]
+fn sync_drive_pack_roundtrip_and_request_budget() {
+    use crate::local_db::sync_provider::Vectors;
+    let t = Mock::default();
+    let d = google_pack_site(&t, "ds");
+    let labels: Vec<_> = (0..64).map(|i| d.vector_label(&format!("k{i}"))).collect();
+    let wanted = labels.iter().cloned().collect();
+    let mut batch = vector_pack::Batch::default();
+    for (i, label) in labels.iter().enumerate() {
+        batch.push(label.clone(), &[i as u8; 220]).unwrap();
+    }
+    assert!(!batch.fits(220));
+    assert!(!vector_pack::Batch::default().fits(1024 * 1024 + 1));
+    let count = || t.store.lock().unwrap().requests;
+    let start = count();
+    for i in 0..64 {
+        d.object("ds", &format!("k{i}"), Some(&[i as u8; 220]))
+            .unwrap();
+    }
+    let single = count() - start;
+    let old = d.vector_catalog("ds", &wanted).unwrap();
+    assert!(old.legacy(old.find(&labels[0]).unwrap()));
+    assert!(old.matches_legacy(old.find(&labels[0]).unwrap(), &[0; 220]));
+    assert_eq!(
+        d.read_vectors(&old, old.find(&labels[0]).unwrap()).unwrap()[&labels[0]],
+        vec![0; 220]
+    );
+    let start = count();
+    d.vector_catalog("ds", &wanted).unwrap();
+    d.put_vectors(&batch).unwrap();
+    let packed = count() - start;
+    let start = count();
+    let catalog = d.vector_catalog("ds", &wanted).unwrap();
+    let again = count() - start;
+    println!("64 entries: single={single}, pack including listing={packed}, repeat={again}");
+    assert!(packed <= 10 && single > packed * 20 && again <= 4);
+    let id = catalog.find(&labels[0]).unwrap();
+    assert!(!catalog.legacy(id));
+    let data = d.read_vectors(&catalog, id).unwrap();
+    for (i, label) in labels.iter().enumerate() {
+        assert_eq!(catalog.find(label), Some(id));
+        assert_eq!(data[label], vec![i as u8; 220]);
+    }
+    assert!(d.vector_catalog("other", &wanted).is_err());
+    t.store.lock().unwrap().no_checksum = true;
+    assert!(d.vector_catalog("ds", &wanted).is_ok());
+    t.store.lock().unwrap().partial_listing = true;
+    assert!(d.vector_catalog("ds", &wanted).is_err());
+    {
+        let mut store = t.store.lock().unwrap();
+        store.partial_listing = false;
+        store.no_checksum = false;
+        let slot = store.descriptions.keys().next().unwrap().clone();
+        store.files.get_mut(&slot).unwrap()[8] ^= 1;
+    }
+    assert!(d.read_vectors(&catalog, id).is_err());
+    assert!(d.vector_catalog("ds", &wanted).is_err());
+}
+#[tokio::test]
+async fn sync_drive_vector_pack_resume_after_lost_response() {
+    use crate::local_db::semantic::cache;
+    let (a, b, _) = cache::tests::pair().await;
+    let ds = a.sync_identity().unwrap();
+    let t = Mock::default();
+    let d = google_pack_site(&t, &ds);
+    let sync = |store, upload| d.exchange_vectors(store, &ds, upload, |_, _, _| true);
+    let before = t.store.lock().unwrap().writes;
+    assert!(d.exchange_vectors(&a, &ds, true, |_, _, _| false).1);
+    assert_eq!(before, t.store.lock().unwrap().writes);
+    t.store.lock().unwrap().lose_reply = true;
+    assert!(sync(&a, true).1);
+    let (report, failed) = sync(&a, true);
+    assert!(!failed && report.contains("略過 1 篇"), "{report}");
+    assert_eq!(before + 1, t.store.lock().unwrap().writes);
+    let (report, failed) = sync(&b, false);
+    assert!(!failed && report.contains("重用 1 篇"), "{report}");
+    assert_eq!(cache::pending(&b).unwrap(), 0);
+}
+
+#[test]
+fn sync_drive_manual_queue_resume_and_lost_reply() {
+    use crate::local_db::{
+        LocalStore, SyncSettings,
+        sync_bundle::{
+            manager,
+            transfer::{Outcome, UploadQueue},
+        },
+    };
+    let db = LocalStore::open(std::path::Path::new(":memory:")).unwrap();
+    let ds = db.sync_identity().unwrap();
+    let endpoint = format!("google:{}", "a".repeat(64));
+    db.save_cloud(
+        None,
+        "drive",
+        &SyncSettings {
+            origin: endpoint.clone(),
+            dataset: ds.clone(),
+            vectors: false,
+            acceleration: false,
+            last_sync: None,
+        },
+    )
+    .unwrap();
+    let t = Mock::default();
+    let d = google_pack_site(&t, &ds);
+    for _ in 0..270 {
+        manager::sample(&db).unwrap();
+    }
+    let capture = || UploadQueue::capture(&db, &ds, &endpoint).unwrap();
+    let mut queue = capture();
+    let before = t.store.lock().unwrap().writes;
+    assert_eq!(queue.len(), 540);
+    assert_eq!(queue.next(&db, &d, false).unwrap(), Outcome::Uploaded(256));
+    // Ending a manual run between batches keeps only verified progress.
+    drop(queue);
+    let mut queue = capture();
+    assert_eq!(queue.len(), 284);
+    t.store.lock().unwrap().status = Some(503);
+    assert!(queue.next(&db, &d, false).is_err());
+    assert_eq!(capture().len(), 284);
+    t.store.lock().unwrap().lose_reply = true;
+    assert_eq!(queue.next(&db, &d, false).unwrap(), Outcome::Uploaded(256));
+    assert_eq!(queue.next(&db, &d, false).unwrap(), Outcome::Uploaded(28));
+    assert_eq!(capture().len(), 0);
+    assert_eq!(t.store.lock().unwrap().writes, before + 3);
 }

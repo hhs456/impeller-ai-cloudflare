@@ -141,3 +141,64 @@ pub(super) fn send_active(
     worker.progress.item(None);
     Ok(sent)
 }
+
+pub(super) fn drive_upload(
+    store: &LocalStore,
+    worker: &Worker,
+    dataset: &str,
+    primary: bool,
+    capacity: u64,
+) -> Result<usize, &'static str> {
+    let files = store.active_files()?;
+    if files.is_empty() {
+        return Ok(0);
+    }
+    let p = &worker.progress;
+    let error = |_| if p.stopped() { "cancelled" } else { "drive" };
+    p.phase("核對雲端附件清單", None, true).map_err(error)?;
+    let index = worker
+        .drive
+        .as_ref()
+        .ok_or("scope")?
+        .upload_index(dataset)
+        .map_err(error)?;
+    let required = files
+        .iter()
+        .filter(|f| !index.contains(&f.key()))
+        .try_fold(0u64, |n, f| n.checked_add(f.size).ok_or("capacity"))?;
+    if required > capacity {
+        return Err("capacity");
+    }
+    let mut sent = 0;
+    for (i, file) in files.iter().enumerate() {
+        let key = file.key();
+        let exists = index.contains(&key);
+        p.phase(
+            if exists {
+                "驗證雲端附件"
+            } else {
+                "上傳並驗證附件"
+            },
+            None,
+            true,
+        )
+        .map_err(error)?;
+        p.item(Some((i, files.len(), file.name.clone())));
+        let bytes = store.transfer_file(file, None).map_err(|_| "missingFile")?;
+        if index
+            .transfer(&key, (!exists).then_some(bytes.as_slice()))
+            .map_err(error)?
+            != bytes
+        {
+            return Err("invalid");
+        }
+        if !exists {
+            sent += 1
+        }
+        if primary && file.state == "local" {
+            store.file_done(file)?;
+        }
+    }
+    p.item(None);
+    Ok(sent)
+}
