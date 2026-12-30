@@ -124,6 +124,7 @@ impl Mock {
     }
     fn worker(&self) -> worker::Worker {
         worker::Worker {
+            drive:None,
             origin: reqwest::Url::parse(&self.origin).unwrap(),
             client: reqwest::Client::builder()
                 .no_proxy()
@@ -383,4 +384,29 @@ fn sync_folder_mixed_reopen_retry_switch() {
     assert!(archive.exists());
     drop(db);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn sync_folder_shared_writer_contract() {
+    use crate::local_db::sync_provider::{Commit, check_competing_writers};
+    let dir = std::env::temp_dir().join(format!("impeller-contract-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    let client = || {
+        Mock {
+            origin: folder::enroll(&dir, "ds").unwrap(),
+            secret: String::new(),
+            requests: Arc::new(AtomicUsize::new(0)),
+        }
+        .worker()
+    };
+    let (left, right) = (client(), client());
+    check_competing_writers(&left, &right, |head, bytes| {
+        assert!(matches!(
+            left.commit("ds", Some(head), "lost", bytes),
+            Ok(Commit::Accepted { .. })
+        ));
+    });
+    std::fs::remove_file(dir.join("Impeller.sync")).unwrap();
+    std::fs::remove_dir(dir).unwrap();
 }

@@ -81,6 +81,7 @@ repositories {
 
 dependencies {
     // Match rustls-platform-verifier-android in Cargo.lock.
+    implementation("com.google.android.gms:play-services-auth:22.0.0")
     implementation("org.rustls:rustls-platform-verifier:0.2.0")
     implementation("androidx.webkit:webkit:1.14.0")
     implementation("androidx.appcompat:appcompat:1.7.1")

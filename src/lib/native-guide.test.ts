@@ -96,3 +96,16 @@ it("本機資料夾同步只有平台指引，無自動執行工具", () => {
   expect(op?.Android).toContain("尚未開放");
   expect(mode("sync.folder")).toBe("僅能引導");
 });
+
+it("個人雲端僅引導並說明平台限制", () => {
+  for (const query of ["Google Drive 能做什麼", "OneDrive 怎麼同步", "幫我登入 Google 雲端硬碟"]) {
+    const op = nativeGuide(query, state).operations.find(o => o.id === "sync.drive");
+    expect(op?.mode).toBe("僅能引導");
+    expect(op?.Windows).toContain("配對碼");
+    expect(op?.Android).toContain("灰色選項目前不可用");
+    expect(op?.Android).toContain("Google Play 服務");
+    expect(op?.Android).toContain("選錯會停止");
+    expect(op?.Windows).toContain("OneDrive 暫未開放");
+    expect(op?.Android).toContain("請勿傳送");
+  }
+});

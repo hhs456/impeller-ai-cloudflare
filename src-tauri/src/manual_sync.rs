@@ -63,6 +63,7 @@ fn validate_dataset(dataset: &str) -> Result<(), &'static str> {
 fn validate(origin: &str, dataset: &str, token: &str) -> Result<reqwest::Url, &'static str> {
     let url = reqwest::Url::parse(origin).map_err(|_| "configuration")?;
     validate_dataset(dataset)?;
+    if token.is_empty() && crate::local_db::personal_drive::oauth::personal(origin) {return Ok(url)}
     if cfg!(windows) && url.scheme() == "file" && token.is_empty()
         && url.fragment().is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
     {
@@ -130,7 +131,7 @@ pub(crate) async fn manual_sync(
     }
     let ids = connection_ids.ok_or("configuration")?;
     let targets = store.upload_targets(&store.sync_identity()?, &ids)?;
-    if targets.iter().any(|s| !matches!(s.provider.as_str(),"cloudflare"|"folder")) {
+    if targets.iter().any(|s| !matches!(s.provider.as_str(),"cloudflare"|"folder"|"google"|"onedrive")) {
         return Err("scope");
     }
     if targets.len() == 1 {
@@ -256,7 +257,7 @@ async fn run_site(
                     && c.primary == primary
                     && c.endpoint == origin
                     && c.dataset == dataset
-                    && matches!(c.provider.as_str(),"cloudflare"|"folder")
+                    && matches!(c.provider.as_str(),"cloudflare"|"folder"|"google"|"onedrive")
                     && (!sending || c.selected)
             })
             .ok_or("scope")
@@ -300,7 +301,8 @@ async fn run_site(
     } else {
         format!("伺服器 {origin}")
     };
-    let warning = if folder {
+    let personal = crate::local_db::personal_drive::oauth::personal(&origin);
+    let warning = if personal {"個人雲端內容未加密，使用帳號配額。整併只會新增副本，保留原物件。"} else if folder {
         "封存未加密。請確認資料夾位置與存取權限。"
     } else {
         "服務端可讀取同步內容。僅確認您信任的伺服器。"
@@ -321,9 +323,11 @@ async fn run_site(
     };
     let limit = store.storage_limit()?;
     let revision = store.policy_revision()?;
-    let pending_policy = !folder && primary && store.policy_pending(limit)?;
+    let pending_policy = !folder && !personal && primary && store.policy_pending(limit)?;
     let pending = store.pending_files()?;
-    let files = if upload && (store.sync_connections()?.len() > 1 || !primary) {
+    let files = if personal && upload {
+        "將檢查附件，保留雲端歷史副本。單一物件上限 5 MiB。\n".to_owned()
+    } else if upload && (store.sync_connections()?.len() > 1 || !primary) {
         if folder {
             "將檢查所有有效附件並補傳缺件。\n".to_owned()
         } else {
@@ -359,6 +363,8 @@ async fn run_site(
     } else if let Some(token) = &compact_token {
         let verb = if token.is_empty() {
             "連線預覽可整併的同步包，不會修改該站。"
+        } else if personal {
+            "建立並驗證額外壓縮副本？保留所有原件，增加雲端用量。"
         } else {
             "確認整併同步包並發布到該站，驗證完整後刪除原始物件。此操作保留原同步紀錄。"
         };
@@ -401,6 +407,9 @@ async fn run_site(
                 .head(&dataset)
                 .map_err(|_| progress.error())?
                 .ok_or("invalid")?;
+            if provider.drive.is_some() {
+                if provider.window(&dataset,None,true,&head).map_err(|_|"drive")?.is_some_and(|w|w.checkpoint.is_some()){return Ok(json!({"kind":"current"}))}
+            } else {
             let info = provider
                 .request("window", &dataset, None, None)
                 .map_err(|_| progress.error())?
@@ -411,6 +420,7 @@ async fn run_site(
             }
             if plan["baseline"] == head {
                 return Ok(json!({"kind":"current"}));
+            }
             }
             let data = download::build_checkpoint(&provider, &dataset, &head).map_err(status)?;
             use crate::local_db::sync_provider::Objects;
@@ -485,7 +495,7 @@ fn transfer_site(
     };
     let mut file_summary = String::new();
     let legacy = provider.probe(&dataset, Some((store, &site_id)))?;
-    let multi = store.sync_connections()?.len() > 1 || !primary;
+    let multi = provider.drive.is_some() || store.sync_connections()?.len() > 1 || !primary;
     if legacy && multi && upload {
         return Err("upgrade");
     }
@@ -545,7 +555,7 @@ fn transfer_site(
     let folder = provider.origin.scheme() == "file";
     let mut finish = || -> Result<Value, &'static str> {
         if upload && !legacy {
-            let capacity = if folder {
+            let capacity = if let Some(d)=&provider.drive {d.remaining()?} else if folder {
                 folder::available(&provider.origin)?
             } else {
                 if primary && store.storage_limit()? != limit {
@@ -618,7 +628,7 @@ fn transfer_site(
             ("downloaded", received)
         };
         if upload && primary && !legacy {
-            attachments::clean(store, &provider, &dataset)?;
+            if provider.drive.is_none(){attachments::clean(store, &provider, &dataset)?;}
             if received > 0 && store.pending_files()?.iter().any(|f| f.state == "missing") {
                 file_summary.push_str("雲端附件尚未下載，請使用手動下載取得檔案。");
             }
@@ -643,7 +653,7 @@ fn transfer_site(
             String::new()
         };
         summary.push_str(&file_summary);
-        if !folder && !legacy && !progress.stopped() && (upload || count > 0 || !summary.is_empty()) {
+        if provider.drive.is_none() && !folder && !legacy && !progress.stopped() && (upload || count > 0 || !summary.is_empty()) {
             if let Ok(usage) = provider.usage(&dataset) {
                 if primary {
                     let _ = store.cache_capacity(&usage);

@@ -22,7 +22,14 @@ pub(super) fn compact(
     if !token.is_empty() && previous != Some((site.into(), worker.acceleration, token.into())) {
         return Err("stalePack");
     }
-    let result: Value = if worker.acceleration {
+    let result: Value = if let Some(d)=&worker.drive {
+        match d.preview(dataset).map_err(|_|"drive")? {
+            None if token.is_empty()=>json!({"count":0,"before":0,"after":0}),
+            Some((proof,c)) if token.is_empty()=>json!({"count":c.entries.len(),"token":proof,"before":c.before,"after":c.after}),
+            Some((proof,c)) if token==proof=>{d.archive(dataset,token).map_err(|_|"drive")?;json!({"count":c.entries.len(),"before":c.before,"after":c.after,"copyOnly":true})},
+            _=>return Err("stalePack"),
+        }
+    } else if worker.acceleration {
         let bytes = worker
             .request(
                 "compact",
@@ -133,6 +140,7 @@ fn sync_local_pack_lost_response_and_mode_switch() {
     use std::io::{BufRead, BufReader, Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let mut worker = Worker {
+        drive:None,
         origin: reqwest::Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap(),
         client: reqwest::Client::builder()
             .no_proxy()

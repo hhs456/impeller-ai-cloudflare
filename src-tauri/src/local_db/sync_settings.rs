@@ -154,7 +154,7 @@ impl LocalStore {
         let db = self.connection.lock().map_err(|_| "busy")?;
         let raw:String=db.query_row("SELECT config FROM sync_cloud JOIN sync_connections USING(connection_id)
           JOIN sync_bindings USING(connection_id) WHERE connection_id=? AND authorized=1 AND account=endpoint
-          AND provider IN ('cloudflare','folder') AND endpoint=json_extract(config,'$.origin') AND dataset=json_extract(config,'$.dataset')",
+          AND provider IN ('cloudflare','folder','onedrive','google') AND endpoint=json_extract(config,'$.origin') AND dataset=json_extract(config,'$.dataset')",
           [id],|r|r.get(0)).map_err(|_|"scope")?;
         serde_json::from_str(&raw).map_err(|_| "storage")
     }
@@ -164,7 +164,7 @@ impl LocalStore {
     pub(crate) fn forget_unused(&self, id: &str, primary: bool) -> Result<(), &'static str> {
         let mut lock = self.connection.lock().map_err(|_| "busy")?;
         let db = lock.transaction().map_err(|_| "storage")?;
-        let changed=db.execute("DELETE FROM sync_connections AS c WHERE connection_id=? AND provider IN ('cloudflare','folder') AND is_primary=?
+        let changed=db.execute("DELETE FROM sync_connections AS c WHERE connection_id=? AND provider IN ('cloudflare','folder','onedrive','google') AND is_primary=?
           AND NOT EXISTS(SELECT 1 FROM sync_progress WHERE dataset_id=c.dataset AND endpoint_id=c.endpoint)
           AND NOT EXISTS(SELECT 1 FROM sync_pending WHERE dataset_id=c.dataset AND endpoint_id=c.endpoint)
           AND NOT EXISTS(SELECT 1 FROM sync_processed WHERE dataset_id=c.dataset AND endpoint_id=c.endpoint)
@@ -226,7 +226,15 @@ impl LocalStore {
             .unwrap_or_else(|| super::new_id("connection"));
         let value = serde_json::to_string(config).map_err(|_| "storage")?;
         let folder = config.origin.starts_with("file:");
-        let provider = if folder { "folder" } else { "cloudflare" };
+        let provider = if folder {
+            "folder"
+        } else if config.origin.starts_with("onedrive:") {
+            "onedrive"
+        } else if config.origin.starts_with("google:") {
+            "google"
+        } else {
+            "cloudflare"
+        };
         if folder {
             let url = reqwest::Url::parse(&config.origin).map_err(|_| "configuration")?;
             let location = url.fragment().ok_or("location")?;
@@ -246,7 +254,7 @@ impl LocalStore {
         }else{
             db.execute("INSERT INTO sync_connections(connection_id,dataset,endpoint,name,provider,is_primary)
             SELECT ?1,?2,?3,?4,?5,NOT EXISTS(SELECT 1 FROM sync_connections)
-            WHERE NOT EXISTS(SELECT 1 FROM sync_connections WHERE dataset<>?2 OR endpoint=?3 OR provider NOT IN ('cloudflare','folder'))",args)
+            WHERE NOT EXISTS(SELECT 1 FROM sync_connections WHERE dataset<>?2 OR endpoint=?3 OR provider NOT IN ('cloudflare','folder','onedrive','google'))",args)
         }.map_err(|_|"storage")?;
         if changed != 1 {
             return Err("scope");
@@ -423,5 +431,47 @@ fn sync_cloud_m2_reopen_and_no_primary() {
     assert!(db.sync_settings().unwrap().is_none());
     assert!(!db.sync_connections().unwrap()[0].primary);
     drop(db);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn sync_drive_multiple_connections_reopen() {
+    let path = std::env::temp_dir().join(format!("drive-{}.sqlite", uuid::Uuid::new_v4()));
+    {
+        let db = LocalStore::open(&path).unwrap();
+        let dataset = db.sync_identity().unwrap();
+        for service in ["onedrive", "google", "https"] {
+            let origin = if service == "https" {
+                "https://test.invalid".into()
+            } else {
+                format!("{service}:{}", "a".repeat(64))
+            };
+            let c = SyncSettings {
+                origin,
+                dataset: dataset.clone(),
+                vectors: false,
+                acceleration: false,
+                last_sync: None,
+            };
+            db.save_cloud(None, service, &c).unwrap();
+            assert!(db.save_cloud(None, service, &c).is_err());
+        }
+    }
+    {
+        let db = LocalStore::open(&path).unwrap();
+        let sites = db.sync_connections().unwrap();
+        assert_eq!(sites.len(), 3);
+        for s in sites {
+            assert_eq!(s.primary, s.provider == "onedrive");
+            assert_eq!(
+                db.cloud_config(&s.connection_id).unwrap().origin,
+                s.endpoint
+            );
+            if s.provider == "google" {
+                db.forget_unused(&s.connection_id, false).unwrap();
+            }
+        }
+        assert_eq!(db.sync_connections().unwrap().len(), 2);
+    }
     std::fs::remove_file(path).unwrap();
 }

@@ -4,12 +4,14 @@ use crate::local_db::semantic::cache;
 use crate::local_db::sync_provider::Vectors as Remote;
 impl Remote for Worker {
     fn check(&self, dataset: &str, keys: &[&str]) -> Result<Option<Vec<bool>>, ()> {
+        if let Some(d)=&self.drive {self.progress.phase("個人雲端同步",None,true)?;return d.check(dataset,keys).map_err(|_|self.progress.fail("drive"))}
         let body = serde_json::to_vec(keys).map_err(|_| ())?;
         self.request("vectors/check", dataset, None, Some((&body, None)))?
             .map(|data| serde_json::from_slice(&data).map_err(|_| ()))
             .transpose()
     }
     fn object(&self, dataset: &str, key: &str, bytes: Option<&[u8]>) -> Result<Vec<u8>, ()> {
+        if let Some(d)=&self.drive {self.progress.phase("個人雲端同步",None,true)?;return d.object(dataset,key,bytes).map_err(|_|self.progress.fail("drive"))}
         self.request(
             "vectors/object",
             dataset,

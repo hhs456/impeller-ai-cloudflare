@@ -75,6 +75,9 @@ pub(crate) mod sync_bundle;
 #[allow(dead_code)]
 #[path = "sync_provider.rs"]
 pub(crate) mod sync_provider;
+#[allow(dead_code)]
+#[path = "personal_drive/mod.rs"]
+pub(crate) mod personal_drive;
 #[path = "sync_outbox.rs"]
 mod sync_outbox;
 #[allow(dead_code)]

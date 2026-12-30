@@ -15,7 +15,12 @@ pub(crate) fn sync_connections(
     store
         .sync_connections()?
         .into_iter()
-        .filter(|s| matches!(s.provider.as_str(), "cloudflare" | "folder"))
+        .filter(|s| {
+            matches!(
+                s.provider.as_str(),
+                "cloudflare" | "folder" | "google" | "onedrive"
+            )
+        })
         .map(|site| {
             let mut value = serde_json::json!(site);
             value["config"] = serde_json::json!(store.cloud_config(&site.connection_id)?);
@@ -26,7 +31,7 @@ pub(crate) fn sync_connections(
         .collect()
 }
 
-fn invalidate() -> Result<(), &'static str> {
+pub(crate) fn invalidate() -> Result<(), &'static str> {
     super::invalidate_preview()?;
     super::REVIEW.lock().map_err(|_| "busy")?.take();
     Ok(())
@@ -183,7 +188,7 @@ impl manager::Site for Worker {
         Ok((endpoint, endpoint))
     }
     fn ready(&self) -> bool {
-        self.origin.scheme() == "file" || !self.token.is_empty()
+        self.drive.is_some() || self.origin.scheme() == "file" || !self.token.is_empty()
     }
 }
 
@@ -193,7 +198,8 @@ pub(super) fn open(
     progress: std::sync::Arc<Progress>,
     revision: u64,
 ) -> Result<Worker, &'static str> {
-    let folder = config.origin.starts_with("file:");
+    let drive = crate::local_db::personal_drive::oauth::resume_site(app, config)?;
+    let folder = drive.is_some() || config.origin.starts_with("file:");
     let token = if folder {
         String::new()
     } else {
@@ -215,6 +221,7 @@ pub(super) fn open(
         .build()
         .map_err(|_| "transport")?;
     Ok(Worker {
+        drive,
         token,
         origin,
         client,
@@ -240,7 +247,10 @@ pub(crate) async fn manage_cloud(
         .iter()
         .find(|s| {
             s.connection_id == connection_id
-                && matches!(s.provider.as_str(), "cloudflare" | "folder")
+                && matches!(
+                    s.provider.as_str(),
+                    "cloudflare" | "folder" | "google" | "onedrive"
+                )
         })
         .ok_or("scope")?;
     let label = match action.as_str() {
@@ -280,6 +290,10 @@ pub(crate) async fn manage_cloud(
                 store.forget_unused(&connection_id, action == "forget")?;
             } else {
                 manager::remove(&store, &connection_id).map_err(status)?;
+            }
+            if crate::local_db::personal_drive::oauth::personal(&config.origin) {
+                crate::local_db::personal_drive::oauth::forget(app.clone(), &config)?;
+                return Ok(None);
             }
             if config.origin.starts_with("file:") {
                 return Ok(None);
@@ -360,4 +374,107 @@ pub(crate) async fn manage_cloud(
     .await
     .map_err(|_| "storage")??;
     Ok("已變更主站設定".into())
+}
+
+#[tauri::command]
+pub(crate) fn drive_options() -> Vec<&'static str> {
+    crate::local_db::personal_drive::oauth::options()
+}
+
+#[tauri::command]
+pub(crate) async fn connect_drive(
+    window: WebviewWindow,
+    service: String,
+    connection_id: Option<String>,
+    name: String,
+    dataset: String,
+    vectors: bool,
+    create: bool,
+    code: String,
+) -> Result<(String, String), &'static str> {
+    use crate::local_db::personal_drive::oauth;
+    let _active = ACTIVE.try_lock().map_err(|_| "busy")?;
+    let _gate = GATE.operation()?;
+    super::validate_dataset(&dataset)?;
+    if !oauth::options().contains(&service.as_str())
+        || name.len() > 512
+        || name.chars().any(char::is_control)
+        || code.len() > 200
+        || !code
+            .bytes()
+            .all(|v| v.is_ascii_alphanumeric() || matches!(v, b'-' | b'_'))
+        || (create && (connection_id.is_some() || !code.is_empty()))
+    {
+        return Err("configuration");
+    }
+    let app = window.app_handle().clone();
+    let store = app.state::<LocalStore>();
+    store.require_remote_access()?;
+    let sites = store.sync_connections()?;
+    if sites.iter().any(|s| s.dataset != dataset) {
+        return Err("duplicate");
+    }
+    let prior = connection_id
+        .as_ref()
+        .map(|id| {
+            sites
+                .iter()
+                .find(|s| s.connection_id == *id && s.provider == service)
+                .ok_or("scope")
+        })
+        .transpose()?;
+    let action = if create {
+        "允許在查無資料時建立。請確定只有此裝置負責首次建立。"
+    } else {
+        "僅連接已有資料集。"
+    };
+    let label = if name.trim().is_empty() {
+        &service
+    } else {
+        name.trim()
+    };
+    let sharing = if vectors {
+        "包含語意向量"
+    } else {
+        "不含語意向量"
+    };
+    let message = format!(
+        "登入 {service} 並儲存連線 {label}？\n資料集 {dataset}\n{action}\n將讀取版本鏈，保留本機登入憑證。手動同步{sharing}，內容未加密。"
+    );
+    if !backup_preview::confirm_sync(window.clone(), message).await? {
+        return Err("cancelled");
+    }
+    let (endpoint, marker) = oauth::login(
+        window,
+        service.clone(),
+        dataset.clone(),
+        create,
+        code,
+        prior.map(|s| s.endpoint.clone()),
+    )
+    .await?;
+    if sites
+        .iter()
+        .any(|s| s.endpoint == endpoint && Some(&s.connection_id) != connection_id.as_ref())
+    {
+        return Err("duplicate");
+    }
+    let last_sync = connection_id
+        .as_deref()
+        .map(|id| store.cloud_config(id))
+        .transpose()?
+        .and_then(|s| s.last_sync);
+    invalidate()?;
+    store.save_cloud(
+        connection_id.as_deref(),
+        label,
+        &SyncSettings {
+            origin: endpoint.clone(),
+            dataset,
+            acceleration: false,
+            vectors,
+            last_sync,
+        },
+    )?;
+    Ok((endpoint, marker))
 }

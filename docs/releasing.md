@@ -14,6 +14,8 @@
 | `npm run release:dry -- 0.3.3` | 檢查本機版本、標籤、說明、常見敏感資訊及 Android 工具，列出待整理數量。不連線、不改版、不建置 |
 | `npm run release -- 0.3.3` | 實際提交、推送並公開 GitHub 預發布版。僅在取得授權後執行 |
 
+正式版須另有明確授權，使用 npm run release:dry -- 0.4.0 --stable 預檢後，以 npm run release -- 0.4.0 --stable 發布並標記為最新版本。省略 --stable 時仍為預發布。
+
 以上版本為範例。打包沿用目前版號，結果放在 src-tauri/target/releases/版本-隨機碼/，包含 SHA256SUMS.txt 和建置日誌。Windows 安裝程式未簽章。Android 僅使用名稱結尾為 arm64-test.apk 的成品。不要上傳日誌、未簽章 APK 或整個目錄。
 
 ## 發布順序

@@ -1,3 +1,4 @@
+import { desktopOAuth } from "./desktop-oauth.mjs";
 import { execFileSync } from "node:child_process";
 import { openSync, closeSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -25,7 +26,8 @@ const gh = (...args) => get("gh",...args,"--repo",repo);
 function logged(log,cmd,...args) {
   const fd = openSync(log,"w");
   try {
-    execFileSync(cmd,args,{...options,stdio:["ignore",fd,fd]});
+    const childEnv = cmd === process.execPath && args[0] === cli && args[1] === "build" ? desktopOAuth(env) : env;
+    execFileSync(cmd,args,{...options,env:childEnv,stdio:["ignore",fd,fd]});
     console.log("通過",log);
   } catch {
     throw new Error("執行失敗，請檢查本機日誌 " + log);
@@ -135,7 +137,7 @@ function checkOrigin(tag,head) {
   check(get("gh","repo","view",repo,"--json","viewerPermission","--jq",".viewerPermission").match(/^(ADMIN|MAINTAIN|WRITE)$/),"GitHub 缺少寫入權限");
 }
 
-function release(mode, version, sources) {
+function release(mode, version, sources, stable) {
   check(version, "請指定版本，例如 npm run release:dry -- 0.3.3");
   const change = plan(sources,version);
   const tag = "v"+version;
@@ -147,7 +149,7 @@ function release(mode, version, sources) {
   const body = notesFor(read(notes),change.newCode);
   const dirty = inspect(base,notes);
   console.log(base,"→",tag,"Android",change.code,"→",change.newCode,
-    "\n說明",notes,"\nWindows x64、Android arm64、SHA256SUMS.txt → GitHub 預發布版");
+    "\n說明",notes,"\nWindows x64、Android arm64、SHA256SUMS.txt → GitHub",stable ? "正式版" : "預發布版");
   if (mode === "dry") {
     androidEnv();
     console.log("待整理檔案",dirty,"個。僅檢查本機計畫，未改版、建置、連線或發布。");
@@ -190,24 +192,25 @@ function release(mode, version, sources) {
   const {dir,assets}=built;
   const verifiedNotes = join(dir,"notes.md");
   check(read(verifiedNotes)===body,"說明檔內容已變更");
-  gh("release","create",tag,...assets,"--verify-tag","--draft","--prerelease",
+  gh("release","create",tag,...assets,"--verify-tag","--draft",...(stable ? [] : ["--prerelease"]),
     "--title","Impeller AI "+tag,"--notes-file",verifiedNotes);
   const downloaded=mkdtempSync(join(dir,"verified-"));
   gh("release","download",tag,"--dir",downloaded);
   for (const file of assets) check(sha(file)===sha(join(downloaded,basename(file))),"GitHub 資產雜湊不符，保留草稿");
-  const draft = JSON.parse(gh("release","view",tag,"--json","isDraft,assets,body"));
-  check(draft.isDraft && draft.assets.length===assets.length &&
+  const draft = JSON.parse(gh("release","view",tag,"--json","isDraft,isPrerelease,assets,body"));
+  check(draft.isDraft && draft.isPrerelease === !stable && draft.assets.length===assets.length &&
     draft.body.replaceAll("\r\n","\n").trim()===body.replaceAll("\r\n","\n").trim(),"草稿內容不符，未公開");
-  gh("release","edit",tag,"--draft=false","--prerelease");
+  gh("release","edit",tag,"--draft=false",...(stable ? ["--prerelease=false","--latest"] : ["--prerelease"]));
   const published=JSON.parse(gh("release","view",tag,"--json","url,isDraft,isPrerelease,assets"));
-  check(!published.isDraft && published.isPrerelease && published.assets.length===assets.length,"請核對遠端發布狀態");
+  check(!published.isDraft && published.isPrerelease === !stable && published.assets.length===assets.length,"請核對遠端發布狀態");
   console.log("發布完成",published.url);
 }
 
 function main([mode,version,...extra]) {
-  check(!extra.length,"多餘的參數");
+  const stable = ["dry","publish"].includes(mode) && extra.length === 1 && extra[0] === "--stable";
+  check(stable || !extra.length,"多餘的參數");
   const sources = Object.fromEntries(files.map(f=>[f,read(f)]));
-  if (mode==="dry" || mode==="publish") return release(mode,version,sources);
+  if (mode==="dry" || mode==="publish") return release(mode,version,sources,stable);
   check((!version || mode==="check") && ["windows","android","all","check"].includes(mode),"未知的打包指令");
   const change = plan(sources);
   if (mode==="check") {

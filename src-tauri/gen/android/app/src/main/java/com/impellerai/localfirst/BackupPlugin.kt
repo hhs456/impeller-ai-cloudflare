@@ -35,6 +35,50 @@ class BackupPlugin(private val host: Activity) : Plugin(host) {
     }
   }
 
+  companion object {
+    private var pendingDrive: Invoke? = null
+    private var expectedState: String? = null
+
+    fun receiveDrive(uri: Uri?) {
+      val invoke = pendingDrive ?: return
+      if (uri == null || uri.host != "com.impellerai.localfirst" ||
+          uri.getQueryParameter("state") != expectedState) return
+      pendingDrive = null
+      expectedState = null
+      invoke.resolveObject(uri.toString())
+    }
+  }
+
+  @Command
+  fun driveLogin(invoke: Invoke) {
+    host.runOnUiThread {
+      try {
+        val url = Uri.parse(invoke.getArgs().getString("url"))
+        require(url.scheme == "https" && url.host == "login.microsoftonline.com" && pendingDrive == null)
+        expectedState = requireNotNull(url.getQueryParameter("state"))
+        pendingDrive = invoke
+        host.startActivity(Intent(Intent.ACTION_VIEW, url).addCategory(Intent.CATEGORY_BROWSABLE))
+        android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+          if (pendingDrive === invoke) {
+            pendingDrive = null
+            expectedState = null
+            invoke.resolveObject("timeout")
+          }
+        }, 300000L)
+      } catch (_: Exception) {
+        if (pendingDrive === invoke) pendingDrive = null
+        invoke.resolveObject("failed")
+      }
+    }
+  }
+
+  @Command
+  fun googleDriveAccess(invoke: Invoke) {
+    host.runOnUiThread {
+      (host as? MainActivity)?.googleDrive?.start(invoke) ?: invoke.resolveObject("failed")
+    }
+  }
+
   private var restoreDialog: AlertDialog? = null
 
   override fun onPause(activity: AppCompatActivity) {

@@ -6,6 +6,12 @@ export const loadCloudSites = () => invoke<CloudSite[]>("sync_connections");
 export const loadSyncSettings = () => invoke<SyncConfig | null>("load_sync_settings");
 
 export const errors: Record<string, string> = {
+  googleAccount: "選到其他 Google 帳號，已停止操作。請重試並選擇此連線原本的帳號。",
+  googleAuth: "Google 授權或帳號核對失敗。請檢查網路、Google Play 服務、授權及此版本的套件簽章。",
+  driveConfig: "此版本尚未設定平台登入，請使用已配置的版本。",
+  drive: "無法核對雲端內容。請檢查帳號、資料集、容量及網路，勿重建或刪除舊資料。",
+  pair: "查無相符的 Google 配對資料。請核對首台配對碼、帳號與資料集，勿同時建立。",
+  callback: "未收到有效的瀏覽器登入回呼，請重新登入。",
   folder: "無法讀寫 Impeller.sync。請檢查原磁碟、目錄權限、可用空間與資料集。請勿刪除或替換封存。",
   used: "此站已有同步紀錄。請先完成同步，再預覽切換或停用主站。",
   alias: "此遠端位置已綁定另一條連線，已停止傳輸。請核對資料夾或 Worker 與儲存桶。",

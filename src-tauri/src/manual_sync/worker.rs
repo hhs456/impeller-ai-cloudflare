@@ -35,6 +35,7 @@ impl futures_core::Stream for Upload {
     }
 }
 pub(super) struct Worker {
+    pub drive: Option<crate::local_db::personal_drive::oauth::Site>,
     pub progress: Arc<Progress>,
     pub upload: bool,
     pub acceleration: bool,
@@ -50,6 +51,7 @@ impl Worker {
         self.probe(dataset,None)
     }
     pub(super) fn probe(&self, dataset:&str, binding:Option<(&super::LocalStore,&str)>)->Result<bool,&'static str>{
+        if let Some(d)=&self.drive {d.head(dataset).map_err(|_|"drive")?;return Ok(false)}
         let bytes = self
             .request("head", dataset, None, None)
             .map_err(|_| self.progress.error())?
@@ -96,6 +98,7 @@ impl Worker {
         id: Option<&str>,
         body: Option<(&[u8], Option<&str>)>,
     ) -> Result<Option<Vec<u8>>, ()> {
+        if self.drive.is_some(){return Err(())}
         let p = &self.progress;
         let vector = path == "vectors/object";
         let attachment = path == "files/object";
@@ -309,6 +312,7 @@ impl Worker {
 impl Provider for Worker {
     type Error = ();
     fn window(&self,dataset:&str,base:Option<&str>,empty:bool,head:&str)->Result<Option<crate::local_db::sync_provider::Window>,()>{
+        if let Some(d)=&self.drive {self.progress.phase("個人雲端同步",None,true)?;return d.window(dataset,base,empty,head).map_err(|_|self.progress.fail("drive"))}
         let path=if empty{"window"}else{"window-all"};
         let Some(bytes)=self.request(path,dataset,base,None)? else{return Ok(None)};
         let v:serde_json::Value=serde_json::from_slice(&bytes).map_err(|_|())?;
@@ -321,12 +325,15 @@ impl Provider for Worker {
         Ok(Some(crate::local_db::sync_provider::Window{through,checkpoint}))
     }
     fn before_apply(&self) -> Result<(), ()> {
+        if let Some(d)=&self.drive {d.before_apply().map_err(|_|self.progress.fail("drive"))?;}
         self.progress.phase("套用本機資料", None, false)
     }
     fn head(&self, dataset: &str) -> Result<Option<String>, ()> {
+        if let Some(d)=&self.drive {self.progress.phase("個人雲端同步",None,true)?;return d.head(dataset).map_err(|_|self.progress.fail("drive"))}
         self.cursor("head", dataset, None)
     }
     fn fetch(&self, dataset: &str, cursor: &str) -> Result<Vec<u8>, ()> {
+        if let Some(d)=&self.drive {self.progress.phase("個人雲端同步",None,true)?;return d.fetch(dataset,cursor).map_err(|_|self.progress.fail("drive"))}
         self.request(if self.acceleration {"fetch"} else {"raw"}, dataset, Some(cursor), None)?
             .ok_or(())
     }
@@ -337,6 +344,7 @@ impl Provider for Worker {
         id: &str,
         data: &[u8],
     ) -> Result<Commit, ()> {
+        if let Some(d)=&self.drive {self.progress.phase("個人雲端同步",None,false)?;return d.commit(dataset,parent,id,data).map_err(|_|self.progress.fail("drive"))}
         let Some(bytes) = self.request("commit", dataset, Some(id), Some((data, parent)))? else {
             return Ok(Commit::StaleHead);
         };
@@ -347,6 +355,7 @@ impl Provider for Worker {
         Ok(Commit::Accepted { cursor: id.into() })
     }
     fn receipt(&self, dataset: &str, id: &str) -> Result<Receipt, ()> {
+        if let Some(d)=&self.drive {self.progress.phase("個人雲端同步",None,false)?;return d.receipt(dataset,id).map_err(|_|self.progress.fail("drive"))}
         match self.cursor("receipt", dataset, Some(id))? {
             Some(cursor) if cursor == id => Ok(Receipt::Committed { cursor }),
             None => Ok(Receipt::Unconfirmed),
@@ -379,6 +388,7 @@ mod tests {
             }
         });
         Worker {
+            drive:None,
             origin,
             token: "synthetic".into(),
             upload: true,
@@ -413,13 +423,16 @@ mod tests {
 
 impl crate::local_db::sync_provider::Objects for Worker {
     fn has_file(&self,dataset:&str,key:&str)->Result<bool,()>{
+        if let Some(d)=&self.drive {self.progress.phase("個人雲端同步",None,true)?;return d.has_file(dataset,key).map_err(|_|self.progress.fail("drive"))}
         let raw=self.request("files/check",dataset,Some(key),None)?.ok_or(())?;
         serde_json::from_slice::<serde_json::Value>(&raw).map_err(|_|())?["present"].as_bool().ok_or(())
     }
     fn file(&self,dataset:&str,key:&str,bytes:Option<&[u8]>)->Result<Vec<u8>,()>{
+        if let Some(d)=&self.drive {self.progress.phase("個人雲端同步",None,true)?;return d.file(dataset,key,bytes).map_err(|_|self.progress.fail("drive"))}
         self.request("files/object",dataset,Some(key),bytes.map(|b|(b,None)))?.ok_or(())
     }
     fn publish_checkpoint(&self,dataset:&str,head:&str,data:&[u8])->Result<(),()>{
+        if let Some(d)=&self.drive {self.progress.phase("個人雲端同步",None,true)?;return d.publish_checkpoint(dataset,head,data).map_err(|_|self.progress.fail("drive"))}
         let reply=self.request("checkpoint",dataset,Some(head),Some((data,None)))?.ok_or(())?;
         let ack:serde_json::Value=serde_json::from_slice(&reply).map_err(|_|())?;
         if ack["cursor"]!=head || ack["hash"]!=format!("{:x}",Sha256::digest(data)){return Err(())}

@@ -7,7 +7,16 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 
 class MainActivity : TauriActivity() {
+  internal val googleDrive = GoogleDriveAuthorization(this)
   private external fun initTls(context: android.content.Context)
+
+  override fun onNewIntent(intent: android.content.Intent) {
+    if (intent.data?.scheme == "msauth") {
+      BackupPlugin.receiveDrive(intent.data)
+      return
+    }
+    super.onNewIntent(intent)
+  }
 
   override fun onCreate(savedInstanceState: Bundle?) {
     // Load the same library as Wry before its startup callbacks can issue HTTPS requests.

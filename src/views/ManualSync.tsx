@@ -63,6 +63,7 @@ export function ManualSync({ app, close, upload }: { upload: boolean; app: AppCo
     window.location.reload();
   }
 
+  const personal=target?.provider==="google" || target?.provider==="onedrive";
   const [compactToken,setCompactToken]=useState("");
   async function checkpoint() {
     const operationId=crypto.randomUUID();
@@ -85,7 +86,7 @@ export function ManualSync({ app, close, upload }: { upload: boolean; app: AppCo
       if (result.kind==="cancelled") { setMessage("已取消。"); return; }
       if (!result.count || result.after>=result.before) { setMessage("本批沒有可節省空間的同步包。"); return; }
       if (!token) setCompactToken(result.token);
-      setMessage((token?"已整併 ":"可整併 ")+result.count+" 個同步包，約 "+result.before.toLocaleString()+" → "+result.after.toLocaleString()+" bytes。保留原同步紀錄。"+
+      setMessage((token?(personal?"已新增壓縮副本，未回收原件 ":"已整併 "):"可整併 ")+result.count+" 個同步包，約 "+result.before.toLocaleString()+" → "+result.after.toLocaleString()+" bytes。保留原同步紀錄。"+
         (result.recovered?"已從索引核對發布結果，舊物件回收狀態未知。":result.retained?"部分舊物件未能回收。":""));
     } catch (cause) { setMessage(errors[String(cause)] ?? "請核對 Worker 版本及遠端狀態後重新預覽。Worker 逾時可關閉雲端運算加速。"); }
     finally {setBusy(false);}
@@ -189,7 +190,7 @@ export function ManualSync({ app, close, upload }: { upload: boolean; app: AppCo
       </select></label>}
       {upload && target && !busy && <Button variant="secondary" disabled={frozen} onClick={()=>void checkpoint()}>{target.provider==="folder"?"建立資料夾同步基準":"建立雲端同步基準"}</Button>}
       {upload && target && !busy && <Button variant="secondary" disabled={frozen} onClick={()=>void compact(compactToken)}>
-        {compactToken?"確認整併並回收舊物件":target.provider==="folder"?"預覽資料夾同步包整併":"預覽雲端同步包整併"}</Button>}
+        {compactToken?(personal?"確認新增壓縮副本，保留原件":"確認整併並回收舊物件"):target.provider==="folder"?"預覽資料夾同步包整併":"預覽雲端同步包整併"}</Button>}
       {failure === "capacity" && <div>
         <Button onClick={() => { close(); app.setTagTab("files"); app.setMobilePanel("files"); window.dispatchEvent(new Event("sort-files-by-size")); }}>管理檔案</Button>
         <Button onClick={() => { close(); app.setSettingsTab("files"); app.setSettingsOpen(true); }}>調整容量上限</Button>

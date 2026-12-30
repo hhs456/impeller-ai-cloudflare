@@ -1,15 +1,89 @@
 # Impeller AI 多後端統一手動同步架構與實作交接
 
-更新於 2026-12-30。完整目標見[多後端統一同步架構實作計畫](multi-backend-sync-plan.md)。M1 `e4a80e1`、M2 `5ff6cdb` 為本機提交。M3-1 已本機提交 `083be5a`。M3-2 Windows 實作在工作樹，未提交、推送、部署或連線真實 R2。下方保留各階段當時紀錄。
+更新於 2026-12-30。完整目標見[多後端統一同步架構實作計畫](multi-backend-sync-plan.md)。M1 `e4a80e1`、M2 `5ff6cdb` 為本機提交。M3-1 已本機提交 `083be5a`。M3-2 Windows 已本機提交 `1be472c`。本輪未推送、部署或連線真實 R2。下方保留各階段當時紀錄。
 
-## M3-2 本機資料夾（Windows 隔離驗收，Android 待完成）
+## M3-3 第五輪（2026-12-30，Google Android 原生授權，未提交）
+
+本段更新第四輪。使用者已完成 Google 用戶端註冊，授權加入 play-services-auth 22.0.0 及必要傳遞相依。Android 不讀取 JSON，Windows 打包的桌面設定另見[註冊教學](personal-drive-oauth.md)。
+
+- GoogleDriveAuthorization.kt 透過 AuthorizationClient 要求 drive.appdata，選擇帳號並處理取消、失敗和 Activity 銷毀。原生確認後由 Rust 開站，每次向 Play 服務取得短期存取權杖，核對 permissionId 及站點摘要，不把權杖回傳給前端或寫入本機 keyring。選錯帳號停止，多站可能需逐站選帳號。移除連線不撤銷 Google 授權。
+- 驗證通過 Kotlin Universal Debug、Release 編譯與 Release manifest 合併、Android ARM64 Rust cargo check、Windows 隔離 sync_drive_ 16 項、tsc -b 及 native-guide 6 項。設定頁和 AI 指引已更新，AI 只引導。未打包、登入、呼叫雲端、推送或部署。
+- 尚待授權實機核對正式套件名稱及簽章、Play 服務選帳號與取消、到期重新授權、Windows 與 Android 同專案配對及主備還原。若操作期間權杖失效，停止後手動重試，不自動重播寫入。第四輪首建競爭、容量、整併與真實服務風險仍在。
+
+## M3-3 第四輪（2026-12-30，未提交，尚未完成正式驗收）
+
+本段更新第三輪進度。[OAuth 註冊與驗收教學](personal-drive-oauth.md)。未提供應用程式設定時登入選項停用。沒有會員系統、中繼站或新增相依。只由使用者手動操作，沒有真實服務存取。
+
+- personal_drive/native.rs 接入公開用戶端 PKCE、Windows 系統瀏覽器與臨時 loopback、Android OneDrive 系統瀏覽器與 msauth 回呼。原生核對 state、期限、回呼及重登身分。登入後查驗站點才存入 keyring。手動開站刷新。Android Google 尚缺平台授權套件及短期存取權杖流程，禁止改套桌面授權。
+- manual_sync/settings.rs 登錄 drive_options 與 connect_drive。沿用 sync_connections、sync_cloud、主備管理與單站進度。端點為服務名及帳號資料集摘要。應用資料目錄 drive-sites.sqlite 保存帳戶識別、Google 預留標記與防回滾摘要。移除後仍保留紀錄，憑證與主庫非同一交易，儲存失敗可能殘留憑證。未驗證重裝、備份還原後重新綁定。
+- Google 首次建立先持久化預產 ID，重試沿用。其他裝置可輸入配對碼交叉核對唯一標記，仍需資料集 ID。查無標記時預設拒絕建立。兩台各自勾選首建仍有分叉風險，列表重複會停止。OneDrive 尚待確認 approot 身分、上傳 fail 競爭與預授權網址網域。
+- Worker 將 Drive 交給共用 Provider、Objects、Vectors，停用 Worker 專屬 API。附件同操作可讀回，重試核對全部有效附件。Google 查 storageQuota，OneDrive 不擴權查容量，依服務回應判斷。基準供空白端還原，整併核對預覽再寫入並解壓驗證副本，不切換索引、不回收原件。5 MiB 物件、64 MiB 掃描限制、歷史重讀成本、重複衍生物件及附件刪除狀態仍需處理。
+- SyncSettings、ManualSync 及 native-guide 已更新。AI 僅能引導，無憑證或同步代辦工具。實際開放依原生註冊值，模型未取得即時註冊狀態。
+- 隔離驗證 Windows Rust 先跑 16 項，修正附件後 19 項通過，另測 loopback 解析通過，兩組有重疊。tsc -b、native-guide 6 項、Android ARM64 cargo check、Gradle 離線 compileUniversalDebugKotlin 通過。未跑實機登入、真實 keyring、服務、跨裝置競爭或完整 UI 主備流程。未打包。
+- 下一步取得註冊與測試授權，另行確認 Google Android 依賴。用隔離帳號驗證登入、雙寫、回執、附件、恢復、主備及額度。SAF、M4 暫緩，GitHub 待 M3 完成後再評估。
+
+## M3-3 第三輪（2026-12-30，正式登入與同步仍停用）
+
+本段取代下方前兩輪的進度描述。personal_drive 已納入非測試 Rust 編譯，仍為私有原型，沒有 Tauri 命令或正式主備連線註冊。SyncSettings 在 Windows、Android 顯示停用選項，R2 欄位提醒不得填入個人雲端憑證。沿用 native-guide 的目前不可用說明，沒有 AI 代辦或自動同步。
+
+- wire.rs 將共用 API 請求轉為 reqwest，HTTPS、禁止自動轉址、限時限量讀取。Bearer 限各自 API，OneDrive 預授權網址限候選網域且不帶 Bearer，真實下載與上傳主機仍需確認。oauth.rs 串接授權碼交換、手動操作前刷新、身分比對及 Session 開站。credentials.rs 沿用 keyring，依服務、應用、帳號與資料集隔離刷新權杖。只以替身驗證，未讀寫系統憑證。忘記本機憑證不等於撤銷授權。
+- OneDrive 身分暫以 [approot](https://learn.microsoft.com/en-us/graph/onedrive-sharepoint-appfolder) 的 driveId 和資料夾 ID 組合，Google 暫取 [about.user](https://developers.google.com/workspace/drive/api/reference/rest/v3/about) 的 permissionId。最小 scope 下的可讀性、刪除重建後身分變化、跨平台註冊共用位置未實證。
+- Google open_root 在查無標記時禁止無配對建立，須指定同一個預產 ID，兩端獨立取得首包位置後競爭同一標記並重讀勝方。已存在時可依帳號與資料集找回，拒絕錯誤 ID、重複及不完整搜尋。仍須實作首台預留與持久化、配對傳遞，兩端取得不同 ID 仍有分叉風險。未證明僅登入即可首次定位。
+- derived.rs 共用向量物件、基準與 Gzip 整併副本，綁定根與內容摘要，重新讀回。空白裝置可用當前鏈摘要定位基準，其他裝置保留逐包追趕。測試分別檢查逐包操作數及基準資料列數、游標與既有 fixture 投影。向量只測合成位元組。整併僅預覽、比對、寫入及解壓驗證，未切換索引或回收，會增加用量。Google 衍生物件同名競爭仍可能阻塞，單檔 5 MiB 限制及全鏈掃描成本仍在。
+- Windows cargo check --offline --lib、tsc -b、rustfmt 檢查通過。cargo test --offline --lib -- sync_drive_ sync_competing_writers sync_folder_shared_writer --test-threads=1 共 14 項通過。Android x86_64 API 37 唯讀模擬器 sync_drive_ 12 項通過，已關閉。native-guide.test.ts 6 項通過。HTTP 使用 Wire 替身，沒有實際 TLS、OS 登入、實機 UI 或雲端驗證。
+- 下一步先完成 OneDrive 原生註冊設定、系統瀏覽器及回呼、正式站點與主備管理、操作確認、容量及重試。專案未找到用戶端註冊值。Google Android 需平台授權。真實競爭、刪除復原、實際服務成本與限制均須另行授權驗收。未改正式資料庫或 R2 格式。SAF、M4 暫緩，GitHub 待 M3 後評估。
+
+## M3-3 第二輪（2026-12-30，雙平台隔離原型）
+
+仍由 local_db.rs 的 cfg(test) 隔離，尚不可當主站、備援或實際登入。下方為第一輪歷史。沒有新增服務、相依、正式資料庫欄位或變更既有站點格式。成本、權限與配額未實測。
+
+- pairing.rs 的 connect 以後端、模擬穩定帳號、已知資料集 ID 推導位置，區分尋找與允許建立。OneDrive 以固定標記路徑、隨機首包及 fail 上傳競爭，讀回勝方。兩個獨立客戶端在替身上僅建立一份。Google appDataFolder 依名稱查詢並回讀 ID 和標記，遇到多筆、分頁或 incompleteSearch 就停止。兩端同時初建確實可建立兩份，後續可見兩份時均拒絕，未解決短暫只見一份的分叉。舊 reserve / initialize 只供共用 Binding 契約測試。禁止以列表選第一筆。優先評估單一建立者傳遞預產 marker ID，或具唯一建立保證的服務原語。兩者均未解決不知道資料集 ID 時的列舉。
+- continuity.rs 使用獨立 SQLite 交易，按站記錄標記、首包、深度與累積 SHA-256。重開後拒絕已見前綴遭截短、換根或改寫。提交確認前重掃，套用前重驗鏈及附件，發布前檢查暫存附件。尚未接入正式裝置資料目錄。無本機紀錄的新裝置、首次讀取前的刪除、先前未觀察到的尾包、回應遺失後立即刪除、讀寫間競爭仍無完整保證。全鏈與歷史附件重讀開銷高，缺少增量索引、物件回收、向量、整併與基準。
+- oauth.rs 只建構請求與驗證合成回呼，含 PKCE S256、一次性 state、五分鐘期限、精確回呼比對、刷新請求與同帳號權杖輪替。Windows loopback 和 Microsoft Android msauth 使用測試參數。Google Android 未接，需另接平台授權。參考 [Google 原生授權](https://developers.google.com/identity/protocols/oauth2/native-app)、[Microsoft 授權碼流程](https://learn.microsoft.com/en-us/entra/identity-platform/v2-oauth2-auth-code-flow)、[Drive 列表](https://developers.google.com/workspace/drive/api/reference/rest/v3/files/list)。
+- 待接原生應用註冊、瀏覽器與回呼、實際帳號驗證、安全儲存、重登入及撤銷、限制來源與串流大小的 HTTP 傳輸、容量與重試、主備管理及雙平台設定 UI。未呼叫真實服務。各家實際條件提交與跨機驗收需另行授權。原生 native-guide.ts 已標示雙平台目前不可用，無新增代辦工具。SAF、M4 暫緩，GitHub 待 M3 後評估。
+- Windows 在 src-tauri 執行 cargo test --offline --lib -- sync_drive_ sync_competing_writers sync_folder_shared_writer --test-threads=1，11 項通過。Android x86_64 離線編譯後在 API 37 唯讀模擬器執行 sync_drive_，9 項通過。含兩家首次競爭、重裝定位、重開 SQLite、刪尾與改寫、缺少暫存附件、OAuth 合成測試及第一輪回歸。Vitest src/lib/native-guide.test.ts 6 項通過。未驗證 App UI、實機、真實模型或兩台裝置實際互通。
+
+## M3-3 Google Drive 與 OneDrive 共用原型（2026-12-30，僅隔離測試）
+
+本輪只在 `local_db.rs` 的 `cfg(test)` 下接入 `src-tauri/src/personal_drive/`。沒有真實網路傳輸、帳號、OAuth 或使用者入口，不得宣稱可用或擔任主站。未修改 App schema、正式同步包、R2、Windows 資料夾、AI 工具及備份。下方 M3-2 記錄保留需求背景。
+
+### 實作與假設
+
+- `mod.rs` 沿用 Provider 的 head、fetch、commit、receipt。原始同步包外加版本、位置、下一檔案識別與附件參照，以 SHA-256 檢查意外損毀，未加密、無防竄改保證。每次在前一版本指定的位置嘗試建立新檔。衝突後須讀回，驗證資料集、父版本、摘要及內容，孤立物件不算回執。此格式只供實驗。
+- `pairing.rs` 假設首台預先取得兩個識別，分別指向位置標記及第一包。標記綁定服務、帳號摘要、資料集和位置。其他裝置必須取得同一份 Binding。共用 Binding 的競爭初始化只建一份，已綁定標記消失或不符時拒絕。**兩台獨立 reserve 仍可產生兩條鏈**。尚無持久化、重裝找回或跨機配對，不可按名稱任選第一個同名檔。
+- `api.rs` 產生請求交由測試替身處理。Google 使用 [appDataFolder 預產 ID](https://developers.google.com/workspace/drive/api/reference/rest/v3/files/generateIds) 與 [指定 ID 建檔](https://developers.google.com/workspace/drive/api/guides/create-file)，假設第二次建立回 409。OneDrive 使用 [上傳工作階段](https://learn.microsoft.com/en-us/graph/api/driveitem-createuploadsession?view=graph-rest-1.0) 的 fail，假設同名競爭在完成時拒絕。工作階段及[下載重新導向](https://learn.microsoft.com/en-us/graph/api/driveitem-get-content?view=graph-rest-1.0) 不附帶 API Bearer。真實路徑、權限、跨裝置預產 ID 可用性及衝突行為均未證實。
+- `attachments.rs` 透過 Objects 上傳小附件、驗證摘要並回讀，提交後才可依鏈查找。無單獨補傳發布、清理、向量、整併或基準。原型單檔 5 MiB、標頭小於 64 KiB、掃描 64 MiB / 16,384 包，逐包重掃有平方級請求成本，不適合正式同步。
+
+### 隔離結果及下一步
+
+- Windows 在 src-tauri 執行 `cargo test --offline --lib -- sync_drive_ sync_competing_writers sync_folder_shared_writer --test-threads=1`，6 項通過。Android x86_64 離線編譯 Rust lib 測試，在唯讀 API 37 模擬器執行 `sync_drive_ --test-threads=1`，4 項通過。無 App UI、實機或真實服務驗證。
+- `tests.rs` 使用記憶體替身，兩家均測同父競爭、遺失回應、重開查回執、錯帳號與損毀拒絕、授權錯誤及限流分類。合成 SQLite 經既有 transfer / download 還原到空白庫，核對筆記、歷史、訊息、用量、AI 偏好與附件選定欄位，另核對附件位元組與回傳無新增操作。沒有逐欄比對整庫。
+- 優先解決跨裝置唯一定位與鏈遭刪除問題。位置標記存在但下一檔回 404 仍可能是刪除、權限或暫時不可見，尤其 OneDrive 同名檔可被重建，需持久化已知進度並驗證鏈延續性。模擬成功不能取代兩家獨立的真實條件提交驗收。實際雲端操作待明確授權。
+- 後續需原生 OAuth、憑證與重登入、受限傳輸及重新導向、容量及重試、維護能力、雙平台設定與 AI 指引。維持手動觸發。M4、GitHub 和 Android SAF 仍暫緩。
+
+## M3-2 本機資料夾（Windows 隔離驗收，Android 暫緩）
+
+### 2026-12-30 需求澄清
+
+首要需求是讓使用者能選擇 Cloudflare 以外的跨裝置同步服務。一般備份從 SQLite 快照匯出邏輯記錄，供時間點還原。Windows 資料夾站的 `Impeller.sync` 則是獨立 SQLite 同步封存，用於條件提交、回執與增量追趕。兩者不可互換。手機專用目錄不能直接讓另一台裝置共同提交，把封存放入鏡像目錄也無法協調不同副本的寫入。
+
+**最新執行順序優先於下方舊紀錄與原計畫的排程**。保留 Windows 資料夾站，暫緩 Android SAF，不作為個人雲端的前置條件。本輪 SAF 草稿已撤回，沒有完成目錄授權、重啟、撤權或跨程序復原驗收。Android 仍停用資料夾站。M3 尚未完成，M4 暫緩，GitHub 待 M3 完成後再評估。
+
+1. M3 下一步並行評估 Google Drive 與 OneDrive，共用驗收、同步引擎與設定流程，各自判定能否上線。目標是使用者登入個人帳號後可在 Windows 與 Android 間手動同步，不需自行部署 Worker。兩者均尚未整合。
+2. 先以最小原型確認同一帳號與資料集在兩台空白裝置上能找到唯一提交點。驗證首次建立競爭、同父條件寫入、回應遺失查回執、中斷重試及重裝找回，避免投入完整介面後才發現無法安全提交。無法保證時不得開放雙向同步或主站。
+3. 沿用共用 Provider、主備與手動操作流程，核對雙平台原生 OAuth、權杖更新與撤銷、分帳隔離、附件與歷史逐站還原、AI 操作指引。先做隔離測試，實際服務需另行授權。
+
+### M3 個人雲端共用驗收起點
+
+- `src-tauri/src/sync_provider.rs` 的 `check_competing_writers` 接兩個指向同一空白測試資料集的客戶端與遺失回應模擬。核對首次及同父提交唯一成功、雙方讀回相同內容、失敗方無回執、版本推進後仍能查回執及內容。隔離執行 `cargo test --offline --lib -- sync_competing_writers sync_folder_shared_writer --test-threads=1` 兩項通過。記憶體模擬站注入回應遺失，Windows 兩個客戶端共用已建立的暫存封存並丟棄成功回執。未涵蓋遠端首次定位競爭或實際網路中斷。
+- Google [appDataFolder](https://developers.google.com/workspace/drive/api/guides/appdata) 用 drive.appdata，Microsoft [approot](https://learn.microsoft.com/en-us/graph/onedrive-sharepoint-appfolder) 用委派 Files.ReadWrite.AppFolder。各自處理 OAuth 註冊、帳號與位置識別、檔案定位和條件寫入。Google [files.update](https://developers.google.com/workspace/drive/api/reference/rest/v3/files/update) 未明列相同條件保證，Microsoft [driveItem 更新](https://learn.microsoft.com/en-us/graph/api/driveitem-update?view=graph-rest-1.0) 的 If-Match 與 412 不足以證明內容上傳也具相同行為。須分別驗證具體提交端點，不能用先讀再無條件覆寫代替原子提交。
 
 ### 使用與限制
 
 - Windows 頭像 → 同步設定 → 同步連線 → 新增連線 → 後端選「本機資料夾」。填入已存在、可信任的本機 NTFS 專用資料夾完整路徑，建議為每站命名。儲存時核對原生提示，確認會建立或開啟 `Impeller.sync`，不會自動傳送本機資料。首台用本機資料集 ID，空白裝置使用同一 ID、同一實體封存手動下載。資料夾不需權杖，向量逐站選配，不支援 Worker 加速。R2 入口改在同一後端選單。
 - 沿用頭像 → 手動上傳、手動下載、維護站、重建重播資料、主備切換、移除流程。資料夾站維護按鈕為「建立資料夾同步基準」「預覽資料夾同步包整併」。舊單站要先在完整原站重建缺少的重播資料。移除連線保留封存。路徑變更不可直接改站，遺失或替換時停止，先接回原磁碟。不要在操作中拔除磁碟。
 - 封存未加密，請勿使用網路磁碟、雲端鏡像目錄或多份各自寫入的複本。僅支援同一份實體檔案及本機可靠鎖定。未自動辨識所有同步軟體。相同磁碟失效時副本也可能遺失。同一封存的複本帶相同位置 ID，禁止在同一裝置重複登錄。外部複製後分叉、惡意置換與磁碟損壞沒有完整防護。請另外備份。
-- Android 目前停用本機資料夾，原生端也拒絕，保留 R2 及備份。**尚未實作 SAF**。不可把 content URI 當 Windows 路徑或讓兩台裝置各自複製到暫存檔再覆蓋。下次先在隔離目錄驗證目錄選擇、持久讀寫授權、重啟及失效，再驗證同一封存的跨程序鎖、交易復原與首次建立不覆寫。不能保證者不得開放完整同步與擔任主站。不可將本階段記為雙平台完成。
+- Android 目前停用本機資料夾，原生端也拒絕，保留 R2 及備份。**尚未實作 SAF**。不可把 content URI 當 Windows 路徑或讓兩台裝置各自複製到暫存檔再覆蓋。若日後恢復 SAF，再於隔離目錄驗證目錄選擇、持久讀寫授權、重啟及失效，再驗證同一封存的跨程序鎖、交易復原與首次建立不覆寫。不能保證者不得開放完整同步與擔任主站。不可將本階段記為雙平台完成。
 
 ### 實作與相容性
 
@@ -201,7 +275,7 @@ SQLite 維持本機正本，離線基本操作不依賴雲端。所有連線共�
 |---|---|
 | M1 共用核心 | 兩個同類模擬站、設定遷移、主備與複選、分站確認、補傳、初始化、跨站去重及衝突。沿用現有單站 R2，不改遠端格式。先驗收此階段 |
 | M2 共用維護 | Rust 整併及解壓、分站基準、附件與向量、R2 選配加速及協定相容。部署另行授權 |
-| M3 實際平台 | 依序驗收 R2、本機資料夾、Google Drive、OneDrive。Windows 使用本機檔案系統，Android 驗證 SAF 授權持久性與目錄失效。兩種 Drive 驗證雙平台 OAuth 回呼、更新、撤銷、帳號隔離及重裝找回。每站通過相同契約才開放完整同步與擔任主站 |
+| M3 實際平台 | 原訂依序驗收 R2、本機資料夾、Google Drive、OneDrive，最新排程見頁首。Windows 使用本機檔案系統，Android 驗證 SAF 授權持久性與目錄失效。兩種 Drive 驗證雙平台 OAuth 回呼、更新、撤銷、帳號隔離及重裝找回。每站通過相同契約才開放完整同步與擔任主站 |
 | M4 實驗平台 | AWS S3 與相容服務、Oracle Object Storage、WebDAV／NAS、Supabase 以模擬和契約測試提供實驗性支援，標示限制。未證明安全提交者禁用完整雙向同步，不以備份成功代替驗收 |
 | 後續獨立評估 | GitHub 優先研究私人儲存庫單向 Markdown 鏡像，Git 歷史會保留已刪物件，完整同步暫不承諾。端對端加密與獨立時間點復原另案 |
 
