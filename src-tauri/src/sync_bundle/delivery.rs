@@ -6,7 +6,8 @@ pub(super) fn enrolled(db: &Connection, dataset: &str) -> Result<bool, Error> {
     Ok(db
         .prepare(
             "SELECT 1 FROM sync_connections WHERE dataset=?1 AND (provider='simulation' OR is_primary=0)
-        UNION ALL SELECT 1 FROM sync_replay WHERE dataset=?1",
+        UNION ALL SELECT 1 FROM sync_replay WHERE dataset=?1
+        UNION ALL SELECT 1 FROM local_meta WHERE key='bootstrap_generation'",
         )?
         .exists([dataset])?)
 }

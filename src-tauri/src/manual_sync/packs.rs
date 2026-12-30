@@ -140,6 +140,7 @@ fn sync_local_pack_lost_response_and_mode_switch() {
     use std::io::{BufRead, BufReader, Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let mut worker = Worker {
+        object_protocol: Default::default(),
         drive:None,
         origin: reqwest::Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap(),
         client: reqwest::Client::builder()

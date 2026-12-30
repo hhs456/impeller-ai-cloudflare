@@ -1,4 +1,4 @@
-use crate::local_db::sync_provider::{Commit, Provider, Receipt};
+use crate::local_db::sync_provider::{Commit, ObjectError, Provider, Receipt};
 use reqwest::{Client, Url};
 use sha2::{Digest, Sha256};
 
@@ -35,6 +35,7 @@ impl futures_core::Stream for Upload {
     }
 }
 pub(super) struct Worker {
+    pub object_protocol: std::sync::atomic::AtomicU8,
     pub drive: Option<crate::local_db::personal_drive::oauth::Site>,
     pub progress: Arc<Progress>,
     pub upload: bool,
@@ -51,7 +52,7 @@ impl Worker {
         self.probe(dataset,None)
     }
     pub(super) fn probe(&self, dataset:&str, binding:Option<(&super::LocalStore,&str)>)->Result<bool,&'static str>{
-        if let Some(d)=&self.drive {self.progress.phase("核對雲端版本鏈",None,true).map_err(|_|"cancelled")?;d.head(dataset).map_err(|_|if self.progress.stopped(){"cancelled"}else{"drive"})?;return Ok(false)}
+        if let Some(d)=&self.drive {self.progress.phase("核對雲端版本鏈",None,true).map_err(|_|"cancelled")?;d.probe_index(dataset).map_err(|_|if self.progress.stopped(){"cancelled"}else{"drive"})?;return Ok(false)}
         let bytes = self
             .request("head", dataset, None, None)
             .map_err(|_| self.progress.error())?
@@ -70,6 +71,7 @@ impl Worker {
             let location=head.get("locationId").map(|v|v.as_str().ok_or("location")).transpose()?;
             store.check_location(id,location)?;
         }
+        self.object_protocol.store(if head["objects"] == 1 { 2 } else if head["bootstrap"] == 1 { 1 } else { 0 }, std::sync::atomic::Ordering::Relaxed);
         if head["protocol"] == 2 {
             return Ok(false);
         }
@@ -98,13 +100,36 @@ impl Worker {
         id: Option<&str>,
         body: Option<(&[u8], Option<&str>)>,
     ) -> Result<Option<Vec<u8>>, ()> {
+        self.object_request(path, dataset, id, body).map_err(|_| ())
+    }
+
+    fn object_request(
+        &self,
+        path: &str,
+        dataset: &str,
+        id: Option<&str>,
+        body: Option<(&[u8], Option<&str>)>,
+    ) -> Result<Option<Vec<u8>>, ObjectError> {
+        let mut error = ObjectError::Transport;
+        self.request_inner(path, dataset, id, body, &mut error).map_err(|_| error)
+    }
+
+    fn request_inner(
+        &self,
+        path: &str,
+        dataset: &str,
+        id: Option<&str>,
+        body: Option<(&[u8], Option<&str>)>,
+        error: &mut ObjectError,
+    ) -> Result<Option<Vec<u8>>, ()> {
         if self.drive.is_some(){return Err(())}
         let p = &self.progress;
         let vector = path == "vectors/object";
-        let attachment = path == "files/object";
+        let attachment = matches!(path,"files/object"|"bootstrap/object"|"objects/content");
         let payload = attachment || vector || matches!(path,"fetch"|"raw"|"pack-submit") || path == "commit" || path=="checkpoint";
         let can_cancel = path != "receipt" && !(self.upload && matches!(path,"fetch"|"raw"));
         let phase = match path {
+            "bootstrap/object"|"objects/content"|"objects/check"=>"驗證同步站初始化資料",
             "files/check" => "核對已上傳檔案",
             "files/object" if body.is_some() => "上傳工作區檔案",
             "files/object" => "下載工作區檔案",
@@ -214,6 +239,7 @@ impl Worker {
                 if path == "files/delete" && response.status().as_u16() == 204 {
                     return Ok(Some(vec![]));
                 }
+                if matches!(path,"bootstrap/object"|"objects/content") && body.is_none() && response.status().as_u16()==404 {return Ok(None)}
                 if response.status().as_u16() == 507 {
                     p.fail("capacity");
                     return Err(());
@@ -230,10 +256,18 @@ impl Worker {
                     }
                     return Err(());
                 }
-                if response.status().as_u16() != 200 {
+                if matches!(response.status().as_u16(), 401 | 403) {
+                    *error = ObjectError::Authorization;
                     return Err(());
                 }
-                let max = if attachment {
+                let created = matches!(path, "bootstrap/object" | "objects/content")
+                    && body.is_some() && response.status().as_u16() == 201;
+                if response.status().as_u16() != 200 && !created {
+                    return Err(());
+                }
+                let max = if matches!(path, "bootstrap/object" | "objects/content") {
+                    2 << 20
+                } else if attachment {
                     30_000_000
                 } else if path == "vectors/object" {
                     1024 * 1024
@@ -310,6 +344,42 @@ impl Worker {
     }
 }
 impl Provider for Worker {
+    fn bootstrap_progress(&self, done:usize, total:usize)->Result<(),()> {
+        self.progress.phase("核對初始化分塊",None,true)?;
+        self.progress.item((done<total).then(|| (done,total,format!("初始化資料 · 第 {} 塊",done+1))));
+        Ok(())
+    }
+    fn check_parts(&self, ds: &str, keys: &[String]) -> Result<Option<Vec<bool>>, ObjectError> {
+        if self.object_protocol.load(std::sync::atomic::Ordering::Relaxed) != 2 || keys.len() < 2 {
+            return Ok(None);
+        }
+        if keys.len() > 32 { return Err(ObjectError::Invalid); }
+        let ids = keys.iter().map(|k| format!("snapshot/{k}")).collect::<Vec<_>>().join(",");
+        let raw = self.object_request("objects/check", ds, Some(&ids), None)?.ok_or(ObjectError::Incomplete)?;
+        let flags: Vec<bool> = serde_json::from_slice(&raw).map_err(|_| ObjectError::Incomplete)?;
+        if flags.len() != keys.len() { return Err(ObjectError::Incomplete); }
+        Ok(Some(flags))
+    }
+
+    fn checks_on_write(&self) -> bool {
+        self.drive.is_some()
+    }
+
+    fn bootstrap_part(&self, ds:&str, key:&str, bytes:Option<&[u8]>) -> Result<Option<Vec<u8>>,ObjectError> {
+        self.progress.phase("驗證同步站初始化資料",None,true).map_err(|_| ObjectError::Transport)?;
+        if let Some(d)=&self.drive {return d.bootstrap_part(ds,key,bytes).inspect_err(|_|self.progress.fail("drive"))}
+        let name;
+        let (path, id) = if self.object_protocol.load(std::sync::atomic::Ordering::Relaxed) == 2 {
+            name = format!("snapshot/{key}");
+            ("objects/content", name.as_str())
+        } else {
+            ("bootstrap/object", key)
+        };
+        if let Some(b) = bytes {
+            self.object_request(path, ds, Some(id), Some((b,None)))?.ok_or(ObjectError::Incomplete)?;
+        }
+        self.object_request(path, ds, Some(id), None)
+    }
     type Error = ();
     fn window(&self,dataset:&str,base:Option<&str>,empty:bool,head:&str)->Result<Option<crate::local_db::sync_provider::Window>,()>{
         if let Some(d)=&self.drive {self.progress.phase("查詢同步基準",None,true)?;return d.window(dataset,base,empty,head).map_err(|_|self.progress.fail("drive"))}
@@ -388,6 +458,7 @@ mod tests {
             }
         });
         Worker {
+            object_protocol: Default::default(),
             drive:None,
             origin,
             token: "synthetic".into(),

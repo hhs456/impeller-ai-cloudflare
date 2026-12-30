@@ -222,6 +222,7 @@ pub(super) fn open(
         .build()
         .map_err(|_| "transport")?;
     Ok(Worker {
+        object_protocol: Default::default(),
         drive,
         token,
         origin,
@@ -257,7 +258,9 @@ pub(crate) async fn manage_cloud(
     let label = match action.as_str() {
         "forget" if site.primary => "移除尚無同步紀錄的主站設定與憑證？不會自動指定替代站。",
         "remove" if !site.primary => "移除本機連線與裝置憑證？保留遠端資料。",
+        "restartBootstrap" => "核對此站後放棄尚未發布的本機初始化進度？保留筆記、附件與遠端物件，下次手動上傳會重新準備。已發布的版本不會移除。",
         "initialize" => "讀取此站已確認的舊鏈，重建本機重播資料？",
+        "takeover" if !site.primary => "原主站無法使用？將只核對此站及本機。原站和其他裝置未傳回的內容無法核對。接管後將暫停原站同步，請保留其他裝置備份。",
         "switch" if !site.primary => "連線核對原主站與此站，預覽切換主站？",
         "disable" if site.primary => "連線核對並預覽停用主站？",
         _ => return Err("configuration"),
@@ -281,7 +284,8 @@ pub(crate) async fn manage_cloud(
     }
     invalidate()?;
     let app = window.app_handle().clone();
-    let next = (action == "switch").then_some(connection_id.clone());
+    let takeover=action=="takeover";
+    let next = (action == "switch" || takeover).then_some(connection_id.clone());
     let prepared = tauri::async_runtime::spawn_blocking(move || {
         let store = app.state::<LocalStore>();
         let mut providers = std::collections::HashMap::new();
@@ -319,13 +323,17 @@ pub(crate) async fn manage_cloud(
             if provider.probe(&config.dataset, Some((&store, &s.connection_id)))? {
                 return Err("upgrade");
             }
+            if action=="restartBootstrap" {
+                crate::local_db::sync_bundle::bootstrap::restart(&store,&config.dataset,&config.origin,&provider).map_err(status)?;
+                return Ok(None);
+            }
             if action == "initialize" {
                 manager::initialize(&store, &connection_id, &provider).map_err(status)?;
                 return Ok(None);
             }
             providers.insert(s.connection_id, provider);
         }
-        let plan = manager::preview(&store, next.as_deref(), &providers).map_err(status)?;
+        let plan = manager::preview_mode(&store, next.as_deref(), &providers,takeover).map_err(status)?;
         Ok(Some((plan, providers)))
     })
     .await
@@ -339,8 +347,8 @@ pub(crate) async fn manage_cloud(
     if !backup_preview::confirm_sync(
         window.clone(),
         format!(
-            "確認回讀相關站的有效附件並變更主站設定？可能增加流量。\n{target}\n{}",
-            plan.summary()
+            "{}確認回讀相關站的有效附件並變更主站設定？可能增加流量。\n{target}\n{}",
+            if takeover {"接管後原站將暫停同步。"}else{""},plan.summary()
         ),
     )
     .await?

@@ -14,6 +14,7 @@ pub(super) fn check(db: &Connection, dataset: &str) -> Result<u64> {
     if db.table_exists(None,"sync_replay")? {
         sync_bundle::validate_replay(db,dataset).map_err(|_|"invalid replay")?;
     }
+    sync_bundle::bootstrap::validate_lineage(db,dataset).map_err(|_|"invalid bootstrap history")?;
     let mut endpoints = db.prepare("SELECT endpoint_id,parent_cursor FROM sync_pending")?;
     let mut rows = endpoints.query([])?;
     let mut pending = 0;

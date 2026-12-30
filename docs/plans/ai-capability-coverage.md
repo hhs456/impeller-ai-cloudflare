@@ -2,6 +2,12 @@
 
 2026-12-29，A5～A7 基準 aa1a5f7 加上本輪工作樹。共 70 個指南 ID。每列的兩端證據為 Windows 與 Android 共用的 src/views 或 src/views/workspace 元件靜態核對。兩端均未實機點驗。操作步驟相同時仍分列入口。「無對應目錄」只指網頁版共用目錄沒有同 ID。
 
+## 2026-12-30 同步初始化
+
+Windows 與 Android 共用 sync.setup 指引。同步設定已隱藏本機資料夾，sync.folder 僅說明限制與替代選項。頭像 → 同步設定 → 新增連線，選空白站手動上傳。中斷後再按手動上傳。進階修復提供「核對舊站歷史」及「重新準備未完成的初始化」。原主站不可用時，已由本機快照建立的備援可按「原主站失效時接管」。缺件先補齊，舊裝置有差異時先備份比對。
+
+AI 僅引導，不新增模型寫入工具或背景連線。無法由對話斷言目前站點已成功、已接管或缺少特定檔案。已核對共用指南及無自動同步工具的測試。兩平台實機、模型與真實服務尚未驗證。
+
 ## 工具路徑與判讀
 
 - 網頁版從 worker/capabilities.ts 與 worker/agent-operations.ts 至 worker/index.ts 的工具分支。原生版由 useChatStream.ts 的模型目錄旗標及 native-api.ts 透過 native-tools.ts 提交 23 個共用及 9 個原生專用 schema，native_ai/references.rs 保留 rename_note 和 transfer_notes，無錨定去掉提案及套用。有引用才可能額外提供兩個引用工具，附圖回合停用工具。stream.rs 依 Tavily 設定及 ZIP 交接縮減。agent.rs 只在未停止且未達上限時把清單送給模型。

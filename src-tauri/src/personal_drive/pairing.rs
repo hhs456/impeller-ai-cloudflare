@@ -154,6 +154,7 @@ impl<T: Transport> Drive<T> {
                 binding,
                 dataset: ds.into(),
                 pin,
+                index: Mutex::default(),
                 staged: Mutex::default(),
             };
             let bytes = candidate.marker_bytes()?;
@@ -183,6 +184,7 @@ impl<T: Transport> Drive<T> {
             binding,
             dataset: ds.into(),
             pin,
+            index: Mutex::default(),
             staged: Mutex::default(),
         };
         if drive.marker_bytes()? != bytes {

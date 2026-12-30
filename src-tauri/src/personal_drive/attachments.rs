@@ -5,7 +5,7 @@ use crate::local_db::sync_provider::Objects;
 // Pending references belong to this manual upload instance.
 impl<T: Transport> Objects for Drive<T> {
     fn has_file(&self, ds: &str, key: &str) -> std::result::Result<bool, ()> {
-        if !self.scan(ds, None).map_err(|_| ())?.files.contains_key(key) {
+        if !self.indexed(ds).map_err(|_| ())?.files.contains_key(key) {
             return Ok(false);
         }
         self.file(ds, key, None).map(|_| true)
@@ -43,13 +43,13 @@ impl<T: Transport> Drive<T> {
 // the remote chain and verifies staged objects before publishing references.
 pub(crate) struct UploadIndex<'a, T> {
     drive: &'a Drive<T>,
-    chain: Chain,
+    chain: std::sync::Arc<Chain>,
 }
 impl<T: Transport> Drive<T> {
     pub(crate) fn upload_index(&self, ds: &str) -> std::result::Result<UploadIndex<'_, T>, ()> {
         Ok(UploadIndex {
             drive: self,
-            chain: self.scan(ds, None).map_err(|_| ())?,
+            chain: self.indexed(ds).map_err(|_| ())?,
         })
     }
 }

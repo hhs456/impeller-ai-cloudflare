@@ -184,6 +184,7 @@ fn drive(backend: Backend, transport: Mock, binding: &Binding, ds: &str) -> Driv
         backend,
         transport,
         pin: Continuity::open(rusqlite::Connection::open_in_memory().unwrap()).unwrap(),
+        index: Mutex::default(),
         staged: Mutex::default(),
         dataset: ds.into(),
         binding: binding.clone(),
@@ -581,6 +582,22 @@ fn google_pack_site(t: &Mock, ds: &str) -> Drive<Mock> {
     .unwrap()
 }
 #[test]
+fn sync_drive_bootstrap_and_restore() {
+    use crate::local_db::{LocalStore,sync_bundle::{bootstrap,download,manager,transfer},sync_provider::fake::Remote};
+    let blank=||LocalStore::open(std::path::Path::new(":memory:")).unwrap();
+    let db=blank();
+    let ds=db.sync_identity().unwrap();
+    let origin=Remote::at(&ds,"user","a");
+    manager::sample(&db).unwrap();
+    transfer::upload(&db,"a",&origin).unwrap();
+    let t=Mock::default();
+    let d=google_pack_site(&t,&ds);
+    assert_eq!(bootstrap::initialize(&db,&ds,"b",&d).unwrap(),Some(2));
+    let copy=blank();
+    assert_eq!(download::download(&copy,"b",&d,&ds,None).unwrap(),2);
+    assert_eq!(download::download(&copy,"b",&d,&ds,None).unwrap(),0);
+}
+#[test]
 fn sync_drive_pack_roundtrip_and_request_budget() {
     use crate::local_db::sync_provider::Vectors;
     let t = Mock::default();
@@ -705,4 +722,35 @@ fn sync_drive_manual_queue_resume_and_lost_reply() {
     assert_eq!(queue.next(&db, &d, false).unwrap(), Outcome::Uploaded(28));
     assert_eq!(capture().len(), 0);
     assert_eq!(t.store.lock().unwrap().writes, before + 3);
+}
+
+#[test]
+fn sync_drive_history_budget() {
+    let t = Mock::default();
+    let d = google_pack_site(&t, "ds");
+    let mut parent = None;
+    for i in 0..32 {
+        let id = format!("b{i}");
+        let raw = serde_json::to_vec(&json!({"bundleId":id,"datasetId":"ds","parentCursor":parent,"operations":[1]})).unwrap();
+        d.commit("ds", parent.as_deref(), &id, &raw).unwrap();
+        parent = Some(id);
+    }
+    t.store.lock().unwrap().requests = 0;
+    assert_eq!(d.head("ds").unwrap(), parent);
+    for i in 0..32 {
+        d.fetch("ds", &format!("b{i}")).unwrap();
+    }
+    d.before_apply().unwrap();
+    let requests = t.store.lock().unwrap().requests;
+    assert_eq!(d.probe_index("ds"), Ok(()));
+    assert!(matches!(d.receipt("ds", "b31"), Ok(Receipt::Committed { .. })));
+    assert_eq!(t.store.lock().unwrap().requests, requests);
+    assert!(requests <= 102);
+    t.store.lock().unwrap().files.get_mut(&d.binding.first).unwrap()[0] ^= 1;
+    assert_eq!(d.fetch("ds", "b0"), Err(Error::Invalid));
+    assert!(d.before_apply().is_err());
+}
+
+pub(crate) fn google_test_site(ds: &str) -> impl Provider + crate::local_db::sync_provider::Objects {
+    google_pack_site(&Mock::default(), ds)
 }

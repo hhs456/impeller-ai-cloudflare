@@ -264,6 +264,7 @@ async fn run_site(
             .map(|_| ())
     };
     verify(&store)?;
+    if crate::local_db::sync_bundle::bootstrap::frozen(&store,&dataset,&origin).map_err(status)? {return Err("frozen")}
     let review = REVIEW.lock().map_err(|_| "busy")?.take();
     let mut decision = None;
     let mut details = String::new();
@@ -356,6 +357,7 @@ async fn run_site(
     } else {
         String::new()
     };
+    let init=if sending {crate::local_db::sync_bundle::bootstrap::summary(&store,&dataset,&origin).map_err(status)?}else{String::new()};
     let message = if checkpoint {
         format!(
             "建立同步基準？將下載該站已提交的資料，在隔離資料庫重建並驗證後發布。將保留舊同步包和離線裝置的進度，未上傳的本機修改不會加入。基準每篇保留最近 30 版及額外的重要、釘選、月度版本。此操作會增加封存用量。\n{target}\n資料集 {dataset}"
@@ -371,7 +373,7 @@ async fn run_site(
         format!("{verb}\n{target}\n資料集 {dataset}")
     } else {
         format!(
-            "{action}\n{files}{policy}{sharing}{details}{target}\n資料集 {dataset}\n{warning}"
+            "{action}\n{init}{files}{policy}{sharing}{details}{target}\n資料集 {dataset}\n{warning}"
         )
     };
     if !backup_preview::confirm_sync(
@@ -486,6 +488,7 @@ fn transfer_site(
     let revision = provider.revision;
     let origin = config.origin.clone();
     let dataset = config.dataset.clone();
+    if crate::local_db::sync_bundle::bootstrap::frozen(store,&dataset,&origin).map_err(status)? {return Err("frozen")}
     let report = |e| {
         if matches!(e, Error::Transport) {
             progress.error()
@@ -495,7 +498,11 @@ fn transfer_site(
     };
     let mut file_summary = String::new();
     let legacy = provider.probe(&dataset, Some((store, &site_id)))?;
-    let multi = provider.drive.is_some() || store.sync_connections()?.len() > 1 || !primary;
+    let initializing=upload && crate::local_db::sync_bundle::bootstrap::planned(store,&dataset,&origin).map_err(status)?;
+    if initializing && !origin.starts_with("file:") && provider.drive.is_none() {
+        if provider.object_protocol.load(std::sync::atomic::Ordering::Relaxed) == 0{return Err("bootstrapUpgrade")}
+    }
+    let multi = initializing || provider.drive.is_some() || store.sync_connections()?.len() > 1 || !primary;
     if legacy && multi && upload {
         return Err("upgrade");
     }
@@ -606,10 +613,10 @@ fn transfer_site(
             let n = if provider.drive.is_some() {
                 attachments::drive_upload(store,&provider,&dataset,primary,capacity)?
             } else {
-                let pending = attachments::required(store, &provider, &dataset, multi)?;
+                let (pending, present) = attachments::required(store, &provider, &dataset, multi)?;
                 if pending > capacity {return Err("capacity");}
                 if multi {
-                    attachments::send_active(store, &provider, &dataset, primary)?
+                    attachments::send_active(store, &provider, &dataset, primary, &present)?
                 } else {
                     attachments::exchange(store, &provider, &dataset, true)?
                 }
@@ -617,6 +624,14 @@ fn transfer_site(
             if n > 0 {
                 file_summary = format!("已處理 {n} 個檔案。");
             }
+        }
+        if initializing {progress.phase("建立並驗證本機快照",None,true).map_err(|_|"cancelled")?;}
+        if initializing && let Some(n)=crate::local_db::sync_bundle::bootstrap::initialize(store,&dataset,&origin,&provider)
+            .map_err(|e| if matches!(e,Error::Blocked(_)) {"missingFile"}else{report(e)})? {
+            sent=n;
+            batches=1;
+            file_summary.push_str("已從本機建立同步站。");
+            queue=None;
         }
         let (action, count) = if let Some(queue)=queue.as_mut() {
             let total=queue.len();
@@ -639,7 +654,7 @@ fn transfer_site(
             progress.item(None);
             if sent>0{("uploaded",sent)}else{("empty",0)}
         } else {
-            ("downloaded", received)
+            if upload {("uploaded",sent)} else {("downloaded", received)}
         };
         if upload && primary && !legacy {
             if provider.drive.is_none(){attachments::clean(store, &provider, &dataset)?;}
@@ -648,6 +663,11 @@ fn transfer_site(
             }
         }
         let mut incomplete = legacy && upload;
+        if initializing {
+            let site=store.sync_connections()?.into_iter().find(|s|s.connection_id==site_id).ok_or("scope")?;
+            let left=crate::local_db::sync_bundle::manager::pending_count(store,&site).map_err(status)?;
+            if left>0 {incomplete=true;file_summary.push_str(&format!("另有 {left} 項後續變更，請再次手動上傳。"));}
+        }
         if legacy {
             file_summary =
                 "舊版同步服務僅支援一般資料。檔案與引用仍留在本機，服務更新後可再同步。".into();

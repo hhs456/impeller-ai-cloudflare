@@ -26,6 +26,9 @@ pub(crate) fn backup_ready(
     if remote.head(dataset).map_err(|_|Error::Transport)?==cursor {
         return Ok(true);
     }
+    if cursor.is_none() && let Some(id)=bootstrap::staged_id(store,dataset,endpoint)? {
+        return Ok(matches!(remote.receipt(dataset,&id).map_err(|_|Error::Transport)?,Receipt::Committed{..}))
+    }
     let Some(batch)=pending else{return Ok(false)};
     Ok(matches!(remote.receipt(dataset,&batch.id).map_err(|_|Error::Transport)?,Receipt::Committed{..}))
 }
@@ -49,6 +52,10 @@ pub(crate) fn reconcile_before_upload(
     }
     let pending = {
         let db = store.connection.lock().map_err(|_| Error::Busy)?;
+        if bootstrap::pending(&db,dataset,endpoint)? {
+            drop(db);
+            return if backup_ready(store,endpoint,dataset,remote)? {Ok(0)} else {Err(Error::Conflict)}
+        }
         Scope::open(&db, dataset, endpoint)?.pending(&db)?
     };
     if let Some(batch) = pending {
@@ -188,6 +195,7 @@ fn upload_batch(store:&LocalStore,endpoint:&str,remote:&impl Provider,legacy:boo
     }
     let multi=delivery::enrolled(&tx,&dataset)?;
     let backup=delivery::backup(&tx,&dataset,endpoint)?;
+    bootstrap::record_deletions(&tx,ops)?;
     for (key, op) in batch.ops.iter().zip(ops) {
         let replayed = multi && tx.prepare("SELECT 1 FROM sync_replay WHERE dataset=?1 AND op_id=?2")?
             .exists(params![dataset,key])?;

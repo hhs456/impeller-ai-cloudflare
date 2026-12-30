@@ -61,6 +61,11 @@ it("denies foreign datasets, tokens and unassigned workspaces", async()=>{
   const token="a".repeat(43);
   const env={...testBudget().env, DEVICE_TOKENS:token, DATASET:"home", FILE_ACCESS:"{}"};
   const call=(dataset:string,auth:string,method:string)=>worker.fetch(new Request("https://sync.invalid/files/object?dataset="+dataset+"&id=w/"+"a".repeat(36)+"/"+"b".repeat(64),{method,headers:{Authorization:"Bearer "+auth}}),env);
+  for(const path of ["objects/check","objects/content","bootstrap/object"]){
+    const response = await worker.fetch(new Request("https://sync.invalid/"+path+"?dataset=home&id=snapshot/"+"a".repeat(64),
+      {headers:{Authorization:"Bearer "+token}}),env);
+    expect(response.status).toBe(403);
+  }
   for(const method of ["GET","DELETE","PUT"]){
     expect((await call("home","bad",method)).status).toBe(401);
     expect((await call("other",token,method)).status).toBe(403);
@@ -74,6 +79,19 @@ it("round trips files and serializes competing commits with receipts",async()=>{
   const call=(path:string,method="GET",body?:string)=>worker.fetch(new Request("https://sync.invalid/"+path.replace("?","?dataset=isolated&"),{
     method,body,headers:{authorization:"Bearer "+token,"content-length":String(body?.length??0)}
   }),env);
+  const block="bootstrap/object?id=ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+  expect((await call(block)).status).toBe(404);
+  expect((await call(block,"PUT","wrong")).status).toBe(400);
+  expect((await call(block,"PUT","abc")).status).toBe(200);
+  expect((await call(block,"PUT","abc")).status).toBe(200);
+  const key = "snapshot/" + block.split("=")[1];
+  expect(await (await call("objects/check?id="+key+",snapshot/"+"0".repeat(64))).json()).toEqual([true,false]);
+  expect((await call("objects/check?id="+Array(33).fill(key).join(","))).status).toBe(400);
+  expect((await call("objects/content?id=../"+key)).status).toBe(400);
+  expect((await call("objects/content?id="+key,"PUT","bad")).status).toBe(400);
+  expect(await (await call("objects/content?id="+key)).text()).toBe("abc");
+  expect(await (await call(block)).text()).toBe("abc");
+  expect(await (await call("head?")).json()).toMatchObject({cursor:null});
   const object="files/object?id=w/"+"a".repeat(36)+"/ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
   expect((await call(object,"PUT","bad")).status).toBe(400);
   for(let i=0;i<2;i++)expect((await call(object,"PUT","abc")).ok).toBe(true);

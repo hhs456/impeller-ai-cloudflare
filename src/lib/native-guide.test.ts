@@ -42,6 +42,8 @@ it("怎麼做：離線查閱兩平台所有指南，保留共用工具覆蓋", (
   const manual=lookupNative("手動上傳").find(op=>op.id==="sync.manual");
   for(const platform of ["desktop","android"] as const){
     expect(setup?.[platform]).toContain("預覽切換主站");
+    expect(setup?.[platform]).toContain("原主站失效時接管");
+    expect(setup?.[platform]).toContain("再次手動上傳");
     expect(manual?.[platform]).toContain("未選主站不連線");
     expect(manual?.[platform]).toContain("單選該站下載");
     expect(manual?.[platform]).toContain("每站確認一次後連續分批上傳");
@@ -93,7 +95,8 @@ it("手動同步只開視窗，拒絕或沒有介面時不觸發操作", () => {
 it("本機資料夾同步只有平台指引，無自動執行工具", () => {
   const op=nativeGuide("本機資料夾同步", {...state,availableTools:[]}).operations.find(o=>o.id==="sync.folder");
   expect(op?.mode).toBe("僅能引導");
-  expect(op?.Windows).toContain("資料夾完整路徑");
+  expect(op?.Windows).toContain("已隱藏本機資料夾同步");
+  expect(op?.Windows).not.toContain("資料夾完整路徑");
   expect(op?.Android).toContain("尚未開放");
   expect(mode("sync.folder")).toBe("僅能引導");
 });

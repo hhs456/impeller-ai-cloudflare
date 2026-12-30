@@ -43,6 +43,36 @@ export default {
       return budget(env).fetch("https://budget/policy?percent="+percent, {method:"POST",
         headers:{"x-policy-version":request.headers.get("x-policy-version") ?? "", "x-confirm-policy":request.headers.get("x-confirm-policy") ?? ""}});
     }
+    if (url.pathname === "/objects/check") {
+      if (request.method !== "GET") return deny(405);
+      const ids = (url.searchParams.get("id") ?? "").split(",");
+      if (ids.length > 32 || ids.some(id => !/^snapshot\/[a-f0-9]{64}$/.test(id))) return deny(400);
+      // Presence is only a scheduling hint. Clients still verify the actual bytes.
+      const present: boolean[] = [];
+      for (let i = 0; i < ids.length; i += 4) {
+        present.push(...await Promise.all(ids.slice(i, i + 4).map(async id =>
+          (await env.SYNC.head(prefix + "bootstrap/v1/" + id.slice(9))) !== null)));
+      }
+      return Response.json(present, {headers:{"cache-control":"no-store"}});
+    }
+    if (url.pathname === "/bootstrap/object" || url.pathname === "/objects/content") {
+      const name = url.searchParams.get("id") ?? "";
+      const id = url.pathname === "/bootstrap/object" ? name : name.startsWith("snapshot/") ? name.slice(9) : "";
+      if (!/^[a-f0-9]{64}$/.test(id)) return deny(400);
+      const key = prefix + "bootstrap/v1/" + id;
+      if (request.method === "GET") {
+        const obj = await env.SYNC.get(key);
+        return obj ? new Response(obj.body, {headers:{"cache-control":"no-store","content-length":String(obj.size)}}) : deny(404);
+      }
+      if (request.method !== "PUT") return deny(405);
+      const n = Number(request.headers.get("content-length"));
+      if (!Number.isSafeInteger(n) || n < 1 || n > 4194304) return deny(413);
+      const body = await request.arrayBuffer();
+      const hash = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",body)), b=>b.toString(16).padStart(2,"0")).join("");
+      if (n !== body.byteLength || hash !== id) return deny(400);
+      const result = await write(env,key,body);
+      return result.ok || result.status === 412 ? deny(200) : result;
+    }
     if (url.pathname === "/files/object" || url.pathname === "/files/check") {
       const id = url.searchParams.get("id") ?? "";
       if (!/^[a-zA-Z0-9_-]{1,100}\/[a-f0-9-]{36}\/[a-f0-9]{64}$/.test(id)) return deny(400);
@@ -106,7 +136,7 @@ export default {
         : ["coordinator",String(env.CAPACITY.idFromName("account")),prefix];
       const digest = await crypto.subtle.digest("SHA-256",new TextEncoder().encode(JSON.stringify(location)));
       const locationId = Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2,"0")).join("");
-      return Response.json({cursor:head,protocol:2,windows:true,localPacks:1,locationId},{headers:{"cache-control":"no-store"}});
+      return Response.json({cursor:head,protocol:2,windows:true,bootstrap:1,objects:1,localPacks:1,locationId},{headers:{"cache-control":"no-store"}});
     }
     if (!id || !/^[A-Za-z0-9_-]{1,100}$/.test(id)) return deny(400);
     const entry = chain.find(item => item.id === id) ??

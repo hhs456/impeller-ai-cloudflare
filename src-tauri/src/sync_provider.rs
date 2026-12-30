@@ -23,7 +23,68 @@ pub(crate) trait Objects {
     fn publish_checkpoint(&self, dataset: &str, head: &str, data: &[u8]) -> Result<(), ()>;
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ObjectError {
+    Authorization,
+    Incomplete,
+    Transport,
+    Invalid,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Content<'a> {
+    pub digest: &'a str,
+    pub size: usize,
+}
+
+impl Content<'_> {
+    pub fn verify(self, bytes: &[u8]) -> Result<(), ObjectError> {
+        use sha2::{Digest, Sha256};
+        if self.size != bytes.len() || format!("{:x}", Sha256::digest(bytes)) != self.digest {
+            return Err(ObjectError::Invalid);
+        }
+        Ok(())
+    }
+}
+
 pub(crate) trait Provider {
+    // None means no batch capability. An incomplete answer must never imply absence.
+    fn check_parts(&self, _ds: &str, _keys: &[String]) -> Result<Option<Vec<bool>>, ObjectError> {
+        Ok(None)
+    }
+
+    fn read_part(&self, ds: &str, content: Content<'_>) -> Result<Option<Vec<u8>>, ObjectError> {
+        let bytes = self.bootstrap_part(ds, content.digest, None)?;
+        if let Some(b) = &bytes {
+            content.verify(b)?;
+        }
+        Ok(bytes)
+    }
+
+    // A provider with a native create-or-verify path does its own lookup.
+    fn checks_on_write(&self) -> bool {
+        false
+    }
+
+    fn ensure_part(
+        &self,
+        ds: &str,
+        content: Content<'_>,
+        data: &[u8],
+        present: Option<bool>,
+    ) -> Result<(), ObjectError> {
+        if !self.checks_on_write() && present != Some(false) && self.read_part(ds, content)?.is_some() {
+            return Ok(());
+        }
+        content.verify(data)?;
+        let stored = self.bootstrap_part(ds, content.digest, Some(data))?.ok_or(ObjectError::Incomplete)?;
+        content.verify(&stored)
+    }
+
+    fn bootstrap_progress(&self,_done:usize,_total:usize)->Result<(),()>{Ok(())}
+    // Immutable snapshot blocks are invisible until the root commit succeeds.
+    fn bootstrap_part(&self, _ds:&str, _key:&str, _bytes:Option<&[u8]>) -> Result<Option<Vec<u8>>,ObjectError> { Err(ObjectError::Transport) }
+
     fn window(
         &self,
         _dataset: &str,
@@ -72,6 +133,7 @@ pub(crate) mod fake {
         packed: std::collections::HashMap<String, super::super::sync_bundle::history_pack::Entry>,
         packs: std::collections::HashMap<String, Vec<u8>>,
         files: std::collections::HashMap<String, Vec<u8>>,
+        blocks: std::collections::HashMap<String, Vec<u8>>,
         vectors: std::collections::HashMap<String, Vec<u8>>,
         chain: Vec<(String, Vec<u8>)>,
         checkpoint: Option<(String, Vec<u8>)>,
@@ -231,6 +293,11 @@ pub(crate) mod fake {
     }
 
     impl Provider for Remote {
+        fn bootstrap_part(&self, ds:&str, key:&str, bytes:Option<&[u8]>) -> Result<Option<Vec<u8>>,super::ObjectError> {
+            let mut s=self.access(ds,Fault::Object).map_err(|_|super::ObjectError::Transport)?;
+            if let Some(b)=bytes {s.blocks.entry(key.into()).or_insert_with(||b.to_vec());}
+            Ok(s.blocks.get(key).cloned())
+        }
         type Error = &'static str;
         fn window(
             &self,

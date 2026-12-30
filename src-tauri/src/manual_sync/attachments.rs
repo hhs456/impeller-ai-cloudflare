@@ -1,5 +1,6 @@
 use super::{LocalStore, worker::Worker};
 use crate::local_db::sync_provider::Objects;
+use std::collections::HashSet;
 pub(super) fn clean(
     store: &LocalStore,
     worker: &Worker,
@@ -27,7 +28,8 @@ pub(super) fn required(
     worker: &Worker,
     dataset: &str,
     multi: bool,
-) -> Result<u64, &'static str> {
+) -> Result<(u64, HashSet<String>), &'static str> {
+    let mut present = HashSet::new();
     let mut bytes = 0u64;
     let files = if multi {
         store.active_files()?
@@ -40,6 +42,7 @@ pub(super) fn required(
             .map_err(|_| worker.progress.error())?
         {
             if multi {
+                present.insert(file.key());
                 continue;
             }
             let bytes = worker
@@ -53,7 +56,7 @@ pub(super) fn required(
             bytes = bytes.checked_add(file.size).ok_or("capacity")?;
         }
     }
-    Ok(bytes)
+    Ok((bytes, present))
 }
 pub(super) fn exchange(
     store: &LocalStore,
@@ -109,6 +112,7 @@ pub(super) fn send_active(
     worker: &Worker,
     dataset: &str,
     primary: bool,
+    present: &HashSet<String>,
 ) -> Result<usize, &'static str> {
     let mut sent = 0;
     let files = store.active_files()?;
@@ -118,10 +122,8 @@ pub(super) fn send_active(
             .item(Some((i, files.len(), file.name.clone())));
         let key = file.key();
         let bytes = store.transfer_file(file, None).map_err(|_| "missingFile")?;
-        if !worker
-            .has_file(dataset, &key)
-            .map_err(|_| worker.progress.error())?
-        {
+        // Reuse the capacity pass only as a hint. Always verify the readback.
+        if !present.contains(&key) {
             sent += 1;
             worker
                 .file(dataset, &key, Some(&bytes))
@@ -186,7 +188,7 @@ pub(super) fn drive_upload(
         p.item(Some((i, files.len(), file.name.clone())));
         let bytes = store.transfer_file(file, None).map_err(|_| "missingFile")?;
         if index
-            .transfer(&key, (!exists).then_some(bytes.as_slice()))
+            .transfer(&key, Some(bytes.as_slice()))
             .map_err(error)?
             != bytes
         {

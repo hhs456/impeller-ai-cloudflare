@@ -49,6 +49,9 @@ pub(crate) fn download(
             |r| r.get(0),
         )?;
         let scope = Scope::open(&db, &dataset, endpoint)?;
+        if bootstrap::pending(&db,&dataset,endpoint)? {
+            return Err(Error::Blocked("這個同步站的初始化尚未確認。請再次手動上傳，或在進階修復選擇重新準備未完成的初始化。".into()))
+        }
         let base = scope.progress(&db)?.cursor;
         let vacant=empty(&db)? && !delivery::enrolled(&db,requested)?;
         (dataset, base, vacant)
@@ -92,6 +95,7 @@ pub(crate) fn download(
     let mut seen = HashSet::new();
     let mut bundles = HashSet::new();
     let mut chain = Vec::new();
+    let mut snapshot = checkpoint.as_ref().map(|(cursor,bytes)|bootstrap::read_baseline(bytes,cursor)).transpose()?.flatten();
     let mut devices = HashMap::new();
     let mut remaining = HARD_BYTES;
     let mut count = 0;
@@ -104,6 +108,15 @@ pub(crate) fn download(
             .fetch(&dataset, &cursor)
             .map_err(|_| Error::Transport)?;
         remaining = remaining.checked_sub(bytes.len()).ok_or(Error::Limit)?;
+        #[derive(Deserialize)]
+        struct Format { #[serde(rename="formatVersion")] version:u32 }
+        if serde_json::from_slice::<Format>(&bytes).map_err(|_|Error::Invalid)?.version==3 {
+            if stop.is_some() || choice.is_some() {
+                return Err(Error::Blocked("此站從另一份本機資料建立。已保留本機變更，請先匯出備份並使用空白裝置還原，再比對差異。".into()))
+            }
+            snapshot=Some(bootstrap::receive(remote,&dataset,&cursor,&bytes)?);
+            break;
+        }
         let bundle: Incoming = super::decode_history(&bytes)?;
         count += bundle.operations.len();
         if count > HARD_OPS {
@@ -140,7 +153,8 @@ pub(crate) fn download(
     remote.before_apply().map_err(|_| Error::Transport)?;
     let mut db = lock()?;
     let tx = db.transaction()?;
-    if checkpoint.is_some() && !empty(&tx)? {
+    let install_snapshot=snapshot.is_some() && empty(&tx)?;
+    if (checkpoint.is_some() || (snapshot.is_some() && vacant)) && !install_snapshot && !empty(&tx)? {
         return Err(Error::Conflict);
     }
     if join {
@@ -168,7 +182,7 @@ pub(crate) fn download(
     }
     if let Some(batch) = scope.pending(&tx)? {
         // The remote advanced from the pinned parent. Reconcile our own receipt via upload first.
-        if bundles.contains(&batch.id) || batch.parent != base {
+        if snapshot.is_some() || bundles.contains(&batch.id) || batch.parent != base {
             return Err(Error::PendingMismatch);
         }
         tx.execute(
@@ -181,8 +195,17 @@ pub(crate) fn download(
         )?;
     }
     tx.execute_batch("PRAGMA defer_foreign_keys=ON")?;
-    let from_checkpoint = checkpoint.is_some();
-    let mut applied = if let Some((cursor, bytes)) = checkpoint {
+    let from_checkpoint = checkpoint.is_some() || install_snapshot;
+    let unknown_legacy = base.is_none() && snapshot.is_none() && tx.prepare("SELECT 1 FROM local_meta WHERE key='bootstrap_generation'")?.exists([])?;
+    let mut applied = if let Some(s)=snapshot {
+        if install_snapshot {
+            s.install(&tx,&dataset,&scope)?
+        } else {
+            s.attach(&tx,&dataset,&scope)?;
+            0
+        }
+    } else if let Some((cursor, bytes)) = checkpoint {
+        tx.execute("INSERT OR REPLACE INTO local_meta(key,value) VALUES('bootstrap_legacy',?)",[&dataset])?;
         crate::local_db::preflight::checkpoint::install(&tx, &dataset, &cursor, &bytes)
             .map_err(|_| Error::Blocked("同步基準驗證失敗，未套用資料。".into()))?
     } else {
@@ -195,6 +218,8 @@ pub(crate) fn download(
     let ops = chain.into_iter().rev();
     // Filter before conflict detection and unread markers, in the apply transaction.
     let multi=delivery::enrolled(&tx,&dataset)?;
+    let retired=bootstrap::retired(&tx)?;
+    let mut deletions=Vec::new();
     let mut fresh=Vec::new();
     let mut identities=HashMap::new();
     for chunk in ops {
@@ -221,6 +246,10 @@ pub(crate) fn download(
             scope.remember(&tx,&op.op_id,&digest)?;
             continue;
         }
+        if unknown_legacy || (op.base_revision_id.is_none() && retired.contains(&(op.resource_type.clone(),op.resource_id.clone()))) {
+            return Err(Error::Blocked("舊站含有無法核對的變更，已停止以避免還原刪除的資料。請保留備份並在空白裝置比對。".into()))
+        }
+        if matches!(op.change,Change::Tombstone|Change::TagTombstone{..}){deletions.push(value.clone());}
         if multi {
             // A local branch already committed on another site cannot be
             // silently rebased by the single-site conflict resolver.
@@ -324,6 +353,7 @@ pub(crate) fn download(
     tx.execute("DELETE FROM local_meta WHERE key GLOB 'unread_note:*'
         AND NOT EXISTS (SELECT 1 FROM notes WHERE id=substr(local_meta.key,13)
             AND revision_id=local_meta.value)", [])?;
+    bootstrap::record_deletions(&tx,&deletions)?;
     progress.cursor = head;
     progress.downloaded_at = Some(tx.query_row(
         "SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')",
@@ -396,6 +426,7 @@ pub(crate) fn build_checkpoint(
         )
         .map_err(|_| Error::Invalid)?;
     }
+    if let Some(bytes)=bootstrap::baseline(&db,dataset,expected)?{return Ok(bytes)}
     let bytes = crate::local_db::preflight::checkpoint::encode(&db, dataset, expected)
         .map_err(|_| Error::Limit)?;
     drop(db);

@@ -33,13 +33,19 @@ struct Snapshot {
 }
 
 pub(crate) fn encode(db: &Connection, dataset: &str, cursor: &str) -> Result<Vec<u8>> {
+    encode_bounded(db,dataset,cursor,LIMIT)
+}
+pub(crate) fn encode_local(db:&Connection,dataset:&str,cursor:&str)->Result<Vec<u8>>{
+    encode_bounded(db,dataset,cursor,128<<20)
+}
+fn encode_bounded(db:&Connection,dataset:&str,cursor:&str,limit:usize)->Result<Vec<u8>>{
     let mut snapshot = Snapshot {
         version: 1,
         dataset: dataset.into(),
         cursor: cursor.into(),
         rows: vec![],
     };
-    let mut available = LIMIT;
+    let mut available = limit;
     for &(table, cols, filter) in TABLES {
         if !PORTABLE.contains(&table) {
             continue;
@@ -63,7 +69,7 @@ pub(crate) fn encode(db: &Connection, dataset: &str, cursor: &str) -> Result<Vec
         }
     }
     let bytes = serde_json::to_vec(&snapshot)?;
-    if bytes.len() > LIMIT {
+    if bytes.len() > limit {
         return Err("checkpoint limit".into());
     }
     Ok(bytes)
@@ -75,7 +81,11 @@ pub(crate) fn install(
     cursor: &str,
     raw: &[u8],
 ) -> Result<usize> {
-    if raw.len() > LIMIT {
+    if raw.len()>LIMIT{return Err("checkpoint limit".into())}
+    install_local(tx,dataset,cursor,raw)
+}
+pub(crate) fn install_local(tx:&rusqlite::Transaction<'_>,dataset:&str,cursor:&str,raw:&[u8])->Result<usize>{
+    if raw.len() > 128<<20 {
         return Err("checkpoint limit".into());
     }
     let snapshot: Snapshot = serde_json::from_slice(raw)?;

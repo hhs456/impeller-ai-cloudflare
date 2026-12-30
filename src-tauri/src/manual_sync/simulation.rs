@@ -493,11 +493,7 @@ fn sync_replay_retention_and_late_join() {
         .unwrap()
         .to_string();
     assert_eq!(snapshot["sites"][2]["pending"], 2);
-    assert_eq!(
-        session.upload(std::slice::from_ref(&id), &p).unwrap()[0]["state"],
-        "skipped"
-    );
-    manager::initialize(&session.db, &ids[0], session.site(&ids[0]).unwrap()).unwrap();
+    session.site(&ids[0]).unwrap().fail_once(Fault::Fetch);
     assert_eq!(
         session.upload(std::slice::from_ref(&id), &p).unwrap()[0]["state"],
         "done"

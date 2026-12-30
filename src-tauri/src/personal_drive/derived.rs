@@ -18,7 +18,7 @@ impl<T: Transport> Drive<T> {
                 .as_bytes(),
         )
     }
-    fn lookup(&self, label: &str) -> Result<Option<Vec<u8>>> {
+    pub(super) fn lookup(&self, label: &str) -> Result<Option<Vec<u8>>> {
         let slot = match self.backend {
             Backend::OneDrive => label.to_owned(),
             Backend::Google => match api::discover(&self.transport, label)? {
@@ -44,11 +44,14 @@ impl<T: Transport> Drive<T> {
         }
         Ok(Some(payload.to_vec()))
     }
-    fn store_derived(&self, label: &str, data: &[u8]) -> Result<Vec<u8>> {
+    pub(super) fn store_derived(&self, label: &str, data: &[u8]) -> Result<Vec<u8>> {
         if data.is_empty() || data.len() > MAX_FILE - 32 {
             return Err(Error::Limit);
         }
-        if self.lookup(label)?.is_none() {
+        if let Some(stored) = self.lookup(label)? {
+            return if stored == data { Ok(stored) } else { Err(Error::Conflict) };
+        }
+        {
             let slot = match self.backend {
                 Backend::OneDrive => label.into(),
                 Backend::Google => self.backend.reserve(&self.transport)?,
@@ -75,7 +78,7 @@ impl<T: Transport> Drive<T> {
         Ok(stored)
     }
     pub(crate) fn checkpoint_label(&self, ds: &str, head: &str) -> Result<String> {
-        let chain = self.scan(ds, None)?;
+        let chain = self.scan(ds)?;
         if chain.head.as_deref() != Some(head) {
             return Err(Error::Conflict);
         }
@@ -103,7 +106,7 @@ impl<T: Transport> Drive<T> {
         }))
     }
     pub(crate) fn preview(&self, ds: &str) -> Result<Option<(String, Candidate)>> {
-        let chain = self.scan(ds, None)?;
+        let chain = self.scan(ds)?;
         let candidate = history_pack::build(&chain.entries, |e| {
             self.fetch(ds, &e.id)
                 .map_err(|_| sync_bundle::Error::Transport)

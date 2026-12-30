@@ -1,6 +1,6 @@
 //! Personal drive provider for explicit manual operations.
 //! Clients must share a previously paired root, never discover it by filename alone.
-use super::sync_provider::{Commit, Provider, Receipt};
+use super::sync_provider::{Commit, ObjectError, Provider, Receipt};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
@@ -19,6 +19,8 @@ type Files = BTreeMap<String, String>;
 mod api;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::google_test_site;
 mod wire;
 use api::{Backend, Transport};
 
@@ -41,6 +43,7 @@ pub(crate) struct Drive<T> {
     binding: Binding,
     transport: T,
     pin: Continuity,
+    index: Mutex<Option<std::sync::Arc<Chain>>>,
     staged: Mutex<Files>,
 }
 
@@ -107,16 +110,32 @@ fn validate(bundle: &[u8], ds: &str, parent: Option<&str>) -> Result<String> {
 struct Chain {
     head: Option<String>,
     slot: String,
-    ids: HashSet<String>,
     slots: HashSet<String>,
-    found: Option<Vec<u8>>,
+    frames: BTreeMap<String, (String, [u8; 32])>,
     entries: Vec<Entry>,
     history: Vec<String>,
     remaining: usize,
     files: Files,
 }
 impl<T: Transport> Drive<T> {
-    fn scan(&self, ds: &str, wanted: Option<&str>) -> Result<Chain> {
+    // The index belongs to this paired transport only. Never persist it as
+    // proof that the remote prefix is unchanged.
+    pub(crate) fn probe_index(&self, ds: &str) -> Result<()> {
+        self.indexed(ds).map(|_| ())
+    }
+
+    fn indexed(&self, ds: &str) -> Result<std::sync::Arc<Chain>> {
+        if ds != self.dataset { return Err(Error::Invalid); }
+        let cached = self.index.lock().map_err(|_| Error::Invalid)?.clone();
+        match cached {
+            Some(chain) => Ok(chain),
+            None => self.scan(ds),
+        }
+    }
+
+    fn scan(&self, ds: &str) -> Result<std::sync::Arc<Chain>> {
+        let mut index = self.index.lock().map_err(|_| Error::Invalid)?;
+        *index = None;
         if ds != self.dataset {
             return Err(Error::Invalid);
         }
@@ -124,9 +143,8 @@ impl<T: Transport> Drive<T> {
         let mut chain = Chain {
             head: None,
             slot: self.binding.first.clone(),
-            ids: HashSet::new(),
             slots: HashSet::from([self.binding.marker.clone()]),
-            found: None,
+            frames: BTreeMap::new(),
             entries: Vec::new(),
             history: vec![format!("{:x}", Sha256::digest(self.marker_bytes()?))],
             remaining: MAX_SCAN,
@@ -138,13 +156,15 @@ impl<T: Transport> Drive<T> {
             }
             let Some(bytes) = self.backend.read(&self.transport, &chain.slot)? else {
                 self.remember(&chain.history)?;
+                let chain = std::sync::Arc::new(chain);
+                *index = Some(chain.clone());
                 return Ok(chain);
             };
             chain.remaining = chain
                 .remaining
                 .checked_sub(bytes.len())
                 .ok_or(Error::Limit)?;
-            if chain.ids.len() >= 16384 {
+            if chain.frames.len() >= 16384 {
                 return Err(Error::Limit);
             }
             let (h, bundle) = decode(&bytes)?;
@@ -156,7 +176,7 @@ impl<T: Transport> Drive<T> {
                 return Err(Error::Invalid);
             }
             let id = validate(bundle, ds, chain.head.as_deref())?;
-            if !chain.ids.insert(id.clone()) {
+            if chain.frames.contains_key(&id) {
                 return Err(Error::Invalid);
             }
             chain.entries.push(Entry {
@@ -166,9 +186,9 @@ impl<T: Transport> Drive<T> {
                 pack: None,
                 offset: None,
             });
-            if Some(id.as_str()) == wanted {
-                chain.found = Some(bundle.to_vec())
-            }
+            // decode already verified the trailing SHA-256 over header and payload.
+            let digest = bytes[bytes.len() - 32..].try_into().map_err(|_| Error::Invalid)?;
+            chain.frames.insert(id.clone(), (chain.slot.clone(), digest));
             for (key, slot) in h.files {
                 if !valid_id(&slot)
                     || !chain.slots.insert(slot.clone())
@@ -189,7 +209,31 @@ impl<T: Transport> Drive<T> {
         }
     }
 }
+impl From<Error> for ObjectError {
+    fn from(e: Error) -> Self {
+        match e {
+            Error::Authorization => Self::Authorization,
+            Error::Conflict => Self::Incomplete,
+            Error::Invalid | Error::Limit => Self::Invalid,
+            _ => Self::Transport,
+        }
+    }
+}
+
 impl<T: Transport> Provider for Drive<T> {
+    fn checks_on_write(&self) -> bool {
+        true
+    }
+
+    fn bootstrap_part(&self, ds:&str, key:&str, bytes:Option<&[u8]>) -> std::result::Result<Option<Vec<u8>>,ObjectError> {
+        if ds!=self.dataset || self.backend!=Backend::Google {return Err(ObjectError::Invalid)}
+        self.verify_binding()?;
+        let label=self.label_for("bootstrap",key);
+        match bytes {
+            Some(b)=>Ok(Some(self.store_derived(&label,b)?)),
+            None=>Ok(self.lookup(&label)?)
+        }
+    }
     type Error = Error;
     fn window(
         &self,
@@ -201,16 +245,35 @@ impl<T: Transport> Provider for Drive<T> {
         self.restore_window(ds, base, empty, head)
     }
     fn before_apply(&self) -> Result<()> {
-        self.verify_files(&self.scan(&self.dataset, None)?.files)
+        self.verify_files(&self.scan(&self.dataset)?.files)
     }
     fn head(&self, ds: &str) -> Result<Option<String>> {
-        Ok(self.scan(ds, None)?.head)
+        Ok(self.scan(ds)?.head.clone())
     }
     fn fetch(&self, ds: &str, cursor: &str) -> Result<Vec<u8>> {
-        self.scan(ds, Some(cursor))?.found.ok_or(Error::Invalid)
+        let mut chain = self.indexed(ds)?;
+        if !chain.frames.contains_key(cursor) {
+            chain = self.scan(ds)?;
+        }
+        let (slot, digest) = chain.frames.get(cursor).ok_or(Error::Invalid)?;
+        let result = (|| {
+            let bytes = self.backend.read(&self.transport, slot)?.ok_or(Error::Invalid)?;
+            let (_, bundle) = decode(&bytes)?;
+            if !bytes.ends_with(digest) {
+                return Err(Error::Invalid);
+            }
+            Ok(bundle.to_vec())
+        })();
+        if result.is_err() {
+            *self.index.lock().map_err(|_| Error::Invalid)? = None;
+        }
+        result
     }
     fn receipt(&self, ds: &str, id: &str) -> Result<Receipt> {
-        Ok(if self.scan(ds, None)?.ids.contains(id) {
+        if ds != self.dataset { return Err(Error::Invalid); }
+        let known = self.index.lock().map_err(|_| Error::Invalid)?
+            .as_ref().is_some_and(|chain| chain.frames.contains_key(id));
+        Ok(if known || self.scan(ds)?.frames.contains_key(id) {
             Receipt::Committed { cursor: id.into() }
         } else {
             Receipt::Unconfirmed
@@ -223,14 +286,14 @@ impl<T: Transport> Provider for Drive<T> {
         if validate(bundle, ds, parent)? != id {
             return Err(Error::Invalid);
         }
-        let chain = self.scan(ds, None)?;
+        let chain = self.scan(ds)?;
         if chain.head.as_deref() != parent {
             return Ok(Commit::StaleHead);
         }
-        if chain.ids.contains(id) {
+        if chain.frames.contains_key(id) {
             return Err(Error::Invalid);
         }
-        if chain.ids.len() >= 16384 {
+        if chain.frames.len() >= 16384 {
             return Err(Error::Limit);
         }
         let next = self.backend.reserve(&self.transport)?;
@@ -238,8 +301,13 @@ impl<T: Transport> Provider for Drive<T> {
             return Err(Error::Invalid);
         }
         let mut files = self.staged.lock().map_err(|_| Error::Invalid)?.clone();
-        files.retain(|k, _| !chain.files.contains_key(k));
+        for (key, slot) in &mut files {
+            if let Some(current) = chain.files.get(key) {
+                *slot = current.clone();
+            }
+        }
         self.verify_files(&files)?;
+        files.retain(|k, _| !chain.files.contains_key(k));
         let mut occupied = chain.slots.clone();
         occupied.insert(next.clone());
         if files.values().any(|slot| !occupied.insert(slot.clone())) {
@@ -248,7 +316,7 @@ impl<T: Transport> Provider for Drive<T> {
         let header = Header {
             version: 1,
             root: self.binding.marker.clone(),
-            slot: chain.slot,
+            slot: chain.slot.clone(),
             next,
             files,
         };
@@ -256,6 +324,7 @@ impl<T: Transport> Provider for Drive<T> {
         if bytes.len() > chain.remaining {
             return Err(Error::Limit);
         }
+        *self.index.lock().map_err(|_| Error::Invalid)? = None;
         let conflict = match self.backend.create(&self.transport, &header.slot, &bytes) {
             Ok(()) => false,
             Err(Error::Conflict) => true,
@@ -280,7 +349,7 @@ impl<T: Transport> Provider for Drive<T> {
                 return Err(Error::Invalid);
             }
             let winner = validate(data, ds, parent)?;
-            if chain.ids.contains(&winner) {
+            if chain.frames.contains_key(&winner) {
                 return Err(Error::Invalid);
             }
             if winner != id {

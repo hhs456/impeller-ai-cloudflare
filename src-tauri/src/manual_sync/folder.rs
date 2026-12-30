@@ -111,6 +111,7 @@ pub(super) fn enroll(dir: &Path, dataset: &str) -> Result<String> {
 }
 fn put(db: &Connection, kind: &str, id: &str, data: &[u8]) -> Result<()> {
     let digest = hash(data);
+    if kind=="bootstrap/object" && (digest!=id || data.len()>2<<20) {return Err(Bad)}
     if kind == "files/object" && id.rsplit('/').next() != Some(&digest) {
         return Err(Bad);
     }
@@ -126,6 +127,7 @@ fn put(db: &Connection, kind: &str, id: &str, data: &[u8]) -> Result<()> {
 fn get(db: &Connection, kind: &str, id: &str) -> Result<Vec<u8>> {
     let max = match kind {
         "files/object" => 30_000_000,
+        "bootstrap/object" => 2 << 20,
         "vectors/object" => 1 << 20,
         "checkpoint" => 32 << 20,
         "pack" => 4 << 20,
@@ -290,7 +292,8 @@ pub(super) fn request(
                     .collect::<Result<Vec<_>>>()?
             )
         }
-        "files/object" | "vectors/object" => {
+        "bootstrap/object" if body.is_none() && !present(op,id)? => return Ok(None),
+        "bootstrap/object" | "files/object" | "vectors/object" => {
             let Some((data, _)) = body else {
                 return Ok(Some(get(&db, op, id)?));
             };

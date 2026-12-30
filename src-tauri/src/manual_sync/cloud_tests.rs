@@ -72,6 +72,14 @@ impl Mock {
                     vec![]
                 } else {
                     match url.path() {
+                        "/objects/check" => serde_json::to_vec(&id.split(',').map(|k| data.contains_key(k)).collect::<Vec<_>>()).unwrap(),
+                        "/objects/content" | "/bootstrap/object" if lines[0].starts_with("PUT ")=>{
+                            assert_eq!(id.trim_start_matches("snapshot/"),format!("{:x}",Sha256::digest(&input)));
+                            if url.path() == "/bootstrap/object" { status = 201; }
+                            data.entry(id).or_insert(input);
+                            vec![]
+                        }
+                        "/objects/content" | "/bootstrap/object"=>data.get(&id).cloned().unwrap_or_else(||{status=404;vec![]}),
                         "/files/check" => json!({"present":data.contains_key(&id)})
                             .to_string()
                             .into_bytes(),
@@ -81,7 +89,7 @@ impl Mock {
                         }
                         "/files/object" => data[&id].clone(),
                         "/head" => {
-                            json!({"cursor":head,"protocol":2,"localPacks":1,"locationId":location})
+                            json!({"cursor":head,"protocol":2,"bootstrap":1,"objects":1,"localPacks":1,"locationId":location})
                                 .to_string()
                                 .into_bytes()
                         }
@@ -124,6 +132,7 @@ impl Mock {
     }
     fn worker(&self) -> worker::Worker {
         worker::Worker {
+            object_protocol: Default::default(),
             drive:None,
             origin: reqwest::Url::parse(&self.origin).unwrap(),
             client: reqwest::Client::builder()
@@ -214,8 +223,7 @@ fn sync_cloud_two_workers() {
     let mut wrong = b.worker();
     wrong.token = a.secret.clone();
     assert!(wrong.head(&ds).is_err());
-    assert_eq!(b.run(&db, &bid, true).unwrap_err(), "replay");
-    manager::initialize(&db, &aid, &a.worker()).unwrap();
+    // Bootstrap uses only B, even though single-site uploads retained no replay.
     db.select_upload(&aid, false).unwrap();
     let before = a.requests.load(Ordering::SeqCst);
     assert_eq!(b.run(&db, &bid, true).unwrap()["count"], 2);
@@ -236,7 +244,7 @@ fn sync_cloud_two_workers() {
         assert_eq!(first.run(&target, &id, false).unwrap()["received"], 2);
         let other = second.add(&target, &ds, false);
         assert_eq!(second.run(&target, &other, true).unwrap_err(), "download");
-        assert_eq!(second.run(&target, &other, false).unwrap()["received"], 0);
+        let joined=second.run(&target,&other,false).unwrap();assert_eq!(joined["received"],0,"{joined}");
         assert_eq!(
             manager::pending_count(&target, &target.sync_connections().unwrap()[1]).unwrap(),
             0
@@ -298,9 +306,10 @@ fn content_restore(folder: bool) {
     let a = site("first", source.storage_limit().unwrap());
     let b = site("second", 30);
     let first = a.add(&source, &ds, !folder);
-    let second = b.add(&source, &ds, false);
+    // Add the second connection only after the single-site upload.
     let expected = cloud_snapshot(&source);
-    for (remote, id, label) in [(&a, first, "A"), (&b, second, "B")] {
+    for (remote, label) in [(&a,"A"), (&b,"B")] {
+        let id=if label=="B"{b.add(&source,&ds,false)}else{first.clone()};
         let result = remote.run(&source, &id, true).unwrap();
         assert_eq!(result["action"], "uploaded", "{result}");
         if folder {
@@ -443,4 +452,104 @@ fn sync_cloud_manual_queue_excludes_later_edits(){
     assert_eq!(q.next(&db,&worker,false).unwrap(),transfer::Outcome::Uploaded(4));
     assert_eq!(q.len(),0);
     assert_eq!(manager::pending_count(&db,&db.sync_connections().unwrap()[0]).unwrap(),2);
+}
+
+#[test]
+fn sync_cloud_object_budget() {
+    use crate::local_db::sync_provider::Content;
+    let a = Mock::new("ds".into(), "token_a", 80);
+    let w = a.worker();
+    w.probe("ds", None).unwrap();
+    let keys: Vec<_> = (0u8..32).map(|i| format!("{:x}", Sha256::digest([i]))).collect();
+    let legacy = Mock::new("ds".into(), "old", 80);
+    let old = legacy.worker();
+    for (i, digest) in keys.iter().enumerate() {
+        old.ensure_part("ds", Content { digest, size: 1 }, &[i as u8], None).unwrap();
+    }
+    assert_eq!(legacy.requests.load(Ordering::SeqCst), 96);
+    for (present, budget) in [(false, 65), (true, 33)] {
+        let start = a.requests.load(Ordering::SeqCst);
+        let flags = w.check_parts("ds", &keys).unwrap().unwrap();
+        assert_eq!(flags, vec![present; 32]);
+        for (i, digest) in keys.iter().enumerate() {
+            w.ensure_part("ds", Content { digest, size: 1 }, &[i as u8], Some(flags[i])).unwrap();
+        }
+        assert_eq!(a.requests.load(Ordering::SeqCst) - start, budget);
+    }
+}
+
+#[test]
+fn sync_cloud_drive_offline_relay() {
+    use crate::local_db::{
+        files::{cloud_fixture, cloud_snapshot},
+        personal_drive::google_test_site,
+        sync_bundle::{bootstrap, download, transfer},
+        sync_provider::Objects,
+    };
+    let root = std::env::temp_dir().join(format!("impeller-relay-{}", uuid::Uuid::new_v4()));
+    let file = |name: &str| {
+        let dir = root.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("fixture.sqlite")
+    };
+    let source = cloud_fixture(&file("source"));
+    let ds = source.sync_identity().unwrap();
+    let expected = cloud_snapshot(&source);
+    let via = LocalStore::open(&file("via")).unwrap();
+    {
+        let a = Mock::new(ds.clone(), "token_a", 80);
+        let id = a.add(&source, &ds, true);
+        a.run(&source, &id, true).unwrap();
+        let target = a.add(&via, &ds, true);
+        a.run(&via, &target, false).unwrap();
+        assert_eq!(cloud_snapshot(&via), expected);
+    }
+    let relay = LocalStore::open(&file("relay")).unwrap();
+    {
+        let drive = google_test_site(&ds);
+        for f in via.active_files().unwrap() {
+            drive.file(&ds, &f.key(), Some(&via.transfer_file(&f, None).unwrap())).unwrap();
+        }
+        if bootstrap::initialize(&via, &ds, "drive", &drive).unwrap().is_none() {
+            transfer::upload(&via, "drive", &drive).unwrap();
+        }
+        download::download(&relay, "drive", &drive, &ds, None).unwrap();
+        assert_eq!(cloud_snapshot(&relay), expected);
+        for f in relay.pending_files().unwrap().into_iter().filter(|f| f.state == "missing") {
+            let bytes = drive.file(&ds, &f.key(), None).unwrap();
+            relay.transfer_file(&f, Some(&bytes)).unwrap();
+            relay.file_done(&f).unwrap();
+        }
+    }
+    let b = Mock::new(ds.clone(), "token_b", 80);
+    let id = b.add(&relay, &ds, false);
+    b.run(&relay, &id, true).unwrap();
+    let copy = LocalStore::open(&file("copy")).unwrap();
+    let target = b.add(&copy, &ds, false);
+    b.run(&copy, &target, false).unwrap();
+    assert_eq!(cloud_snapshot(&copy), expected);
+    let files = copy.active_files().unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(copy.transfer_file(&files[0], None).unwrap(), b"fixture file bytes");
+    drop((source, via, relay, copy));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn sync_cloud_daily_budget() {
+    for accelerated in [true, false] {
+        let db = LocalStore::open(std::path::Path::new(":memory:")).unwrap();
+        let ds = db.sync_identity().unwrap();
+        let site = Mock::new(ds.clone(), "token", db.storage_limit().unwrap());
+        let id = site.add(&db, &ds, accelerated);
+        manager::sample(&db).unwrap();
+        site.run(&db, &id, true).unwrap();
+        for changed in [false, true] {
+            if changed { manager::sample(&db).unwrap(); }
+            let start = site.requests.load(Ordering::SeqCst);
+            site.run(&db, &id, true).unwrap();
+            let requests = site.requests.load(Ordering::SeqCst) - start;
+            assert_eq!(requests, if changed { 7 } else { 5 }, "accelerated={accelerated}");
+        }
+    }
 }
