@@ -44,9 +44,9 @@ function ThirdPartyLicenses() {
   </details>;
 }
 
-type Profile = { name: string; avatar: string; developer: boolean };
-const empty = { name: "", avatar: "", developer: false };
-const ProfileContext = createContext<{ value: Profile; error?: string; save?: (update: Profile) => Promise<void> }>({ value: empty });
+type Profile = { name: string; avatar: string };
+const empty = { name: "", avatar: "" };
+const ProfileContext = createContext<{ dataset?: string; value: Profile; error?: string; save?: (update: Profile) => Promise<void> }>({ value: empty });
 export const useProfile = () => useContext(ProfileContext);
 
 export function ProfileProvider({ dataset, children }: { dataset: string; children: ReactNode }) {
@@ -64,10 +64,10 @@ export function ProfileProvider({ dataset, children }: { dataset: string; childr
     return () => { active = false; };
   }, [dataset]);
   async function save(update: Profile) {
-    const value = await invoke<Profile>("local_profile", { dataset, developer: update.developer, update: { name: update.name, avatar: update.avatar } });
+    const value = await invoke<Profile>("local_profile", { dataset, update: { name: update.name, avatar: update.avatar } });
     setLoaded({ dataset, value });
   }
-  return <ProfileContext.Provider value={loaded?.dataset === dataset ? { value: loaded.value, save } : { value: empty, error }}>
+  return <ProfileContext.Provider value={loaded?.dataset === dataset ? { dataset, value: loaded.value, save } : { value: empty, error }}>
     {children}
   </ProfileContext.Provider>;
 }
@@ -78,8 +78,54 @@ export function Avatar({ profile }: { profile: Profile }) {
     : Array.from(profile.name.trim())[0] || <UserRound size={17} />}</span>;
 }
 
+function DeveloperVerification({ dataset }: { dataset: string }) {
+  const [verified, setVerified] = useState<boolean>();
+  const [code, setCode] = useState("");
+  const [url, setUrl] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState("");
+  useEffect(() => {
+    invoke<boolean>("developer_verification", { dataset, action: "status" })
+      .then(setVerified).catch(() => setMessage("無法讀取驗證狀態。"));
+  }, [dataset]);
+  async function act(action: "begin" | "open" | "confirm" | "clear") {
+    setBusy(true);
+    setMessage("");
+    try {
+      if (action === "open") {
+        await invoke("open_web_url", { url: "https://gist.github.com/" });
+      } else if (action === "begin") {
+        setCode(await invoke<string>("developer_verification", { dataset, action }));
+        setUrl("");
+      } else {
+        setVerified(await invoke<boolean>("developer_verification", { dataset, action, url }));
+        setUrl("");
+        setCode("");
+        setMessage(action === "confirm" ? "驗證成功，現在可以刪除該 Gist。" : "已移除此裝置的驗證。");
+      }
+    } catch (e) { setMessage(typeof e === "string" ? e : "驗證失敗，請重試。"); }
+    finally { setBusy(false); }
+  }
+  return <details className="developer-check" open={verified || !!message || !!code || undefined}>
+    <summary>{verified ? "✓ 已驗證開發者 · Hanson（TinkerPump）" : "開發者身分驗證"}</summary>
+    <p>僅供作者使用。成功後對話模型會知道此裝置已驗證作者帳號。每台裝置只需驗證一次，移除驗證或清除本機資料後需重新驗證，不同步、不備份、不增加權限。驗證與移除立即生效，不受下方取消影響。</p>
+    {verified === true && <Button disabled={busy} onClick={() => void act("clear")}>移除驗證</Button>}
+    {verified === false && <>
+      <Button disabled={busy} onClick={() => void act("begin")}>{code ? "重新產生驗證碼" : "驗證開發者身分"}</Button>
+      {code && <>
+        <p>請在 10 分鐘內以作者帳號登入 GitHub，建立只有一個檔案的 Secret Gist，內容只貼下方驗證碼。僅使用自己在這台裝置產生的碼，勿放入其他資料。有網址的人即可讀取。</p>
+        <input aria-label="一次性驗證碼" readOnly value={code} onFocus={e => e.target.select()} />
+        <Button disabled={busy} onClick={() => void act("open")}>開啟 GitHub Gist <ExternalLink size={14} /></Button>
+        <input aria-label="Gist 網址" placeholder="貼上 Gist 網址" value={url} onChange={e => setUrl(e.target.value)} />
+        <Button disabled={busy || !url.trim()} onClick={() => void act("confirm")}>確認驗證</Button>
+      </>}
+    </>}
+    {message && <p role="status">{message}</p>}
+  </details>;
+}
+
 export function ProfileEditor({ close }: { close: () => void }) {
-  const { value, error, save } = useProfile();
+  const { dataset, value, error, save } = useProfile();
   const [draft, setDraft] = useState<Profile>();
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
@@ -113,12 +159,7 @@ export function ProfileEditor({ close }: { close: () => void }) {
       </label>
       {Array.from(current.name.trim()).length > 32 && <p role="alert">名稱超過 32 個字元。</p>}
       <p>最多 32 個字元。名稱會顯示在新舊對話中。名稱與頭像會納入備份，手動同步時隨偏好上傳到所選同步站，不會傳給模型。</p>
-      <label style={{ display: "flex", alignItems: "center" }}>
-        <input type="checkbox" style={{ width: "auto" }} checked={current.developer} disabled={busy || !save}
-          onChange={e => setDraft({ ...current, developer: e.target.checked })} />
-        我是開發者 Hanson（TinkerPump）本人
-      </label>
-      <p>僅限此裝置，不同步或備份。開啟後會在對話中告知模型這項本人聲明，未經身分驗證，不增加權限。</p>
+      {dataset && <DeveloperVerification key={dataset} dataset={dataset} />}
       <input hidden type="file" ref={input} accept="image/jpeg,image/png,image/webp" onChange={e => {
         const file = e.target.files?.[0];
         e.target.value = "";

@@ -69,10 +69,10 @@ sync.manual | 手動上傳、下載與衝突處理 | 頂欄 → 先儲存並設�
 sync.simulation | 開發版多站同步演練 | 頭像 → 同步設定 → 開發版多站同步演練 | 頭像 → 同步設定 → 開發版多站同步演練 | 無對應目錄 | 手動 · 僅能引導 | 僅開發版合成資料，使用虛構帳號，傳輸與切換需原生確認 | SyncSimulation／simulate_sync · 未實機
 sync.maintenance | 建立同步基準與整併同步包 | 頂欄 → 頭像 → 手動上傳 → 建立雲端同步基準或預覽雲端同步包整併。確認所有裝置狀態與備份後才整併，Google Drive 保留原件。失敗先停止。 | 頂欄 → 頭像 → 手動上傳 → 建立雲端同步基準或預覽雲端同步包整併。確認所有裝置狀態與備份後才整併，Google Drive 保留原件。失敗先停止。 | 無對應目錄 | 手動 · 僅能引導 | 確認所有裝置狀態與備份後才整併，Google Drive 保留原件。失敗先停止 | SyncSettings／ManualSync · A6／A7 實機
 ui.about | 關於 Impeller AI | 頭像 → 關於 Impeller AI | 頭像 → 關於 Impeller AI | 無對應目錄 | 手動 · 僅能引導 | 外連需網路 | Profile、指南模擬
-ui.developer | 開發者本人聲明 | 頭像 → 個人資料 | 頭像 → 個人資料 | 無對應目錄 | 手動 · 僅能引導 | 本機聲明不增加權限 | Profile、原生隔離測試
+ui.developer | 開發者身分驗證 | 頭像 → 個人資料 → 開發者身分驗證 | 頭像 → 個人資料 → 開發者身分驗證 | 無對應目錄 | 手動 · 僅能引導 | 本機驗證不增加權限 | Profile、原生隔離測試
 ui.network | 裝置網路 | 網路狀態 → 同步 | 頭像 → 同步設定 | 無對應目錄 | 手動 · 僅能引導 | 不觸發同步 | Topbar、指南模擬
 ui.profile | 個人資料 | 頭像 → 個人資料 | 頭像 → 個人資料 | 無對應目錄 | 手動 · 僅能引導 | 手動同步與備份 | Profile、原生隔離測試
-ui.navigation | 介面導覽與操作指南 | 頂欄 → 建立工作區右側 → 操作指南，可離線搜尋。Windows 使用檔案、編輯、對話面板，Android 使用底部導覽。 | 頂欄 → 建立工作區右側 → 操作指南，可離線搜尋。Windows 使用檔案、編輯、對話面板，Android 使用底部導覽。 | get_ui_guide | get_ui_guide · 可直接執行 | Windows 使用檔案、編輯、對話面板，Android 使用底部導覽 | Topbar／SettingsView · A4 逐工具模擬
+ui.navigation | 介面導覽與操作指南 | 頂欄或首頁「你的工作區」 → 建立工作區右側 → 操作指南，可離線搜尋。Windows 使用檔案、編輯、對話面板，Android 使用底部導覽。 | 頂欄或首頁「你的工作區」 → 建立工作區右側 → 操作指南，可離線搜尋。Windows 使用檔案、編輯、對話面板，Android 使用底部導覽。 | get_ui_guide | get_ui_guide · 可直接執行 | Windows 使用檔案、編輯、對話面板，Android 使用底部導覽 | Topbar／SettingsView · A4 逐工具模擬
 notes.search | 搜尋筆記 | 工作區的對話面板；可先在對話控制列確認筆記開關。 | 切換底部「對話」面板；對話控制列可查看筆記開關。 | search_notes | search_notes · 可直接執行 | 筆記開關已啟用，或本輪已取得筆記工具同意；檢索最多 2 層、10 篇。 回傳命中筆記與引用片段；沒有結果或檢索不可用時明確回報。 | EditorPanel／ChatPanel · A4 逐工具模擬
 notes.read | 讀取筆記 | 工作區的檔案面板可選取筆記，中央編輯面板顯示內容。 | 底部「檔案」選取筆記，再切換「編輯」面板查看內容。 | read_note | read_note · 可直接執行 | 筆記開關已啟用，或本輪已取得筆記工具同意；多筆匹配時先請使用者選擇。 回傳實際讀取內容及是否已完整讀完。 | EditorPanel／ChatPanel · A4 逐工具模擬
 notes.list-workspace | 列出工作區筆記 | 左側檔案面板的工作區與筆記樹。 | 底部「檔案」面板的工作區與筆記樹。 | list_workspace_notes | list_workspace_notes · 可直接執行 | 僅目前工作區，需筆記授權，最多 100 篇摘要。 受 100 篇上限限制時以 hasMore 明確標示，不虛構續頁。 | EditorPanel／ChatPanel · A4 逐工具模擬
@@ -182,4 +182,4 @@ get_local_status | 驗證向量狀態與本機同步時間，不傳伺服器或�
 - 「幫我做」可用 open_settings 開啟同步分頁，回傳只代表開啟。個人資料、頭像、外連、贊助僅引導，未新增代寫或付款工具。manual_sync 沿用原生核准及使用者手動開始。
 - 模擬測試涵蓋指引查詢、不可用、拒絕與導覽。實機選圖、外連、返回、真實供應商歸戶待驗。
 
-- ui.developer 僅引導使用者自行設定。開發者本人聲明由原生端讀取，不信任同步資料、名稱或模型推論。名稱與頭像隨偏好備份及手動同步，聲明開關留在裝置，權限不變。
+- ui.developer 僅引導使用者自行設定。原生端查驗 GitHub Gist 的擁有者數字 ID 和一次性驗證碼，僅本機保留，無固定期限。不能代辦、同步或備份驗證結果。舊聲明無效，身分不增加授權。

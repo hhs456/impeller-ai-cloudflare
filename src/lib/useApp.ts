@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { api } from "./api";
 import { useAppState } from "./app/useAppState";
 import { useWorkspaceEffects } from "./app/useWorkspaceEffects";
@@ -23,6 +23,7 @@ import type { DialogActions } from "./app/shared";
 export type { SettingsTab } from "./app/shared";
 
 export function useApp(dialogs: DialogActions) {
+  const [guide, setGuide] = useState<string>();
   const appState = useAppState(dialogs);
   useWorkspaceEffects(appState);
   // Sync downloads and restores restart the UI. Repair all workspaces in
@@ -113,7 +114,7 @@ export function useApp(dialogs: DialogActions) {
     resizeSidebar, resizeChat } = appView;
 
   return {
-    dialogs, toast: appState.toast,
+    guide, setGuide, dialogs, toast: appState.toast,
     mutateSavedNotes: <T,>(action: () => Promise<T>) => noteCache.mutateNotes([workspaceId], async () => {
       if (appState.workspaceIdRef.current !== workspaceId || appState.noteIdRef.current !== noteId
         || saveInFlight.current.size || hasDirtyDraft() || tagDraftRef.current !== tagSavedDescriptionRef.current)

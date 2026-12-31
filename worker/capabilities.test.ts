@@ -54,7 +54,7 @@ describe("Agent capability catalog", () => {
     expect(prompt).toContain(`應用版本 ${APPLICATION_VERSION}`);
     expect(prompt).toContain('本輪模型 ID "provider/model-id"，模型目錄名稱 "Catalog Model Name"');
     expect(prompt).toContain("Worker 已驗證 2 個此對話允許的自有工作區");
-    expect(prompt).toContain("已驗證登入者是本軟體開發者");
+    expect(prompt).toContain("登入網頁版不代表已驗證開發者身分");
     expect(prompt).not.toContain("email");
     expect(prompt).not.toContain("owner ID");
 

@@ -15,7 +15,7 @@ import { initialsOf, modKeyLabel } from "../lib/utils";
 import type { AppController } from "../lib/useApp";
 
 export function Topbar({ app, backup }: { app: AppController; backup: ReturnType<typeof useBackupRestore> }) {
-  const [guide, setGuide] = useState<string>();
+  const { guide, setGuide } = app;
   const [panel, setPanel] = useState<"profile" | "about">();
   const profile = useProfile();
   const [syncMode, setSyncMode] = useState<"upload" | "download" | null>(() =>

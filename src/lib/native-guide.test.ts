@@ -145,7 +145,7 @@ it("兩平台的 ChatGPT 帳號管理只能引導，筆記寫入依本輪工具�
 
 it("個人資料與關於頁只引導本人操作，無工具也有雙平台步驟", () => {
   for (const [query, id, text] of [
-    ["幫我設定開發者本人身分", "ui.developer", "未驗證"],
+    ["幫我設定開發者本人身分", "ui.developer", "Secret Gist"],
     ["頭像能做什麼", "ui.profile", "個人資料"],
     ["幫我更換頭像", "ui.profile", "更換頭像"],
     ["怎麼在 Ko-fi 支持開發", "ui.about", "系統瀏覽器"],

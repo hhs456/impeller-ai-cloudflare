@@ -1,4 +1,4 @@
-import { ArrowRight, FolderPlus, NotebookPen } from "lucide-react";
+import { ArrowRight, BookOpen, FolderPlus, NotebookPen } from "lucide-react";
 import { useState } from "react";
 import type { FormEvent } from "react";
 import { Button } from "../ui/primitives";
@@ -20,9 +20,14 @@ export function WelcomeView({ app }: { app: AppController }) {
   const workspaceSection = !!app.bootstrap?.workspaces.length && <section className="home-workspaces" aria-labelledby="home-workspaces-title">
     <div className="home-workspaces-head">
       <div><span>你的工作區</span><h2 id="home-workspaces-title">選擇一個空間，繼續整理。</h2></div>
-      <button type="button" className="home-create-workspace" onClick={() => void app.createWorkspace()}>
-        <FolderPlus size={16} aria-hidden="true" />建立工作區
-      </button>
+      <div className="home-workspace-actions">
+        <button type="button" className="home-create-workspace" onClick={() => void app.createWorkspace()}>
+          <FolderPlus size={16} aria-hidden="true" />建立工作區
+        </button>
+        {import.meta.env.MODE === "native" && <button type="button" className="home-create-workspace" onClick={() => app.setGuide("")}>
+          <BookOpen size={16} aria-hidden="true" />操作指南
+        </button>}
+      </div>
     </div>
     <div className="home-workspace-grid">
       {app.bootstrap.workspaces.map((workspace) => <a key={workspace.id} className="home-workspace-card"
