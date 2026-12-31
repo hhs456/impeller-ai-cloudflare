@@ -194,7 +194,7 @@ pub(super) fn record_preferences(tx: &Transaction<'_>) -> Result<(), (u16, Value
     tx.execute(
         "INSERT INTO sync_outbox(op_id,resource_type,resource_id,scope_id,
             base_revision_id,new_revision_id,payload_json)
-        SELECT ?1,'ai_preferences','default','global',revision_id,?2,payload FROM sync_preferences",
+        SELECT ?1,'ai_preferences','default','global',revision_id,?2,json_patch(payload,json_object('profile',json((SELECT value FROM local_meta WHERE key='shared_profile')))) FROM sync_preferences",
         params![new_id("op"), revision],
     )
     .map_err(database_error)?;

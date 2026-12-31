@@ -2,8 +2,6 @@ import {
   AlertTriangle, ArrowLeft, Check, KeyRound, Loader2, RefreshCw,
   Search, ServerCog, SlidersHorizontal, Trash2, Wand2
 } from "lucide-react";
-import { lookupNative, nativeCatalog } from "../lib/native-guide";
-import { Dialog } from "../ui/overlay";
 import { useState } from "react";
 import { defaults, FileLimitsTab, invalidLimits } from "./FileLimits";
 import { IndexSettings } from "./IndexSettings";
@@ -25,7 +23,6 @@ const TABS = [
 ];
 
 export function SettingsView({ app }: { app: AppController }) {
-  const [guide, setGuide] = useState<string>();
   const nativeBuild = import.meta.env.MODE === "native";
   const settings = app.bootstrap?.settings;
   const draft = app.settingsDraft;
@@ -36,33 +33,21 @@ export function SettingsView({ app }: { app: AppController }) {
   const limits = draft?.fileLimits ?? defaults;
   const percent = limits.r2StorageLimitPercent;
   const agreed = approved >= percent || (saved?.fileLimits?.r2StorageLimitPercent ?? 80) >= percent;
-  const close = () => {
-    app.setCredentialKeys({ openrouter: "", tavily: "" });
-    app.setSettingsOpen(false);
-  };
+
 
   return (
     <div className="settings">
       <div className="settings-hero">
         <div className="settings-hero-top">
-          <button type="button" className="back-link" onClick={close}>
-            <ArrowLeft size={15} strokeWidth={2.1} aria-hidden="true" />返回工作區
+          <button type="button" className="back-link" disabled={app.settingsBusy} onClick={() => void app.closeSettings()}>
+            <ArrowLeft size={15} strokeWidth={2.1} aria-hidden="true" />{app.workspaceId ? "返回工作區" : "返回首頁"}
           </button>
           <Badge tone={app.openrouterReady ? "success" : "warning"} dot>
             {app.openrouterReady ? "已設定 AI 連線" : "尚未設定對話連線"}
           </Badge>
         </div>
         <h1>設定</h1>
-        {nativeBuild && <Button onClick={() => setGuide("")}>操作指南</Button>}
-        {guide !== undefined && <Dialog title="操作指南" onClose={() => setGuide(undefined)}>
-          <input type="search" aria-label="搜尋操作指南" placeholder="搜尋操作，例如備份" value={guide} onChange={e => setGuide(e.target.value)} />
-          <p>以下為手動操作。AI 能否代辦取決於本輪模型、工具與授權。</p>
-          {guide.trim() && !lookupNative(guide).length && <p>找不到指引，請縮短關鍵字。</p>}
-          {(guide.trim() ? lookupNative(guide) : nativeCatalog).map(op => <details key={op.id}>
-            <summary>{op.action}</summary>
-            <p>{op.preconditions}</p><p>Windows　{op.desktop}</p><p>Android　{op.android}</p>
-          </details>)}
-        </Dialog>}
+
         <p>
           {nativeBuild
             ? "供應商憑證僅存放在此裝置的作業系統安全憑證儲存區，不會寫入 SQLite 或同步至伺服器。"
@@ -70,8 +55,10 @@ export function SettingsView({ app }: { app: AppController }) {
           {" "}生成偏好儲存後立即生效，既有對話的模型與檢索開關不會被覆寫。
         </p>
         <Segmented ariaLabel="設定分頁" value={nativeBuild && app.settingsTab === "generation" ? "models" : app.settingsTab} options={nativeBuild ? [...TABS.slice(0, 2), { value: "files" as const, label: <>檔案與引用</> }, { value: "indexes" as const, label: <>索引管理</> }, { value: "sync" as const, label: <>同步</> }] : TABS} onChange={app.setSettingsTab} />
+        {nativeBuild && (app.settingsTab === "models" || app.settingsTab === "generation") && <div className="model-sections"><Segmented ariaLabel="模型與預設" value={app.settingsTab} options={TABS.slice(1).map(tab => tab.value === "models" ? { ...tab, label: <>新對話預設</> } : tab)} onChange={app.setSettingsTab} /></div>}
       </div>
 
+      <div className="settings-body" key={app.settingsTab} tabIndex={0} aria-label="設定內容">
       {!settings?.encryptionConfigured && (
         <div className="settings-alert" role="alert">
           <AlertTriangle size={15} strokeWidth={2} aria-hidden="true" />
@@ -82,7 +69,7 @@ export function SettingsView({ app }: { app: AppController }) {
         </div>
       )}
 
-      <div className="settings-body">
+        {nativeBuild && app.settingsTab === "sync" && <p>裝置網路 · {app.online ? "已連線" : "離線"}。此狀態無法確認服務授權或同步結果。</p>}
         {nativeBuild && draft && app.settingsTab === "files" && <FileLimitsTab value={limits}
           agreed={agreed} agree={v => setApproved(v ? percent : 0)}
           update={fileLimits => {
@@ -93,7 +80,7 @@ export function SettingsView({ app }: { app: AppController }) {
           initialId={app.workspaceId} credentialReady={app.openrouterReady} />}
         {nativeBuild && app.settingsTab === "sync" && <SyncSettings datasetId={app.bootstrap?.identity.datasetId ?? ""} />}
         {app.settingsTab === "providers" && <ProvidersTab app={app} nativeBuild={nativeBuild} />}
-        {nativeBuild && (app.settingsTab === "models" || app.settingsTab === "generation") && <div className="model-sections"><Segmented ariaLabel="模型與預設" value={app.settingsTab} options={TABS.slice(1).map(tab => tab.value === "models" ? { ...tab, label: <>新對話預設</> } : tab)} onChange={app.setSettingsTab} /></div>}
+
         {app.settingsTab === "models" && <ModelsTab app={app} />}
         {app.settingsTab === "generation" && draft && <GenerationTab app={app} />}
       </div>
@@ -101,10 +88,10 @@ export function SettingsView({ app }: { app: AppController }) {
       {draft && !(nativeBuild && app.settingsTab === "providers" && !dirty) && app.settingsTab !== "indexes" && app.settingsTab !== "sync" && (
         <div className="settings-savebar">
           <span className="savebar-state">
-            {dirty ? <><span className="dot dot-warning" />有未儲存的變更</> : <><span className="dot dot-ok" />{nativeBuild ? "已儲存於本機" : "已與伺服器同步"}</>}
+            {dirty ? <><span className="dot dot-warning" />各分頁有未儲存的偏好</> : <><span className="dot dot-ok" />{nativeBuild ? "已儲存於本機" : "已與伺服器同步"}</>}
           </span>
           <div>
-            <Button variant="ghost" onClick={close}>關閉</Button>
+            <Button variant="ghost" disabled={!dirty || app.settingsBusy} title="還原各分頁未儲存的偏好" onClick={() => { if (saved) app.setSettingsDraft(saved); setApproved(0); }}>取消</Button>
             <Button variant="primary" icon={<Check />} loading={app.settingsBusy} disabled={!dirty || invalidLimits(limits) || (percent > 100 && !agreed)} onClick={() => void app.saveSettings(approved || undefined)}>儲存偏好</Button>
           </div>
         </div>

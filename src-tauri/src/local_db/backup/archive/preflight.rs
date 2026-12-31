@@ -279,6 +279,10 @@ fn insert(
             if (data["key"]=="bootstrap_generation" && (v.len()>100 || !v.starts_with("generation_")))
                 || (data["key"]=="bootstrap_legacy" && v!=h.dataset_id){return Err("invalid bootstrap metadata".into())}
         }
+        "local_meta" if data["key"]=="shared_profile" => {
+            let profile:Value=serde_json::from_str(text(&data,"value")?)?;
+            if !crate::local_db::profile::valid(&profile){return Err("invalid profile".into())}
+        }
         "local_meta" if data["key"]=="file_limits" => {
             let v:Value=serde_json::from_str(text(&data,"value")?)?;
             if !crate::local_db::settings::valid_limits(&v){return Err("invalid limits".into())}

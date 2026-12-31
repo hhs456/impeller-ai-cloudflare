@@ -73,7 +73,7 @@ pub(super) fn review_metadata(
             remote = data;
         }
         let payload: String = if ai {
-            tx.query_row("SELECT payload FROM sync_preferences", [], |r| r.get(0))?
+            tx.query_row("SELECT json_patch(payload,json_object('profile',json((SELECT value FROM local_meta WHERE key='shared_profile')))) FROM sync_preferences", [], |r| r.get(0))?
         } else {
             tx.query_row("SELECT payload_json FROM sync_outbox WHERE resource_type=?1 AND resource_id=?2 AND scope_id=?3 AND new_revision_id=?4 ORDER BY rowid DESC LIMIT 1",params![kind,id,scope,rev],|r|r.get(0))?
         };
@@ -84,7 +84,7 @@ pub(super) fn review_metadata(
             return Err(blocked(tx, first)?);
         }
         let label = match kind {
-            "ai_preferences" => "AI 設定（default）".into(),
+            "ai_preferences" => "AI 設定與個人資料".into(),
             "workspace" => format!("工作區 · {}", local["name"]),
             _ => format!("標籤 · {}", local["name"]),
         };

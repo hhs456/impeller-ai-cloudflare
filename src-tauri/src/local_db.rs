@@ -26,6 +26,7 @@ mod search;
 pub(crate) mod retrieval;
 mod settings;
 pub(crate) mod files;
+pub(crate) mod profile;
 mod file_events;
 mod sync_settings;
 mod note_markers;

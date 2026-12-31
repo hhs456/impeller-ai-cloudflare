@@ -248,6 +248,9 @@ fn write_resource(tx: &Transaction<'_>, op: &Operation,batch:bool,neighbors:Opti
     };
     let raw = portable_raw(kind, id, scope, data)?;
     if kind=="ai_preferences" {
+        if let Some(profile)=data.get("profile") {
+            tx.execute("INSERT OR REPLACE INTO local_meta(key,value) VALUES('shared_profile',?)",[profile.to_string()])?;
+        }
         if let Some(v)=data.get("fileLimits"){crate::local_db::settings::put_limits(tx,v)?;
             tx.execute("DELETE FROM local_meta WHERE key='storage_intent'",[])?;}
     }
@@ -337,6 +340,7 @@ pub(super) fn portable_raw(
     if kind == "tag" {
         raw["aliases"] = data["aliases"].clone();
     }
+    if kind=="ai_preferences" && data.get("profile").is_some(){raw["profile"]=data["profile"].clone();}
     if kind=="ai_preferences" && data.get("fileLimits").is_some(){raw["fileLimits"]=data["fileLimits"].clone();}
     let Change::Upsert(checked) = project(kind, id, scope, &raw.to_string())? else {
         return Err(Error::Invalid);

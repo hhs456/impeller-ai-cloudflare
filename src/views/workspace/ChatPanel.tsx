@@ -16,6 +16,8 @@ import { formatCount, formatMessageTime, modelShortName, parseSources, wikiMarkd
 import type { AppController } from "../../lib/useApp";
 import type { Message, Source } from "../../lib/types";
 
+import { useProfile } from "../Profile";
+
 export function ChatPanel({ app }: { app: AppController }) {
   const conversation = app.selectedConversation;
   const exportTargetGenerating = Boolean(conversation && app.chatLoading && (!app.chatRequestOwner
@@ -423,6 +425,7 @@ const MessageRow = memo(function MessageRow({
 }) {
   const [copied, setCopied] = useState(false);
   const sources = parseSources(message.sources);
+  const profile = useProfile();
   const mine = message.role === "user";
   let hasProposal = false;
   try { hasProposal = Boolean(message.proposal_json && JSON.parse(message.proposal_json)?.body); } catch { /* malformed historical proposal */ }
@@ -442,7 +445,7 @@ const MessageRow = memo(function MessageRow({
   return (
     <article className={`msg ${mine ? "msg-user" : "msg-assistant"} ${streaming && !message.content ? "is-empty" : ""}`} data-message-id={message.id}>
       <div className="msg-meta">
-        <span className="msg-role">{mine ? "你" : "Assistant"}</span>
+        <span className="msg-role">{mine ? profile.value.name || "你" : "Assistant"}</span>
         {message.created_at && <time className="msg-time" dateTime={message.created_at}>{formatMessageTime(message.created_at)}</time>}
         {message.activity && message.activity !== "完成" && <span className="msg-activity" role="status">{message.activity}</span>}
       </div>

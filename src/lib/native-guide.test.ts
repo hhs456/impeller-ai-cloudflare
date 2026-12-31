@@ -142,3 +142,18 @@ it("兩平台的 ChatGPT 帳號管理只能引導，筆記寫入依本輪工具�
   expect(mode("files.move", { availableTools: [] })).toBe("目前不可用");
   expect(mode("files.move", { denied: ["notes"] })).toBe("目前不可用");
 });
+
+it("個人資料與關於頁只引導本人操作，無工具也有雙平台步驟", () => {
+  for (const [query, id, text] of [
+    ["幫我設定開發者本人身分", "ui.developer", "未驗證"],
+    ["頭像能做什麼", "ui.profile", "個人資料"],
+    ["幫我更換頭像", "ui.profile", "更換頭像"],
+    ["怎麼在 Ko-fi 支持開發", "ui.about", "系統瀏覽器"],
+    ["已連線", "ui.network", "同步設定"]
+  ]) {
+    const op = nativeGuide(query, { ...state, availableTools: [] }).operations.find(row => row.id === id);
+    expect(op?.mode, query).toBe("僅能引導");
+    expect(op?.Windows).toContain(text);
+    expect(op?.Android).toContain(text);
+  }
+});

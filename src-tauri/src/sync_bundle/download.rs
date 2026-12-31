@@ -21,7 +21,7 @@ fn empty(db: &Connection) -> Result<bool, Error> {
             UNION ALL SELECT 1 FROM sync_progress UNION ALL SELECT 1 FROM sync_pending
             UNION ALL SELECT 1 FROM sync_processed UNION ALL SELECT 1 FROM ai_calls
             UNION ALL SELECT 1 FROM ai_preferences UNION ALL SELECT 1 FROM note_history
-            UNION ALL SELECT 1 FROM local_meta WHERE key IN ('file_limits','storage_intent')",
+            UNION ALL SELECT 1 FROM local_meta WHERE key IN ('file_limits','shared_profile','storage_intent')",
         )?
         .exists([])?)
 }

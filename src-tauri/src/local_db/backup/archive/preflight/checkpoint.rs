@@ -51,7 +51,7 @@ fn encode_bounded(db:&Connection,dataset:&str,cursor:&str,limit:usize)->Result<V
             continue;
         }
         let filter = if table == "local_meta" {
-            "WHERE key='file_limits'"
+            "WHERE key IN ('file_limits','shared_profile')"
         } else {
             filter
         };
@@ -108,7 +108,7 @@ pub(crate) fn install_local(tx:&rusqlite::Transaction<'_>,dataset:&str,cursor:&s
     let mut sequence = 0;
     for (name, data) in snapshot.rows {
         if !PORTABLE.contains(&name.as_str())
-            || (name == "local_meta" && data["key"] != "file_limits")
+            || (name == "local_meta" && data["key"] != "file_limits" && data["key"] != "shared_profile")
         {
             return Err("not portable".into());
         }

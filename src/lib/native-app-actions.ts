@@ -31,7 +31,7 @@ export function runAppAction(name: string, args: Record<string, unknown>, approv
   if (name === "open_settings" && typeof args.tab === "string" && Object.hasOwn(tabs, args.tab)) {
     const tab = args.tab as SettingsTab;
     app.settings(tab);
-    return "已開啟設定 → " + tabs[tab] + "，未變更設定。";
+    return "已開啟設定 → " + tabs[tab] + "，未變更設定。" + (tab === "sync" ? "裝置網路狀態不代表同步成功，尚未觸發同步。" : "");
   }
   if (name === "manual_sync" && approved && ["sync", "download", "upload"].includes(String(args.mode)) && typeof args.mode === "string") {
     const download = args.mode === "download";

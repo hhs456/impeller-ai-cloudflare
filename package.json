@@ -18,7 +18,7 @@
     "dev:native": "vite --mode native --port 5173 --strictPort",
     "dev:worker": "wrangler dev --local --ip 127.0.0.1 --port 8787",
     "build": "tsc -b && vite build",
-    "build:native": "tsc -b && vite build --mode native",
+    "build:native": "tsc -b && vite build --mode native && node scripts/licenses.mjs",
     "preview": "vite preview --host 0.0.0.0",
     "test": "vitest run",
     "test:watch": "vitest",

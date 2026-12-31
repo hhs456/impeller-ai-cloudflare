@@ -287,8 +287,8 @@ export const AGENT_OPERATION_CATALOG: AgentOperation[] = [
     intent: "詢問按鈕位置、面板操作或目前選取狀態", target: "問題主題與本輪精簡 UI 狀態",
     preconditions: "只使用此版本化可信目錄及白名單即時狀態；不讀取 DOM、筆記正文或憑證。",
     scope: "僅提供操作指引，不執行畫面導覽或變更。", result: "依桌面／Android 與相關設定分頁回傳步驟；未知時明確說明。",
-    desktop: "桌面工作區含檔案、編輯、對話三面板；AI 設定含三個分頁。",
-    android: "底部導覽切換「檔案」、「編輯」、「對話」；AI 設定含三個分頁。"
+    desktop: "桌面工作區含檔案、編輯、對話三面板；原生版操作指南在建立工作區右側，右上頭像可開啟個人資料與關於 Impeller AI。設定按取消還原未儲存偏好，或按儲存偏好。",
+    android: "底部導覽切換「檔案」、「編輯」、「對話」；原生版操作指南在建立工作區右側，右上頭像可開啟個人資料與關於 Impeller AI。設定按取消還原未儲存偏好，或按儲存偏好。"
   },
   {
     id: "ui.presentation", area: "介面導覽", action: "調整檢視與本機介面偏好", mode: "ui-guide", status: "planned",
@@ -338,7 +338,10 @@ export function findAgentOperations(query: string, limit = 6, catalog = AGENT_OP
       [operation.id, operation.area, operation.action, operation.intent, operation.target, operation.preconditions, operation.desktop, operation.android]
         .some((value) => value.toLocaleLowerCase().includes(term)) ? 1 : 0), 0) }))
     .filter((item) => item.score > 0)
-    .sort((left, right) => right.score - left.score || left.operation.id.localeCompare(right.operation.id))
+    .sort((left, right) => right.score - left.score ||
+      Number(uniqueTerms.some(term => right.operation.action.toLocaleLowerCase().includes(term))) -
+      Number(uniqueTerms.some(term => left.operation.action.toLocaleLowerCase().includes(term))) ||
+      left.operation.id.localeCompare(right.operation.id))
     .slice(0, Math.max(1, Math.min(10, Math.trunc(limit))))
     .map(({ operation }) => operation);
 }

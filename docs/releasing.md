@@ -28,3 +28,7 @@
 ## 中斷處理
 
 測試與建置失敗時會回復腳本寫入且未被另行修改的版本檔。進入 Git 暫存步驟後保留現場，先檢查 git status、HEAD、標籤、遠端分支和 GitHub 草稿。若已推送，只處理缺少的發布步驟，核對提交與資產後才公開。不得盲目重跑、刪除標籤或強制推送。平時只查摘要，需要時才讀取對應日誌。
+
+## 第三方清單
+
+原生版 build:native 在 Vite 之後執行 scripts/licenses.mjs，將 npm 已安裝的非開發相依、Windows 和 Android 的 Cargo normal 相依，以及 Gradle universalReleaseRuntimeClasspath 模組整理至 dist/third-party.json。使用本機快取與 Gradle 離線模式，Windows 打包亦需 Android 工具鏈。清單包含上游提供的授權檔或 POM 網址，未標示項目仍須人工核對。可獨立執行 node scripts/licenses.mjs node_modules/licenses-check.json 檢查。

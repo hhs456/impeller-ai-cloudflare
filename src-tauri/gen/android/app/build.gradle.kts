@@ -94,3 +94,15 @@ dependencies {
 }
 
 apply(from = file("tauri.build.gradle.kts"))
+
+// Resolve the same runtime graph as the universal release APK, without compiling it.
+tasks.register("impellerLicenseModules") {
+    doLast {
+        val modules = configurations.getByName("universalReleaseRuntimeClasspath")
+            .incoming.resolutionResult.allComponents.mapNotNull { (it.id as? org.gradle.api.artifacts.component.ModuleComponentIdentifier)?.displayName }
+            .distinct().sorted()
+        val output = layout.buildDirectory.file("impeller-license-modules.txt").get().asFile
+        output.parentFile.mkdirs()
+        output.writeText(modules.joinToString("\n"))
+    }
+}

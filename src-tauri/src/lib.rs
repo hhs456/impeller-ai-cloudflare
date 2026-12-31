@@ -77,6 +77,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             #[cfg(target_os="android")]
             local_db::files::pick_attachments,
+            local_db::profile::local_profile,
+            local_db::profile::avatar_preview,
             local_db::files::import_file,
             local_db::files::workspace_files,
             local_db::files::export_file,

@@ -86,6 +86,7 @@ export function SyncSettings({ datasetId }: { datasetId: string }) {
     <section className="card settings-stack" onChange={() => setMessage("")}>
       <header className="card-head"><h2>手動同步</h2></header>
       <p className="card-desc">首台使用本機資料集 ID 上傳。第二台須為空白，請填入首台的 ID 後下載。R2 每台裝置各用自己的權杖。</p>
+      {current && <p className="card-desc">目前同步站 · {current.name} · 本機待上傳 {current.pending} 筆。遠端狀態尚未查驗。</p>}
       <p className="card-desc">本機 ID　{datasetId}</p>
       <label>同步連線<select disabled={busy} value={id} onChange={e=>edit(visible.find(s=>s.connectionId===e.target.value))}>
         {visible.map(s=><option key={s.connectionId} value={s.connectionId}>{s.primary?"主站":"備援"} · {s.provider==="google"?"Google Drive":s.provider==="onedrive"?"OneDrive":"R2"} · {s.name}</option>)}

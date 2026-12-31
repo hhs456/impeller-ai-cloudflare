@@ -153,6 +153,10 @@ pub(in crate::local_db) fn project(kind: &str, id: &str, scope: &str, raw: &str)
             if !crate::local_db::settings::valid_limits(limits){return Err(Error::Invalid)}
             prefs["fileLimits"]=limits.clone();
         }
+        if let Some(profile)=p.get("profile"){
+            if !crate::local_db::profile::valid(profile){return Err(Error::Invalid)}
+            prefs["profile"]=profile.clone();
+        }
         return Ok(Change::Upsert(prefs));
     }
     if field("id")? != id || p.get("deleted").is_some() {

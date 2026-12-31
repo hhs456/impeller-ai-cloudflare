@@ -428,6 +428,7 @@ impl Chat {
     // Only a rejected request may be replayed. Never replay a partially received stream.
     pub(super) async fn send(&self, request: reqwest::RequestBuilder) -> Result<reqwest::Response,String> {
         let offline = "無法連線至 AI 服務，請檢查網路。";
+        let request = request.headers(super::attribution(&self.provider));
         let retry = if self.provider=="chatgpt" { request.try_clone() } else { None };
         let access = self.secret.lock().map_err(|_| ERROR)?.clone();
         let response = request.bearer_auth(&access).send().await.map_err(|_| offline)?;

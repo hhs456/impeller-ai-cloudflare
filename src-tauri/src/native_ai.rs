@@ -20,6 +20,24 @@ use usage::{chat_call_id, estimate_usage, provider_usage};
 
 pub(crate) const OPENROUTER_URL: &str = "https://openrouter.ai/api/v1";
 
+pub(crate) fn attribution(provider: &str) -> reqwest::header::HeaderMap {
+    use reqwest::header::{HeaderMap, HeaderValue};
+    let mut headers = HeaderMap::new();
+    if provider == "openrouter" {
+        headers.insert("http-referer", HeaderValue::from_static("https://impeller-ai.tinkerpump.workers.dev"));
+        headers.insert("x-openrouter-title", HeaderValue::from_static("Impeller AI"));
+    }
+    headers
+}
+
+#[test]
+fn attribution_only_for_openrouter() {
+    let headers = attribution("openrouter");
+    assert_eq!(headers["http-referer"], "https://impeller-ai.tinkerpump.workers.dev");
+    assert_eq!(headers["x-openrouter-title"], "Impeller AI");
+    assert!(attribution("openai").is_empty() && attribution("chatgpt").is_empty());
+}
+
 #[derive(Default)]
 pub struct ModelCatalogCache(Mutex<Option<(Instant, Vec<Value>, String)>>);
 
@@ -246,7 +264,7 @@ pub(crate) async fn web_sources(
             .json(&json!({"model":"gpt-4.1-mini","store":false,"tools":[{"type":"web_search"}],"tool_choice":"required","max_tool_calls":1,"input":query})),
         "brave"=>client.get(reqwest::Url::parse_with_params("https://api.search.brave.com/res/v1/web/search",&[("q",query),("count",&limit.to_string())]).map_err(|_|"搜尋網址無效")?)
             .header("X-Subscription-Token",key),
-        "openrouter"=>client.post(format!("{OPENROUTER_URL}/chat/completions")).bearer_auth(key)
+        "openrouter"=>client.post(format!("{OPENROUTER_URL}/chat/completions")).headers(attribution("openrouter")).bearer_auth(key)
             .json(&json!({"model":"openai/gpt-4o-mini","stream":false,"max_tokens":600,
                 "plugins":[{"id":"web","engine":"exa","max_results":limit}],
                 "messages":[{"role":"user","content":query}]})),
@@ -329,7 +347,6 @@ pub(crate) async fn proposal_completion(key: &services::Chat, prompt: &Value) ->
         .build()
         .map_err(|_| "無法初始化 AI 連線。".to_string())?
         .post(url)
-        .header("X-OpenRouter-Title", "Impeller AI")
         .json(&body)).await?;
     if !response.status().is_success() {
         return Err("AI 筆記提案請求失敗；筆記未修改。".to_string());

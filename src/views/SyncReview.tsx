@@ -27,7 +27,7 @@ const row = { display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center" } 
 const text = { whiteSpace: "pre-wrap", overflowWrap: "anywhere", margin: 0, fontSize: 13 } as const;
 
 const fields: Record<string, string> = {
-  defaultModel: "預設模型", notesEnabled: "使用筆記", webEnabled: "網路搜尋",
+  profile: "個人資料（與偏好一併選擇）", fileLimits: "檔案限制", defaultModel: "預設模型", notesEnabled: "使用筆記", webEnabled: "網路搜尋",
   temperature: "溫度", maxTokens: "最大 Token 數", maxToolCalls: "工具呼叫上限",
   systemInstructions: "系統指令", name: "名稱", description: "說明",
   descriptionMd: "說明", aliases: "別名", version: "版本", status: "狀態",
@@ -37,11 +37,17 @@ function FieldDiff({ item }: { item: Item }) {
   const local = JSON.parse(item.body);
   const remote = JSON.parse(item.remoteBody);
   const show = (value: unknown) => typeof value === "boolean" ? (value ? "開啟" : "關閉") : JSON.stringify(value);
+  const render = (key: string, value: unknown) => {
+    if (key !== "profile") return show(value);
+    const profile = value as { name: string; avatar: string } | undefined;
+    if (!profile) return "未提供個人資料";
+    return <>{profile.name || "你"} {profile.avatar ? <img alt="頭像" width={48} height={48} src={"data:image/png;base64," + profile.avatar} /> : "預設頭像"}</>;
+  };
   return <dl>{Object.keys(fields).filter(key => show(local[key]) !== show(remote[key])).map(key =>
     <div key={key} style={{ marginBottom: 12 }}>
       <dt><strong>{fields[key]}</strong></dt>
-      <dd style={text}>本機　{show(local[key])}</dd>
-      <dd style={text}>雲端　{show(remote[key])}</dd>
+      <dd style={text}>本機　{render(key, local[key])}</dd>
+      <dd style={text}>雲端　{render(key, remote[key])}</dd>
     </div>)}</dl>;
 }
 

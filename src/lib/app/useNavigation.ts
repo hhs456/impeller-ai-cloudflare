@@ -1,4 +1,5 @@
 import { useCallback, useEffect } from "react";
+import { preferencesChanged } from "../restore-drafts";
 import { useNoteMarkers } from "./useNoteMarkers";
 import type { Bootstrap, Note } from "../types";
 import { historyWorkspaceIndex, parseWorkspacePath, writeWorkspacePath } from "../workspace-route";
@@ -12,6 +13,7 @@ export function useNavigation(appState: Pick<ReturnType<typeof useAppState>,
     "noteIdRef" | "restoredNoteAnchorRef" | "workspaceEntryRef" | "loginGenerationRef" | "conversations" |
     "setConversationId" | "selectedConversation" | "hasDirtyDraft" | "loadNote" | "bootstrap" |
     "discardActiveChat" | "tagDirty" | "saveState" | "setMobilePanel" | "flushWorkspaceViewState" |
+    "settingsOpen" | "settingsBusy" | "settingsDraft" | "setSettingsDraft" | "dialogs" | "setCredentialKeys" |
     "navigationSequenceRef" | "setQuery" | "setSettingsOpen" | "setPaletteOpen" |
     "ignoreCorrectedPopstateRef" | "setEditorMode">,
   noteCache: Pick<ReturnType<typeof useNoteCache>,
@@ -30,13 +32,16 @@ export function useNavigation(appState: Pick<ReturnType<typeof useAppState>,
 
   const abortActiveChat = useCallback((conversationId?: string) => discardActiveChat(conversationId), [discardActiveChat]);
 
+  const { settingsOpen, settingsBusy, settingsDraft, setSettingsDraft, dialogs, setCredentialKeys } = appState;
+  const dirtyPreferences = Boolean(settingsOpen && settingsDraft && bootstrap?.settings.preferences &&
+    preferencesChanged(settingsDraft, bootstrap.settings.preferences));
   useEffect(() => {
     const guard = (event: BeforeUnloadEvent) => {
-      if (hasDirtyDraft() || tagDirty || saveState === "saving") { event.preventDefault(); event.returnValue = ""; }
+      if (dirtyPreferences || settingsBusy || hasDirtyDraft() || tagDirty || saveState === "saving") { event.preventDefault(); event.returnValue = ""; }
     };
     window.addEventListener("beforeunload", guard);
     return () => window.removeEventListener("beforeunload", guard);
-  }, [hasDirtyDraft, saveState, tagDirty]);
+  }, [dirtyPreferences, settingsBusy, hasDirtyDraft, saveState, tagDirty]);
 
   const openCreatedNote = useCallback((note: Note) => {
     if (workspaceIdRef.current !== note.workspace_id) return;
@@ -88,26 +93,39 @@ export function useNavigation(appState: Pick<ReturnType<typeof useAppState>,
     return true;
   }, [markOpened, conversations, ensureNotesFresh, guardDraft, loadNote, selectedConversation]);
 
+  const closeSettings = useCallback(async (sequence = navigationSequenceRef.current) => {
+    if (!settingsOpen) return true;
+    if (settingsBusy) return false;
+    const saved = bootstrap?.settings.preferences;
+    if (dirtyPreferences &&
+        !await dialogs.confirm({ title: "捨棄未儲存的偏好？", description: "已儲存的連線與同步設定會保留。", confirmLabel: "捨棄偏好", tone: "danger" })) return false;
+    if (sequence !== navigationSequenceRef.current) return false;
+    setSettingsDraft(saved ?? null);
+    setCredentialKeys({ openrouter: "", tavily: "" });
+    setSettingsOpen(false);
+    return true;
+  }, [settingsOpen, settingsBusy, dirtyPreferences, bootstrap, dialogs.confirm, setSettingsDraft, setCredentialKeys, setSettingsOpen]);
+
   const navigateWorkspace = useCallback(async (next: string, historyMode: "push" | "replace" | "pop" = "push",
     forcedConversationId?: string | null, navigationBootstrap?: Bootstrap) => {
     flushWorkspaceViewState();
     const sequence = ++navigationSequenceRef.current;
     const targetBootstrap = navigationBootstrap ?? bootstrap;
     if (next && !targetBootstrap?.workspaces.some((workspace) => workspace.id === next)) return false;
-    if (next === workspaceIdRef.current) return true;
+    if (next === workspaceIdRef.current) return historyMode === "pop" ? closeSettings(sequence) : true;
     const proceed = await guardDraft();
     if (!proceed?.() || navigationSequenceRef.current !== sequence) return false;
     if (!await guardTagDraft() || !proceed() || navigationSequenceRef.current !== sequence) return false;
+    if (!await closeSettings(sequence) || !proceed() || navigationSequenceRef.current !== sequence) return false;
     abortActiveChat();
     setWorkspaceId(next);
     setConversationId("");
     setQuery("");
-    setSettingsOpen(false);
     setPaletteOpen(false);
     if (next && targetBootstrap) restoreWorkspaceView(targetBootstrap, next, forcedConversationId);
     if (historyMode !== "pop") historyIndexRef.current = writeWorkspacePath(next || null, historyMode);
     return true;
-  }, [abortActiveChat, bootstrap, flushWorkspaceViewState, guardDraft, guardTagDraft, restoreWorkspaceView, setWorkspaceId]);
+  }, [closeSettings, abortActiveChat, bootstrap, flushWorkspaceViewState, guardDraft, guardTagDraft, restoreWorkspaceView, setWorkspaceId]);
 
   const switchWorkspace = useCallback(async (next: string) => {
     await navigateWorkspace(next);
@@ -149,5 +167,5 @@ export function useNavigation(appState: Pick<ReturnType<typeof useAppState>,
     void navigateWorkspace("", "replace");
   }, [bootstrap?.workspaces, navigateWorkspace, workspaceId]);
 
-  return { markers, navigateWorkspace, abortActiveChat, selectNote, openCreatedNote, switchWorkspace };
+  return { closeSettings, markers, navigateWorkspace, abortActiveChat, selectNote, openCreatedNote, switchWorkspace };
 }

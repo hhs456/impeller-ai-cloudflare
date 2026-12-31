@@ -48,6 +48,7 @@ async fn fetch() -> Result<Vec<Value>, reqwest::Error> {
             "{}/embeddings/models",
             crate::native_ai::OPENROUTER_URL
         ))
+        .headers(crate::native_ai::attribution("openrouter"))
         .send()
         .await?
         .error_for_status()?

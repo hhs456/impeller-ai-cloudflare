@@ -102,6 +102,10 @@ fn encode_files(db:&Connection,output:&mut impl Write,limit:u64,line_limit:u64,r
                     }
                 }
                 "local_meta" if matches!(data["key"].as_str(),Some("bootstrap_generation"|"bootstrap_deleted"|"bootstrap_legacy")) => {}
+                "local_meta" if data["key"]=="shared_profile" => {
+                    let profile:Value=serde_json::from_str(row.get_ref("value")?.as_str()?)?;
+                    if !crate::local_db::profile::valid(&profile){return Err("invalid profile".into())}
+                }
                 "local_meta" if data["key"]=="file_limits" => {
                     let value:Value=serde_json::from_str(row.get_ref("value")?.as_str()?)?;
                     if !crate::local_db::settings::valid_limits(&value){return Err("invalid limits".into())}
@@ -196,7 +200,7 @@ const TABLES: &[(&str,&str,&str)] = &[
     ("sync_pending","dataset_id,endpoint_id,bundle_id,parent_cursor,op_ids",""),
     ("sync_replay","seq,dataset,op_id,chunk,operation","ORDER BY seq"),
     ("sync_processed","dataset_id,endpoint_id,op_id,hex(digest) AS digest",""),
-    ("local_meta","key,value","WHERE key GLOB 'pending_upload:*' OR key IN ('file_limits','bootstrap_generation','bootstrap_deleted','bootstrap_legacy')"),
+    ("local_meta","key,value","WHERE key GLOB 'pending_upload:*' OR key IN ('file_limits','shared_profile','bootstrap_generation','bootstrap_deleted','bootstrap_legacy')"),
 ];
 
 #[cfg(test)]

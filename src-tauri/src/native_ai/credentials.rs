@@ -199,6 +199,7 @@ pub(super) async fn validate_credential(
     } else if provider == "openrouter" {
         client
             .get(format!("{OPENROUTER_URL}/key"))
+            .headers(super::attribution("openrouter"))
             .bearer_auth(candidate)
             .send()
             .await

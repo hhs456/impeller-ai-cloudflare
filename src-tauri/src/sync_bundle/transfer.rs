@@ -671,6 +671,8 @@ mod tests {
         let save = |device: &LocalStore, text: &str| {
             let mut prefs =
                 crate::local_db::preferences_value(&device.connection.lock().unwrap()).unwrap();
+            device.connection.lock().unwrap().execute("INSERT OR REPLACE INTO local_meta(key,value) VALUES('shared_profile',?)",
+                [json!({"name":text,"avatar":""}).to_string()]).unwrap();
             prefs["systemInstructions"] = json!(text);
             assert_eq!(
                 device
@@ -693,6 +695,7 @@ mod tests {
                 panic!("expected settings review")
             };
             assert_eq!(items[0]["metadata"], "ai_preferences");
+            assert!(items[0]["body"].as_str().unwrap().contains("profile"));
             assert!(matches!(
                 pull(Some((&token, &[Choice::Both]))),
                 Err(Error::Conflict)
@@ -703,6 +706,9 @@ mod tests {
             } else {
                 "cloud"
             };
+            let name:String = b.connection.lock().unwrap().query_row(
+                "SELECT json_extract(value,'$.name') FROM local_meta WHERE key='shared_profile'",[],|r|r.get(0)).unwrap();
+            assert_eq!(name,expected);
             assert_eq!(
                 crate::local_db::preferences_value(&b.connection.lock().unwrap()).unwrap()["systemInstructions"],
                 expected

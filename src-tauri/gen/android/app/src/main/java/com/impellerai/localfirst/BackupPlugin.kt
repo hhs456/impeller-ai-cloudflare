@@ -127,10 +127,11 @@ class BackupPlugin(private val host: Activity) : Plugin(host) {
 
   @Command
   fun pickAttachments(invoke: Invoke) {
+    val avatar = invoke.getArgs().optBoolean("avatar", false)
     val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
       addCategory(Intent.CATEGORY_OPENABLE)
-      type = "*/*"
-      putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+      type = if (avatar) "image/*" else "*/*"
+      putExtra(Intent.EXTRA_ALLOW_MULTIPLE, !avatar)
       addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
     }
     try {

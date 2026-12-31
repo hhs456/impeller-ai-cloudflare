@@ -14,6 +14,7 @@ import { WelcomeView } from "./views/WelcomeView";
 import { WorkspaceView } from "./views/workspace/WorkspaceView";
 import type { AppController } from "./lib/useApp";
 
+import { ProfileProvider } from "./views/Profile";
 const SettingsView = lazy(() => import("./views/SettingsView").then((module) => ({ default: module.SettingsView })));
 
 function SettingsFallback() {
@@ -60,12 +61,14 @@ function Shell() {
 
   return (
     <div className="shell" inert={Boolean(backup.preview) || backup.frozen}>
+      <ProfileProvider dataset={app.bootstrap?.identity.datasetId ?? ""}>
       <Topbar app={app} backup={backup} />
       {backup.preview && <BackupPreview restore={backup.restore} message={backup.restoreMessage}
         workPending={backup.workPending} frozen={backup.frozen} data={backup.preview} close={backup.closePreview}
         blockers={restoreDraftBlockers(app, app.bootstrap?.settings.preferences)} />}
       <OfflineBar app={app} />
       {screen}
+      </ProfileProvider>
       <SearchPalette app={app} />
       <DialogHost request={dialogs.request} settle={dialogs.settle} />
     </div>

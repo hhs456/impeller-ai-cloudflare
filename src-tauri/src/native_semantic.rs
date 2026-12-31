@@ -97,7 +97,7 @@ impl EmbeddingProvider for IndexService<'_> {
             .map_err(|_| "無法初始化 Embedding 連線。")?
             .post(format!("{base}/embeddings"))
             .bearer_auth(key)
-            .header("X-OpenRouter-Title", "Impeller AI")
+            .headers(crate::native_ai::attribution(&service))
             .json(&json!({ "model": model, "input": input, "encoding_format": "float" }))
             .send()
             .await

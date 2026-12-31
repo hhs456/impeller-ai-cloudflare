@@ -440,6 +440,9 @@ mod tests {
             .as_str()
             .unwrap()
             .to_string();
+        store.connection.lock().unwrap().execute_batch(
+            r#"INSERT INTO local_meta VALUES('shared_profile','{"name":"Hanson","avatar":""}');
+               INSERT INTO local_meta VALUES('developer_statement','1');"#).unwrap();
         let mut prefs =
             super::settings::preferences_value(&store.connection.lock().unwrap()).unwrap();
         prefs["fileLimits"] = settings::limits(&store.connection.lock().unwrap()).unwrap();
@@ -474,6 +477,12 @@ mod tests {
         fs::create_dir(&destination).unwrap();
         let candidate = destination.join("test.db");
         staged.write_candidate(&candidate).unwrap();
+        let check_profile = |db: &Connection| {
+            let profile:String=db.query_row("SELECT value FROM local_meta WHERE key='shared_profile'",[],|r|r.get(0)).unwrap();
+            assert_eq!(serde_json::from_str::<Value>(&profile).unwrap()["name"],"Hanson");
+            assert!(!db.prepare("SELECT 1 FROM local_meta WHERE key='developer_statement'").unwrap().exists([]).unwrap());
+        };
+        check_profile(&Connection::open(&candidate).unwrap());
         assert!(Connection::open(&candidate).unwrap().prepare("SELECT 1 FROM shared_files WHERE file_id=?").unwrap().exists([&id]).unwrap());
         assert_eq!(
             fs::read(path(&candidate, &w, &id).unwrap()).unwrap(),
@@ -501,6 +510,7 @@ mod tests {
             transfer::Outcome::Empty
         );
         download::download(&target, "test", &remote, &dataset, None).unwrap();
+        check_profile(&target.connection.lock().unwrap());
         assert!(target.pending_files().unwrap().is_empty());
         assert_eq!(store.pending_files().unwrap()[0].state, "local");
         transfer::upload(&store, "test", &remote).unwrap();
