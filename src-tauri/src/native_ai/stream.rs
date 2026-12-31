@@ -298,7 +298,7 @@ pub(super) async fn run_chat_stream(
         if web_enabled && support.is_none() {
             return Err("模型工具支援未知，請重新載入模型目錄。".into());
         }
-        messages[0]["content"] = json!(format!("{} {} 對話使用 {}，索引服務={}，搜尋服務={}。搜尋結果僅為摘要。本機 E5 無需帳號，設定 → 索引管理 → 下載模型 → 選用本機 E5 → 啟用語意搜尋 → 開始建立，搜尋與命令輸入文字後按本機語意搜尋。模型下載與移除只能引導操作。登入須回到 App 確認已儲存並指定用途。自訂服務或 Ollama 可在 AI 服務與帳號新增，須填含 /v1 的網址，Android 連電腦請用區網位址。自訂索引須再到索引管理套用連線模型。設定 → 索引管理 → 本機已儲存的向量可查看或手動清除，各模型分開保存。管理連線僅能引導至設定 → 供應商憑證 → AI 服務與帳號，請勿索取密鑰。未提供工具時請說明手動操作，未收到成功結果不得宣稱完成。",identity(conversation, model, support, tavily_configured),crate::local_db::developer::developer_context(store),key.provider,index_provider,search_provider));
+        messages[0]["content"] = json!(format!("{} {} 對話使用 {}，索引服務={}，搜尋服務={}。搜尋結果僅為摘要。右上已連線或離線開啟供應商憑證，頭像選單可進同步設定。索引管理分語意搜尋、本機索引、筆記歷史，AI 僅能引導切換分頁。本機 E5 無需帳號，設定 → 索引管理 → 語意搜尋 → 下載模型或離線匯入（依發布說明依序選 tokenizer.json 和 model.onnx） → 選用本機 E5 → 啟用語意搜尋 → 開始建立，搜尋與命令輸入文字後按本機語意搜尋。模型下載與移除只能引導操作。登入須回到 App 確認已儲存並指定用途。自訂服務或 Ollama 可在 AI 服務與帳號新增，須填含 /v1 的網址，Android 連電腦請用區網位址。自訂索引須再到索引管理套用連線模型。設定 → 索引管理 → 本機已儲存的向量可查看或手動清除，各模型分開保存。管理連線僅能引導至設定 → 供應商憑證 → AI 服務與帳號，請勿索取密鑰。未提供工具時請說明手動操作，未收到成功結果不得宣稱完成。",identity(conversation, model, support, tavily_configured),crate::local_db::developer::developer_context(store),key.provider,index_provider,search_provider));
         let (web_text, web_sources_found) = tokio::select! {
             biased;
             _ = cancellation.changed() => return Err("聊天請求已取消。".into()),
@@ -706,4 +706,28 @@ fn direct_tools_replay_completed_items_and_decision() {
     assert!(direct_model("openai/gpt-image-1").is_err());
     assert!(!direct_tools("gpt-50"));
     assert!(direct_tools("gpt-5.1-mini"));
+}
+
+#[test]
+fn compatible_stream_requires_completion_and_assembles_tool_fragments() {
+    let channel = Channel::new(|_| Ok(()));
+    let mut stream = ProviderStream::default();
+    for delta in [
+        json!({"content":"文字"}),
+        json!({"tool_calls":[{"index":0,"id":"c","function":{"name":"search_web","arguments":"{"}}]}),
+        json!({"tool_calls":[{"index":0,"function":{"arguments":"}"}}]}),
+    ] {
+        let data = json!({"choices":[{"delta":delta}]});
+        process_provider_line(&format!("data: {data}"), &mut stream, &channel).unwrap();
+        assert!(!stream.done);
+    }
+    assert_eq!(stream.answer, "文字");
+    assert_eq!(stream.tool_calls[&0].arguments, "{}");
+    assert_eq!(stream.tool_calls[&0].name, "search_web");
+    process_provider_line("data: [DONE]", &mut stream, &channel).unwrap();
+    assert!(stream.done);
+    let mut text = ProviderStream::default();
+    process_provider_line(r#"data: {"choices":[{"delta":{"content":"ok"}}]}"#, &mut text, &channel).unwrap();
+    assert!(text.tool_calls.is_empty() && !text.done);
+    assert!(process_provider_line("data: {", &mut text, &channel).is_err());
 }

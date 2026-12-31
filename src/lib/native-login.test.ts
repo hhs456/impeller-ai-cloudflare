@@ -34,3 +34,17 @@ it("reports exchange failure without replaying the login code",async()=>{
   await pending;
   expect(invoke).toHaveBeenCalledTimes(1);
 });
+
+it("recovers after a transient status IPC failure without starting another login",async()=>{
+  vi.useFakeTimers();
+  vi.stubGlobal("document",{hidden:false});
+  const result={accounts:[["ai.test","chatgpt","test","login",true]],routes:[]};
+  invoke.mockRejectedValueOnce(new Error("IPC unavailable"))
+    .mockResolvedValueOnce({body:{phase:"saved"}})
+    .mockResolvedValueOnce({status:200,body:result});
+  const pending=loginRequest("resume",{},"ticket",vi.fn());
+  await vi.advanceTimersByTimeAsync(1800);
+  expect(await pending).toEqual(result);
+  expect(invoke.mock.calls.map(([,args])=>JSON.parse(args.body).op))
+    .toEqual(["loginStatus","loginStatus",undefined]);
+});

@@ -222,8 +222,17 @@ async fn download(dir: &Path) -> Result<(), String> {
         .read_timeout(std::time::Duration::from_secs(45))
         .build()
         .map_err(|_| NETWORK)?;
+    download_files(dir, &client, BASE, &FILES).await
+}
+
+async fn download_files(
+    dir: &Path,
+    client: &reqwest::Client,
+    base: &str,
+    files: &[(&str, &str, u64)],
+) -> Result<(), String> {
     let mut done = 0;
-    for (name, hash, size) in FILES {
+    for &(name, hash, size) in files {
         let target = dir.join(name);
         if verified(&target, hash) {
             done += size;
@@ -235,7 +244,7 @@ async fn download(dir: &Path) -> Result<(), String> {
         if n >= size {
             n = 0;
         }
-        let mut request = client.get(format!("{BASE}/{name}"));
+        let mut request = client.get(format!("{base}/{name}"));
         if n > 0 {
             request = request.header("Range", format!("bytes={n}-"));
         }
@@ -281,10 +290,85 @@ async fn download(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+struct StagedModel(PathBuf);
+impl Drop for StagedModel {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn stage_model(dir: &Path, input: impl std::io::Read, hash: &str, size: u64) -> Result<StagedModel, String> {
+    std::fs::create_dir_all(dir).map_err(|_| IO)?;
+    let path = dir.join(format!("{}.import", uuid::Uuid::new_v4()));
+    let mut file = std::fs::File::create_new(&path).map_err(|_| IO)?;
+    let staged = StagedModel(path);
+    let copied = std::io::copy(&mut std::io::Read::take(input, size + 1), &mut file).map_err(|_| IO)?;
+    file.sync_all().map_err(|_| IO)?;
+    drop(file);
+    if copied != size || !verified(&staged.0, hash) {
+        return Err("模型檔案大小或校驗不符，請依序選取本版指定的 tokenizer.json 和 model.onnx。".into());
+    }
+    Ok(staged)
+}
+
+#[test]
+fn offline_model_import_checks_contents_before_installing() {
+    let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    let hash = format!("{:x}", Sha256::digest(b"good"));
+    for invalid in ["bad!", "good!", "goo"] {
+        assert!(stage_model(&dir, invalid.as_bytes(), &hash, 4).is_err());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+    }
+    let staged = stage_model(&dir, &b"good"[..], &hash, 4).unwrap();
+    assert!(verified(&staged.0, &hash));
+    drop(staged);
+    std::fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+#[ignore = "requires the verified local E5 fixture"]
+fn offline_import_e5_fixture() {
+    let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    for (name, hash, size) in FILES {
+        let input = std::fs::File::open(Path::new("target/e5-eval").join(name)).unwrap();
+        let staged = stage_model(&dir, input, hash, size).unwrap();
+        assert_eq!(staged.0.metadata().unwrap().len(), size);
+    }
+    std::fs::remove_dir(dir).unwrap();
+}
+
+async fn import_model(window: tauri::WebviewWindow, dir: &'static Path) -> Result<(), String> {
+    let mut staged = Vec::new();
+    for (name, hash, size) in FILES {
+        let message = format!("離線匯入 E5，請選取 {name}。兩個檔案均通過校驗後才會安裝，不變更目前的索引選擇。");
+        if !crate::backup_preview::confirm_operation(window.clone(), message, false)
+            .await.map_err(|_| "無法確認操作。")? {
+            return Err("已取消匯入。".into());
+        }
+        let input = crate::backup_preview::choose_model(window.clone()).await
+            .map_err(|_| "無法讀取模型檔案。")?.ok_or("已取消匯入。")?;
+        let part = tauri::async_runtime::spawn_blocking(move || stage_model(dir, input, hash, size))
+            .await.map_err(|_| IO)??;
+        staged.push((name, part));
+        BYTES.fetch_add(size, Ordering::Relaxed);
+    }
+    let mut engine = ENGINE.try_lock().map_err(|_| "模型使用中，請稍後重試。")?;
+    *engine = None;
+    for (name, part) in staged {
+        std::fs::rename(&part.0, dir.join(name)).map_err(|_| IO)?;
+        let _ = std::fs::remove_file(dir.join(format!("{name}.part")));
+    }
+    Ok(())
+}
+
 pub async fn manage(window: tauri::WebviewWindow, action: &str) -> Result<ApiReply, String> {
     let dir = root()?;
     if action == "pause" {
         CANCEL.store(true, Ordering::Relaxed);
+    } else if action == "import" {
+        let _guard = JOB.try_lock().map_err(|_| "已有模型操作。")?;
+        BYTES.store(0, Ordering::Relaxed);
+        import_model(window, dir).await?;
     } else if action != "status" {
         let _guard = JOB.try_lock().map_err(|_| "已有模型操作。")?;
         let prompt = match action {
@@ -292,7 +376,7 @@ pub async fn manage(window: tauri::WebviewWindow, action: &str) -> Result<ApiRep
                 "從 Hugging Face 下載或修復 multilingual-e5-small 量化模型及詞元表（約 135 MB，MIT）？不會上傳筆記或變更目前索引。"
             }
             "remove" => {
-                "從本裝置移除 E5 模型及部分下載檔？保留筆記及已建立的向量。再次使用需重新下載，不會自動改用雲端。"
+                "從本裝置移除 E5 模型及部分下載檔？保留筆記及已建立的向量。再次使用需重新下載或離線匯入，不會自動改用雲端。"
             }
             _ => return Err("不支援此操作。".into()),
         };
@@ -351,4 +435,44 @@ pub async fn manage(window: tauri::WebviewWindow, action: &str) -> Result<ApiRep
 #[cfg(test)]
 pub fn fixture_dir() {
     let _ = ROOT.set(PathBuf::from("target/e5-eval"));
+}
+
+#[tokio::test]
+async fn local_model_resumes_and_repairs_corruption() {
+    use std::io::{Read, Write};
+    let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("sample");
+    std::fs::write(dir.join("sample.part"), b"ab").unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        for partial in [true, false] {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                let mut byte = [0];
+                stream.read_exact(&mut byte).unwrap();
+                request.push(byte[0]);
+            }
+            assert_eq!(String::from_utf8_lossy(&request).to_lowercase().contains("range: bytes=2-"), partial);
+            let response = if partial {
+                "206 Partial Content\r\nContent-Range: bytes 2-3/4\r\nContent-Length: 2\r\n\r\ncd"
+            } else {
+                "200 OK\r\nContent-Length: 4\r\n\r\nabcd"
+            };
+            write!(stream, "HTTP/1.1 {response}").unwrap();
+        }
+    });
+    let hash = format!("{:x}", Sha256::digest(b"abcd"));
+    let client = reqwest::Client::builder().no_proxy().pool_max_idle_per_host(0)
+        .timeout(std::time::Duration::from_secs(4)).build().unwrap();
+    for repair in [false, true] {
+        if repair { std::fs::write(&path, b"xxxx").unwrap(); }
+        download_files(&dir, &client, &base, &[("sample", &hash, 4)]).await.unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"abcd");
+    }
+    server.join().unwrap();
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir(dir).unwrap();
 }

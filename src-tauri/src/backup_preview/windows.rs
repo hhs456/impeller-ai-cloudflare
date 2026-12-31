@@ -32,12 +32,16 @@ pub(super) fn notify_exit(owner: usize) {
     }
 }
 
-pub(super) fn open(owner: usize) -> Result<Option<File>, &'static str> {
+pub(super) fn open(owner: usize, model: bool) -> Result<Option<File>, &'static str> {
     let mut name = vec![0u16; 32768];
     let mut dialog = OPENFILENAMEW {
         lStructSize: size_of::<OPENFILENAMEW>() as u32,
         hwndOwner: owner as _,
-        lpstrFilter: windows_sys::w!("Impeller backup (*.jsonl)\0*.jsonl\0"),
+        lpstrFilter: if model {
+            windows_sys::w!("E5 (*.json;*.onnx)\0*.json;*.onnx\0")
+        } else {
+            windows_sys::w!("Impeller backup (*.jsonl)\0*.jsonl\0")
+        },
         lpstrFile: name.as_mut_ptr(),
         nMaxFile: name.len() as u32,
         Flags: OFN_EXPLORER

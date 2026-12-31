@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { api } from "../lib/api";
 import { runSemanticBatch, type SemanticStatus } from "../lib/semantic-batch";
 import { EmbeddingModelPicker } from "./EmbeddingModelPicker";
-import { Button } from "../ui/primitives";
+import { Button, Segmented } from "../ui/primitives";
 
 type LocalStatus = { notes: number; noteTotal: number; pages: number; pageTotal: number; wiki: number };
 
@@ -46,14 +46,26 @@ type Workspace = { id: string; name: string };
 export function IndexSettings({ workspaces, initialId, credentialReady }: {
   workspaces: Workspace[]; initialId: string; credentialReady: boolean;
 }) {
+  const [section, setSection] = useState("semantic");
   const [selected, setSelected] = useState(initialId);
   const workspace = workspaces.find(w => w.id === selected) ?? workspaces[0];
   if (!workspace) return <p>請先回首頁建立工作區，再管理索引。</p>;
-  return <WorkspaceIndexes key={workspace.id} workspace={workspace} workspaces={workspaces}
-    select={setSelected} credentialReady={credentialReady} />;
+  const tabs = [
+    { value: "semantic", label: "語意搜尋" },
+    { value: "local", label: "本機索引" },
+    { value: "history", label: "筆記歷史" },
+  ];
+  return <>
+    <div className="model-sections">
+      <Segmented ariaLabel="索引分類" value={section} options={tabs} onChange={setSection} />
+    </div>
+    <WorkspaceIndexes section={section} key={workspace.id} workspace={workspace} workspaces={workspaces}
+    select={setSelected} credentialReady={credentialReady} />
+  </>;
 }
 
-function WorkspaceIndexes({ workspace, workspaces, select, credentialReady }: {
+function WorkspaceIndexes({ workspace, workspaces, select, credentialReady, section }: {
+  section: string;
   workspace: Workspace; workspaces: Workspace[]; select: (id: string) => void; credentialReady: boolean;
 }) {
   const [rebuilding, setRebuilding] = useState(false);
@@ -67,6 +79,7 @@ function WorkspaceIndexes({ workspace, workspaces, select, credentialReady }: {
   const [error, setError] = useState("");
   const [connection,setConnection] = useState<{id:string; name:string}>();
   const [files,setFiles]=useState<ModelFiles>();
+  const [importing,setImporting]=useState(false);
   const [downloading,setDownloading]=useState(false);
   const [charging,setCharging]=useState(false);
   const local = status?.model.startsWith("builtin/") ?? false;
@@ -83,11 +96,11 @@ function WorkspaceIndexes({ workspace, workspaces, select, credentialReady }: {
     load();
     return ()=>{active=false;window.clearTimeout(timer);};
   },[downloading]);
-  async function manage(action:"download"|"remove"|"pause"){
-    if(action!=="pause"){setBusy(true);setDownloading(true);setError("");}
+  async function manage(action:"download"|"remove"|"pause"|"import"){
+    if(action!=="pause"){setBusy(true);setImporting(action==="import");setDownloading(true);setError("");}
     try{setFiles(await api<ModelFiles>(modelPath,{method:"POST",body:action}));}
     catch(e){setError(e instanceof Error?e.message:"本機模型操作失敗。");}
-    finally{if(action!=="pause"){setDownloading(false);setBusy(false);}}
+    finally{if(action!=="pause"){setImporting(false);setDownloading(false);setBusy(false);}}
   }
   async function power(model:string) {
     if(!charging || model!==files?.id || !files.android) return;
@@ -164,18 +177,21 @@ function WorkspaceIndexes({ workspace, workspaces, select, credentialReady }: {
         {workspaces.map(w => <option key={w.id} value={w.id}>{w.name}</option>)}
       </select>
     </label>
+    <div hidden={section !== "local"}><LocalCard id={id} onBusy={setRebuilding} /></div>
+    <div hidden={section !== "history"}><HistoryCard key={id} id={id}/></div>
+    {section !== "semantic" && busy && <p role="status">語意搜尋作業進行中，切回「語意搜尋」查看進度。</p>}
+    <div hidden={section !== "semantic"}>
     <div className="settings-cols">
-      <LocalCard id={id} onBusy={setRebuilding} />
-      <HistoryCard key={id} id={id}/>
       {files && <section className="card">
         <header className="card-head"><div><span className="card-kicker">推薦 · 離線 · 不需帳號</span><h2>本機語意索引</h2></div></header>
-        <p className="card-desc">multilingual-e5-small · 384 維 · INT8 · MIT。只下載一次，模型不隨筆記同步。雲端對話仍可能取得相關筆記片段。</p>
+        <p className="card-desc">multilingual-e5-small · 384 維 · INT8 · MIT。可下載或離線匯入，模型不隨筆記同步。雲端對話仍可能取得相關筆記片段。</p>
         <progress value={files.bytes} max={files.size} aria-label="模型下載進度" style={{width:"100%"}} />
-        <p role="status">{files.ready?"已下載":files.busy?"下載中":"尚未完成"} · {(files.bytes/1e6).toFixed(1)} / {(files.size/1e6).toFixed(1)} MB</p>
-        <details><summary>來源與儲存位置</summary><p style={{overflowWrap:"anywhere"}}>Hugging Face · intfloat/multilingual-e5-small · 614241f6<br/>{files.path}</p></details>
+        <p role="status">{importing?"匯入中":files.ready?"已安裝":files.busy?"下載中":"尚未完成"} · {(files.bytes/1e6).toFixed(1)} / {(files.size/1e6).toFixed(1)} MB</p>
+        <details><summary>離線安裝與儲存位置</summary><p>從發布說明取得指定版本的 tokenizer.json 和 model.onnx，複製到本機。按「離線匯入」依序選取這兩個檔案，校驗通過後即可選用。</p><p style={{overflowWrap:"anywhere"}}>Hugging Face · intfloat/multilingual-e5-small · 614241f6<br/>{files.path}</p></details>
         <div className="key-row" style={{flexWrap:"wrap"}}>
-          {files.busy ? <Button onClick={()=>void manage("pause")}>暫停下載</Button> : <>
+          {importing ? null : files.busy ? <Button onClick={()=>void manage("pause")}>暫停下載</Button> : <>
             <Button disabled={busy} onClick={()=>void manage("download")}>{files.ready?"驗證或修復":files.bytes?"接續下載":"下載模型"}</Button>
+            <Button disabled={busy} onClick={()=>void manage("import")}>離線匯入</Button>
             {files.ready && !local && <Button disabled={busy || rebuilding} onClick={()=>void update(false,files.id)}>選用本機 E5</Button>}
             {!!files.bytes && <Button disabled={busy} onClick={()=>void manage("remove")}>移除模型</Button>}
           </>}
@@ -204,7 +220,7 @@ function WorkspaceIndexes({ workspace, workspaces, select, credentialReady }: {
         </>}
         {import.meta.env.MODE === "native" && status && <Inventory key={id} path={path} status={status}
           busy={busy || rebuilding} setBusy={setBusy} refresh={setStatus} />}
-        {!ready && <p className="card-desc">{local?"請先下載本機模型。":"請先設定索引連線或選用本機 E5。"}</p>}
+        {!ready && <p className="card-desc">{local?"請先下載或離線匯入本機模型。":"請先設定索引連線或選用本機 E5。"}</p>}
         {error && <p role="alert">{error}</p>}
         <div className="key-row" style={{ flexWrap: "wrap" }}>
           <Button disabled={busy || !status} onClick={() => void update(false)}>{status?.enabled ? "關閉語意搜尋" : "啟用語意搜尋"}</Button>
@@ -213,6 +229,7 @@ function WorkspaceIndexes({ workspace, workspaces, select, credentialReady }: {
                 onClick={() => void update(true)}>{failed ? "重試並接續" : status?.indexed && status.indexed < status.total ? "接續建立" : "開始建立"}</Button>}
         </div>
       </section>
+    </div>
     </div>
   </>;
 }

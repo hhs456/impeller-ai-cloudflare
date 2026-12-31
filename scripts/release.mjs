@@ -66,7 +66,9 @@ function verify(path, target, code) {
     return;
   }
   get(align,"-c","-P","16","4",path);
-  check(get(aapt,"list",path).split(/\r?\n/).includes("lib/arm64-v8a/libimpeller_ai_lib.so"),"缺少 Android 原生程式庫");
+  const entries = get(aapt,"list",path).split(/\r?\n/);
+  check(entries.includes("lib/arm64-v8a/libonnxruntime.so"),"缺少 Android ONNX Runtime");
+  check(entries.includes("lib/arm64-v8a/libimpeller_ai_lib.so"),"缺少 Android 原生程式庫");
   verifyApk(get(aapt,"dump","badging",path),get(java,"-jar",jar,"verify","--print-certs",path),target,code);
 }
 

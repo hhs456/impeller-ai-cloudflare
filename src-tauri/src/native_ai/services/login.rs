@@ -27,6 +27,66 @@ async fn before_exchange(attempt:u64)->Result<(),String>{
     Ok(())
 }
 
+// Android may resume before a network route is available. Only a failed
+// connection establishment is safe to retry with a single-use code.
+async fn exchange(
+    request: reqwest::RequestBuilder,
+    attempt: u64,
+    service: &str,
+    android: bool,
+) -> Result<reqwest::Response, String> {
+    let failure = |e| provider_error(service, "交換授權碼", e);
+    before_exchange(attempt).await?;
+    let retry = android.then(|| request.try_clone()).flatten();
+    let response = match request.send().await {
+        Err(e) if e.is_connect() && !e.is_timeout() && retry.is_some() => {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            before_exchange(attempt).await?;
+            retry.unwrap().send().await
+        }
+        result => result,
+    };
+    response.and_then(reqwest::Response::error_for_status).map_err(failure)
+}
+
+#[tokio::test]
+async fn exchange_recovers_dns_but_does_not_replay_rejected_codes() {
+    use reqwest::dns::{Addrs, Name, Resolve, Resolving};
+    use std::sync::Arc;
+
+    #[derive(Debug)]
+    struct ResumeDns(AtomicU64, std::net::SocketAddr);
+    impl Resolve for ResumeDns {
+        fn resolve(&self, _: Name) -> Resolving {
+            let first = self.0.fetch_add(1, Ordering::SeqCst) == 0;
+            let addr = self.1;
+            Box::pin(async move {
+                if first {
+                    return Err(std::io::Error::other("temporary DNS failure").into());
+                }
+                Ok(Box::new(std::iter::once(addr)) as Addrs)
+            })
+        }
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let dns = Arc::new(ResumeDns(AtomicU64::new(0), listener.local_addr().unwrap()));
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut buf = [0; 4096];
+        assert!(stream.read(&mut buf).unwrap() > 0);
+        stream.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 6\r\nConnection: close\r\n\r\nsecret").unwrap();
+        listener
+    });
+    let request = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(3))
+        .dns_resolver(dns.clone()).build().unwrap().post("http://login.invalid/token").body("code=secret");
+    let error = exchange(request, generation(), "ChatGPT", true).await.unwrap_err();
+    assert_eq!(dns.0.load(Ordering::SeqCst), 2);
+    assert!(error.contains("HTTP 400") && !error.contains("secret"));
+    let listener = server.join().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+}
+
 #[cfg(any(test,target_os="android"))]
 async fn wait_foreground(attempt:u64,foreground:impl Fn()->bool)->Result<(),String>{
     let deadline=Instant::now()+Duration::from_secs(75);
@@ -139,9 +199,13 @@ pub(super) async fn authorize(window: tauri::WebviewWindow) -> Result<String, St
     if GENERATION.load(Ordering::SeqCst) != generation {
         return Err("已取消登入".into());
     }
-    before_exchange(generation).await?;
-    let data=reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(20)).build().map_err(|_|FAIL)?
- .post("https://openrouter.ai/api/v1/auth/keys").json(&serde_json::json!({"code":code,"code_verifier":verifier,"code_challenge_method":"S256"})).send().await.and_then(|r|r.error_for_status()).map_err(|e|provider_error("OpenRouter","交換授權碼",e))?.json::<serde_json::Value>().await.map_err(|_|"OpenRouter 授權回應格式無效。")?;
+    let request = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(20)).build().map_err(|_|FAIL)?
+        .post("https://openrouter.ai/api/v1/auth/keys")
+        .json(&serde_json::json!({"code":code,"code_verifier":verifier,"code_challenge_method":"S256"}));
+    let data = exchange(request, generation, "OpenRouter", cfg!(target_os="android")).await?
+        .json::<serde_json::Value>().await.map_err(|_|"OpenRouter 授權回應格式無效。")?;
     if GENERATION.load(Ordering::SeqCst) != generation {
         return Err("已取消登入".into());
     }
@@ -357,7 +421,6 @@ pub(super) async fn plan(
     {
         return Err("ChatGPT 登入已取消或註冊識別碼不符，請從原連線重新登入。".into());
     }
-    before_exchange(generation).await?;
     let http = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(20))
@@ -375,14 +438,11 @@ pub(super) async fn plan(
         ],
     )
     .map_err(|_| DENIED)?;
-    let data = http
+    let request = http
         .post("https://auth.openai.com/api/accounts/oauth/token")
         .header("Content-Type", "application/x-www-form-urlencoded")
-        .body(form.query().ok_or(DENIED)?.to_owned())
-        .send()
-        .await
-        .and_then(|r| r.error_for_status())
-        .map_err(|e| login_error("交換授權碼", e))?
+        .body(form.query().ok_or(DENIED)?.to_owned());
+    let data = exchange(request, generation, "ChatGPT", cfg!(target_os="android")).await?
         .json::<serde_json::Value>()
         .await
         .map_err(|_| "ChatGPT 交換授權碼回應格式無效。")?;

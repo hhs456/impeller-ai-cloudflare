@@ -80,7 +80,7 @@ pub(crate) async fn preview_backup(
 ) -> Result<Option<serde_json::Value>, String> {
     let _picker = PICKING.try_lock().map_err(|_| "busy")?;
     SESSION.lock().unwrap().take();
-    let Some(file) = choose(window).await? else {
+    let Some(file) = choose(window, false).await? else {
         return Ok(None);
     };
     let session = tauri::async_runtime::spawn_blocking(move || inspect(file))
@@ -143,11 +143,16 @@ pub(crate) async fn restore_backup(
     .map_err(|_| "unknown_outcome")?
 }
 
-async fn choose(window: tauri::WebviewWindow) -> Result<Option<std::fs::File>, &'static str> {
+pub(crate) async fn choose_model(window: tauri::WebviewWindow) -> Result<Option<std::fs::File>, &'static str> {
+    let _picker = PICKING.try_lock().map_err(|_| "busy")?;
+    choose(window, true).await
+}
+
+async fn choose(window: tauri::WebviewWindow, _model: bool) -> Result<Option<std::fs::File>, &'static str> {
     #[cfg(windows)]
     {
         let owner = window.hwnd().map_err(|_| "window")?.0 as usize;
-        tauri::async_runtime::spawn_blocking(move || windows::open(owner))
+        tauri::async_runtime::spawn_blocking(move || windows::open(owner, _model))
             .await
             .map_err(|_| "worker")?
     }

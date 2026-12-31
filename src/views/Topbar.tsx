@@ -112,8 +112,8 @@ export function Topbar({ app, backup }: { app: AppController; backup: ReturnType
           }}
         />
 
-        <button type="button" className="conn-pill network-button" aria-label="裝置網路與連線設定"
-          onClick={() => { app.setSettingsTab(isNative ? "sync" : "providers"); app.setSettingsOpen(true); }}>
+        <button type="button" className="conn-pill network-button" aria-label={app.online ? "已連線，開啟供應商憑證" : "離線，開啟供應商憑證"} title="裝置網路狀態，按一下管理供應商憑證"
+          onClick={() => { app.setSettingsTab("providers"); app.setSettingsOpen(true); }}>
         <Badge tone={app.online ? "success" : "warning"} dot>
           {app.online ? "已連線" : <><CloudOff size={12} strokeWidth={2.2} aria-hidden="true" />離線</>}
         </Badge>
