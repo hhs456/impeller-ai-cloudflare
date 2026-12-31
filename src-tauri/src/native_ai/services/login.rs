@@ -8,6 +8,9 @@ use std::{
     time::{Duration, Instant},
 };
 use uuid::Uuid;
+static RECEIVED:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
+pub(super) fn received()->bool{RECEIVED.load(Ordering::SeqCst)}
+pub(super) fn reset_received(){RECEIVED.store(false,Ordering::SeqCst);}
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 pub(super) fn generation() -> u64 {
     GENERATION.load(Ordering::SeqCst)
@@ -15,6 +18,34 @@ pub(super) fn generation() -> u64 {
 pub(super) fn cancel() {
     GENERATION.fetch_add(1, Ordering::SeqCst);
 }
+// The browser can complete the loopback redirect while Android still limits
+// background networking. Wait before the single use of the authorization code.
+async fn before_exchange(attempt:u64)->Result<(),String>{
+    #[cfg(target_os="android")]
+    wait_foreground(attempt,||crate::android_tls::RESUMED.load(Ordering::Acquire)).await?;
+    if generation()!=attempt {return Err("已取消登入。".into());}
+    Ok(())
+}
+
+#[cfg(any(test,target_os="android"))]
+async fn wait_foreground(attempt:u64,foreground:impl Fn()->bool)->Result<(),String>{
+    let deadline=Instant::now()+Duration::from_secs(75);
+    loop{
+        if generation()!=attempt {return Err("已取消登入。".into());}
+        if foreground(){return Ok(());}
+        if Instant::now()>=deadline{return Err("等待切回 App 逾時，請重新登入，授權後立即返回 Impeller AI。".into());}
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[tokio::test]
+async fn exchange_waits_for_android_resume_and_honors_cancellation(){
+    let calls=std::cell::Cell::new(0);
+    wait_foreground(generation(),||{calls.set(calls.get()+1);calls.get()>1}).await.unwrap();
+    assert_eq!(calls.get(),2);
+    assert!(wait_foreground(generation().wrapping_add(1),||true).await.is_err());
+}
+
 const FAIL: &str = "OpenRouter 登入失敗，請重試或改用 API Key。";
 fn callback(line: &str, state: &str) -> Option<(String, Option<String>)> {
     let path = line.strip_prefix("GET /callback?")?.split_once(" HTTP/")?.0;
@@ -70,6 +101,7 @@ fn receive(
         let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
         let _ = stream.write_all(crate::login_page::response(code.is_some()).as_bytes());
         if let Some(code) = code {
+            RECEIVED.store(true,Ordering::SeqCst);
             return Ok(code);
         }
         if text.starts_with("GET /callback?error=") {
@@ -107,8 +139,9 @@ pub(super) async fn authorize(window: tauri::WebviewWindow) -> Result<String, St
     if GENERATION.load(Ordering::SeqCst) != generation {
         return Err("已取消登入".into());
     }
+    before_exchange(generation).await?;
     let data=reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(20)).build().map_err(|_|FAIL)?
- .post("https://openrouter.ai/api/v1/auth/keys").json(&serde_json::json!({"code":code,"code_verifier":verifier,"code_challenge_method":"S256"})).send().await.and_then(|r|r.error_for_status()).map_err(|_|FAIL)?.json::<serde_json::Value>().await.map_err(|_|FAIL)?;
+ .post("https://openrouter.ai/api/v1/auth/keys").json(&serde_json::json!({"code":code,"code_verifier":verifier,"code_challenge_method":"S256"})).send().await.and_then(|r|r.error_for_status()).map_err(|e|provider_error("OpenRouter","交換授權碼",e))?.json::<serde_json::Value>().await.map_err(|_|"OpenRouter 授權回應格式無效。")?;
     if GENERATION.load(Ordering::SeqCst) != generation {
         return Err("已取消登入".into());
     }
@@ -176,15 +209,53 @@ fn identity_is_bound_to_the_registered_client() {
 }
 
 fn login_error(stage: &str, error: reqwest::Error) -> String {
+    provider_error("ChatGPT",stage,error)
+}
+
+fn transport_reason(error:&(dyn std::error::Error+'static))->String{
+    let mut current=Some(error);
+    let mut reason="連線中斷，請確認 App 可使用網路".to_string();
+    while let Some(cause)=current {
+        // Inspect locally, never display raw URLs, HTTP bodies, or secrets.
+        let text=cause.to_string().to_ascii_lowercase();
+        if text.contains("certificate") || text.contains("certpath") || text.contains("trust anchor"){
+            return "TLS 憑證驗證失敗，請確認裝置日期與網路憑證".into();
+        }
+        if text.contains("dns") || text.contains("lookup address") || text.contains("no address associated"){
+            return "DNS 無法解析服務網址".into();
+        }
+        if let Some(io)=cause.downcast_ref::<std::io::Error>(){
+            reason=match io.kind(){
+                std::io::ErrorKind::ConnectionRefused=>"連線遭拒".into(),
+                std::io::ErrorKind::ConnectionReset=>"遠端重設連線".into(),
+                std::io::ErrorKind::NetworkUnreachable=>"無法到達網路".into(),
+                std::io::ErrorKind::PermissionDenied=>"系統拒絕網路存取".into(),
+                _=>io.raw_os_error().map(|n|format!("網路錯誤 {n}")).unwrap_or(reason)
+            };
+        }
+        current=cause.source();
+    }
+    reason
+}
+
+#[test]
+fn exchange_errors_are_redacted(){
+    for (raw,expected) in [("dns error ?code=secret","DNS"),("certificate failure secret","TLS")]{
+        let msg=transport_reason(&std::io::Error::other(raw));
+        assert!(msg.contains(expected) && !msg.contains("secret"));
+    }
+}
+
+fn provider_error(service:&str,stage:&str,error:reqwest::Error)->String{
     // Never include the response body, OAuth parameters or request URL.
     let reason = if let Some(status) = error.status() {
         format!("HTTP {}", status.as_u16())
     } else if error.is_timeout() {
         "連線逾時".into()
     } else {
-        "無法連線".into()
+        transport_reason(&error)
     };
-    format!("ChatGPT {stage}失敗（{reason}），請檢查網路後重新登入。")
+    format!("{service} {stage}失敗（{reason}），請檢查網路後重新登入。")
 }
 
 fn verify(token: &str, keys: &serde_json::Value, client: &str, nonce: &str) -> Option<String> {
@@ -286,6 +357,7 @@ pub(super) async fn plan(
     {
         return Err("ChatGPT 登入已取消或註冊識別碼不符，請從原連線重新登入。".into());
     }
+    before_exchange(generation).await?;
     let http = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(20))

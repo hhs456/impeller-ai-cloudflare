@@ -5,6 +5,7 @@ import {
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { KeyboardEvent as ReactKeyboardEvent, ReactNode } from "react";
 import { createPortal } from "react-dom";
+import { api } from "../lib/api";
 import { Kbd } from "../ui/primitives";
 import { modKeyLabel } from "../lib/utils";
 import type { AppController } from "../lib/useApp";
@@ -13,6 +14,24 @@ import { NOTE_CACHE_TTL_MS } from "../lib/note-cache";
 type Row = { id: string; icon: ReactNode; label: string; detail?: string; run: () => void };
 
 export function SearchPalette({ app }: { app: AppController }) {
+  const [related,setRelated]=useState<{id:string;title:string;path:string}[]>([]);
+  const [semanticMessage,setSemanticMessage]=useState("");
+  const generation=useRef(0);
+  useEffect(()=>{
+    generation.current++;
+    setRelated([]); setSemanticMessage("");
+  },[app.workspaceId,app.paletteQuery,app.paletteOpen]);
+  async function semantic(){
+    const token=++generation.current;
+    setSemanticMessage("本機搜尋中…");
+    try {
+      const matches=await api<{noteId:string;title:string;path:string}[]>("/api/settings/semantic/"+encodeURIComponent(app.workspaceId)+"/offline-search",{method:"POST",body:app.paletteQuery.trim()});
+      if(generation.current!==token) return;
+      setRelated(matches.map(m=>({id:m.noteId,title:m.title,path:m.path})));
+      setSemanticMessage(matches.length ? "已加入本機語意結果" : "尚無有效向量，請先建立索引。");
+      setCursor(0);
+    } catch(e) {if(generation.current===token) setSemanticMessage(e instanceof Error?e.message:"本機語意搜尋無法使用。");}
+  }
   const [cursor, setCursor] = useState(0);
   const [freshnessClock, setFreshnessClock] = useState(Date.now());
   const input = useRef<HTMLInputElement>(null);
@@ -39,11 +58,11 @@ export function SearchPalette({ app }: { app: AppController }) {
       { id: "settings", icon: <Settings size={15} strokeWidth={1.9} aria-hidden="true" />, label: "開啟設定", detail: import.meta.env.MODE === "native" ? "憑證、模型、生成偏好與同步" : "憑證、模型與生成偏好", run: () => { app.setCredentialKeys({ openrouter: "", tavily: "" }); app.setSettingsTab("providers"); app.setSettingsOpen(true); } },
       { id: "theme", icon: app.theme === "dark" ? <Sun size={15} strokeWidth={1.9} aria-hidden="true" /> : <Moon size={15} strokeWidth={1.9} aria-hidden="true" />, label: app.theme === "dark" ? "切換為淺色主題" : "切換為深色主題", run: app.toggleTheme }
     ];
-    const hits: Row[] = app.searchHits.map((hit) => ({
+    const hits: Row[] = [...related,...app.searchHits.filter(hit=>!related.some(m=>m.id===hit.id))].map((hit) => ({
       id: `note-${hit.id}`,
       icon: <FileText size={15} strokeWidth={1.9} aria-hidden="true" />,
       label: hit.title,
-      detail: hit.path,
+      detail: (related.some(m=>m.id===hit.id)?"語意 · ":"")+hit.path,
       run: () => {
         const note = app.notes.find((item) => item.id === hit.id);
         if (note) void app.selectNote(note);
@@ -55,7 +74,7 @@ export function SearchPalette({ app }: { app: AppController }) {
       ? actions.filter((action) => `${action.label} ${action.detail ?? ""}`.toLowerCase().includes(term.toLowerCase()))
       : actions;
     return term ? [...hits, ...filteredActions] : actions;
-  }, [app]);
+  }, [app,related]);
 
   useEffect(() => {
     list.current?.querySelector<HTMLElement>('[data-cursor="true"]')?.scrollIntoView({ block: "nearest" });
@@ -78,7 +97,7 @@ export function SearchPalette({ app }: { app: AppController }) {
   };
 
   const term = app.paletteQuery.trim();
-  const hitCount = app.searchHits.length;
+  const hitCount = app.searchHits.length+related.length;
   const cacheExpired = app.noteSyncedAt > 0 && freshnessClock - app.noteSyncedAt >= NOTE_CACHE_TTL_MS;
   const lastSync = app.noteSyncedAt ? new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit" }).format(app.noteSyncedAt) : "尚未載入";
 
@@ -102,6 +121,10 @@ export function SearchPalette({ app }: { app: AppController }) {
             <span>{import.meta.env.MODE === "native" ? "本機筆記上次載入：" : "筆記上次同步："}{lastSync}{cacheExpired ? " · 快取已過期" : ""}</span>
             {app.noteSyncError && <span>重新載入失敗，顯示內容可能不是最新資料。</span>}
           </div>
+          {term && import.meta.env.MODE==="native" && <div className="palette-group">
+            <button type="button" disabled={semanticMessage==="本機搜尋中…"} onClick={()=>void semantic()} onKeyDown={e=>{if(e.key==="Enter")e.stopPropagation();}}>本機語意搜尋</button>
+            <span role="status">{semanticMessage}</span>
+          </div>}
           {term && <div className="palette-group"><b>符合「{term}」的筆記</b>{hitCount === 0 && !app.searchBusy && <span className="palette-empty">此工作區查無內容。</span>}</div>}
           {rows.map((row, index) => (
             <button

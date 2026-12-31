@@ -521,7 +521,7 @@ async fn retrieve(
     };
     let mut unavailable = ctx.sources.len() < mode.limit();
     if available {
-        let embedding = provider.embed(&cfg, &[clip(&q, 4000)]).await.ok();
+        let embedding = provider.query(&cfg, &[clip(&q, 4000)]).await.ok();
         let db = store.connection.lock().ok()?;
         if resolve(&db)? != s {
             return None;

@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use tauri::{AppHandle, ipc::Channel};
 use tokio::sync::{oneshot, watch};
 
+pub(crate) mod endpoint;
 mod credentials;
 pub(crate) mod services;
 mod usage;
@@ -331,7 +332,7 @@ fn normalize_search(provider:&str,payload:&Value,limit:usize)->Result<Vec<Value>
 }
 
 pub(crate) async fn proposal_completion(key: &services::Chat, prompt: &Value) -> Result<Value, String> {
-    let direct = key.provider != "openrouter";
+    let direct = key.provider != "openrouter" && key.endpoint.is_none();
     let (url,body) = if direct {
         let mut body = responses_request(prompt["model"].as_str().ok_or("缺少模型")?,
             prompt["messages"].as_array().ok_or("缺少訊息")?, &[])?;
@@ -339,7 +340,9 @@ pub(crate) async fn proposal_completion(key: &services::Chat, prompt: &Value) ->
         body["text"] = json!({"format":{"type":"json_object"}});
         ("https://api.openai.com/v1/responses".to_owned(),body)
     } else {
-        (format!("{OPENROUTER_URL}/chat/completions"),prompt.clone())
+        let mut request=prompt.clone();
+        request["model"]=json!(endpoint::wire_model(key.endpoint.as_ref(),prompt["model"].as_str().ok_or("缺少模型")?)?);
+        (format!("{}/chat/completions",key.base()),request)
     };
     let response = key.send(reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())

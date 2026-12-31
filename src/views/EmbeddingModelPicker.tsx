@@ -6,7 +6,9 @@ import { Button } from "../ui/primitives";
 type Model = { id: string; name: string; price: number | null };
 const catalog = "/api/settings/embedding-models";
 
-export function EmbeddingModelPicker({ status, disabled, apply, onDraft }: {
+export function EmbeddingModelPicker({ status, disabled, apply, onDraft, connection, localModel }: {
+  localModel?: string;
+  connection?: {id:string;name:string};
   status: SemanticStatus;
   disabled: boolean;
   apply: (model: string) => void;
@@ -30,7 +32,7 @@ export function EmbeddingModelPicker({ status, disabled, apply, onDraft }: {
     try {
       const data = await api<{ models: Model[] }>(catalog, { method: "POST" });
       setModels(data.models);
-      if (!data.models.some(m => m.id === choice)) choose(status.model);
+      if (choice !== connection?.id && !data.models.some(m => m.id === choice)) choose(status.model);
     } catch (e) {
       setError(e instanceof Error ? e.message : "無法更新模型清單。");
     } finally { setLoading(false); }
@@ -40,9 +42,14 @@ export function EmbeddingModelPicker({ status, disabled, apply, onDraft }: {
     setChoice(id);
     onDraft(id);
   }
-  const selected = models.find(m => m.id === choice);
+  const choices = [
+    ...(localModel ? [{id:localModel,name:"本機 E5 · 384 維",price:0}] : []),
+    ...(connection ? [{...connection,price:null}] : []),
+    ...models.filter(m=>m.id!==connection?.id && !m.id.startsWith("builtin/"))
+  ];
+  const selected = choices.find(m => m.id === choice);
   const term = filter.trim().toLowerCase();
-  const matches = models.filter(m => (m.id + " " + m.name).toLowerCase().includes(term));
+  const matches = choices.filter(m => (m.id + " " + m.name).toLowerCase().includes(term));
   return <div style={{ display: "grid", gap: 8, minWidth: 0, overflowWrap: "anywhere" }}>
     <p className="card-desc">使用中　{status.model} · {status.dimensions ? status.dimensions + " 維" : "首次建立時確認維度"}</p>
     <div className="key-row">
@@ -56,9 +63,9 @@ export function EmbeddingModelPicker({ status, disabled, apply, onDraft }: {
       {matches.map(m => <option key={m.id} value={m.id}>{m.name}</option>)}
     </select>
     {term && !matches.length && <small>找不到符合的模型</small>}
-    <small>{choice} · {selected?.price == null ? "價格未提供" :
+    <small>{choice} · {choice===localModel ? "本機推論，無 API 費用" : selected?.price == null ? "價格未提供" :
       "每百萬輸入 token 約 US$" + Number((selected.price * 1e6).toPrecision(6))}</small>
-    <p className="card-desc">更新清單只讀取 OpenRouter 公開目錄。模型設定適用本機所有工作區，向量只存在本機。切換後可手動建立，切回時可重用有效索引。</p>
+    <p className="card-desc">更新清單只讀取 OpenRouter 公開目錄。模型設定適用本機所有工作區，相容向量可隨手動同步傳輸。切換後可手動建立，切回時可重用有效索引。</p>
     {error && <p role="alert">{error}</p>}
     {choice !== status.model && <div className="key-row">
       <Button disabled={disabled || loading} onClick={() => apply(choice)}>套用模型</Button>

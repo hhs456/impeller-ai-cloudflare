@@ -1,0 +1,10 @@
+{
+  "bundle": {
+    "resources": {
+      "target/ort-win-x64/onnxruntime.dll": "onnxruntime.dll",
+      "target/ort-win-x64/onnxruntime_providers_shared.dll": "onnxruntime_providers_shared.dll",
+      "target/ort-win-x64/LICENSE": "licenses/onnxruntime/LICENSE",
+      "target/ort-win-x64/ThirdPartyNotices.txt": "licenses/onnxruntime/ThirdPartyNotices.txt"
+    }
+  }
+}

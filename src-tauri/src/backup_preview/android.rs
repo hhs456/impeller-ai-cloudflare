@@ -11,6 +11,7 @@ pub(super) async fn confirm(
     message: String,
     sync: bool,
     embedding: bool,
+    operation: bool,
 ) -> Result<bool, &'static str> {
     let status: String = window
         .state::<Picker>()
@@ -18,7 +19,7 @@ pub(super) async fn confirm(
         .run_mobile_plugin_with_webview_async(
             window.as_ref(),
             "confirmRestore",
-            serde_json::json!({ "message": message, "sync": sync, "embedding": embedding }),
+            serde_json::json!({ "message": message, "sync": sync, "embedding": embedding, "operation":operation }),
         )
         .await
         .map_err(|_| "dialog")?;

@@ -38,29 +38,33 @@ pub async fn model_catalog_request(
     if account != chat.account {
         return failure(409, "對話連線已變更，請重試");
     };
-    let router = chat.provider == "openrouter";
+    let router = chat.provider == "openrouter" || chat.endpoint.is_some();
     let base = if router {
-        OPENROUTER_URL
+        chat.base()
     } else {
         "https://api.openai.com/v1"
     };
-    let response = match reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(20))
-        .build()
-    {
-        Ok(client) => {
-            chat.send(client.get(format!("{base}/models"))).await
-        }
-        Err(_) => return failure(502, "無法載入對話服務模型目錄，請稍後重試。"),
-    };
-    let payload: Value = match response {
-        Ok(response) if response.status().is_success() => match response.json().await {
-            Ok(payload) => payload,
+    let payload = if let Some(ep)=chat.endpoint.as_ref().filter(|ep|!ep.chat.is_empty()){
+        json!({"data":[{"id":ep.chat}]})
+    }else{
+        let response = match reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(20))
+            .build()
+        {
+            Ok(client) => {
+                chat.send(client.get(format!("{base}/models"))).await
+            }
             Err(_) => return failure(502, "無法載入對話服務模型目錄，請稍後重試。"),
-        },
-        Err(message) => return failure(502,&message),
-        _ => return failure(502, "無法載入對話服務模型目錄，請稍後重試。"),
+        };
+        match response {
+            Ok(response) if response.status().is_success() => match response.json().await {
+                Ok(payload) => payload,
+                Err(_) => return failure(502, "無法載入對話服務模型目錄，請稍後重試。"),
+            },
+            Err(message) => return failure(502,&message),
+            _ => return failure(502, "無法載入對話服務模型目錄，請稍後重試。"),
+        }
     };
     let payload = if chat.provider == "chatgpt" {
         plan_catalog(&payload)
@@ -68,6 +72,13 @@ pub async fn model_catalog_request(
         payload
     };
     let mut models = normalize_model_catalog(&payload);
+    if chat.endpoint.is_some(){
+        models.retain_mut(|model|{
+            let Some(id)=model["id"].as_str().and_then(endpoint::chat_id) else{return false};
+            model["id"]=json!(id);
+            true
+        });
+    }
     if !router {
         models.retain(|v| {
             v["id"].as_str().is_some_and(|id| {

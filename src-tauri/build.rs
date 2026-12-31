@@ -18,5 +18,10 @@ fn main() {
         .status()
         .expect("Node is required to bundle Wiki rules");
     assert!(status.success(), "Failed to bundle Wiki rules");
+    if env::var("TARGET").unwrap()=="x86_64-pc-windows-msvc" {
+        println!("cargo:rerun-if-changed=../scripts/prepare-ort.ps1");
+        let status=Command::new("powershell.exe").args(["-NoProfile","-NonInteractive","-File","../scripts/prepare-ort.ps1"]).status().expect("PowerShell is required for ONNX Runtime");
+        assert!(status.success(),"Failed to prepare ONNX Runtime");
+    }
     tauri_build::build()
 }

@@ -161,13 +161,14 @@ pub(super) async fn run_chat_stream(
         services::selected(app,workspace,"","index")?,search,mode]).to_string();
     cancellations.0.lock().map_err(|_|"無法綁定連線")?.bindings.insert(request_id.into(),service_binding.clone());
     let search_provider=services::service(app,&search).unwrap_or_else(|_|"關閉或未連線".into());
-    let tavily_configured=search_provider!="chatgpt" && search!="off" && (mode!="manual"||record.body["conversation"]["web_enabled"]==1) && read_credential(app.clone(),search.clone()).await?.is_some();
+    let tavily_configured=!endpoint::custom(&search_provider) && search_provider!="chatgpt" && search!="off" && (mode!="manual"||record.body["conversation"]["web_enabled"]==1) && read_credential(app.clone(),search.clone()).await?.is_some();
     cancellations.0.lock().map_err(|_|"無法設定本輪搜尋")?.search.insert(request_id.to_string(),search.clone());
     let index_key=services::key(app,workspace,"","index").await.unwrap_or(None).unwrap_or_default();
     let index_provider=serde_json::from_str::<(String,String)>(&index_key).map(|v| v.0).unwrap_or_else(|_| "未連線".into());
     let key=services::chat(app,workspace,conversation_id).await?;
     if *SERVICE_REVISION.lock().map_err(|_|"無法驗證連線版本")?!=revision{return Err("連線已變更，請重試。".into())}
-    let router=key.provider=="openrouter";
+    let router=key.provider=="openrouter" || key.endpoint.is_some();
+    endpoint::wire_model(key.endpoint.as_ref(),record.body["conversation"]["model"].as_str().unwrap_or(""))?;
     if !router { direct_model(record.body["conversation"]["model"].as_str().unwrap_or(""))?; }
     let resume_consent = input["approvalToken"].as_str();
     let resume_action = input["actionApprovalToken"].as_str();
@@ -297,7 +298,7 @@ pub(super) async fn run_chat_stream(
         if web_enabled && support.is_none() {
             return Err("模型工具支援未知，請重新載入模型目錄。".into());
         }
-        messages[0]["content"] = json!(format!("{} {} 對話使用 {}，索引服務={}，搜尋服務={}。搜尋結果僅為摘要。管理連線僅能引導至設定 → 供應商憑證 → AI 服務與帳號，請勿索取密鑰。未提供工具時請說明手動操作，未收到成功結果不得宣稱完成。",identity(conversation, model, support, tavily_configured),crate::local_db::developer::developer_context(store),key.provider,index_provider,search_provider));
+        messages[0]["content"] = json!(format!("{} {} 對話使用 {}，索引服務={}，搜尋服務={}。搜尋結果僅為摘要。本機 E5 無需帳號，設定 → 索引管理 → 下載模型 → 選用本機 E5 → 啟用語意搜尋 → 開始建立，搜尋與命令輸入文字後按本機語意搜尋。模型下載與移除只能引導操作。登入須回到 App 確認已儲存並指定用途。自訂服務或 Ollama 可在 AI 服務與帳號新增，須填含 /v1 的網址，Android 連電腦請用區網位址。自訂索引須再到索引管理套用連線模型。設定 → 索引管理 → 本機已儲存的向量可查看或手動清除，各模型分開保存。管理連線僅能引導至設定 → 供應商憑證 → AI 服務與帳號，請勿索取密鑰。未提供工具時請說明手動操作，未收到成功結果不得宣稱完成。",identity(conversation, model, support, tavily_configured),crate::local_db::developer::developer_context(store),key.provider,index_provider,search_provider));
         let (web_text, web_sources_found) = tokio::select! {
             biased;
             _ = cancellation.changed() => return Err("聊天請求已取消。".into()),
@@ -530,7 +531,7 @@ pub(super) async fn stream_provider_round(
     channel: &Channel<String>,
 ) -> Result<ProviderStream, String> {
     let mut request_body = json!({
-        "model": model,
+        "model": endpoint::wire_model(chat.endpoint.as_ref(),model)?,
         "messages": messages,
         "stream": true,
         "stream_options": { "include_usage": true },
@@ -541,11 +542,12 @@ pub(super) async fn stream_provider_round(
         request_body["tools"] = Value::Array(tools.to_vec());
         request_body["tool_choice"] = json!("auto");
     }
-    let direct=chat.provider!="openrouter";
+    let direct=chat.provider!="openrouter" && chat.endpoint.is_none();
+    if chat.endpoint.is_some(){request_body.as_object_mut().unwrap().remove("stream_options");}
     let url=if direct{
         request_body=responses_request(model,messages,tools)?;
         "https://api.openai.com/v1/responses".to_owned()
-    }else{format!("{OPENROUTER_URL}/chat/completions")};
+    }else{format!("{}/chat/completions",chat.base())};
     let response = chat.send(client.post(url)
         .json(&request_body)).await?;
     if !response.status().is_success() {

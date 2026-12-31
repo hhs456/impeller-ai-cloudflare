@@ -10,6 +10,19 @@ class MainActivity : TauriActivity() {
   internal val googleDrive = GoogleDriveAuthorization(this)
   private external fun initTls(context: android.content.Context)
 
+  private external fun authResumed()
+  private external fun authPaused()
+
+  override fun onResume() {
+    super.onResume()
+    authResumed()
+  }
+
+  override fun onPause() {
+    authPaused()
+    super.onPause()
+  }
+
   override fun onNewIntent(intent: android.content.Intent) {
     if (intent.data?.scheme == "msauth") {
       BackupPlugin.receiveDrive(intent.data)

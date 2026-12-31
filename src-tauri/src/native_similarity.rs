@@ -227,7 +227,7 @@ async fn review(
                 units <= 4000
             })
             .collect::<String>();
-        match provider.embed(&s.config, &[input]).await {
+        match provider.query(&s.config, &[input]).await {
             Ok(e) if valid_vectors(&e.vectors, 1, s.config.dimensions) => {
                 usage = store
                     .record_chat_usage(cid, &s.config.model, "embedding", &e.usage)

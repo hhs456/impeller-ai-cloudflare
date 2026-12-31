@@ -153,8 +153,17 @@ pub(crate) async fn run(
     let count = p.targets.len();
     if count == 0 && !p.force { return Ok(json!({"changed":0})); }
     let key = crate::native_ai::services::key(&app,workspace,"","index").await?;
-    let (service,_):(String,String)=serde_json::from_str(key.as_deref().unwrap_or("")).map_err(|_|"請先設定索引連線")?;
-    embedding_destination(&service,&p.model)?;
+    let (service,secret):(String,String)=serde_json::from_str(key.as_deref().unwrap_or("")).map_err(|_|"請先設定索引連線")?;
+    let destination=if service=="builtin" && p.model==crate::local_embedding::ID {
+        "本機 E5 引擎（不傳送至網路）".into()
+    }else if crate::native_ai::endpoint::custom(&service) {
+        let ep=crate::native_ai::endpoint::Endpoint::parse(&secret)?;
+        if ep.index_id()?!=p.model {return Err("請先在索引管理套用自訂連線模型。".into());}
+        ep.base
+    } else {
+        embedding_destination(&service,&p.model)?;
+        service.clone()
+    };
     let estimate = if service=="openai"{"依 OpenAI API 實際用量計費".to_owned()}else{estimate(&p)};
     let mode = if count == 0 {
         "所有向量已暫存，僅切換本機索引，不發送請求"
@@ -166,7 +175,7 @@ pub(crate) async fn run(
         "補齊缺少的向量"
     };
     let msg = if count == 0 { format!("{mode} · {total} 篇，確定套用？") } else { format!(
-        "{mode} · {count} 篇\n將筆記標題、路徑與內容送至 {service}\n模型 {}\n費用 {estimate}\n確定執行？",
+        "{mode} · {count} 篇\n將筆記標題、路徑與內容送至 {destination}\n模型 {}\n費用 {estimate}\n確定執行？",
         p.model
     ) };
     if !crate::backup_preview::confirm_operation(window.clone(), msg, true)
@@ -221,6 +230,7 @@ pub(super) fn test_count(store: &LocalStore, workspace: &str, input: Value) -> u
 }
 
 fn estimate(p: &Plan) -> String {
+    if p.model==crate::local_embedding::ID {return "本機推論，不收取 API 費用".into();}
     p.price
         .map(|n| {
             format!(

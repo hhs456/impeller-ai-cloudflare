@@ -60,13 +60,14 @@ export function useNoteIndex(appState: Pick<ReturnType<typeof useAppState>,
         const config = await api<{ enabled: boolean; model: string }>(path);
         const current = () => targetWorkspaceId === workspaceIdRef.current && targetNoteId === noteIdRef.current;
         if (!current()) return;
-        if (!config.enabled || !appState.openrouterReady) {
-          appState.setSettingsTab(appState.openrouterReady ? "indexes" : "providers");
+        const local = config.model.startsWith("builtin/");
+        if (!config.enabled || (!local && !appState.openrouterReady)) {
+          appState.setSettingsTab(local || appState.openrouterReady ? "indexes" : "providers");
           appState.setSettingsOpen(true);
           return;
         }
         if (!await appState.dialogs.confirm({ title: "建立這篇筆記的語意索引",
-          description: "將先儲存「" + currentNote.path + "」，再將缺少向量的片段傳送至工作區的索引服務（" + config.model + "），可能產生費用。已有向量會重用。",
+          description: local ? "先儲存筆記，再用本機 E5 建立索引，無須傳送至雲端。" : "將先儲存「" + currentNote.path + "」，再將缺少向量的片段傳送至工作區的索引服務（" + config.model + "），可能產生費用。已有向量會重用。",
           confirmLabel: "建立索引" }) || !current()) return;
         if (!await save() || !current() || appState.hasDirtyDraft()) return;
         await api(path + "/index", { method: "POST", body: JSON.stringify({ noteId: targetNoteId, version: appState.versionRef.current }) });

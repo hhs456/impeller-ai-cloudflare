@@ -39,6 +39,7 @@ async fn open_web_url(window: tauri::WebviewWindow, url: String) -> Result<(), S
 mod backup_preview;
 mod database_owner;
 mod local_db;
+mod local_embedding;
 mod native_ai;
 mod login_page;
 mod manual_sync;
@@ -69,6 +70,7 @@ pub fn run() {
             if let Some(window) = app.get_webview_window("main") {
                 window_size::install(window, data_dir.join("window-size.json"));
             }
+            local_embedding::setup(app.path().app_local_data_dir()?);
             app.manage(store);
             app.manage(ModelCatalogCache::default());
             app.manage(native_ai::ChatCancellations::default());
@@ -135,6 +137,16 @@ async fn local_api_request(
         }
         return Ok(store.ui_request(&path, &method, body.as_deref(), false));
     }
+    if path=="/api/settings/local-embedding" {
+        #[cfg(target_os="android")]
+        if method=="POST" && body.as_deref()==Some("charging"){
+            use crate::backup_export::android::Picker;
+            let state:String=window.state::<Picker>().0.run_mobile_plugin_with_webview_async(window.as_ref(),"chargingState",serde_json::json!({})).await.map_err(|_|"讀取充電狀態失敗。")?;
+            return Ok(ApiReply{status:200,body:serde_json::json!({"charging":state=="charging"})});
+        }
+        let action=if method=="GET" {"status"}else if method=="POST" {body.as_deref().unwrap_or("")}else{return Err("操作無效。".into())};
+        return local_embedding::manage(window,action).await;
+    }
     if path == "/api/settings/ai-services" && method == "POST" {
         return native_ai::services::request(&app,window,body,&model_cache).await;
     }
@@ -149,6 +161,30 @@ async fn local_api_request(
         return Ok(native_ai::model_catalog_request(&app, &model_cache,scope["workspace"].as_str().unwrap_or(""),scope["conversation"].as_str().unwrap_or("")).await);
     }
     if let Some(workspace) = path.strip_prefix("/api/settings/semantic/") {
+        if let Some(id)=workspace.strip_suffix("/offline-search") && method=="POST" {
+            return local_db::semantic::offline_search(&store,id,body.as_deref().unwrap_or("")).await;
+        }
+        if let Some(id)=workspace.strip_suffix("/connection") && method=="GET" {
+            let key=native_ai::services::configured_index(&app,id).await?;
+            let mut body=serde_json::json!({});
+            if let Some(key)=key {
+                let (service,raw):(String,String)=serde_json::from_str(&key).map_err(|_|"無效索引連線。")?;
+                if native_ai::endpoint::custom(&service) {
+                    let ep=native_ai::endpoint::Endpoint::parse(&raw)?;
+                    body=serde_json::json!({"id":ep.index_id()?,"name":format!("{} · {} · {}",service,ep.embedding,ep.revision())});
+                }
+            }
+            return Ok(ApiReply{status:200,body});
+        }
+        if let Some(id)=workspace.strip_suffix("/prepare") && method=="POST" {
+            let input:serde_json::Value=serde_json::from_str(body.as_deref().unwrap_or("")).map_err(|_|"無效模型。")?;
+            let key=if input["model"]==local_embedding::ID{local_embedding::key()}else{native_ai::services::configured_index(&app,id).await?.ok_or("請先設定索引服務。")?};
+            return local_db::semantic::prepare(&store,id,&key,input["model"].as_str().ok_or("缺少模型。")?,
+                input["original"].as_str().ok_or("缺少目前模型。")?,input["preview"]==true).await;
+        }
+        if let Some(id) = workspace.strip_suffix("/inventory") {
+            return local_db::semantic::inventory::request(&store, window, id, &method, body.as_deref()).await;
+        }
         if let Some(id)=workspace.strip_suffix("/selection") && method=="POST" {
             let data:serde_json::Value=serde_json::from_str(body.as_deref().unwrap_or("")).map_err(|_|"無效的選取範圍")?;
             return Ok(match local_db::semantic::selection::run(window,app,&store,id,data).await {
@@ -171,6 +207,15 @@ async fn local_api_request(
             let input: serde_json::Value =
                 serde_json::from_str(body.as_deref().unwrap_or_default())
                     .map_err(|_| "語意搜尋設定格式無效。".to_string())?;
+            if input["connectionModel"]==true {
+                let key=native_ai::services::configured_index(&app,workspace).await?.ok_or("尚未設定索引連線。")?;
+                let (service,raw):(String,String)=serde_json::from_str(&key).map_err(|_|"無效索引連線。")?;
+                if !native_ai::endpoint::custom(&service){return Err("請先指定 Ollama 或自訂索引連線。".into());}
+                let id=native_ai::endpoint::Endpoint::parse(&raw)?.index_id()?;
+                if input["model"]!=id {return Err("索引連線已變更，請重新選擇。".into());}
+                if !backup_preview::confirm_operation(window,format!("套用 {id} 至所有工作區？舊索引會保留。僅相符的連線能建立或查詢此索引。"),false).await.map_err(|_|"無法開啟確認視窗。")?{return Err("已取消套用。".into());}
+                return Ok(local_db::semantic::models::apply(&store,workspace,&id,true));
+            }
             if let Some(model) = input["model"].as_str() {
                 return Ok(local_db::semantic::models::select(&store, workspace, model));
             }

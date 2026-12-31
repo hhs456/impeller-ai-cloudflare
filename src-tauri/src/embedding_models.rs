@@ -57,7 +57,7 @@ async fn fetch() -> Result<Vec<Value>, reqwest::Error> {
     Ok(normalize(&payload))
 }
 
-fn list(db: &Connection, fresh: Option<&[Value]>) -> rusqlite::Result<Vec<Value>> {
+pub(super) fn list(db: &Connection, fresh: Option<&[Value]>) -> rusqlite::Result<Vec<Value>> {
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS local_embedding_catalog(
         id TEXT PRIMARY KEY, name TEXT NOT NULL, price REAL)",
@@ -115,7 +115,32 @@ pub(crate) async fn catalog(store: &LocalStore, refresh: bool) -> ApiReply {
     }
 }
 
+pub(super) fn width(db: &Connection, id: &str) -> rusqlite::Result<usize> {
+    let fallback = match id {
+        crate::local_embedding::ID => 384,
+        DEFAULT => 1536,
+        "openai/text-embedding-3-large" => 3072,
+        _ => UNKNOWN,
+    };
+    db.query_row(
+        "SELECT coalesce((SELECT dimensions FROM note_embedding_chunks
+            WHERE provider='openrouter' AND model_id=?1 ORDER BY created_at DESC LIMIT 1),?2)",
+        params![id, fallback],
+        |r| r.get(0),
+    )
+}
+
 pub(crate) fn select(store: &LocalStore, workspace: &str, id: &str) -> ApiReply {
+    if id==crate::local_embedding::ID && !crate::local_embedding::installed(){return failure(409,"請先下載本機 E5 模型。");}
+    apply(store, workspace, id, id==crate::local_embedding::ID)
+}
+
+pub(crate) fn apply(
+    store: &LocalStore,
+    workspace: &str,
+    id: &str,
+    verified_endpoint: bool,
+) -> ApiReply {
     let Ok(_job) = store.semantic_index.try_lock() else {
         return failure(409, "請先暫停索引工作。");
     };
@@ -125,22 +150,12 @@ pub(crate) fn select(store: &LocalStore, workspace: &str, id: &str) -> ApiReply 
     if workspace_exists(&db, workspace).is_err() {
         return failure(404, "找不到工作區。");
     }
-    if !list(&db, None).is_ok_and(|rows| rows.iter().any(|m| m["id"] == id)) {
+    if !verified_endpoint && !list(&db, None).is_ok_and(|rows| rows.iter().any(|m| m["id"] == id)) {
         return failure(400, "請從向量模型清單選擇。");
     }
     let result = (|| -> rusqlite::Result<Value> {
         let tx = db.unchecked_transaction()?;
-        let fallback = match id {
-            DEFAULT => 1536,
-            "openai/text-embedding-3-large" => 3072,
-            _ => UNKNOWN,
-        };
-        let width: usize = tx.query_row(
-            "SELECT coalesce((SELECT dimensions FROM note_embedding_chunks
-            WHERE provider='openrouter' AND model_id=?1 ORDER BY created_at DESC LIMIT 1),?2)",
-            params![id, fallback],
-            |r| r.get(0),
-        )?;
+        let width = width(&tx, id)?;
         tx.execute(
             "UPDATE semantic_preferences SET model_id=?1,dimensions=?2,
             updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=1",

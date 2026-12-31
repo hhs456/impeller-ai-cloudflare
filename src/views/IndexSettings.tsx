@@ -39,6 +39,8 @@ function LocalCard({ id, onBusy }: { id: string; onBusy: (busy: boolean) => void
   </section>;
 }
 
+const modelPath = "/api/settings/local-embedding";
+type ModelFiles = {id:string; ready:boolean; size:number; bytes:number; path:string; busy:boolean; android:boolean};
 type Workspace = { id: string; name: string };
 
 export function IndexSettings({ workspaces, initialId, credentialReady }: {
@@ -63,17 +65,75 @@ function WorkspaceIndexes({ workspace, workspaces, select, credentialReady }: {
   const [pausing, setPausing] = useState(false);
   const [failed, setFailed] = useState(false);
   const [error, setError] = useState("");
+  const [connection,setConnection] = useState<{id:string; name:string}>();
+  const [files,setFiles]=useState<ModelFiles>();
+  const [downloading,setDownloading]=useState(false);
+  const [charging,setCharging]=useState(false);
+  const local = status?.model.startsWith("builtin/") ?? false;
+  const ready = local ? files?.ready : credentialReady;
+  useEffect(()=>{
+    if(import.meta.env.MODE!=="native") return;
+    let active=true;
+    let timer:number|undefined;
+    const load=()=>void api<ModelFiles>(modelPath).then(value=>{
+      if(!active) return;
+      setFiles(value);
+      if(value.busy || downloading) timer=window.setTimeout(load,800);
+    },()=>{if(active) setError("無法取得本機模型狀態。");});
+    load();
+    return ()=>{active=false;window.clearTimeout(timer);};
+  },[downloading]);
+  async function manage(action:"download"|"remove"|"pause"){
+    if(action!=="pause"){setBusy(true);setDownloading(true);setError("");}
+    try{setFiles(await api<ModelFiles>(modelPath,{method:"POST",body:action}));}
+    catch(e){setError(e instanceof Error?e.message:"本機模型操作失敗。");}
+    finally{if(action!=="pause"){setDownloading(false);setBusy(false);}}
+  }
+  async function power(model:string) {
+    if(!charging || model!==files?.id || !files.android) return;
+    const result=await api<{charging:boolean}>(modelPath,{method:"POST",body:"charging"});
+    if(!result.charging) throw new Error("裝置未充電，已暫停。接上電源後可接續建立。");
+  }
+  const [candidate,setCandidate] = useState<SemanticStatus>();
   const [draftModel, setDraftModel] = useState("");
   const stop = useRef(false);
   useEffect(() => {
     let active = true;
     stop.current = false;
+    if (import.meta.env.MODE === "native") {
+      void api<{id?:string; name?:string}>(path + "/connection").then(info => {
+        if (active && info.id && info.name) setConnection({id:info.id,name:info.name});
+      }, e => { if (active) setError(e.message); });
+    }
     void api<SemanticStatus>(path).then(value => { if (active) setStatus(value); },
       e => { if (active) setError(e.message); });
     return () => { active = false; stop.current = true; };
   }, [path]);
 
+  async function prepare() {
+    if (busy || !status || !draftModel || draftModel === status.model) return;
+    setBusy(true);
+    setError("");
+    setPausing(false);
+    setRunning(true);
+    stop.current = false;
+    const request = (preview: boolean) => api<SemanticStatus>(path + "/prepare", {
+      method: "POST", body: JSON.stringify({preview, model: draftModel, original: status.model})
+    });
+    try {
+      const initial = await request(true);
+      setCandidate(initial);
+      await runSemanticBatch(initial, async () => {await power(draftModel);return request(false);}, setCandidate, () => stop.current);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "預先建立失敗，原模型仍保留。");
+    } finally {
+      setRunning(false);
+      setBusy(false);
+    }
+  }
+
   async function update(batch: boolean, model?: string) {
+    const connectionModel = !!model && model === connection?.id;
     if (!status || busy) return;
     setBusy(true);
     setError("");
@@ -83,11 +143,11 @@ function WorkspaceIndexes({ workspace, workspaces, select, credentialReady }: {
         setPausing(false);
         setRunning(true);
         setFailed(false);
-        await runSemanticBatch(status, () => api<SemanticStatus>(path + "/index", { method: "POST" }),
+        await runSemanticBatch(status, async () => {await power(status.model);return api<SemanticStatus>(path + "/index", { method: "POST" });},
           setStatus, () => stop.current);
       } else {
-        setStatus(await api<SemanticStatus>(path, { method: "PUT", body: JSON.stringify(model ? { model } : { enabled: !status.enabled }) }));
-        if (model) { setFailed(false); setDraftModel(""); }
+        setStatus(await api<SemanticStatus>(path, { method: "PUT", body: JSON.stringify(connectionModel ? {connectionModel,model} : model ? { model } : { enabled: !status.enabled }) }));
+        if (model || connectionModel) { setFailed(false); setDraftModel(""); setCandidate(undefined); }
       }
     } catch (e) {
       if (batch) setFailed(true);
@@ -107,21 +167,49 @@ function WorkspaceIndexes({ workspace, workspaces, select, credentialReady }: {
     <div className="settings-cols">
       <LocalCard id={id} onBusy={setRebuilding} />
       <HistoryCard key={id} id={id}/>
+      {files && <section className="card">
+        <header className="card-head"><div><span className="card-kicker">推薦 · 離線 · 不需帳號</span><h2>本機語意索引</h2></div></header>
+        <p className="card-desc">multilingual-e5-small · 384 維 · INT8 · MIT。只下載一次，模型不隨筆記同步。雲端對話仍可能取得相關筆記片段。</p>
+        <progress value={files.bytes} max={files.size} aria-label="模型下載進度" style={{width:"100%"}} />
+        <p role="status">{files.ready?"已下載":files.busy?"下載中":"尚未完成"} · {(files.bytes/1e6).toFixed(1)} / {(files.size/1e6).toFixed(1)} MB</p>
+        <details><summary>來源與儲存位置</summary><p style={{overflowWrap:"anywhere"}}>Hugging Face · intfloat/multilingual-e5-small · 614241f6<br/>{files.path}</p></details>
+        <div className="key-row" style={{flexWrap:"wrap"}}>
+          {files.busy ? <Button onClick={()=>void manage("pause")}>暫停下載</Button> : <>
+            <Button disabled={busy} onClick={()=>void manage("download")}>{files.ready?"驗證或修復":files.bytes?"接續下載":"下載模型"}</Button>
+            {files.ready && !local && <Button disabled={busy || rebuilding} onClick={()=>void update(false,files.id)}>選用本機 E5</Button>}
+            {!!files.bytes && <Button disabled={busy} onClick={()=>void manage("remove")}>移除模型</Button>}
+          </>}
+        </div>
+        {files.android && <label><input type="checkbox" disabled={busy} checked={charging} onChange={e=>setCharging(e.target.checked)}/>此頁本機批次只在充電時建立</label>}
+        {local && <p className="card-desc">已選用本機 E5。啟用語意搜尋並建立索引後，在「搜尋與命令」輸入文字，按「本機語意搜尋」。</p>}
+      </section>}
       <section className="card">
         <header className="card-head"><div><span className="card-kicker">選配 · 可能產生費用</span><h2>語意向量索引</h2></div></header>
-        <p className="card-desc">語意搜尋開關及模型適用所有工作區，索引進度與建立操作只針對所選工作區。啟用後，聊天語意查詢會將查詢文字傳送至工作區的索引服務。手動開始後，會逐篇傳送缺少向量的筆記片段。暫停或離開分頁時會完成當前請求。</p>
+        <p className="card-desc">語意搜尋開關及模型適用所有工作區，索引進度與建立操作只針對所選工作區。{local?"本機索引不傳送筆記至索引服務。":"啟用後，查詢文字與建立索引的筆記片段會送至工作區的索引服務。"}暫停或離開分頁時會完成當前請求。</p>
         {status && <>
-          <EmbeddingModelPicker key={status.model} status={status} disabled={busy} onDraft={setDraftModel}
+          <EmbeddingModelPicker localModel={files?.ready ? files.id : undefined} connection={connection} key={status.model} status={status} disabled={busy} onDraft={model => {setDraftModel(model); setCandidate(undefined);}}
             apply={model => void update(false, model)} />
+          {import.meta.env.MODE === "native" && draftModel && draftModel !== status.model && <>
+            <p className="card-desc">{draftModel===files?.id?"在本機逐篇建立，不產生 API 費用。":"用工作區的索引連線傳送片段，可能產生費用。"}原模型保持選用，完成後按「套用模型」切換所有工作區。</p>
+            <Button disabled={busy || rebuilding || !status.enabled || (draftModel===files?.id ? !files.ready : !credentialReady)}
+              onClick={() => void prepare()}>預先建立所選模型索引</Button>
+            {candidate && <p role="status">所選模型　{candidate.indexed} / {candidate.total} 篇</p>}
+          </>}
+          {!local && connection && connection.id !== status.model && <>
+            <p className="card-desc">索引連線指定 {connection.name}。目前模型不相符，向量查詢與建立會停用。可在清單選擇連線模型預先建立，再套用。</p>
+            <Button disabled={busy || rebuilding} onClick={() => void update(false, connection.id)}>套用自訂連線模型</Button>
+          </>}
           <progress aria-label="向量索引進度" value={status.indexed} max={status.total || 1} style={{ width: "100%" }} />
           <p className="card-desc" aria-live="polite">已完成 {status.indexed} / {status.total}　待處理 {Math.max(0,status.total-status.indexed-Number(failed))}　本次失敗 {Number(failed)}</p>
         </>}
-        {!credentialReady && <p className="card-desc">請先設定索引連線。</p>}
+        {import.meta.env.MODE === "native" && status && <Inventory key={id} path={path} status={status}
+          busy={busy || rebuilding} setBusy={setBusy} refresh={setStatus} />}
+        {!ready && <p className="card-desc">{local?"請先下載本機模型。":"請先設定索引連線或選用本機 E5。"}</p>}
         {error && <p role="alert">{error}</p>}
         <div className="key-row" style={{ flexWrap: "wrap" }}>
           <Button disabled={busy || !status} onClick={() => void update(false)}>{status?.enabled ? "關閉語意搜尋" : "啟用語意搜尋"}</Button>
           {running ? <Button disabled={pausing} onClick={() => { stop.current = true; setPausing(true); }}>{pausing ? "正在暫停…" : "暫停"}</Button>
-            : <Button disabled={busy || (!!draftModel && draftModel !== status?.model) || !credentialReady || !status?.enabled || status.indexed >= status.total}
+            : <Button disabled={busy || (!!draftModel && draftModel !== status?.model) || !ready || !status?.enabled || status.indexed >= status.total}
                 onClick={() => void update(true)}>{failed ? "重試並接續" : status?.indexed && status.indexed < status.total ? "接續建立" : "開始建立"}</Button>}
         </div>
       </section>
@@ -166,4 +254,51 @@ function HistoryCard({id}:{id:string}) {
     </>}
     {message && <p role="status">{message}</p>}
   </section>;
+}
+
+type InventoryRow = {
+  active: boolean; source: string; provider: string; model: string; dimensions: number; chunker: number;
+  stored: number; indexed: number; bytes: number;
+};
+
+function Inventory({path, status, busy, setBusy, refresh}: {
+  path: string; status: SemanticStatus; busy: boolean;
+  setBusy: (busy: boolean) => void; refresh: (value: SemanticStatus) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [rows, setRows] = useState<InventoryRow[]>();
+  const [error, setError] = useState("");
+  const url = path + "/inventory";
+  useEffect(() => {
+    if (!open || busy) return;
+    let active = true;
+    void api<InventoryRow[]>(url).then(value => { if (active) setRows(value); },
+      e => { if (active) setError(e.message); });
+    return () => { active = false; };
+  }, [url, status, open, busy]);
+
+  async function clear(row: InventoryRow) {
+    if (busy) return;
+    setBusy(true);
+    setError("");
+    try {
+      setRows(await api<InventoryRow[]>(url, {method: "POST", body: JSON.stringify(row)}));
+      refresh(await api<SemanticStatus>(path));
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "無法清除索引。");
+    } finally { setBusy(false); }
+  }
+
+  return <details onToggle={e => setOpen(e.currentTarget.open)}>
+    <summary>本機已儲存的向量</summary>
+    <p className="card-desc">只搜尋目前模型的有效向量。切換模型會保留其他索引。容量只計向量資料，不含文字與資料庫額外空間。</p>
+    {error && <p role="alert">{error}</p>}
+    {rows?.length === 0 && <p>此工作區尚未儲存向量。</p>}
+    {rows?.map(row => <div key={JSON.stringify([row.provider,row.model,row.dimensions,row.chunker])} style={{overflowWrap:"anywhere"}}>
+      <strong>{row.active && "目前選用 · "}{row.model}</strong>
+      <p className="card-desc">{row.source} · {row.dimensions} 維 · 切段 v{row.chunker} · {row.bytes.toLocaleString()} bytes</p>
+      <p>有效 {row.indexed} / {status.total} 篇 · 過期或不相容 {row.stored-row.indexed} 篇 · 未建立 {Math.max(0,status.total-row.stored)} 篇</p>
+      <Button disabled={busy} onClick={() => void clear(row)}>清除此組本機向量</Button>
+    </div>)}
+  </details>;
 }

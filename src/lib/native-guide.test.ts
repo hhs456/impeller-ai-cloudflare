@@ -157,3 +157,12 @@ it("個人資料與關於頁只引導本人操作，無工具也有雙平台步�
     expect(op?.Android).toContain(text);
   }
 });
+
+it("自訂連線與清除向量限使用者操作，建立索引另行核准", () => {
+  for (const id of ["settings.inventory","settings.custom-ai","settings.local-embedding","settings.login-result"]) {
+    expect(mode(id)).toBe("僅能引導");
+    expect(mode(id,{availableTools:[]})).toBe("僅能引導");
+  }
+  expect(lookupNative("Ollama").some(op => op.id === "settings.custom-ai")).toBe(true);
+  expect(mode("settings.vectors")).toBe("需確認後執行");
+});

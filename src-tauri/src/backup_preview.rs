@@ -13,10 +13,13 @@ mod confirmation;
 pub(crate) use confirmation::confirm;
 
 pub(crate) async fn confirm_sync(window: tauri::WebviewWindow, message: String) -> Result<bool, &'static str> {
-    confirm_operation(window,message,false).await
+    confirm_kind(window,message,false,true).await
 }
 
 pub(crate) async fn confirm_operation(window: tauri::WebviewWindow, message: String, _embedding:bool) -> Result<bool, &'static str> {
+    confirm_kind(window,message,_embedding,false).await
+}
+async fn confirm_kind(window:tauri::WebviewWindow,message:String,_embedding:bool,_sync:bool)->Result<bool,&'static str>{
     let _exclusive = PICKING.try_lock().map_err(|_| "busy")?;
     #[cfg(windows)]
     {
@@ -25,7 +28,7 @@ pub(crate) async fn confirm_operation(window: tauri::WebviewWindow, message: Str
             .await.map_err(|_| "worker")?
     }
     #[cfg(target_os = "android")]
-    { android::confirm(window, message, true, _embedding).await }
+    { android::confirm(window, message, _sync, _embedding, !_sync && !_embedding).await }
     #[cfg(not(any(windows, target_os = "android")))]
     { let _ = (window, message); Err("unsupported") }
 }

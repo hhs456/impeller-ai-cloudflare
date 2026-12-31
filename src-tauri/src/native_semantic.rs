@@ -12,6 +12,8 @@ pub(crate) mod chat;
 #[path = "native_similarity.rs"]
 pub(crate) mod similarity;
 
+
+
 #[path = "embedding_models.rs"]
 pub(crate) mod models;
 
@@ -23,7 +25,7 @@ const CHUNK_SIZE: usize = 1200;
 const MAX_CHUNKS: usize = 32;
 const CURRENT_CHUNKER: i64 = 1;
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Clone)]
 struct Settings {
     enabled: bool,
     provider: String,
@@ -39,18 +41,23 @@ struct Embeddings {
 
 trait EmbeddingProvider {
     async fn embed(&self, settings: &Settings, input: &[String]) -> Result<Embeddings, String>;
+    async fn query(&self,settings:&Settings,input:&[String])->Result<Embeddings,String>{
+        self.embed(settings,input).await
+    }
 }
 
 struct IndexService<'a>(Option<&'a str>);
 fn embedding_destination<'a>(service:&str,model:&'a str)->Result<(&'static str,&'a str),String>{
+    if model.starts_with("builtin/"){return Err("內建模型只能在本機執行。".into());}
     match service{
-        "openrouter"=>Ok((crate::native_ai::OPENROUTER_URL,model)),
+        "openrouter" if !model.starts_with("custom/")=>Ok((crate::native_ai::OPENROUTER_URL,model)),
         "openai" if matches!(model,"openai/text-embedding-3-small"|"openai/text-embedding-3-large"|"openai/text-embedding-ada-002")=>Ok(("https://api.openai.com/v1",&model[7..])),
         _=>Err("索引供應商不支援目前模型，請手動選擇相容模型。".into())
     }
 }
 #[test]
 fn direct_embedding_routes_only_supported_models(){
+    assert!(embedding_destination("openrouter","custom/test/model").is_err());
  assert!(embedding_destination("openai","other/text-embedding-3-small").is_err());
  assert_eq!(embedding_destination("openai","openai/text-embedding-3-large").unwrap(),("https://api.openai.com/v1","text-embedding-3-large"));
 }
@@ -86,17 +93,41 @@ fn embedding_transport_error(error: reqwest::Error) -> &'static str {
     }
 }
 
+pub(crate) fn builtin(store:&LocalStore)->Result<bool,String>{
+    let db=store.connection.lock().map_err(|_|"無法讀取索引設定。")?;
+    Ok(settings(&db).map_err(|_|"無法取得模型。")?.model==crate::local_embedding::ID)
+}
+
+async fn local_vectors(input:&[String],query:bool)->Result<Embeddings,String>{
+    let vectors=crate::local_embedding::embed(input,query).await?;
+    Ok(Embeddings{vectors,usage:ChatUsage{call_id:Uuid::new_v4().to_string(),cost_usd:Some(0.0),embedding_service:Some("builtin".into()),..Default::default()}})
+}
+
 impl EmbeddingProvider for IndexService<'_> {
+    async fn query(&self,settings:&Settings,input:&[String])->Result<Embeddings,String>{
+        if settings.model==crate::local_embedding::ID {return local_vectors(input,true).await;}
+        self.embed(settings,input).await
+    }
     async fn embed(&self, settings: &Settings, input: &[String]) -> Result<Embeddings, String> {
+        if settings.model==crate::local_embedding::ID {return local_vectors(input,false).await;}
         let (service,key):(String,String)=serde_json::from_str(self.0.unwrap_or("")).map_err(|_|"找不到索引連線，請先在設定選擇索引帳號。")?;
-        let (base,model)=embedding_destination(&service,&settings.model)?;
-        let mut response = reqwest::Client::builder()
+        use crate::native_ai::endpoint;
+        let custom = endpoint::custom(&service).then(||endpoint::Endpoint::parse(&key)).transpose()?;
+        let (base,model,token)=if let Some(ep)=&custom {
+            if ep.index_id()? != settings.model {return Err("目前模型與索引連線不同，請到索引管理套用連線模型。".into());}
+            (ep.base.as_str(),ep.embedding.as_str(),ep.key.as_str())
+        } else {
+            let (base,model)=embedding_destination(&service,&settings.model)?;
+            (base,model,key.as_str())
+        };
+        let request = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(15))
             .build()
             .map_err(|_| "無法初始化 Embedding 連線。")?
-            .post(format!("{base}/embeddings"))
-            .bearer_auth(key)
+            .post(format!("{base}/embeddings"));
+        let request=if token.is_empty(){request}else{request.bearer_auth(token)};
+        let mut response=request
             .headers(crate::native_ai::attribution(&service))
             .json(&json!({ "model": model, "input": input, "encoding_format": "float" }))
             .send()
@@ -112,8 +143,13 @@ impl EmbeddingProvider for IndexService<'_> {
             }
             body.extend_from_slice(&chunk);
         }
+        let mut payload:Value=serde_json::from_slice(&body).map_err(|_| "Embedding 回應不是有效的 JSON。")?;
+        if custom.is_some() {
+            if payload["model"]!=model {return Err("自訂服務回傳的向量模型不符。".into());}
+            payload["model"]=json!(settings.model);
+        }
         let mut result=parse_embeddings(
-            &serde_json::from_slice(&body).map_err(|_| "Embedding 回應不是有效的 JSON。")?,
+            &payload,
             settings,
             input.len(),
         )?;
@@ -208,16 +244,19 @@ fn settings(db: &Connection) -> rusqlite::Result<Settings> {
 }
 
 // This join is shared by coverage and ranking so stale or moved chunks cannot make an index appear ready.
-const CURRENT_VECTOR: &str = "c.note_id = n.id AND c.workspace_id = n.workspace_id
+macro_rules! valid_revision { () => { "c.note_id = n.id AND c.workspace_id = n.workspace_id
     AND c.revision_id = n.revision_id AND c.note_version = n.version
-    AND c.provider = ?2 AND c.model_id = ?3 AND c.dimensions = ?4 AND c.chunker_version = ?5
-    AND length(c.vector) = ?4 * 4
+    AND length(c.vector) = c.dimensions * 4
     AND EXISTS (SELECT 1 FROM note_embedding_chunks first_chunk
         WHERE first_chunk.note_id=c.note_id AND first_chunk.workspace_id=c.workspace_id
         AND first_chunk.provider=c.provider AND first_chunk.model_id=c.model_id
         AND first_chunk.revision_id=c.revision_id AND first_chunk.note_version=c.note_version
         AND first_chunk.chunker_version=c.chunker_version AND first_chunk.dimensions=c.dimensions
-        AND first_chunk.chunk_index=0 AND length(first_chunk.vector)=?4*4)";
+        AND first_chunk.chunk_index=0 AND length(first_chunk.vector)=c.dimensions*4)" }; }
+const CURRENT_VECTOR: &str = concat!(valid_revision!(), " AND c.provider = ?2 AND c.model_id = ?3 AND c.dimensions = ?4 AND c.chunker_version = ?5");
+
+#[path = "semantic_inventory.rs"]
+pub(crate) mod inventory;
 
 fn coverage(db: &Connection, workspace: &str, s: &Settings) -> rusqlite::Result<(i64, i64)> {
     db.query_row(&format!("SELECT count(*), coalesce(sum(EXISTS(SELECT 1 FROM note_embedding_chunks c WHERE {CURRENT_VECTOR})), 0)
@@ -355,18 +394,55 @@ async fn index_selected(
 }
 
 async fn index_one(store:&LocalStore,workspace:&str,provider:&impl EmbeddingProvider,target:Option<IndexTarget>,expected:Option<(&str,&str)>,force:bool,batch:Option<&str>)->Result<Value,String>{
+    index_with_model(store,workspace,provider,target,expected,force,batch,None).await
+}
+
+fn candidate_settings(db:&Connection, current:&Settings, model:&str)->Result<Settings,String>{
+    if current.model==model || !current.enabled {return Err("請啟用語意搜尋並選擇其他模型。".into());}
+    Ok(Settings{model:model.into(),provider:current.provider.clone(),enabled:true,chunker:current.chunker,
+        dimensions:models::width(db,model).map_err(|_|"無法檢查向量維度。")?})
+}
+
+pub(crate) async fn prepare(store:&LocalStore,ws:&str,key:&str,model:&str,original:&str,preview:bool)->Result<ApiReply,String>{
+    let (service,raw):(String,String)=serde_json::from_str(key).map_err(|_|"請先設定索引服務。")?;
+    let custom=crate::native_ai::endpoint::custom(&service);
+    let local=model==crate::local_embedding::ID;
+    if custom {
+        if crate::native_ai::endpoint::Endpoint::parse(&raw)?.index_id()?!=model {return Err("模型與自訂連線不符。".into());}
+    } else if !local {embedding_destination(&service,model)?;}
+    {
+        let db=store.connection.lock().map_err(|_|"無法開啟資料庫。")?;
+        workspace_exists(&db,ws).map_err(|_|"找不到工作區。")?;
+        if !custom && !local && !models::list(&db,None).is_ok_and(|rows|rows.iter().any(|m|m["id"]==model)){return Err("模型不在目錄內。".into());}
+        if preview {
+            let current=settings(&db).map_err(|_|"無法讀取設定。")?;
+            if current.model!=original{return Err("目前模型已變更。".into());}
+            let s=candidate_settings(&db,&current,model)?;
+            let body=status(&db,ws,&s).map_err(|_|"無法讀取進度。")?;
+            return Ok(ApiReply{status:200,body});
+        }
+    }
+    let body=index_with_model(store,ws,&IndexService(Some(key)),None,None,false,None,Some((original,model))).await?;
+    Ok(ApiReply{status:200,body})
+}
+
+async fn index_with_model(store:&LocalStore,workspace:&str,provider:&impl EmbeddingProvider,target:Option<IndexTarget>,expected:Option<(&str,&str)>,force:bool,batch:Option<&str>,candidate:Option<(&str,&str)>)->Result<Value,String>{
     let _flight = store
         .semantic_index
         .try_lock()
         .map_err(|_| "已有索引批次正在執行。")?;
     let db_error = |_| "無法讀寫本機語意索引。".to_owned();
-    let (mut s, note, mut previous) = {
+    let (mut s, note, mut previous, active) = {
         let db = store
             .connection
             .lock()
             .map_err(|_| "本機資料庫目前無法使用。")?;
         workspace_exists(&db, workspace).map_err(|_| "找不到指定的工作區。")?;
-        let s = settings(&db).map_err(db_error)?;
+        let active = settings(&db).map_err(db_error)?;
+        let s=if let Some((original,id))=candidate {
+            if active.model!=original{return Err("目前模型已變更，已停止。".into());}
+            candidate_settings(&db,&active,id)?
+        }else{active.clone()};
         if !s.enabled || s.chunker != CURRENT_CHUNKER {
             return Err("語意搜尋尚未啟用或切塊版本不相容。".into());
         }
@@ -408,7 +484,7 @@ async fn index_one(store:&LocalStore,workspace:&str,provider:&impl EmbeddingProv
             }
         }
         if force {previous.clear()}
-        (s, note, previous)
+        (s, note, previous,active)
     };
     let chunks = chunk_note(&note);
     let mut missing = Vec::new();
@@ -440,11 +516,11 @@ async fn index_one(store:&LocalStore,workspace:&str,provider:&impl EmbeddingProv
     let tx = db.transaction().map_err(db_error)?;
     let current = tx.query_row("SELECT EXISTS(SELECT 1 FROM notes WHERE id = ?1 AND workspace_id = ?2 AND version = ?3 AND revision_id = ?4)",
         params![note.id, note.workspace_id, note.version, note.revision_id], |r| r.get::<_, bool>(0)).map_err(db_error)?;
-    if !current || settings(&tx).map_err(db_error)? != s {
+    if !current || settings(&tx).map_err(db_error)? != active {
         return Err("筆記版本或語意設定已變更；未寫入過期索引。".into());
     }
     if s.dimensions != width {
-        tx.execute("UPDATE semantic_preferences SET dimensions=?1 WHERE id=1", [width]).map_err(db_error)?;
+        if candidate.is_none(){tx.execute("UPDATE semantic_preferences SET dimensions=?1 WHERE id=1", [width]).map_err(db_error)?;}
         s.dimensions = width;
     }
     let vectors: Vec<Vec<u8>> = chunks.iter().map(|text| previous[text].iter().flat_map(|v| v.to_le_bytes()).collect()).collect();
@@ -470,8 +546,8 @@ fn write_chunks(tx: &rusqlite::Transaction<'_>, note: &SemanticNote, s: &Setting
                 s.dimensions, s.chunker, index, text, bytes])?;
     }
     tx.execute(
-        "UPDATE notes SET embedding_status = 'ready' WHERE id = ?1",
-        [&note.id],
+        "UPDATE notes SET embedding_status = 'ready' WHERE id = ?1 AND EXISTS(SELECT 1 FROM semantic_preferences WHERE model_id=?2)",
+        params![note.id,s.model],
     )?;
     Ok(())
 }
@@ -553,6 +629,27 @@ fn direct_candidates(
             Ok(source(&id, &path, &title, &text))
         })
         .collect()
+}
+
+pub(crate) async fn offline_search(store:&LocalStore,ws:&str,q:&str)->Result<ApiReply,String>{
+    let q=q.trim();
+    if q.is_empty() || q.chars().count()>4000{return Err("請輸入 1 至 4000 字的查詢。".into());}
+    let check=||->Result<Settings,String>{
+        let db=store.connection.lock().map_err(|_|"無法取得資料庫。")?;
+        workspace_exists(&db,ws).map_err(|_|"找不到工作區。")?;
+        let cfg=settings(&db).map_err(|_|"找不到模型設定。")?;
+        if !cfg.enabled || cfg.model!=crate::local_embedding::ID || cfg.dimensions!=384 || cfg.chunker!=CURRENT_CHUNKER{
+            return Err("請在設定 → 索引管理選用本機 E5 並啟用語意搜尋。".into());
+        }
+        Ok(cfg)
+    };
+    let cfg=check()?;
+    let result=crate::local_embedding::embed(&[q.to_owned()],true).await?;
+    let db=store.connection.lock().map_err(|_|"無法取得資料庫。")?;
+    if settings(&db).map_err(|_|"無法取得設定。")?!=cfg {return Err("模型設定已變更。".into());}
+    let scope=SearchScope{workspaces:vec![ws.to_string()],anchor:None,notes_enabled:true};
+    let hits=rank(&db,&scope,&cfg,&result[0]).map_err(|_|"無法查詢本機索引。")?;
+    Ok(ApiReply{status:200,body:json!(hits)})
 }
 
 fn rank(
@@ -647,7 +744,7 @@ async fn search(
         (scope, config, available)
     };
     let embedded = if available {
-        provider.embed(&config, &[query.to_string()]).await.ok()
+        provider.query(&config, &[query.to_string()]).await.ok()
     } else {
         None
     };
@@ -1102,6 +1199,83 @@ mod tests {
         let result=selection::run_agent_index(&store,&cid,true,&args,&provider,Some(&preview["pause"]["payload"]["nativeIndexPlan"]),&rx).await;
         assert_eq!(result["stateChanged"],true,"{result}");
         assert_eq!(local_status(&store.connection.lock().unwrap(),&ws).unwrap()["indexed"],1);
+    }
+
+    #[tokio::test]
+    #[ignore="requires the verified local E5 fixture"]
+    async fn real_e5_offline_workspace_search(){
+        crate::local_embedding::fixture_dir();
+        let store=LocalStore::open(Path::new(":memory:")).unwrap();
+        let ws=create(&store,"workspace",json!({"name":"測試"}));
+        let other=create(&store,"workspace",json!({"name":"隔離"}));
+        let target=note(&store,&ws,"能源","屋頂太陽能板把日照轉成電力。");
+        note(&store,&ws,"烘焙","麵包發酵後放進烤箱。");
+        note(&store,&other,"私密","再生能源，光電設備。");
+        assert!(offline_search(&store,&ws,"太陽能").await.is_err());
+        let model=crate::local_embedding::ID;
+        assert_eq!(models::select(&store,&ws,model).status,200);
+        settings_request(&store,&ws,Some(true));
+        let local=IndexService(None);
+        for w in [&ws,&ws,&other]{index_next(&store,w,&local).await.unwrap();}
+        let matches=offline_search(&store,&ws,"再生能源發電").await.unwrap().body;
+        assert_eq!(matches[0]["noteId"],target);
+        assert_eq!(matches.as_array().unwrap().len(),2);
+        assert_eq!(settings_request(&store,&ws,None).body["indexed"],2);
+        settings_request(&store,&ws,Some(false));
+        assert!(offline_search(&store,&ws,"test").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn custom_index_uses_approved_loopback_and_validates_identity(){
+        use std::io::{Read,Write};
+        use std::net::TcpListener;
+        let server=TcpListener::bind("127.0.0.1:0").unwrap();
+        let base=format!("http://{}/v1",server.local_addr().unwrap());
+        let raw=json!({"base":base,"embedding":"test:latest","chat":"","revision":"v1","key":""}).to_string();
+        let model=crate::native_ai::endpoint::Endpoint::parse(&raw).unwrap().index_id().unwrap();
+        let key=json!(["ollama",raw]).to_string();
+        let service=IndexService(Some(&key));
+        let mut cfg=Settings{provider:"openrouter".into(),enabled:true,model:"other".into(),dimensions:3,chunker:1};
+        let input=vec!["合成筆記".to_string()];
+        assert!(service.embed(&cfg,&input).await.is_err());
+        cfg.model=model;
+        let mock=std::thread::spawn(move||{
+            let (mut sock,_)=server.accept().unwrap();
+            sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut request=Vec::new();
+            let mut buf=[0u8;1024];
+            while !request.ends_with(b"}"){
+                let n=sock.read(&mut buf).unwrap();
+                assert!(n>0 && request.len()<8192);
+                request.extend_from_slice(&buf[..n]);
+            }
+            let request=String::from_utf8(request).unwrap();
+            assert!(request.starts_with("POST /v1/embeddings "));
+            assert!(!request.to_ascii_lowercase().contains("authorization:"));
+            assert!(request.contains("test:latest") && !request.contains("custom/"));
+            let body=json!({"model":"test:latest","data":[{"index":0,"embedding":[1,0,0]}]}).to_string();
+            write!(sock,"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+        });
+        let response=service.embed(&cfg,&input).await.unwrap();
+        mock.join().unwrap();
+        assert_eq!(response.vectors,vec![vec![1.,0.,0.]]);
+        assert_eq!(response.usage.embedding_service.as_deref(),Some("ollama"));
+    }
+
+    #[tokio::test]
+    async fn building_another_model_does_not_switch_or_replace_active_vectors(){
+        let store=LocalStore::open(Path::new(":memory:")).unwrap();
+        let ws=create(&store,"workspace",json!({"name":"測試"}));
+        note(&store,&ws,"甲","測試資料");
+        settings_request(&store,&ws,Some(true));
+        let active=index_next(&store,&ws,&fixed()).await.unwrap();
+        let candidate=Some((active["model"].as_str().unwrap(),"custom/test/embedding"));
+        let result=index_with_model(&store,&ws,&fixed(),None,None,false,None,candidate).await.unwrap();
+        assert_eq!(result["indexed"],1);
+        assert_eq!(result["dimensions"],3);
+        assert_eq!(settings_request(&store,&ws,None).body,active);
+        assert_eq!(models::select(&store,&ws,"custom/test/embedding").body["indexed"],1);
+        assert!(index_with_model(&store,&ws,&fixed(),None,None,false,None,candidate).await.is_err());
     }
 
     #[tokio::test]

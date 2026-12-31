@@ -6,7 +6,7 @@ pub(crate) fn response(received: bool) -> String {
         (
             "200 OK",
             "已收到登入回應",
-            "請返回 Impeller AI 確認授權結果。你可以關閉此分頁。",
+            "請立即返回 Impeller AI 完成驗證。此頁僅確認收到回應，登入結果請以 App 顯示為準。",
         )
     } else {
         (

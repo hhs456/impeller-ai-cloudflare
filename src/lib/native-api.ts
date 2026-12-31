@@ -140,6 +140,7 @@ async function localRequest(path: string, init?: RequestInit) {
     const isCredentialRequest = path.startsWith("/api/settings/credentials");
     const message = isCredentialRequest
       ? "原生安全憑證操作失敗。"
+      : typeof cause === "string" && (path.startsWith("/api/settings/semantic/") || path==="/api/settings/local-embedding") ? cause
       : cause instanceof Error ? cause.message : "原生本機資料服務無法使用。";
     return Response.json({ error: message }, { status: 500, headers: { "cache-control": "no-store" } });
   }

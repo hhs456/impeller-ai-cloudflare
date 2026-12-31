@@ -613,7 +613,7 @@ fn sync_message_migration_preserves_links_and_excludes_control() {
 #[test]
 fn service_usage_keeps_billing_identity() {
     let store=LocalStore::open(Path::new(":memory:")).unwrap();
-    for service in ["openrouter","openai","chatgpt"] {
+    for service in ["openrouter","openai","chatgpt","ollama","compatible"] {
         let usage=ChatUsage{call_id:format!("mock-{service}"),input_tokens:Some(10),..Default::default()};
         let saved=store.record_provider_usage(None,"openai/gpt-test","chat",&usage,service).unwrap();
         assert_eq!(saved["provider"],service);

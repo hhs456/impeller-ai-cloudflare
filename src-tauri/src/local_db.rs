@@ -370,7 +370,7 @@ impl LocalStore {
     }
 
     pub(crate) fn record_provider_usage(&self,conversation_id:Option<&str>,model:&str,call_type:&str,usage:&ChatUsage,provider:&str)->Result<Value,String>{
-        if !matches!(provider,"openrouter"|"openai"|"chatgpt"){return Err("無效的用量來源".into())}
+        if !matches!(provider,"openrouter"|"openai"|"chatgpt"|"ollama"|"compatible"|"builtin"){return Err("無效的用量來源".into())}
         if usage.call_id.is_empty()
             || usage.call_id.len() > 100
             || model.is_empty()

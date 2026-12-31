@@ -68,9 +68,9 @@ fn assign(db: &Connection, w: &str, c: &str, f: &str, id: &str) -> Result<(), St
         }
     } else if !(f == "search" && matches!(id, "off" | "follow")) {
         let p = provider(db, id)?;
-        if (f == "index" && !matches!(p.as_str(), "openrouter" | "openai"))
-            || (f == "chat" && !matches!(p.as_str(), "openrouter" | "openai" | "chatgpt"))
-            || (f == "search" && p == "chatgpt")
+        if (f == "index" && !matches!(p.as_str(), "openrouter" | "openai" | "ollama" | "compatible"))
+            || (f == "chat" && !matches!(p.as_str(), "openrouter" | "openai" | "ollama" | "compatible" | "chatgpt"))
+            || (f == "search" && (p == "chatgpt" || endpoint::custom(&p)))
         {
             return Err("連線不支援此功能".into());
         }
@@ -83,8 +83,16 @@ fn assign(db: &Connection, w: &str, c: &str, f: &str, id: &str) -> Result<(), St
     Ok(())
 }
 pub(crate) fn selected(app: &AppHandle, w: &str, c: &str, f: &str) -> Result<String, String> {
+    if f=="index" && semantic::builtin(&app.state::<LocalStore>())? {return Ok(crate::local_embedding::ACCOUNT.into());}
     route(&db(app)?, w, c, f)
 }
+pub(crate) async fn configured_index(app:&AppHandle,w:&str)->Result<Option<String>,String>{
+    let id=route(&db(app)?,w,"","index")?;
+    let p=service(app,&id)?;
+    if !matches!(p.as_str(),"openrouter"|"openai"|"ollama"|"compatible"){return Err("不支援的索引服務。".into());}
+    Ok(read_credential(app.clone(),id).await?.map(|secret|json!([p,secret]).to_string()))
+}
+
 pub(crate) async fn key(
     app: &AppHandle,
     w: &str,
@@ -92,11 +100,12 @@ pub(crate) async fn key(
     f: &str,
 ) -> Result<Option<String>, String> {
     let id = selected(app, w, c, f)?;
+    if f=="index" && id==crate::local_embedding::ACCOUNT {return Ok(Some(crate::local_embedding::key()));}
     if id == "off" {
         return Ok(None);
     }
     let service = provider(&db(app)?, &id)?;
-    if f == "index" && matches!(service.as_str(), "openrouter" | "openai") {
+    if f == "index" && matches!(service.as_str(), "openrouter" | "openai" | "ollama" | "compatible") {
         return Ok(read_credential(app.clone(), id)
             .await?
             .map(|secret| json!([service, secret]).to_string()));
@@ -114,8 +123,8 @@ pub(super) async fn available(app: &AppHandle, web: bool) -> bool {
         let db = db(app).ok()?;
         let mut q = db
             .prepare("SELECT id FROM accounts WHERE
-              (NOT ?1 AND provider IN ('openrouter','openai','chatgpt')) OR
-              (?1 AND provider!='chatgpt' AND (id='tavily.active' OR
+              (NOT ?1 AND provider IN ('openrouter','openai','chatgpt','ollama','compatible')) OR
+              (?1 AND provider NOT IN ('chatgpt','ollama','compatible') AND (id='tavily.active' OR
                 EXISTS(SELECT 1 FROM routes WHERE feature='search' AND
                      (account=accounts.id OR (account='follow' AND accounts.provider IN ('openrouter','openai'))))))")
             .ok()?;
@@ -151,13 +160,69 @@ fn list(db: &Connection) -> Result<Value, String> {
         json!({"accounts":collect("SELECT id,provider,name,auth FROM accounts ORDER BY rowid").map_err(|_|ERROR)?,"routes":collect("SELECT workspace,conversation,feature,account FROM routes").map_err(|_|ERROR)?}),
     )
 }
+// The Android WebView may suspend the original IPC reply while the browser is in front.
+// Keep only a short-lived outcome, never tokens, codes, or authorization URLs.
+struct LoginState {id:String, started:Instant, result:Option<Result<(),String>>}
+static LOGIN: Mutex<Option<LoginState>> = Mutex::new(None);
+
+fn login_status(state:Option<&LoginState>,ticket:&str,received:bool)->Value{
+        let current=state.filter(|state|state.id==ticket && state.started.elapsed()<Duration::from_secs(600));
+        match current {
+            None=>json!({"phase":"expired"}),
+            Some(s)=>match &s.result{
+                Some(Ok(()))=>json!({"phase":"saved"}),
+                Some(Err(message))=>json!({"phase":"failed","error":message}),
+                None=>json!({"phase":if received{"exchange"}else{"browser"}}),
+            }
+        }
+}
+
+#[test]
+fn recover_login_result_after_browser(){
+    let mut s=LoginState{id:"test".into(),started:Instant::now(),result:None};
+    assert_eq!(login_status(Some(&s),"test",false)["phase"],"browser");
+    assert_eq!(login_status(Some(&s),"test",true)["phase"],"exchange");
+    s.result=Some(Ok(()));
+    assert_eq!(login_status(Some(&s),"test",true)["phase"],"saved");
+    assert_eq!(login_status(Some(&s),"other",true)["phase"],"expired");
+    s.result=Some(Err("拒絕".into()));
+    assert_eq!(login_status(Some(&s),"test",true)["phase"],"failed");
+    s.started-=Duration::from_secs(601);
+    assert_eq!(login_status(Some(&s),"test",true)["phase"],"expired");
+}
+
 pub(crate) async fn request(
+    app:&AppHandle, window:tauri::WebviewWindow, body:Option<String>,cache:&ModelCatalogCache
+)->Result<ApiReply,String>{
+    let input:Value=serde_json::from_str(body.as_deref().unwrap_or("{}")).map_err(|_|ERROR)?;
+    let ticket=input["ticket"].as_str().unwrap_or("");
+    if input["op"]=="loginStatus" {
+        let state=LOGIN.lock().map_err(|_|ERROR)?;
+        let body=login_status(state.as_ref(),ticket,login::received());
+        return Ok(ApiReply{status:200,body});
+    }
+    if input["op"]!="login" {return execute(app,window,&input,cache).await;}
+    Uuid::parse_str(ticket).map_err(|_|"登入識別碼無效")?;
+    {
+        let mut state=LOGIN.lock().map_err(|_|ERROR)?;
+        if state.as_ref().is_some_and(|s|s.result.is_none() && s.started.elapsed()<Duration::from_secs(300)){return Err("已有登入進行中。".into());}
+        login::reset_received();
+        *state=Some(LoginState{id:ticket.into(),started:Instant::now(),result:None});
+    }
+    let reply=execute(app,window,&input,cache).await;
+    if let Some(state)=LOGIN.lock().map_err(|_|ERROR)?.as_mut().filter(|s|s.id==ticket){
+        state.result=Some(reply.as_ref().map(|_|()).map_err(Clone::clone));
+    }
+    reply
+}
+
+async fn execute(
     app: &AppHandle,
     window: tauri::WebviewWindow,
-    body: Option<String>,
+    input: &Value,
     cache: &ModelCatalogCache,
 ) -> Result<ApiReply, String> {
-    let input: Value = serde_json::from_str(body.as_deref().unwrap_or("{}")).map_err(|_| ERROR)?;
+
     let get = |k: &str| input[k].as_str().unwrap_or("");
     let id = get("id");
     let op = get("op");
@@ -171,6 +236,7 @@ pub(crate) async fn request(
     if op == "active" {
         let db = db(app)?;
         let describe = |f: &str| -> Result<Value, String> {
+            if f=="index" && semantic::builtin(&app.state::<LocalStore>())? {return Ok(json!({"name":"本機 E5","provider":"builtin"}));}
             let id = route(&db, get("workspace"), get("conversation"), f)?;
             if id == "off" {
                 return Ok(json!({"name":"已關閉"}));
@@ -186,7 +252,7 @@ pub(crate) async fn request(
             else {
                 return Ok(json!({"name":"已解除"}));
             };
-            if f == "search" && p == "chatgpt" {
+            if f == "search" && (p == "chatgpt" || endpoint::custom(&p)) {
                 return Ok(json!({"name":"不支援跟隨搜尋"}));
             }
             Ok(json!({"name":name,"provider":p}))
@@ -216,7 +282,7 @@ pub(crate) async fn request(
             if !crate::backup_preview::confirm_operation(
                 window,
                 if service == "chatgpt" { "解除此 ChatGPT 連線並嘗試撤銷此登入授權？即使撤銷失敗也會清除本機憑證。".into() } else { "解除此裝置上的 AI 連線？使用此連線的功能將停止，供應商端授權須另行撤銷。".into() },
-                true,
+                false,
             )
             .await
             .map_err(|_| ERROR)?
@@ -241,7 +307,7 @@ pub(crate) async fn request(
                 return Err("請輸入 1 至 60 字的連線名稱".into());
             }
             let p = get("provider");
-            if !matches!(p, "openrouter" | "tavily" | "brave" | "chatgpt" | "openai")
+            if !matches!(p, "openrouter" | "tavily" | "brave" | "chatgpt" | "openai" | "ollama" | "compatible")
                 || (op == "login" && !matches!(p, "openrouter" | "chatgpt"))
                 || (op == "save" && p == "chatgpt")
             {
@@ -259,7 +325,9 @@ pub(crate) async fn request(
                 } else {
                     id.to_string()
                 };
-                let key = if p == "chatgpt" {
+                let key = if endpoint::custom(p) {
+                    endpoint::Endpoint::setup(&input,window).await?
+                } else if p == "chatgpt" {
                     db.execute(
                         "INSERT OR IGNORE INTO host VALUES(1,?1)",
                         [format!("urn:uuid:{}", Uuid::new_v4())],
@@ -291,7 +359,7 @@ pub(crate) async fn request(
                 {
                     return Err("金鑰無效".into());
                 }
-                if p != "chatgpt" {
+                if p != "chatgpt" && !endpoint::custom(p) {
                     credentials::validate_credential(p, &key).await?;
                 }
                 if op == "login" && login::generation() != attempt {
@@ -310,7 +378,11 @@ pub(crate) async fn request(
                 .await
                 .map_err(|_| ERROR)?
                 .then_some(())
-                .ok_or(ERROR)?;
+                .ok_or("無法寫入裝置安全儲存區，請解鎖裝置後重試。")?;
+                if op=="login" {
+                    let stored=if plan {vault::read(app.clone(),account.clone()).await?}else{read_credential(app.clone(),account.clone()).await?};
+                    if stored.is_none(){return Err("未能從裝置安全儲存區讀回登入憑證。".into());}
+                }
                 if db
                     .execute(
                         "INSERT OR REPLACE INTO accounts VALUES(?1,?2,?3,?4)",
@@ -359,6 +431,12 @@ fn independent_routes() {
         "INSERT INTO accounts VALUES('ai.a','openrouter','a','login'),('ai.b','brave','b','key');",
     )
     .unwrap();
+    db.execute("INSERT INTO accounts VALUES('ai.custom','ollama','local','key')",[]).unwrap();
+    for feature in ["chat","index"] {
+        assign(&db,"local","",feature,"ai.custom").unwrap();
+        assert_eq!(route(&db,"local","",feature).unwrap(),"ai.custom");
+    }
+    assert!(assign(&db,"local","","search","ai.custom").is_err());
     assign(&db, "w", "c", "chat", "ai.a").unwrap();
     assign(&db, "w", "", "search", "follow").unwrap();
     init(&db).unwrap();
@@ -394,6 +472,7 @@ fn mixed_accounts_and_search_modes() {
 pub(crate) struct Chat {
     pub account: String,
     pub provider: String,
+    pub endpoint: Option<endpoint::Endpoint>,
     secret: std::sync::Mutex<String>,
     app: AppHandle,
 }
@@ -408,8 +487,10 @@ pub(crate) async fn chat(app: &AppHandle, w: &str, c: &str) -> Result<Chat, Stri
         read_credential(app.clone(), id.clone()).await?
     }
     .ok_or("請先在 AI 服務與帳號選擇對話連線")?;
+    let endpoint=if endpoint::custom(&provider){Some(endpoint::Endpoint::parse(&raw)?)}else{None};
     let secret = match provider.as_str() {
         "openrouter" | "openai" => raw,
+        "ollama" | "compatible" => String::new(),
         "chatgpt" => serde_json::from_str::<Value>(&raw)
             .ok()
             .and_then(|v| v["access"].as_str().map(str::to_string))
@@ -417,6 +498,7 @@ pub(crate) async fn chat(app: &AppHandle, w: &str, c: &str) -> Result<Chat, Stri
         _ => return Err("連線不支援對話".into()),
     };
     Ok(Chat {
+        endpoint,
         app: app.clone(),
         account: id,
         provider,
@@ -425,9 +507,19 @@ pub(crate) async fn chat(app: &AppHandle, w: &str, c: &str) -> Result<Chat, Stri
 }
 
 impl Chat {
+    pub fn base(&self)->&str {
+        self.endpoint.as_ref().map(|ep|ep.base.as_str()).unwrap_or(OPENROUTER_URL)
+    }
+
     // Only a rejected request may be replayed. Never replay a partially received stream.
     pub(super) async fn send(&self, request: reqwest::RequestBuilder) -> Result<reqwest::Response,String> {
         let offline = "無法連線至 AI 服務，請檢查網路。";
+        if let Some(ep)=&self.endpoint {
+            let url=request.try_clone().and_then(|r|r.build().ok()).ok_or(ERROR)?.url().to_string();
+            if !["models","chat/completions"].iter().any(|path|url==format!("{}/{path}",ep.base)){return Err("自訂連線目的地不符。".into());}
+            let request=if ep.key.is_empty(){request}else{request.bearer_auth(&ep.key)};
+            return request.send().await.map_err(|_|offline.into());
+        }
         let request = request.headers(super::attribution(&self.provider));
         let retry = if self.provider=="chatgpt" { request.try_clone() } else { None };
         let access = self.secret.lock().map_err(|_| ERROR)?.clone();

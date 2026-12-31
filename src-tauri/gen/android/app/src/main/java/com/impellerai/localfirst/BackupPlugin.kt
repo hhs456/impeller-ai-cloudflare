@@ -22,6 +22,12 @@ import kotlin.concurrent.thread
 @TauriPlugin
 class BackupPlugin(private val host: Activity) : Plugin(host) {
   @Command
+  fun chargingState(invoke: Invoke) {
+    val battery = host.getSystemService(android.os.BatteryManager::class.java)
+    invoke.resolveObject(if (battery?.isCharging == true) "charging" else "battery")
+  }
+
+  @Command
   fun openWebUrl(invoke: Invoke) {
     host.runOnUiThread {
       try {
@@ -97,11 +103,12 @@ class BackupPlugin(private val host: Activity) : Plugin(host) {
         val message = invoke.getArgs().getString("message")
         val embedding = invoke.getArgs().optBoolean("embedding", false)
         val sync = invoke.getArgs().optBoolean("sync", false)
+        val operation = invoke.getArgs().optBoolean("operation", false)
         val dialog = AlertDialog.Builder(host)
-          .setTitle(if (embedding) "Impeller AI — 向量索引" else if (sync) "Impeller AI — 手動同步" else "Impeller AI — 確認還原")
+          .setTitle(if (operation) "Impeller AI — 確認操作" else if (embedding) "Impeller AI — 向量索引" else if (sync) "Impeller AI — 手動同步" else "Impeller AI — 確認還原")
           .setMessage(message)
           .setNegativeButton("取消", null)
-          .setPositiveButton(if (embedding) "確認建立向量" else if (sync) "確認同步" else "還原全部資料") { _, _ -> confirmed = true }
+          .setPositiveButton(if (operation) "確認" else if (embedding) "確認建立向量" else if (sync) "確認同步" else "還原全部資料") { _, _ -> confirmed = true }
           .create()
         dialog.setOnDismissListener {
           if (restoreDialog === dialog) {
