@@ -858,7 +858,7 @@ fn native_chat_persists_selected_answers_and_checks_web_credentials() {
         None,
     );
     assert_eq!(blocked.status, 503);
-    assert!(blocked.body["error"].as_str().unwrap().contains("Tavily"));
+    assert_eq!(blocked.body["error"], "此對話已開啟網路搜尋，請先設定可用的搜尋連線或關閉對話搜尋。");
     let tool_history = store.request(
         &format!("/api/conversations/{tool_conversation_id}"),
         "GET",
