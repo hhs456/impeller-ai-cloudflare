@@ -2,6 +2,7 @@ import {
   ArrowDown, ArrowUp, BookText, Brain, Braces, Check, ChevronLeft, ChevronRight, Copy, FileArchive, FileText, Globe, Layers, MessageSquarePlus,
   FolderInput, MoreHorizontal, PencilLine, Quote, RefreshCw, RotateCcw, Square, Trash2, X
 } from "lucide-react";
+import { ActiveServices } from "../AiServices";
 import { Attachments } from "./Attachments";
 import { memo, useCallback, useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
@@ -94,6 +95,7 @@ export function ChatPanel({ app }: { app: AppController }) {
 
   return (
     <div className="panel chat-panel">
+      {import.meta.env.MODE === "native" && <ActiveServices refresh={app.refreshModelCatalog} workspace={app.workspaceId} conversation={app.conversationId} />}
       {preview && <Dialog title={preview.path} description="已儲存的筆記內容" onClose={() => setPreviewId("")}>
         <MarkdownBody source={wikiMarkdown(preview.body)} chatSources={[]} onWikiLink={openWiki} />
       </Dialog>}
@@ -145,7 +147,7 @@ export function ChatPanel({ app }: { app: AppController }) {
           description={<>對話會記住自己使用的模型與檢索開關，不會被全域預設覆寫。</>}
           action={<>
             <Button variant="primary" icon={<MessageSquarePlus />} onClick={() => void app.newConversation()}>新對話</Button>
-            {!app.openrouterReady && <small className="chat-warn">尚未設定 OpenRouter 憑證，請先到「設定」輸入並測試 Key。</small>}
+            {!app.openrouterReady && <small className="chat-warn">請先到「設定」新增對話連線。</small>}
             {app.workspaceConversations.length > 0 && (
               <Select
                 value=""
@@ -302,7 +304,7 @@ function Composer({ app }: { app: AppController }) {
       ? app.chatRequestOwner.conversationId === conversation?.id
       : Boolean(app.chatRequestOwner.noteId && app.chatRequestOwner.noteId === app.selectedNote?.id));
 
-  const tavilyReady = Boolean(app.bootstrap?.settings.credentials.tavily.configured);
+  const tavilyReady = Boolean((app.bootstrap?.settings.credentials.tavily.available || app.bootstrap?.settings.credentials.tavily.configured));
   const webDisabled = !tavilyReady && !(conversation ? conversation.web_enabled : app.preWebEnabled);
 
   useEffect(() => {
@@ -372,8 +374,8 @@ function Composer({ app }: { app: AppController }) {
               label="網路"
               active={conversation ? Boolean(conversation.web_enabled) : app.preWebEnabled}
               disabled={webDisabled || app.sourceBusy}
-              disabledReason={webDisabled ? "需先在「設定」完成 Tavily 憑證" : undefined}
-              title={conversation?.web_enabled ? "本對話允許公開網路搜尋；點擊停用" : !tavilyReady ? "需先在「設定」完成 Tavily 憑證" : !conversation && app.preWebEnabled ? "新對話預設啟用網路搜尋；點擊停用" : "網路搜尋關閉；明確要求時需逐次同意"}
+              disabledReason={webDisabled ? "請先在設定選擇搜尋連線" : undefined}
+              title={conversation?.web_enabled ? "本對話允許公開網路搜尋；點擊停用" : !tavilyReady ? "請先在設定選擇搜尋連線" : !conversation && app.preWebEnabled ? "新對話預設啟用網路搜尋；點擊停用" : "網路搜尋關閉；明確要求時需逐次同意"}
               onClick={() => conversation
                 ? void app.updateConversation({ webEnabled: !conversation.web_enabled })
                 : app.setPreWebEnabled((value) => !value)}

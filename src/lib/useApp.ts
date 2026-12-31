@@ -120,7 +120,7 @@ export function useApp(dialogs: DialogActions) {
         throw new Error("請先儲存草稿並確認目前工作區。");
       return action();
     }),
-    loading, accessBlocked, bootstrap, theme, toggleTheme, online, conflictMessage,
+    loading, accessBlocked, bootstrap, setBootstrap: appState.setBootstrap, theme, toggleTheme, online, conflictMessage,
     workspaceId, switchWorkspace, selectedWorkspace, workspaceViewState, persistWorkspaceView, stageWorkspaceView, flushWorkspaceViewState,
     noteMarkers: navigation.markers, notes, visibleNotes, noteId, selectNote, createNote, selectedNote,
     workspaceTags, tagIndexStatus, tagLoading, tagSearch, setTagSearch, tagTab, setTagTab, selectedTag, selectedTagId,

@@ -611,6 +611,19 @@ fn sync_message_migration_preserves_links_and_excludes_control() {
 }
 
 #[test]
+fn service_usage_keeps_billing_identity() {
+    let store=LocalStore::open(Path::new(":memory:")).unwrap();
+    for service in ["openrouter","openai","chatgpt"] {
+        let usage=ChatUsage{call_id:format!("mock-{service}"),input_tokens:Some(10),..Default::default()};
+        let saved=store.record_provider_usage(None,"openai/gpt-test","chat",&usage,service).unwrap();
+        assert_eq!(saved["provider"],service);
+        if service!="openrouter" {
+            assert!(store.record_provider_usage(None,"openai/gpt-test","chat",&usage,"openrouter").is_err());
+        }
+    }
+}
+
+#[test]
 fn sync_history_preferences_and_usage_are_atomic() {
     let store = LocalStore::open(Path::new(":memory:")).unwrap();
     let usage = ChatUsage { call_id: "event".into(), input_tokens: Some(12), ..Default::default() };

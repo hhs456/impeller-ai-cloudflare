@@ -179,10 +179,14 @@ pub(crate) async fn request(
         Ok(d) => d,
         Err(e) => return Ok(e),
     };
-    let key = native_ai::read_credential(app.clone(), "openrouter.active".into())
+    let workspace=&d.scope.workspaces[0];
+    let cid=d.conversation.as_deref().unwrap_or("");
+    let index_key=native_ai::services::key(app,workspace,"","index").await?;
+    let search=native_ai::services::selected(app,workspace,cid,"search")?;
+    let key = native_ai::services::key(app,workspace,cid,"chat")
         .await?
         .ok_or("尚未設定 OpenRouter API key。")?;
-    let catalog = native_ai::model_catalog_request(app, cache).await;
+    let catalog = native_ai::model_catalog_request(app, cache,workspace,cid).await;
     if catalog.status != 200 {
         return Ok(catalog);
     }
@@ -208,7 +212,7 @@ pub(crate) async fn request(
             .and_then(|db| d.current(&db))
             .is_some()
     };
-    let Some(mut ctx) = d.context(store, &OpenRouter(Some(&key))).await else {
+    let Some(mut ctx) = d.context(store, &IndexService(index_key.as_deref())).await else {
         return Ok(changed());
     };
     if ctx.usage.is_object() {
@@ -227,7 +231,7 @@ pub(crate) async fn request(
             d.note["title"].as_str().unwrap_or_default(),
             d.instruction
         );
-        let mut items = native_ai::web_sources(app, &clip(query.trim(), 500), 3).await?;
+        let mut items = native_ai::web_sources(app, &search, &clip(query.trim(), 500), 3).await?;
         for item in &mut items {
             for (key, max) in [("title", 200), ("url", 2048), ("excerpt", 600)] {
                 item[key] = json!(clip(item[key].as_str().unwrap_or_default(), max));

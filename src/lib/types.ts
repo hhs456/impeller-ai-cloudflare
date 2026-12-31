@@ -265,7 +265,7 @@ export type Preferences = {
   systemInstructions: string;
 };
 
-export type CredentialState = { configured: boolean; valid: boolean; masked: string };
+export type CredentialState = { available?: boolean; configured: boolean; valid: boolean; masked: string };
 
 export type SettingsPayload = {
   preferences: Preferences;

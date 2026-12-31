@@ -41,13 +41,26 @@ trait EmbeddingProvider {
     async fn embed(&self, settings: &Settings, input: &[String]) -> Result<Embeddings, String>;
 }
 
-struct OpenRouter<'a>(Option<&'a str>);
+struct IndexService<'a>(Option<&'a str>);
+fn embedding_destination<'a>(service:&str,model:&'a str)->Result<(&'static str,&'a str),String>{
+    match service{
+        "openrouter"=>Ok((crate::native_ai::OPENROUTER_URL,model)),
+        "openai" if matches!(model,"openai/text-embedding-3-small"|"openai/text-embedding-3-large"|"openai/text-embedding-ada-002")=>Ok(("https://api.openai.com/v1",&model[7..])),
+        _=>Err("索引供應商不支援目前模型，請手動選擇相容模型。".into())
+    }
+}
+#[test]
+fn direct_embedding_routes_only_supported_models(){
+ assert!(embedding_destination("openai","other/text-embedding-3-small").is_err());
+ assert_eq!(embedding_destination("openai","openai/text-embedding-3-large").unwrap(),("https://api.openai.com/v1","text-embedding-3-large"));
+}
+
 
 // Do not forward provider bodies, request headers or notes to the UI.
 fn embedding_http_error(code: u16) -> &'static str {
     match code {
         400 => "Embedding HTTP 400：請求參數或輸入內容不被接受。",
-        401 => "Embedding HTTP 401：OpenRouter 未接受此金鑰。",
+        401 => "Embedding HTTP 401：供應商未接受此金鑰。",
         402 => "Embedding HTTP 402：請檢查帳戶餘額或金鑰額度。",
         403 => "Embedding HTTP 403：請檢查模型權限與供應商政策。",
         404 => "Embedding HTTP 404：找不到可用的模型或端點。",
@@ -73,18 +86,19 @@ fn embedding_transport_error(error: reqwest::Error) -> &'static str {
     }
 }
 
-impl EmbeddingProvider for OpenRouter<'_> {
+impl EmbeddingProvider for IndexService<'_> {
     async fn embed(&self, settings: &Settings, input: &[String]) -> Result<Embeddings, String> {
-        let key = self.0.filter(|k| !k.trim().is_empty()).ok_or("Embedding 找不到已儲存的 OpenRouter 金鑰。")?;
+        let (service,key):(String,String)=serde_json::from_str(self.0.unwrap_or("")).map_err(|_|"找不到索引連線，請先在設定選擇索引帳號。")?;
+        let (base,model)=embedding_destination(&service,&settings.model)?;
         let mut response = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(15))
             .build()
             .map_err(|_| "無法初始化 Embedding 連線。")?
-            .post(format!("{}/embeddings", crate::native_ai::OPENROUTER_URL))
+            .post(format!("{base}/embeddings"))
             .bearer_auth(key)
             .header("X-OpenRouter-Title", "Impeller AI")
-            .json(&json!({ "model": settings.model, "input": input, "encoding_format": "float" }))
+            .json(&json!({ "model": model, "input": input, "encoding_format": "float" }))
             .send()
             .await
             .map_err(embedding_transport_error)?;
@@ -98,11 +112,13 @@ impl EmbeddingProvider for OpenRouter<'_> {
             }
             body.extend_from_slice(&chunk);
         }
-        parse_embeddings(
+        let mut result=parse_embeddings(
             &serde_json::from_slice(&body).map_err(|_| "Embedding 回應不是有效的 JSON。")?,
             settings,
             input.len(),
-        )
+        )?;
+        result.usage.embedding_service=Some(service);
+        Ok(result)
     }
 }
 
@@ -708,7 +724,7 @@ pub(crate) async fn search_tool(
         conversation_id,
         approved_once,
         query,
-        &OpenRouter(Some(key)),
+        &IndexService(Some(key)),
     )
     .await
     .unwrap_or(("unavailable", Vec::new(), Value::Null));
@@ -740,7 +756,7 @@ pub(crate) async fn index_request(
     key: Option<&str>,
     target: Option<IndexTarget>,
 ) -> ApiReply {
-    match index_selected(store, workspace, &OpenRouter(key),target).await {
+    match index_selected(store, workspace, &IndexService(key),target).await {
         Ok(body) => ApiReply { status: 200, body },
         Err(message) => failure(409, &message),
     }

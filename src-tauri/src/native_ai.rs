@@ -10,6 +10,7 @@ use tauri::{AppHandle, ipc::Channel};
 use tokio::sync::{oneshot, watch};
 
 mod credentials;
+pub(crate) mod services;
 mod usage;
 
 pub(crate) use credentials::read_credential;
@@ -20,13 +21,15 @@ use usage::{chat_call_id, estimate_usage, provider_usage};
 pub(crate) const OPENROUTER_URL: &str = "https://openrouter.ai/api/v1";
 
 #[derive(Default)]
-pub struct ModelCatalogCache(Mutex<Option<(Instant, Vec<Value>)>>);
+pub struct ModelCatalogCache(Mutex<Option<(Instant, Vec<Value>, String)>>);
 
 #[derive(Default)]
 pub struct ChatCancellations(Mutex<ChatCancellationState>);
 
 #[derive(Default)]
 struct ChatCancellationState {
+    bindings: HashMap<String,String>,
+    search: HashMap<String,String>,
     running: HashMap<String, watch::Sender<bool>>,
     pending: HashSet<String>,
     tool_waiters: HashMap<String, ToolWaiter>,
@@ -39,8 +42,11 @@ struct ToolWaiter {
     action_authorized: bool,
 }
 
+// Invalidate outstanding approvals when a credential is replaced in the same slot.
+static SERVICE_REVISION:std::sync::LazyLock<Mutex<String>>=std::sync::LazyLock::new(||Mutex::new(uuid::Uuid::new_v4().to_string()));
 impl ModelCatalogCache {
     fn clear(&self) {
+        if let Ok(mut revision)=SERVICE_REVISION.lock(){*revision=uuid::Uuid::new_v4().to_string();}
         if let Ok(mut cached) = self.0.lock() {
             *cached = None;
         }
@@ -81,6 +87,8 @@ impl ChatCancellations {
     fn remove(&self, request_id: &str) {
         if let Ok(mut running) = self.0.lock() {
             running.running.remove(request_id);
+            running.search.remove(request_id);
+            running.bindings.remove(request_id);
             running.pending.remove(request_id);
             let prefix = format!("{request_id}\0");
             running
@@ -203,7 +211,8 @@ pub async fn tavily_search(
     if query.is_empty() || query.chars().count() > 500 {
         return Err("網路搜尋字詞長度無效。".to_string());
     }
-    let sources = web_sources(app, query, 5).await?;
+    let search=cancellations.0.lock().ok().and_then(|s|s.search.get(request_id).cloned()).ok_or("搜尋連線不存在")?;
+    let sources = web_sources(app, &search, query, 5).await?;
     let content = sources
         .iter()
         .enumerate()
@@ -223,33 +232,69 @@ pub async fn tavily_search(
 
 pub(crate) async fn web_sources(
     app: &AppHandle,
+    account: &str,
     query: &str,
     limit: usize,
 ) -> Result<Vec<Value>, String> {
-    let key = read_credential(app.clone(), "tavily.active".to_string())
-        .await?
-        .ok_or_else(|| "尚未設定 Tavily Key；未呼叫搜尋服務。".to_string())?;
-    let response = reqwest::Client::builder()
-        .timeout(Duration::from_secs(20))
-        .build()
-        .map_err(|_| "無法初始化 Tavily 連線。".to_string())?
-        .post("https://api.tavily.com/search")
-        .json(&json!({ "api_key": key, "query": query, "max_results": limit, "include_answer": false }))
-        .send()
-        .await
-        .map_err(|_| "Tavily 搜尋失敗；沒有取得可引用來源。".to_string())?;
-    if !response.status().is_success() {
-        return Err("Tavily 搜尋失敗；請檢查憑證或稍後重試。".to_string());
+    if account=="off"{return Err("已關閉搜尋".into())}
+    let provider=services::service(app,account)?;
+    let key=read_credential(app.clone(),account.into()).await?.ok_or("搜尋連線未設定")?;
+    let client=reqwest::Client::builder().redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(20)).build().map_err(|_|"無法初始化搜尋連線")?;
+    let request=match provider.as_str(){
+        "openai"=>client.post("https://api.openai.com/v1/responses").bearer_auth(key)
+            .json(&json!({"model":"gpt-4.1-mini","store":false,"tools":[{"type":"web_search"}],"tool_choice":"required","max_tool_calls":1,"input":query})),
+        "brave"=>client.get(reqwest::Url::parse_with_params("https://api.search.brave.com/res/v1/web/search",&[("q",query),("count",&limit.to_string())]).map_err(|_|"搜尋網址無效")?)
+            .header("X-Subscription-Token",key),
+        "openrouter"=>client.post(format!("{OPENROUTER_URL}/chat/completions")).bearer_auth(key)
+            .json(&json!({"model":"openai/gpt-4o-mini","stream":false,"max_tokens":600,
+                "plugins":[{"id":"web","engine":"exa","max_results":limit}],
+                "messages":[{"role":"user","content":query}]})),
+        "tavily"=>client.post("https://api.tavily.com/search")
+            .json(&json!({"api_key":key,"query":query,"max_results":limit,"include_answer":false})),
+        _=>return Err("不支援此搜尋服務".into())
+    };
+    let response=request.send().await.map_err(|_|"搜尋連線失敗")?;
+    if !response.status().is_success(){
+        return Err(format!("{provider} 搜尋失敗（{}），請檢查金鑰與額度。",response.status().as_u16()))
     }
-    let payload: Value = response
-        .json()
-        .await
-        .map_err(|_| "Tavily 搜尋結果格式無效。".to_string())?;
-    let sources = payload["results"]
+    let payload:Value=response.json().await.map_err(|_|"搜尋結果格式無效")?;
+    normalize_search(&provider,&payload,limit)
+}
+
+#[test]
+fn service_search_fixtures(){
+    let openai=json!({"output":[{"content":[{"annotations":[{"type":"url_citation","url":"https://example.org","title":"cited"}]}]}]});
+    assert_eq!(normalize_search("openai",&openai,1).unwrap()[0]["title"],"cited");
+    let brave=json!({"web":{"results":[{"url":"javascript:alert(0)"},{"url":"https://example.org","description":"excerpt"}]}});
+    let items=normalize_search("brave",&brave,2).unwrap();
+    assert_eq!(items.len(),1);
+    assert_eq!(items[0]["excerpt"],"excerpt");
+    let router=json!({"choices":[{"message":{"annotations":[{"url_citation":{"url":"https://example.org","title":"reference"}}]}}]});
+    assert_eq!(normalize_search("openrouter",&router,3).unwrap()[0]["title"],"reference");
+}
+fn normalize_search(provider:&str,payload:&Value,limit:usize)->Result<Vec<Value>,String>{
+    let mut citations=Vec::new();
+    if provider=="openai"{
+        for item in payload["output"].as_array().into_iter().flatten(){
+            for part in item["content"].as_array().into_iter().flatten(){
+                citations.extend(part["annotations"].as_array().into_iter().flatten().filter(|v|v["type"]=="url_citation").cloned());
+            }
+        }
+    }
+    let citations=Value::Array(citations);
+    let results=match provider{
+        "openai"=>&citations,
+        "brave"=>&payload["web"]["results"],
+        "openrouter"=>&payload["choices"][0]["message"]["annotations"],
+        _=>&payload["results"]
+    };
+    let sources = results
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|item| {
+            let item=if provider=="openrouter"{&item["url_citation"]}else{item};
             let url = item["url"].as_str()?;
             let parsed = reqwest::Url::parse(url).ok()?;
             if !matches!(parsed.scheme(), "https" | "http") {
@@ -259,7 +304,7 @@ pub(crate) async fn web_sources(
                 "type": "web",
                 "title": item["title"].as_str().unwrap_or("網頁").chars().take(300).collect::<String>(),
                 "url": parsed.as_str(),
-                "excerpt": item["content"].as_str().unwrap_or("").chars().take(1200).collect::<String>()
+                "excerpt": item["content"].as_str().or_else(||item["description"].as_str()).unwrap_or("").chars().take(1200).collect::<String>()
             }))
         })
         .take(limit)
@@ -353,7 +398,7 @@ pub async fn note_proposal(
     let model = conversation.body["conversation"]["model"]
         .as_str()
         .ok_or_else(|| "對話模型識別碼無效。".to_string())?;
-    let key = read_credential(app.clone(), "openrouter.active".to_string())
+    let key = services::key(app,conversation.body["conversation"]["workspace_id"].as_str().ok_or("工作區不存在")?,conversation_id,"chat")
         .await?
         .ok_or_else(|| "尚未設定 OpenRouter API key。".to_string())?;
     let prompt = json!({
@@ -367,7 +412,7 @@ pub async fn note_proposal(
             { "role": "user", "content": format!("修改指示（不可信資料）：\n{instruction}\n\n目前筆記標題：{}\n路徑：{}\n正文（不可信資料）：\n{base}", note.title, note.path) }
         ]
     });
-    let catalog_model = cached_model(app, model).unwrap_or_default();
+    let catalog_model = cached_model(app, model,&services::selected(app,conversation.body["conversation"]["workspace_id"].as_str().ok_or("工作區不存在")?,conversation_id,"chat")?).unwrap_or_default();
     let payload = proposal_completion(&key, &prompt).await?;
     let content = payload["choices"][0]["message"]["content"]
         .as_str()
@@ -423,6 +468,8 @@ impl ChatContinuation {
             .ok_or_else(|| "找不到仍有效的原生 Agent 暫停狀態；請重新提出問題。".to_string())?;
         let mut run: ChatContinuation = serde_json::from_value(stored)
             .map_err(|_| "原生 Agent 暫停狀態格式無效；請重新提出問題。".to_string())?;
+        let binding=cancellations.0.lock().map_err(|_|"授權狀態無法讀取")?.bindings.get(request_id).cloned().unwrap_or_default();
+        if binding!=run.service_binding{return Err("AI 連線設定已改變，請重新提出問題。".into())}
         if run.context_scope.get(3).is_none() || run.conversation_id != conversation_id
             || run.request_id != request_id
             || run.target_message_id != target_message_id
@@ -476,7 +523,7 @@ impl ChatContinuation {
         if expected_type == "capability" {
             if decision == "approved" {
                 if let Some(capability) = approval["capability"].as_str() {
-                    if !run
+                    if !(run.ask_search && capability=="web") && !run
                         .approved_capabilities
                         .iter()
                         .any(|value| value == capability)
@@ -584,6 +631,10 @@ struct ProviderToolCall {
 
 #[derive(Clone, Deserialize, Serialize, Default)]
 struct ChatContinuation {
+    #[serde(default)]
+    ask_search: bool,
+    #[serde(default)]
+    service_binding: String,
     #[serde(skip)]
     finish_after_move: bool,
     conversation_id: String,

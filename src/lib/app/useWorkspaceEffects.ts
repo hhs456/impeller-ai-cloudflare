@@ -54,7 +54,7 @@ export function useWorkspaceEffects(appState: Pick<ReturnType<typeof useAppState
           }
           initialRouteResolvedRef.current = true;
         }
-        if (data.settings.credentials.openrouter.configured) void refreshModelCatalog();
+        if ((data.settings.credentials.openrouter.available || data.settings.credentials.openrouter.configured)) void refreshModelCatalog();
       })
       .catch((cause: unknown) => {
         const message = cause instanceof Error ? cause.message : "載入工作區失敗";

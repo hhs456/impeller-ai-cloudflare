@@ -14,6 +14,8 @@ import { formatCount, formatPrice } from "../lib/utils";
 import type { AppController } from "../lib/useApp";
 import type { CredentialState, Provider } from "../lib/types";
 
+import { AiServices } from "./AiServices";
+import "./ai-services.css";
 import { SyncSettings } from "./SyncSettings";
 
 const TABS = [
@@ -47,7 +49,7 @@ export function SettingsView({ app }: { app: AppController }) {
             <ArrowLeft size={15} strokeWidth={2.1} aria-hidden="true" />返回工作區
           </button>
           <Badge tone={app.openrouterReady ? "success" : "warning"} dot>
-            {app.openrouterReady ? "OpenRouter 已啟用" : "尚未設定 OpenRouter"}
+            {app.openrouterReady ? "已設定 AI 連線" : "尚未設定對話連線"}
           </Badge>
         </div>
         <h1>設定</h1>
@@ -114,6 +116,7 @@ function ProvidersTab({ app, nativeBuild }: { app: AppController; nativeBuild: b
   const status = app.bootstrap?.settings.credentials;
   return (
     <div className="settings-cols">
+      {nativeBuild && <AiServices app={app} />}
       {(["openrouter", "tavily"] as const).map((provider) => (
         <ProviderCard
           key={provider}
@@ -147,7 +150,7 @@ function ProviderCard({
     <section className="card">
       <header className="card-head">
         <div>
-          <span className="card-kicker">{required ? "必要" : "選配"}</span>
+          <span className="card-kicker">{nativeBuild ? "原有 API Key" : required ? "必要" : "選配"}</span>
           <h2>{label}</h2>
         </div>
         <Badge tone={tone} dot>{text}</Badge>
@@ -199,7 +202,7 @@ function ProviderCard({
 function ModelsTab({ app }: { app: AppController }) {
   const nativeBuild = import.meta.env.MODE === "native";
   const draft = app.settingsDraft;
-  const tavilyReady = Boolean(app.bootstrap?.settings.credentials.tavily.configured);
+  const tavilyReady = Boolean((app.bootstrap?.settings.credentials.tavily.available || app.bootstrap?.settings.credentials.tavily.configured));
 
   return (
     <div className="settings-stack">
@@ -231,7 +234,7 @@ function ModelsTab({ app }: { app: AppController }) {
         </header>
 
         {!app.openrouterReady && (
-          <p className="card-empty">先在「供應商憑證」輸入並測試 OpenRouter Key，即可載入完整模型目錄。已儲存的預設模型仍會保留。</p>
+          <p className="card-empty">先在「供應商憑證」設定預設對話連線，即可載入完整模型目錄。已儲存的預設模型仍會保留。</p>
         )}
         {app.modelError && (
           <div className="card-inline-error">
@@ -288,7 +291,7 @@ function ModelsTab({ app }: { app: AppController }) {
           />
           <Toggle
             label="預設啟用網路搜尋"
-            description={tavilyReady ? "新對話可透過 Tavily 查詢公開網頁，可能消耗額度。" : "請先在供應商憑證設定並測試 Tavily Key。"}
+            description={tavilyReady ? "新對話可透過指定服務查詢公開網頁，可能消耗額度。" : "請先在供應商憑證設定搜尋服務。"}
             disabled={!tavilyReady && !draft.webEnabled}
             checked={draft.webEnabled}
             onChange={(next) => app.setSettingsDraft({ ...draft, webEnabled: next })}

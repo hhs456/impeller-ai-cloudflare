@@ -74,7 +74,7 @@ export const AGENT_OPERATION_CATALOG: AgentOperation[] = [
     id: "web.search", area: "網路", action: "搜尋網路", mode: "agent", status: "available",
     toolName: "search_web",
     intent: "搜尋公開網頁查證即時或最新資訊", target: "公開網頁搜尋字詞",
-    preconditions: "網路開關已啟用，或本輪已取得網路搜尋同意；須有可用 Tavily 憑證。",
+    preconditions: "網路開關已啟用，或本輪已取得網路搜尋同意；須有可用搜尋連線。",
     scope: "只查詢公開網頁，不讀取私人筆記或秘密憑證。", result: "回傳搜尋來源；沒有結果或失敗時不得宣稱已查證。",
     desktop: "工作區的對話面板；對話控制列可查看網路開關。",
     android: "切換底部「對話」面板；對話控制列可查看網路開關。"
@@ -240,10 +240,10 @@ export const AGENT_OPERATION_CATALOG: AgentOperation[] = [
   },
   {
     id: "settings.credentials", area: "AI 設定", action: "管理 API 憑證", mode: "ui-guide", status: "excluded",
-    intent: "新增、測試或刪除 OpenRouter／Tavily API Key", target: "使用者在設定頁選擇的供應商與憑證欄位",
+    intent: "管理 OpenRouter／Tavily API Key。原生版可登入 OpenRouter 或 ChatGPT、新增 OpenAI API 或 Brave、多帳號、分別指定對話、索引與搜尋連線", target: "使用者在設定頁選擇的供應商與憑證欄位",
     preconditions: "憑證是秘密資料；Agent 不讀取、不輸入、不測試、不刪除。", scope: "只由使用者直接操作憑證 UI。",
     result: "Agent 只提供導航說明，不宣稱憑證已變更。",
-    desktop: "AI 設定的「供應商憑證」分頁。", android: "AI 設定的「供應商憑證」分頁。"
+    desktop: "AI 設定 → 供應商憑證。原生版在「AI 服務與帳號」輸入連線名稱，選擇使用 OpenRouter 登入或測試並儲存 API Key，再選擇適用範圍及功能。解除連線後請另至供應商撤銷金鑰。", android: "AI 設定 → 供應商憑證。原生版在「AI 服務與帳號」輸入連線名稱，選擇使用 OpenRouter 登入或測試並儲存 API Key，再選擇適用範圍及功能。解除連線後請另至供應商撤銷金鑰。"
   },
   {
     id: "files.import", area: "匯入／匯出", action: "匯入 ZIP", mode: "confirm", status: "available", toolName: "import_notes",

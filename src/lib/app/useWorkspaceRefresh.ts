@@ -45,7 +45,7 @@ export function useWorkspaceRefresh(appState: Pick<ReturnType<typeof useAppState
         setReasoningState({});
       }
       if (workspaceIdRef.current !== requestedWorkspaceId || conversationIdRef.current !== requestedConversationId) return;
-      if (data.settings.credentials.openrouter.configured && !modelCatalog.length) void refreshModelCatalog();
+      if ((data.settings.credentials.openrouter.available || data.settings.credentials.openrouter.configured) && !modelCatalog.length) void refreshModelCatalog();
       toast({ tone: "success", title: import.meta.env.MODE === "native" ? "已重新載入本機資料" : "已同步最新資料" });
     } catch (cause) { void fail(cause, "重新載入資料失敗"); }
   }, [conversationId, fail, loadBootstrap, loadCompleteNotes, mergeLoadedChatMessages, modelCatalog.length, reconcileNotes, refreshModelCatalog, toast, workspaceId]);

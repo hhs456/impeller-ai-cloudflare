@@ -49,7 +49,7 @@ export function useSettingsActions(appState: Pick<ReturnType<typeof useAppState>
   const deleteCredential = useCallback(async (provider: Provider) => {
     const label = provider === "openrouter" ? "OpenRouter" : "Tavily";
     const ok = await dialogs.confirm({
-      title: `刪除 ${label} Key`, description: provider === "openrouter"
+      title: `刪除 ${label} Key`, description: import.meta.env.MODE === "native" ? "使用這組原有金鑰的功能將停止。其他連線不受影響，請另至供應商撤銷金鑰。" : provider === "openrouter"
         ? "刪除後聊天與筆記提案將無法生成，直到你重新輸入有效的 Key。"
         : "刪除後所有對話的網路搜尋會一併停用。",
       confirmLabel: "刪除 Key", tone: "danger"
@@ -60,12 +60,12 @@ export function useSettingsActions(appState: Pick<ReturnType<typeof useAppState>
       await api(`/api/settings/credentials/${provider}`, { method: "DELETE" });
       const result = await api<SettingsPayload>("/api/settings");
       setBootstrap((current) => (current ? { ...current, settings: result } : current));
-      if (provider === "openrouter") { setModelCatalog([]); setModelError(""); }
-      if (provider === "tavily") setSettingsDraft((current) => (current ? { ...current, webEnabled: false } : current));
+      if (provider === "openrouter") { setModelCatalog([]); setModelError(""); if (result.credentials.openrouter.available) void refreshModelCatalog(); }
+      if (provider === "tavily" && !result.credentials.tavily.available) setSettingsDraft((current) => (current ? { ...current, webEnabled: false } : current));
       toast({ tone: "success", title: `${label} Key 已刪除` });
     } catch (cause) { void fail(cause, "刪除 Key 失敗"); }
     finally { setCredentialBusy(""); }
-  }, [dialogs, fail, toast]);
+  }, [dialogs, fail, toast, refreshModelCatalog]);
 
   return { saveSettings, saveCredential, deleteCredential };
 }

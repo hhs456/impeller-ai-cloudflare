@@ -87,7 +87,7 @@ const controls: Record<string, [string, string]> = {
   "conversations.rename": ["對話", "對話操作 → 重新命名對話。錨定對話只能編輯副標題。"],
   "conversations.anchor-subtitle": ["對話", "對話操作 → 編輯筆記對話副標題。"],
   "conversations.delete": ["對話", "對話操作 → 刪除對話，先匯出再確認。"],
-  "settings.credentials": ["頂欄", "設定 → 供應商憑證，選 OpenRouter 或 Tavily，在此輸入並按儲存並測試，或刪除已儲存的 Key。測試會連網，Tavily 可能計費。失敗檢查連線和憑證庫。"],
+  "settings.credentials": ["頂欄", "設定 → 供應商憑證 → AI 服務與帳號。輸入連線名稱，使用 OpenRouter 登入、使用 ChatGPT 登入或自行測試並儲存 API Key。ChatGPT 需另行授權方案額度，與 OpenAI API 分開計費。兩者目前只支援文字對話，沒有代辦工具。Brave 和 Tavily 測試會消耗搜尋額度。選擇裝置、工作區或目前對話，再選功能連線。對話與索引獨立，搜尋可跟隨、指定或關閉。管理可改名或更新授權。解除後另至供應商撤銷。只能引導，請勿在對話提供密鑰。"],
   "preferences.update": ["頂欄", "設定 → 模型與預設或生成偏好 → 儲存偏好，既有對話另行調整。"],
   "files.export": ["檔案", "筆記 → 匯出筆記或匯出聊天，在 Windows 或 Android 的系統儲存視窗選位置，看到已儲存才算完成。"],
   "files.import": ["檔案", "筆記 → 匯入 ZIP → 選檔，核對預覽及衝突，預設略過。附件不會隨筆記匯入。"]

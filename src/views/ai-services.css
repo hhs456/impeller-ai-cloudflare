@@ -1,0 +1,6 @@
+.ai-services { grid-column: 1 / -1; padding: 16px; overflow-wrap: anywhere; }
+.ai-services fieldset { display: grid; gap: 12px; min-width: 0; border: 0; padding: 0; margin: 12px 0; }
+.ai-services :is(label, .service-row) { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.ai-services :is(span, input, select) { min-width: 0; flex: 1 1 160px; }
+.ai-services :is(input, select) { font: inherit; padding: 8px; border: 1px solid var(--border, #8888); border-radius: 6px; color: inherit; background: var(--surface, Canvas); }
+.ai-services :is(p, small) { line-height: 1.6; opacity: .85; }

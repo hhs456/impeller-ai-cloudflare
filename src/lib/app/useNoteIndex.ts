@@ -66,7 +66,7 @@ export function useNoteIndex(appState: Pick<ReturnType<typeof useAppState>,
           return;
         }
         if (!await appState.dialogs.confirm({ title: "建立這篇筆記的語意索引",
-          description: "將先儲存「" + currentNote.path + "」，再將缺少向量的片段傳送至 OpenRouter（" + config.model + "），可能產生費用。已有向量會重用。",
+          description: "將先儲存「" + currentNote.path + "」，再將缺少向量的片段傳送至工作區的索引服務（" + config.model + "），可能產生費用。已有向量會重用。",
           confirmLabel: "建立索引" }) || !current()) return;
         if (!await save() || !current() || appState.hasDirtyDraft()) return;
         await api(path + "/index", { method: "POST", body: JSON.stringify({ noteId: targetNoteId, version: appState.versionRef.current }) });

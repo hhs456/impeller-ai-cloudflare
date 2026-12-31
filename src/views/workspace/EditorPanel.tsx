@@ -510,8 +510,8 @@ export function EditorPanel({ app, aliasManageRef, onManageAliases }: {
                 {import.meta.env.MODE === "native" ? app.indexStatusRefreshing ? "處理中…" : "語意索引" : "更新狀態"}
               </Button>
             </span>
-            <label className="proposal-web-toggle" title={!app.bootstrap?.settings.credentials.tavily.configured ? "需先設定 Tavily Key" : "只影響下一次手動提案，不會改動對話設定"}>
-              <input type="checkbox" checked={app.proposalWebEnabled} disabled={!app.bootstrap?.settings.credentials.tavily.configured}
+            <label className="proposal-web-toggle" title={!(app.bootstrap?.settings.credentials.tavily.available || app.bootstrap?.settings.credentials.tavily.configured) ? "請先設定搜尋連線" : "只影響下一次手動提案，不會改動對話設定"}>
+              <input type="checkbox" checked={app.proposalWebEnabled} disabled={!(app.bootstrap?.settings.credentials.tavily.available || app.bootstrap?.settings.credentials.tavily.configured)}
                 onChange={(event) => app.setProposalWebEnabled(event.target.checked)} />
               <Globe size={12} aria-hidden="true" />提案搜尋網路
             </label>

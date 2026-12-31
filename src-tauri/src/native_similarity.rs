@@ -191,7 +191,7 @@ pub(crate) async fn preview(
     once: bool,
     key: &str,
 ) -> ReviewResult<Value> {
-    review(store, args, cid, once, &OpenRouter(Some(key))).await
+    review(store, args, cid, once, &IndexService(Some(key))).await
 }
 
 async fn review(

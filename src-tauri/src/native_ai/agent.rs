@@ -5,13 +5,15 @@ pub(super) async fn continue_agent_run(
     cancellations: &ChatCancellations,
     cancellation: &mut watch::Receiver<bool>,
     channel: &Channel<String>,
+    chat_key: &services::Chat,
     key: &str,
     run: &mut ChatContinuation,
 ) -> Result<bool, String> {
     let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(90))
         .build()
-        .map_err(|_| "無法初始化 OpenRouter 連線。".to_string())?;
+        .map_err(|_| "無法初始化對話服務連線。".to_string())?;
     drive_agent(
         store,
         cancellations,
@@ -19,13 +21,13 @@ pub(super) async fn continue_agent_run(
         channel,
         key,
         run,
-        RoundProvider::OpenRouter(&client),
+        RoundProvider::Remote(&client, chat_key),
     )
     .await
 }
 
 pub(super) enum RoundProvider<'a> {
-    OpenRouter(&'a reqwest::Client),
+    Remote(&'a reqwest::Client, &'a services::Chat),
     #[cfg(test)]
     Fixed(&'a mut (dyn FnMut(&ChatContinuation, &[Value]) -> ProviderStream + Send)),
 }
@@ -50,7 +52,9 @@ pub(super) async fn drive_agent(
         if *cancellation.borrow() {
             return Err("聊天請求已取消。".into());
         }
-        if run.finish_after_move { return Ok(true); }
+        if run.finish_after_move {
+            return Ok(true);
+        }
         check_run_scope(store, run)?;
         if let Some(call) = run.queued_calls.pop_front() {
             if !dispatch_queued(store, cancellations, cancellation, channel, key, run, call).await?
@@ -65,10 +69,10 @@ pub(super) async fn drive_agent(
             &[]
         };
         let round = match &mut provider {
-            RoundProvider::OpenRouter(client) => {
+            RoundProvider::Remote(client, chat_key) => {
                 stream_provider_round(
                     client,
-                    key,
+                    chat_key,
                     &run.model,
                     &run.messages,
                     tools,
@@ -94,8 +98,17 @@ pub(super) async fn drive_agent(
             &run.pricing,
         );
         usage.call_id = chat_call_id(&run.request_id, &run.usages);
-        let usage_event =
-            store.record_chat_usage(&run.conversation_id, &run.model, "chat", &usage)?;
+        let usage_event = store.record_provider_usage(
+            Some(&run.conversation_id),
+            &run.model,
+            "chat",
+            &usage,
+            match &provider {
+                RoundProvider::Remote(_, chat) => &chat.provider,
+                #[cfg(test)]
+                RoundProvider::Fixed(_) => "openrouter",
+            },
+        )?;
         let mut usage_event = usage_event;
         usage_event["message_id"] = json!(run.target_message_id);
         send_event(channel, &format!("event: usage\ndata: {usage_event}\n\n"))?;

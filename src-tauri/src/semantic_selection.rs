@@ -86,14 +86,17 @@ pub(crate) async fn run(
     if count == 0 {
         return Ok(json!({"changed":0}));
     }
-    let estimate = estimate(&p);
+    let key = crate::native_ai::services::key(&app,workspace,"","index").await?;
+    let (service,_):(String,String)=serde_json::from_str(key.as_deref().unwrap_or("")).map_err(|_|"請先設定索引連線")?;
+    embedding_destination(&service,&p.model)?;
+    let estimate = if service=="openai"{"依 OpenAI API 實際用量計費".to_owned()}else{estimate(&p)};
     let mode = if p.force {
         "強制重建，忽略快取"
     } else {
         "補齊缺少的向量"
     };
     let msg = format!(
-        "{mode} · {count} 篇\n將筆記標題、路徑與內容送至 OpenRouter\n模型 {}\n費用 {estimate}\n確定執行？",
+        "{mode} · {count} 篇\n將筆記標題、路徑與內容送至 {service}\n模型 {}\n費用 {estimate}\n確定執行？",
         p.model
     );
     if !crate::backup_preview::confirm_operation(window.clone(), msg, true)
@@ -111,8 +114,7 @@ pub(crate) async fn run(
         }
     };
     report(0);
-    let key = crate::native_ai::read_credential(app, "openrouter.active".into()).await?;
-    let provider = OpenRouter(key.as_deref());
+    let provider = IndexService(key.as_deref());
     for (i, (target, rev)) in p.targets.into_iter().enumerate() {
         index_one(
             store,
@@ -212,7 +214,7 @@ pub(crate) async fn agent_index(
     saved: Option<&Value>,
     cancel: &tokio::sync::watch::Receiver<bool>,
 ) -> Value {
-    run_agent_index(store, cid, once, raw, &OpenRouter(Some(key)), saved, cancel).await
+    run_agent_index(store, cid, once, raw, &IndexService(Some(key)), saved, cancel).await
 }
 
 pub(super) async fn run_agent_index(
@@ -240,7 +242,7 @@ pub(super) async fn run_agent_index(
         return json!({"pause":{"kind":"action","payload":{
             "actionId":"settings.vectors","label":"建立缺少的語意索引",
             "target":format!("工作區 {} · {count} 篇\n{paths}",binding["name"]),
-            "impact":format!("將標題、路徑及內容送至 OpenRouter（{}），可能收費。{}。中途停止會保留已完成的索引。",p.model,estimate(&p)),
+            "impact":format!("將標題、路徑及內容送至指定索引服務（{}），可能收費。{}。中途停止會保留已完成的索引。",p.model,estimate(&p)),
             "nativeIndexPlan":binding
         }},"toolEvent":{"status":"等待操作確認"}});
     };

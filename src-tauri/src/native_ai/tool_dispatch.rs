@@ -777,7 +777,7 @@ pub(super) async fn dispatch_queued(
     let mut capability_authorized = capability.is_none();
     if let Some(capability) = capability {
         if capability == "web" && !run.tavily_configured {
-            let result = json!({ "content": "尚未設定並測試 Tavily Key；沒有執行網路搜尋。", "toolEvent": { "name": call.name, "status": "網路憑證未設定" } });
+            let result = json!({ "content": "沒有可用的搜尋連線；沒有執行網路搜尋。", "toolEvent": { "name": call.name, "status": "網路憑證未設定" } });
             apply_tool_result(store, run, &call, &result, channel)?;
             run.tools_stopped = true;
             return Ok(true);
@@ -803,7 +803,7 @@ pub(super) async fn dispatch_queued(
         let enabled = if capability == "notes" {
             conversation["notes_enabled"].as_i64() == Some(1)
         } else {
-            conversation["web_enabled"].as_i64() == Some(1)
+            !run.ask_search && conversation["web_enabled"].as_i64() == Some(1)
         };
         let approved = run
             .approved_capabilities

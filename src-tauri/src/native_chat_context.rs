@@ -459,7 +459,7 @@ pub(crate) async fn prepare(
     key: &str,
 ) -> Option<Context> {
     let scope = explicit(&*store.connection.lock().ok()?, id)?;
-    let mut context = assemble(store, id, history, &OpenRouter(Some(key))).await?;
+    let mut context = assemble(store, id, history, &IndexService(Some(key))).await?;
     if context.scope.as_array()? != &scope.as_array()?[..3] || !permitted(store, id, &scope) {
         return None;
     }

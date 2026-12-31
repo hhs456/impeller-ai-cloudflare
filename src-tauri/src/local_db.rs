@@ -98,6 +98,8 @@ pub struct LocalStore {
 
 #[derive(Clone, Deserialize, Default, Serialize)]
 pub struct ChatUsage {
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub embedding_service: Option<String>,
     pub call_id: String,
     pub input_tokens: Option<i64>,
     pub output_tokens: Option<i64>,
@@ -362,6 +364,11 @@ impl LocalStore {
         call_type: &str,
         usage: &ChatUsage,
     ) -> Result<Value, String> {
+        self.record_provider_usage(conversation_id,model,call_type,usage,if call_type=="embedding"{usage.embedding_service.as_deref().unwrap_or("openrouter")}else{"openrouter"})
+    }
+
+    pub(crate) fn record_provider_usage(&self,conversation_id:Option<&str>,model:&str,call_type:&str,usage:&ChatUsage,provider:&str)->Result<Value,String>{
+        if !matches!(provider,"openrouter"|"openai"|"chatgpt"){return Err("無效的用量來源".into())}
         if usage.call_id.is_empty()
             || usage.call_id.len() > 100
             || model.is_empty()
@@ -383,7 +390,7 @@ impl LocalStore {
                 "INSERT INTO ai_calls(id, conversation_id, message_id, call_type, provider, model,
                 input_tokens, output_tokens, cached_tokens, cost_usd, usage_status, cost_source,
                 input_price_per_million, output_price_per_million)
-                 VALUES(?1, ?2, NULL, ?3, 'openrouter', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                 VALUES(?1, ?2, NULL, ?3, ?13, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
              ON CONFLICT(id) DO NOTHING",
                 params![
                     usage.call_id,
@@ -397,7 +404,7 @@ impl LocalStore {
                     usage_status,
                     cost_source,
                     usage.input_price_per_million,
-                    usage.output_price_per_million
+                    usage.output_price_per_million,provider
                 ],
             )
             .map_err(|_| "無法保存 AI 用量。".to_string())?;
@@ -407,8 +414,8 @@ impl LocalStore {
         // Replays return the settled snapshot, including any later message link.
         let snapshot: String = tx.query_row(
             "SELECT s.payload FROM sync_usage s JOIN ai_calls a USING(id)
-             WHERE id=?1 AND a.conversation_id IS ?2 AND a.call_type=?3 AND a.model=?4",
-            params![usage.call_id, conversation_id, call_type, model], |row| row.get(0),
+             WHERE id=?1 AND a.conversation_id IS ?2 AND a.call_type=?3 AND a.model=?4 AND a.provider=?5",
+            params![usage.call_id, conversation_id, call_type, model,provider], |row| row.get(0),
         ).map_err(|_| "無法讀取 AI 用量。")?;
         let mut value: Value = serde_json::from_str(&snapshot).map_err(|_| "用量格式無效。")?;
         value.as_object_mut().unwrap().remove("conversation_id");

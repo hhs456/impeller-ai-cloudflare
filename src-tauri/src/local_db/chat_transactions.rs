@@ -21,7 +21,7 @@ pub(super) fn prepare_chat(
     if conversation["web_enabled"] == 1 && !web_available {
         return Err(failure_value(
             503,
-            "此對話已開啟網路搜尋，請先設定 Tavily Key。",
+            "此對話已開啟網路搜尋，請先設定可用的搜尋連線或關閉對話搜尋。",
         ));
     }
 

@@ -1,3 +1,4 @@
+use super::services;
 use super::{ModelCatalogCache, OPENROUTER_URL, failure};
 use crate::local_db::ApiReply;
 use serde_json::{Map, Value, json};
@@ -36,7 +37,10 @@ async fn credential_statuses(app: &AppHandle) -> Value {
                 .await
                 .ok()
                 .flatten();
-            ((*provider).to_string(), credential_status(active.as_deref()))
+            (
+                (*provider).to_string(),
+                credential_status(active.as_deref()),
+            )
         })
         .collect::<Vec<_>>();
     let mut values = Map::new();
@@ -44,10 +48,16 @@ async fn credential_statuses(app: &AppHandle) -> Value {
         let (provider, status) = entry.await;
         values.insert(provider, status);
     }
+    for (provider, web) in [("openrouter", false), ("tavily", true)] {
+        values.get_mut(provider).unwrap()["available"] = json!(services::available(app, web).await);
+    }
     Value::Object(values)
 }
 
-pub(crate) async fn read_credential(app: AppHandle, account: String) -> Result<Option<String>, String> {
+pub(crate) async fn read_credential(
+    app: AppHandle,
+    account: String,
+) -> Result<Option<String>, String> {
     tauri::async_runtime::spawn_blocking(move || app.keyring().store.get_password(&account))
         .await
         .map_err(|_| "作業系統安全憑證儲存區無法使用。".to_string())?
@@ -55,15 +65,13 @@ pub(crate) async fn read_credential(app: AppHandle, account: String) -> Result<O
 }
 
 pub async fn credential_configured(app: &AppHandle, provider: &str) -> bool {
-    read_credential(app.clone(), format!("{provider}.active"))
-        .await
-        .is_ok_and(|credential| credential.is_some())
+    services::available(app, provider == "tavily").await
 }
 
 // Keep the mutation lock until the OS write actually finishes, even after a timeout.
-static MUTATION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+pub(super) static MUTATION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-async fn delete_credential(app: AppHandle, account: String) -> Result<(), String> {
+pub(super) async fn delete_credential(app: AppHandle, account: String) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || app.keyring().store.delete(&account))
         .await
         .map_err(|_| "無法從作業系統安全儲存區刪除憑證。".to_string())?
@@ -117,7 +125,9 @@ pub async fn credential_request(
             return failure(400, "Key 不可空白且不得超過 4,096 字元。");
         }
         // A failed validation never touches the active credential.
-        match tokio::time::timeout(Duration::from_secs(16), validate_credential(provider, key)).await {
+        match tokio::time::timeout(Duration::from_secs(16), validate_credential(provider, key))
+            .await
+        {
             Ok(Ok(())) => (),
             Ok(Err(message)) => return failure(422, message),
             Err(_) => return failure(504, "供應商驗證逾時，請檢查網路後重試。"),
@@ -127,7 +137,10 @@ pub async fn credential_request(
         let candidate = key.to_owned();
         let write = tauri::async_runtime::spawn_blocking(move || {
             let _guard = guard;
-            app.keyring().store.set_password(&active_account, &candidate).is_ok()
+            app.keyring()
+                .store
+                .set_password(&active_account, &candidate)
+                .is_ok()
         });
         let result = tokio::time::timeout(Duration::from_secs(8), write).await;
         model_cache.clear();
@@ -158,8 +171,12 @@ pub async fn credential_request(
     failure(404, "找不到憑證路由。")
 }
 
-async fn validate_credential(provider: &str, candidate: &str) -> Result<(), &'static str> {
+pub(super) async fn validate_credential(
+    provider: &str,
+    candidate: &str,
+) -> Result<(), &'static str> {
     let client = match reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(6))
         .timeout(Duration::from_secs(15))
         .build()
@@ -167,7 +184,19 @@ async fn validate_credential(provider: &str, candidate: &str) -> Result<(), &'st
         Ok(client) => client,
         Err(_) => return Err("無法初始化驗證連線。"),
     };
-    let response = if provider == "openrouter" {
+    let response = if provider == "openai" {
+        client
+            .get("https://api.openai.com/v1/models")
+            .bearer_auth(candidate)
+            .send()
+            .await
+    } else if provider == "brave" {
+        client
+            .get("https://api.search.brave.com/res/v1/web/search?q=test&count=1")
+            .header("X-Subscription-Token", candidate)
+            .send()
+            .await
+    } else if provider == "openrouter" {
         client
             .get(format!("{OPENROUTER_URL}/key"))
             .bearer_auth(candidate)
@@ -187,7 +216,9 @@ async fn validate_credential(provider: &str, candidate: &str) -> Result<(), &'st
     };
     match response {
         Ok(r) if r.status().is_success() => Ok(()),
-        Ok(r) if matches!(r.status().as_u16(), 401 | 403) => Err("供應商拒絕存取，請確認 Key 和權限。"),
+        Ok(r) if matches!(r.status().as_u16(), 401 | 403) => {
+            Err("供應商拒絕存取，請確認 Key 和權限。")
+        }
         Ok(_) => Err("供應商暫時無法完成驗證，請稍後重試。"),
         Err(e) if e.is_timeout() => Err("供應商驗證逾時，請檢查網路後重試。"),
         Err(_) => Err("無法連線至供應商，請檢查網路。"),

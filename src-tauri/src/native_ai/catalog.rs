@@ -1,16 +1,29 @@
 use super::*;
 
-pub(super) fn cached_model(app: &AppHandle, model: &str) -> Option<Value> {
+pub(super) fn cached_model(app: &AppHandle, model: &str, account: &str) -> Option<Value> {
     use tauri::Manager;
     let cache = app.state::<ModelCatalogCache>();
     let guard = cache.0.lock().ok()?;
-    guard.as_ref()?.1.iter().find(|m| m["id"] == model).cloned()
+    let (expires, models, owner) = guard.as_ref()?;
+    if owner != account || *expires <= Instant::now() {
+        return None;
+    }
+    models.iter().find(|m| m["id"] == model).cloned()
 }
 
-pub async fn model_catalog_request(app: &AppHandle, cache: &ModelCatalogCache) -> ApiReply {
+pub async fn model_catalog_request(
+    app: &AppHandle,
+    cache: &ModelCatalogCache,
+    w: &str,
+    c: &str,
+) -> ApiReply {
+    let account = match services::selected(app, w, c, "chat") {
+        Ok(id) => id,
+        Err(e) => return failure(503, &e),
+    };
     if let Ok(guard) = cache.0.lock() {
-        if let Some((expires_at, models)) = guard.as_ref() {
-            if *expires_at > Instant::now() {
+        if let Some((expires_at, models, owner)) = guard.as_ref() {
+            if owner == &account && *expires_at > Instant::now() {
                 return ApiReply {
                     status: 200,
                     body: json!({ "models": models }),
@@ -18,34 +31,57 @@ pub async fn model_catalog_request(app: &AppHandle, cache: &ModelCatalogCache) -
             }
         }
     }
-    let key = match read_credential(app.clone(), "openrouter.active".to_string()).await {
-        Ok(Some(key)) => key,
-        Ok(None) => return failure(503, "尚未設定 OpenRouter API key。"),
+    let chat = match services::chat(app, w, c).await {
+        Ok(chat) => chat,
         Err(message) => return failure(503, &message),
     };
+    if account != chat.account {
+        return failure(409, "對話連線已變更，請重試");
+    };
+    let router = chat.provider == "openrouter";
+    let base = if router {
+        OPENROUTER_URL
+    } else {
+        "https://api.openai.com/v1"
+    };
     let response = match reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(20))
         .build()
     {
         Ok(client) => {
             client
-                .get(format!("{OPENROUTER_URL}/models"))
-                .bearer_auth(key)
+                .get(format!("{base}/models"))
+                .bearer_auth(chat.secret)
                 .send()
                 .await
         }
-        Err(_) => return failure(502, "無法載入 OpenRouter 模型目錄，請稍後重試。"),
+        Err(_) => return failure(502, "無法載入對話服務模型目錄，請稍後重試。"),
     };
     let payload: Value = match response {
         Ok(response) if response.status().is_success() => match response.json().await {
             Ok(payload) => payload,
-            Err(_) => return failure(502, "無法載入 OpenRouter 模型目錄，請稍後重試。"),
+            Err(_) => return failure(502, "無法載入對話服務模型目錄，請稍後重試。"),
         },
-        _ => return failure(502, "無法載入 OpenRouter 模型目錄，請稍後重試。"),
+        _ => return failure(502, "無法載入對話服務模型目錄，請稍後重試。"),
     };
-    let models = normalize_model_catalog(&payload);
+    let mut models = normalize_model_catalog(&payload);
+    if !router {
+        models.retain(|v| {
+            v["id"].as_str().is_some_and(|id| {
+                id.starts_with("gpt-") || id.starts_with("o3") || id.starts_with("o4")
+            })
+        });
+        for model in &mut models {
+            model["id"] = json!(format!("openai/{}", model["id"].as_str().unwrap()));
+        }
+    }
     if let Ok(mut guard) = cache.0.lock() {
-        *guard = Some((Instant::now() + Duration::from_secs(120), models.clone()));
+        *guard = Some((
+            Instant::now() + Duration::from_secs(120),
+            models.clone(),
+            account,
+        ));
     }
     ApiReply {
         status: 200,

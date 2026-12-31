@@ -109,14 +109,14 @@ function WorkspaceIndexes({ workspace, workspaces, select, credentialReady }: {
       <HistoryCard key={id} id={id}/>
       <section className="card">
         <header className="card-head"><div><span className="card-kicker">選配 · 可能產生費用</span><h2>語意向量索引</h2></div></header>
-        <p className="card-desc">語意搜尋開關及模型適用所有工作區，索引進度與建立操作只針對所選工作區。啟用後，聊天語意查詢會將查詢文字傳送至 OpenRouter。手動開始後，會逐篇傳送缺少向量的筆記片段。暫停或離開分頁時會完成當前請求。</p>
+        <p className="card-desc">語意搜尋開關及模型適用所有工作區，索引進度與建立操作只針對所選工作區。啟用後，聊天語意查詢會將查詢文字傳送至工作區的索引服務。手動開始後，會逐篇傳送缺少向量的筆記片段。暫停或離開分頁時會完成當前請求。</p>
         {status && <>
           <EmbeddingModelPicker key={status.model} status={status} disabled={busy} onDraft={setDraftModel}
             apply={model => void update(false, model)} />
           <progress aria-label="向量索引進度" value={status.indexed} max={status.total || 1} style={{ width: "100%" }} />
           <p className="card-desc" aria-live="polite">已完成 {status.indexed} / {status.total}　待處理 {Math.max(0,status.total-status.indexed-Number(failed))}　本次失敗 {Number(failed)}</p>
         </>}
-        {!credentialReady && <p className="card-desc">請先設定 OpenRouter 憑證。</p>}
+        {!credentialReady && <p className="card-desc">請先設定索引連線。</p>}
         {error && <p role="alert">{error}</p>}
         <div className="key-row" style={{ flexWrap: "wrap" }}>
           <Button disabled={busy || !status} onClick={() => void update(false)}>{status?.enabled ? "關閉語意搜尋" : "啟用語意搜尋"}</Button>

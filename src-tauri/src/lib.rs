@@ -131,14 +131,18 @@ async fn local_api_request(
         }
         return Ok(store.ui_request(&path, &method, body.as_deref(), false));
     }
+    if path == "/api/settings/ai-services" && method == "POST" {
+        return native_ai::services::request(&app,window,body,&model_cache).await;
+    }
     if path == "/api/settings/credentials" || path.starts_with("/api/settings/credentials/") {
         return Ok(native_ai::credential_request(&app, &path, &method, body, &model_cache).await);
     }
     if path == "/api/settings/embedding-models" && method == "POST" {
         return Ok(local_db::semantic::models::catalog(&store, true).await);
     }
-    if path == "/api/settings/models" && method.eq_ignore_ascii_case("GET") {
-        return Ok(native_ai::model_catalog_request(&app, &model_cache).await);
+    if path == "/api/settings/models" && matches!(method.as_str(),"GET"|"POST") {
+        let scope:serde_json::Value=serde_json::from_str(body.as_deref().unwrap_or("{}")).map_err(|_|"連線範圍無效")?;
+        return Ok(native_ai::model_catalog_request(&app, &model_cache,scope["workspace"].as_str().unwrap_or(""),scope["conversation"].as_str().unwrap_or("")).await);
     }
     if let Some(workspace) = path.strip_prefix("/api/settings/semantic/") {
         if let Some(id)=workspace.strip_suffix("/selection") && method=="POST" {
@@ -150,7 +154,7 @@ async fn local_api_request(
         }
         if let Some(id) = workspace.strip_suffix("/index") {
             if method.eq_ignore_ascii_case("POST") {
-                let key = native_ai::read_credential(app.clone(), "openrouter.active".to_string())
+                let key = native_ai::services::key(&app,id,"","index")
                     .await?;
                 let target = body.as_deref().map(|s|serde_json::from_str::<local_db::semantic::IndexTarget>(s)).transpose().map_err(|_|"無效的索引目標".to_string())?;
                 return Ok(local_db::semantic::index_request(&store, id, key.as_deref(), target).await);

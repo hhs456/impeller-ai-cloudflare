@@ -121,7 +121,7 @@ pub(super) fn update_settings(
     if web_enabled == Some(true) && !web_available {
         return Err(failure_value(
             503,
-            "尚未設定並測試 Tavily Key，無法啟用網路搜尋。",
+            "請先設定搜尋連線（例如 Tavily），再啟用網路搜尋。",
         ));
     }
     let tx = connection.unchecked_transaction().map_err(database_error)?;

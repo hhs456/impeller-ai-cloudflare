@@ -202,7 +202,7 @@ export function useAppState(dialogs: DialogActions) {
   const tagNoteFingerprint = useMemo(() => notes.map(({ id, version }) => `${id}:${version}`).join("|"), [notes]);
   const dirty = Boolean(noteId && draft !== savedBody);
   const tagDirty = Boolean(selectedTagId && tagDraft !== tagSavedDescription);
-  const openrouterReady = Boolean(bootstrap?.settings.credentials.openrouter.configured);
+  const openrouterReady = Boolean((bootstrap?.settings.credentials.openrouter.available || bootstrap?.settings.credentials.openrouter.configured));
   const hasPendingEmbeddings = notes.some((note) => note.embedding_status === "pending");
 
   const setProposalWebEnabled = useCallback((enabled: boolean) => {
@@ -502,16 +502,23 @@ export function useAppState(dialogs: DialogActions) {
     return data;
   }, [discardActiveChat, flushWorkspaceViewState, settingsOpen]);
 
+  const catalogGeneration = useRef(0);
   const refreshModelCatalog = useCallback(async () => {
+    const generation = ++catalogGeneration.current;
     setModelLoading(true);
     setModelError("");
     try {
-      const result = await api<{ models: ModelInfo[] }>("/api/settings/models");
+      const result = await api<{ models: ModelInfo[] }>("/api/settings/models", import.meta.env.MODE === "native" ? {
+        method: "POST", body: JSON.stringify({ workspace: workspaceIdRef.current, conversation: conversationIdRef.current })
+      } : undefined);
+      if (generation !== catalogGeneration.current) return;
       setModelCatalog(result.models);
     } catch (cause) {
+      if (generation !== catalogGeneration.current) return;
+      setModelCatalog([]);
       setModelError(cause instanceof Error ? cause.message : "模型目錄載入失敗");
     } finally {
-      setModelLoading(false);
+      if (generation === catalogGeneration.current) setModelLoading(false);
     }
   }, []);
 
