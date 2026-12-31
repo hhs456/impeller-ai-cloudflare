@@ -1850,7 +1850,7 @@ dependencies = [
 
 [[package]]
 name = "impeller-ai"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",
