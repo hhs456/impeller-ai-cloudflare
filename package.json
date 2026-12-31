@@ -1,7 +1,7 @@
 {
   "name": "workspace-notes-chat-pwa",
   "private": true,
-  "version": "0.4.5",
+  "version": "0.4.6",
   "type": "module",
   "engines": {
     "node": ">=22.12.0"
