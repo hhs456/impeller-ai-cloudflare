@@ -278,20 +278,8 @@ fn receive_callback(listener: std::net::TcpListener, login: Login) -> Native<(Lo
             }
         };
         let cb = read();
-        let (status, body) = if cb.is_some() {
-            (
-                "200 OK",
-                "Return to Impeller AI to check the sign-in result. You may close this tab.",
-            )
-        } else {
-            ("400 Bad Request", "Invalid request. Return to Impeller AI.")
-        };
         let _ = socket.set_write_timeout(Some(Duration::from_secs(2)));
-        let _ = write!(
-            socket,
-            "HTTP/1.1 {status}\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\n\r\n{body}",
-            body.len()
-        );
+        let _ = socket.write_all(crate::login_page::response(cb.is_some()).as_bytes());
         let _ = socket.shutdown(std::net::Shutdown::Write);
         if let Some(cb) = cb {
             return Ok((login, cb));

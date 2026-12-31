@@ -235,15 +235,15 @@ export const AGENT_OPERATION_CATALOG: AgentOperation[] = [
     intent: "變更全域模型、生成、工具上限、系統指示或新對話預設", target: "完整欄位差異與套用範圍",
     preconditions: "逐次確認卡必須列出每項變更及影響；批准後重新驗證設定。", scope: "可能影響所有新舊對話的全域生成偏好。",
     result: "只在伺服器成功儲存後回報完成，並列明實際差異。",
-    desktop: "AI 設定的「模型與預設」或「生成偏好」分頁。",
-    android: "AI 設定的「模型與預設」或「生成偏好」分頁。"
+    desktop: "原生版在設定 → 模型與預設，選「新對話預設」或「生成偏好」。網頁版分別使用「模型與預設」和「生成偏好」分頁。",
+    android: "原生版在設定 → 模型與預設，選「新對話預設」或「生成偏好」。網頁版分別使用「模型與預設」和「生成偏好」分頁。"
   },
   {
     id: "settings.credentials", area: "AI 設定", action: "管理 API 憑證", mode: "ui-guide", status: "excluded",
     intent: "管理 OpenRouter／Tavily API Key。原生版可登入 OpenRouter 或 ChatGPT、新增 OpenAI API 或 Brave、多帳號、分別指定對話、索引與搜尋連線", target: "使用者在設定頁選擇的供應商與憑證欄位",
     preconditions: "憑證是秘密資料；Agent 不讀取、不輸入、不測試、不刪除。", scope: "只由使用者直接操作憑證 UI。",
     result: "Agent 只提供導航說明，不宣稱憑證已變更。",
-    desktop: "AI 設定 → 供應商憑證。原生版在「AI 服務與帳號」輸入連線名稱，選擇使用 OpenRouter 或 ChatGPT 登入或測試並儲存 API Key，再選擇適用範圍及功能。解除連線後請另至供應商撤銷金鑰。", android: "AI 設定 → 供應商憑證。原生版在「AI 服務與帳號」輸入連線名稱，選擇使用 OpenRouter 或 ChatGPT 登入或測試並儲存 API Key，再選擇適用範圍及功能。解除連線後請另至供應商撤銷金鑰。"
+    desktop: "AI 設定 → 供應商憑證。原生版在「AI 服務與帳號」按「新增連線」，選供應商並輸入連線名稱，選擇使用 OpenRouter 或 ChatGPT 登入或測試並儲存 API Key，再選擇適用範圍及功能。解除連線後請另至供應商撤銷金鑰。", android: "AI 設定 → 供應商憑證。原生版在「AI 服務與帳號」按「新增連線」，選供應商並輸入連線名稱，選擇使用 OpenRouter 或 ChatGPT 登入或測試並儲存 API Key，再選擇適用範圍及功能。解除連線後請另至供應商撤銷金鑰。"
   },
   {
     id: "files.import", area: "匯入／匯出", action: "匯入 ZIP", mode: "confirm", status: "available", toolName: "import_notes",

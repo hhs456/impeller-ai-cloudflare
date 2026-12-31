@@ -196,6 +196,7 @@ pub(crate) async fn request(
             body: json!({"chat":describe("chat")?,"index":describe("index")?,"web":describe("search")?}),
         });
     }
+    let mut revoked = None;
     let attempt = login::generation();
     let _guard = credentials::MUTATION
         .try_lock()
@@ -214,7 +215,7 @@ pub(crate) async fn request(
             let service = provider(&db, id)?;
             if !crate::backup_preview::confirm_operation(
                 window,
-                "解除此裝置上的 AI 連線？使用此連線的功能將停止，供應商端授權須另行撤銷。".into(),
+                if service == "chatgpt" { "解除此 ChatGPT 連線並嘗試撤銷此登入授權？即使撤銷失敗也會清除本機憑證。".into() } else { "解除此裝置上的 AI 連線？使用此連線的功能將停止，供應商端授權須另行撤銷。".into() },
                 true,
             )
             .await
@@ -223,6 +224,10 @@ pub(crate) async fn request(
                 return Err("已取消解除".into());
             }
             if service == "chatgpt" {
+                revoked = Some(match vault::read(app.clone(),id.into()).await {
+                    Ok(Some(raw)) => login::revoke(&raw).await,
+                    _ => false,
+                });
                 vault::clear(app, id).await?
             }
             credentials::delete_credential(app.clone(), id.into()).await?;
@@ -334,6 +339,7 @@ pub(crate) async fn request(
         cache.clear()
     }
     let mut data = list(&db)?;
+    if let Some(ok) = revoked { data["revoked"] = json!(ok); }
     for row in data["accounts"].as_array_mut().unwrap() {
         let id = row[0].as_str().unwrap().to_owned();
         let configured = read_credential(app.clone(), id).await?.is_some();
@@ -388,7 +394,8 @@ fn mixed_accounts_and_search_modes() {
 pub(crate) struct Chat {
     pub account: String,
     pub provider: String,
-    pub secret: String,
+    secret: std::sync::Mutex<String>,
+    app: AppHandle,
 }
 pub(crate) async fn chat(app: &AppHandle, w: &str, c: &str) -> Result<Chat, String> {
     let id = selected(app, w, c, "chat")?;
@@ -396,7 +403,7 @@ pub(crate) async fn chat(app: &AppHandle, w: &str, c: &str) -> Result<Chat, Stri
     let raw = if provider == "chatgpt" {
         let _guard = credentials::MUTATION.try_lock().map_err(|_| "帳號更新中，請稍後重試")?;
         let raw = vault::read(app.clone(), id.clone()).await?.ok_or("請重新登入 ChatGPT")?;
-        Some(login::renew(app, &id, &raw).await?)
+        Some(login::renew(app, &id, &raw, false).await?)
     } else {
         read_credential(app.clone(), id.clone()).await?
     }
@@ -410,8 +417,32 @@ pub(crate) async fn chat(app: &AppHandle, w: &str, c: &str) -> Result<Chat, Stri
         _ => return Err("連線不支援對話".into()),
     };
     Ok(Chat {
+        app: app.clone(),
         account: id,
         provider,
-        secret,
+        secret: std::sync::Mutex::new(secret),
     })
+}
+
+impl Chat {
+    // Only a rejected request may be replayed. Never replay a partially received stream.
+    pub(super) async fn send(&self, request: reqwest::RequestBuilder) -> Result<reqwest::Response,String> {
+        let offline = "無法連線至 AI 服務，請檢查網路。";
+        let retry = if self.provider=="chatgpt" { request.try_clone() } else { None };
+        let access = self.secret.lock().map_err(|_| ERROR)?.clone();
+        let response = request.bearer_auth(&access).send().await.map_err(|_| offline)?;
+        if response.status().as_u16()!=401 { return Ok(response); }
+        let Some(retry) = retry else { return Ok(response); };
+        let next = {
+            let _guard = credentials::MUTATION.try_lock().map_err(|_| "帳號更新中，請重試。")?;
+            let raw = vault::read(self.app.clone(),self.account.clone()).await?.ok_or("連線已解除")?;
+            let session: Value = serde_json::from_str(&raw).map_err(|_| ERROR)?;
+            if session["access"] != access { return Err("登入已變更，請重新送出。".into()); }
+            let renewed = login::renew(&self.app,&self.account,&raw,true).await?;
+            serde_json::from_str::<Value>(&renewed).map_err(|_| ERROR)?
+        };
+        let updated = next["access"].as_str().ok_or(ERROR)?;
+        *self.secret.lock().map_err(|_| ERROR)? = updated.to_owned();
+        retry.bearer_auth(updated).send().await.map_err(|_| offline.into())
+    }
 }

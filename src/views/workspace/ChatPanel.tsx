@@ -1,3 +1,4 @@
+import { usageSummary } from "../../lib/usage-summary";
 import {
   ArrowDown, ArrowUp, BookText, Brain, Braces, Check, ChevronLeft, ChevronRight, Copy, FileArchive, FileText, Globe, Layers, MessageSquarePlus,
   FolderInput, MoreHorizontal, PencilLine, Quote, RefreshCw, RotateCcw, Square, Trash2, X
@@ -37,9 +38,6 @@ export function ChatPanel({ app }: { app: AppController }) {
   const totalInput = app.conversationUsage.reduce((sum, call) => sum + (call.input_tokens ?? 0), 0);
   const totalOutput = app.conversationUsage.reduce((sum, call) => sum + (call.output_tokens ?? 0), 0);
   const totalCached = app.conversationUsage.reduce((sum, call) => sum + (call.cached_tokens ?? 0), 0);
-  const totalCost = app.conversationUsage.reduce((sum, call) => sum + (call.cost_usd ?? 0), 0);
-  const costKnown = app.conversationUsage.some((call) => call.cost_usd !== null);
-  const costEstimated = app.conversationUsage.some((call) => call.cost_source === "estimated");
   const appRef = useRef(app);
   appRef.current = app;
   const [previewId, setPreviewId] = useState("");
@@ -95,7 +93,6 @@ export function ChatPanel({ app }: { app: AppController }) {
 
   return (
     <div className="panel chat-panel">
-      {import.meta.env.MODE === "native" && <ActiveServices refresh={app.refreshModelCatalog} workspace={app.workspaceId} conversation={app.conversationId} />}
       {preview && <Dialog title={preview.path} description="已儲存的筆記內容" onClose={() => setPreviewId("")}>
         <MarkdownBody source={wikiMarkdown(preview.body)} chatSources={[]} onWikiLink={openWiki} />
       </Dialog>}
@@ -190,9 +187,11 @@ export function ChatPanel({ app }: { app: AppController }) {
               searchable
               size="sm"
               panelWidth={288}
-              emptyText="模型目錄載入中…"
+              emptyText={app.modelLoading ? "模型目錄載入中…" : "沒有可選模型"}
             />
             )}
+            {import.meta.env.MODE === "native" && app.modelError && !app.modelLoading &&
+              <div className="card-inline-error">{app.modelError}<button type="button" onClick={() => void app.refreshModelCatalog()}>重新載入</button></div>}
             {conversation && app.modelCatalog.find((model) => model.id === conversation.model)?.supportsTools === false && (
               <small className="chat-tool-hint">此模型不支援工具呼叫。可手動提出筆記修改，啟用網路時會在提問前搜尋。{import.meta.env.MODE === "native" && "可到設定 → 操作指南離線查閱。"}</small>
             )}
@@ -254,9 +253,9 @@ export function ChatPanel({ app }: { app: AppController }) {
       )}
 
       <div className="chat-foot">
-        <span>{app.conversationId
-          ? `${app.conversationUsage.length} 次呼叫 · ${totalInput.toLocaleString("zh-TW")} 輸入 / ${totalOutput.toLocaleString("zh-TW")} 輸出 / ${totalCached.toLocaleString("zh-TW")} 快取 tokens · ${costKnown ? `US$${totalCost.toFixed(6)}${costEstimated ? "（含估算）" : ""}` : "費用未提供"}`
-          : "AI 檢索範圍由你決定"}</span>
+        {import.meta.env.MODE === "native" ? <ActiveServices app={app} input={totalInput} output={totalOutput} cached={totalCached} /> : <span>{app.conversationId
+          ? `${app.conversationUsage.length} 次呼叫 · ${totalInput.toLocaleString("zh-TW")} 輸入 / ${totalOutput.toLocaleString("zh-TW")} 輸出 / ${totalCached.toLocaleString("zh-TW")} 快取 tokens · ${usageSummary(app.conversationUsage)}`
+          : "AI 檢索範圍由你決定"}</span>}
         <button type="button" onClick={() => void app.refreshWorkspace()} title={import.meta.env.MODE === "native" ? "重新載入本機資料" : "同步最新資料"} aria-label={import.meta.env.MODE === "native" ? "重新載入本機資料" : "同步最新資料"}>
           <RefreshCw size={13} strokeWidth={2} aria-hidden="true" />
         </button>
@@ -430,7 +429,6 @@ const MessageRow = memo(function MessageRow({
   const inputTokens = message.usage?.reduce((sum, item) => sum + (item.input_tokens ?? 0), 0) ?? 0;
   const outputTokens = message.usage?.reduce((sum, item) => sum + (item.output_tokens ?? 0), 0) ?? 0;
   const cachedTokens = message.usage?.reduce((sum, item) => sum + (item.cached_tokens ?? 0), 0) ?? 0;
-  const cost = message.usage?.reduce((sum, item) => sum + (item.cost_usd ?? 0), 0) ?? 0;
   const variantIndex = message.variant_index ?? -1;
 
   const copy = async () => {
@@ -596,10 +594,10 @@ const MessageRow = memo(function MessageRow({
       )}
 
       {!mine && !streaming && message.usage?.length ? (
-        <div className="message-usage" title={message.usage.map((item) => `${item.call_type}: ${item.usage_status} / cost ${item.cost_source}`).join("; ")}>
+        <div className="message-usage" title={message.usage.map((item) => `${item.provider} · ${item.call_type}: ${item.usage_status} / cost ${item.cost_source}`).join("; ")}>
           {formatCount(inputTokens)} in · {formatCount(outputTokens)} out · {formatCount(cachedTokens)} cached tokens · {
-            message.usage.every((item) => item.cost_usd === null) ? "費用未提供" : `US$${cost.toFixed(6)}`
-          } · {message.usage.some((item) => item.usage_status !== "actual" || item.cost_source !== "actual") ? "估算" : "實際用量"}
+            usageSummary(message.usage)
+          }
         </div>
       ) : null}
 

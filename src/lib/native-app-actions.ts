@@ -15,7 +15,7 @@ export function bindAppActions(actions: AppActions) {
 }
 
 const tabs: Record<SettingsTab, string> = {
-  providers: "供應商憑證", models: "模型與預設", generation: "生成偏好",
+  providers: "供應商憑證", models: "模型與預設", generation: "模型與預設 → 生成偏好",
   files: "檔案與引用", indexes: "索引管理", sync: "同步"
 };
 

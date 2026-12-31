@@ -323,18 +323,14 @@ pub(crate) async fn proposal_completion(key: &services::Chat, prompt: &Value) ->
     } else {
         (format!("{OPENROUTER_URL}/chat/completions"),prompt.clone())
     };
-    let response = reqwest::Client::builder()
+    let response = key.send(reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(90))
         .build()
         .map_err(|_| "無法初始化 AI 連線。".to_string())?
         .post(url)
-        .bearer_auth(&key.secret)
         .header("X-OpenRouter-Title", "Impeller AI")
-        .json(&body)
-        .send()
-        .await
-        .map_err(|_| "AI 筆記提案請求失敗。".to_string())?;
+        .json(&body)).await?;
     if !response.status().is_success() {
         return Err("AI 筆記提案請求失敗；筆記未修改。".to_string());
     }

@@ -69,7 +69,7 @@ export function SettingsView({ app }: { app: AppController }) {
             : "憑證以 AES-GCM 加密後存放在你的私人 D1，跨裝置同步但不以明文落地。"}
           {" "}生成偏好儲存後立即生效，既有對話的模型與檢索開關不會被覆寫。
         </p>
-        <Segmented ariaLabel="設定分頁" value={app.settingsTab} options={nativeBuild ? [...TABS, { value: "files" as const, label: <>檔案與引用</> }, { value: "indexes" as const, label: <>索引管理</> }, { value: "sync" as const, label: <>同步</> }] : TABS} onChange={app.setSettingsTab} />
+        <Segmented ariaLabel="設定分頁" value={nativeBuild && app.settingsTab === "generation" ? "models" : app.settingsTab} options={nativeBuild ? [...TABS.slice(0, 2), { value: "files" as const, label: <>檔案與引用</> }, { value: "indexes" as const, label: <>索引管理</> }, { value: "sync" as const, label: <>同步</> }] : TABS} onChange={app.setSettingsTab} />
       </div>
 
       {!settings?.encryptionConfigured && (
@@ -93,11 +93,12 @@ export function SettingsView({ app }: { app: AppController }) {
           initialId={app.workspaceId} credentialReady={app.openrouterReady} />}
         {nativeBuild && app.settingsTab === "sync" && <SyncSettings datasetId={app.bootstrap?.identity.datasetId ?? ""} />}
         {app.settingsTab === "providers" && <ProvidersTab app={app} nativeBuild={nativeBuild} />}
+        {nativeBuild && (app.settingsTab === "models" || app.settingsTab === "generation") && <div className="model-sections"><Segmented ariaLabel="模型與預設" value={app.settingsTab} options={TABS.slice(1).map(tab => tab.value === "models" ? { ...tab, label: <>新對話預設</> } : tab)} onChange={app.setSettingsTab} /></div>}
         {app.settingsTab === "models" && <ModelsTab app={app} />}
         {app.settingsTab === "generation" && draft && <GenerationTab app={app} />}
       </div>
 
-      {draft && app.settingsTab !== "indexes" && app.settingsTab !== "sync" && (
+      {draft && !(nativeBuild && app.settingsTab === "providers" && !dirty) && app.settingsTab !== "indexes" && app.settingsTab !== "sync" && (
         <div className="settings-savebar">
           <span className="savebar-state">
             {dirty ? <><span className="dot dot-warning" />有未儲存的變更</> : <><span className="dot dot-ok" />{nativeBuild ? "已儲存於本機" : "已與伺服器同步"}</>}
@@ -114,15 +115,14 @@ export function SettingsView({ app }: { app: AppController }) {
 
 function ProvidersTab({ app, nativeBuild }: { app: AppController; nativeBuild: boolean }) {
   const status = app.bootstrap?.settings.credentials;
+  if (nativeBuild) return <AiServices app={app} />;
   return (
     <div className="settings-cols">
-      {nativeBuild && <AiServices app={app} />}
       {(["openrouter", "tavily"] as const).map((provider) => (
         <ProviderCard
           key={provider}
           app={app}
           provider={provider}
-          nativeBuild={nativeBuild}
           state={status?.[provider]}
           encryptionReady={Boolean(app.bootstrap?.settings.encryptionConfigured)}
         />
@@ -132,11 +132,10 @@ function ProvidersTab({ app, nativeBuild }: { app: AppController; nativeBuild: b
 }
 
 function ProviderCard({
-  app, provider, nativeBuild, state, encryptionReady
+  app, provider, state, encryptionReady
 }: {
   app: AppController;
   provider: Provider;
-  nativeBuild: boolean;
   state: CredentialState | undefined;
   encryptionReady: boolean;
 }) {
@@ -150,19 +149,15 @@ function ProviderCard({
     <section className="card">
       <header className="card-head">
         <div>
-          <span className="card-kicker">{nativeBuild ? "原有 API Key" : required ? "必要" : "選配"}</span>
+          <span className="card-kicker">{required ? "必要" : "選配"}</span>
           <h2>{label}</h2>
         </div>
         <Badge tone={tone} dot>{text}</Badge>
       </header>
       <p className="card-desc">
         {required
-          ? nativeBuild
-            ? "原生聊天生成與選用的筆記語意搜尋使用此 Key。測試會呼叫 /v1/key 驗證有效性。"
-            : "聊天生成與 AI 筆記提案都依賴這個 Key。測試會呼叫 /v1/key 驗證有效性。"
-          : nativeBuild
-            ? "啟用網路搜尋或允許本輪使用後，可將查詢送至 Tavily。測試會發送一筆最小搜尋請求，可能消耗 Tavily 額度。"
-            : "只有在對話中啟用網路搜尋時才會使用。測試會發送一筆最小搜尋請求，可能消耗 Tavily 額度。"}
+          ? "聊天生成與 AI 筆記提案都依賴這個 Key。測試會呼叫 /v1/key 驗證有效性。"
+          : "只有在對話中啟用網路搜尋時才會使用。測試會發送一筆最小搜尋請求，可能消耗 Tavily 額度。"}
       </p>
       {state?.configured && <div className="masked">目前 Key：<code>{state.masked}</code></div>}
       <Field

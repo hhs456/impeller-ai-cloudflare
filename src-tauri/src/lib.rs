@@ -40,6 +40,7 @@ mod backup_preview;
 mod database_owner;
 mod local_db;
 mod native_ai;
+mod login_page;
 mod manual_sync;
 mod restore_gate;
 #[cfg(windows)]

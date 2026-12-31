@@ -279,7 +279,7 @@ export function FilesPanel({ app }: { app: AppController }) {
                 <option value="missing">補齊缺少或過期的向量</option>
                 <option value="force">強制重建全部所選向量</option>
               </select></label>
-              <small>{indexMode==="local"?"離線執行，不產生費用。":"會傳送筆記至指定索引服務，可能收費。強制重建中斷後，重選同一批未變更筆記、帳號及模型可接續。下一步由系統顯示模型、篇數和費用估算，再次確認後才會送出。"}</small>
+              <small>{indexMode==="local"?"離線執行，不產生費用。":"會傳送筆記至指定索引服務，可能收費。強制重建會在整批成功後切換索引。中斷後，重選同一批未變更筆記、帳號及模型可接續。下一步由系統顯示模型、篇數和費用估算，再次確認後才會送出。"}</small>
             </fieldset>}
             {action==="匯出" && <p>以 ZIP 匯出 Markdown，保留原始路徑。</p>}
             {app.hasPendingEdits() && <p>請先儲存草稿並等候儲存完成。</p>}

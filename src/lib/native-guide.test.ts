@@ -129,6 +129,11 @@ it("兩平台的 ChatGPT 帳號管理只能引導，筆記寫入依本輪工具�
   expect(op?.mode).toBe("僅能引導");
   for (const steps of [op?.Windows, op?.Android]) {
     expect(steps).toContain("AI 服務與帳號");
+    expect(steps).toContain("新增連線");
+    expect(steps).toContain("我的帳號");
+    expect(steps).not.toContain("原有 API Key");
+    expect(steps).toContain("選擇模型");
+    expect(steps).toContain("每台裝置");
     expect(steps).toContain("重新登入");
     expect(steps).toContain("方案內搜尋未開放");
     expect(steps).toContain("請勿在對話提供密鑰");

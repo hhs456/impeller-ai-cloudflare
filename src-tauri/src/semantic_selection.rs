@@ -71,15 +71,53 @@ fn plan(db: &Connection, workspace: &str, input: &Value) -> Result<Plan, String>
     })
 }
 
+// Staging is local only. Keep at most one candidate per note and model.
+fn init_stage(db: &Connection) -> rusqlite::Result<()> {
+    db.execute_batch("CREATE TABLE IF NOT EXISTS semantic_stage(
+        batch TEXT NOT NULL, note_id TEXT NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
+        model TEXT NOT NULL, provider TEXT NOT NULL, width INTEGER NOT NULL, chunker INTEGER NOT NULL,
+        revision TEXT NOT NULL, version INTEGER NOT NULL, vectors BLOB NOT NULL,
+        PRIMARY KEY(note_id,model))")
+}
+
+pub(super) fn stage(db: &Connection, batch: &str, note: &SemanticNote, cfg: &Settings, vectors: &[Vec<u8>]) -> rusqlite::Result<()> {
+    init_stage(db)?;
+    db.execute("INSERT OR REPLACE INTO semantic_stage VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+        params![batch,note.id,cfg.model,cfg.provider,cfg.dimensions,cfg.chunker,note.revision_id,note.version,vectors.concat()])?;
+    Ok(())
+}
+
+fn candidate(db: &Connection, batch: &str, id: &str, cfg: &Settings) -> rusqlite::Result<Option<(SemanticNote,Vec<String>,Vec<Vec<u8>>)>> {
+    let row = db.query_row("SELECT n.workspace_id,n.path,n.title,n.body,n.version,n.revision_id,b.vectors
+        FROM semantic_stage b JOIN notes n ON n.id=b.note_id AND n.revision_id=b.revision AND n.version=b.version
+        WHERE b.batch=?1 AND b.note_id=?2 AND b.model=?3 AND b.provider=?4 AND b.width=?5 AND b.chunker=?6",
+        params![batch,id,cfg.model,cfg.provider,cfg.dimensions,cfg.chunker],
+        |r| Ok((SemanticNote { id:id.into(), workspace_id:r.get(0)?, path:r.get(1)?, title:r.get(2)?,body:r.get(3)?,version:r.get(4)?,revision_id:r.get(5)? },r.get::<_,Vec<u8>>(6)?))).optional()?;
+    let Some((note,bytes)) = row else { return Ok(None) };
+    let chunks = chunk_note(&note);
+    if !(2..=4096).contains(&cfg.dimensions) || chunks.is_empty() || bytes.len()!=chunks.len()*cfg.dimensions*4 { return Ok(None); }
+    let vectors = bytes.chunks_exact(cfg.dimensions*4).map(<[u8]>::to_vec).collect::<Vec<_>>();
+    if vectors.iter().any(|v| decode_vector(v,cfg.dimensions).is_none()) { return Ok(None); }
+    Ok(Some((note,chunks,vectors)))
+}
+
 pub(super) fn remaining(db: &Connection, batch: &str, id: &str) -> rusqlite::Result<bool> {
-    db.execute_batch("CREATE TABLE IF NOT EXISTS semantic_rebuild(
-        batch TEXT NOT NULL,note_id TEXT NOT NULL,chunk_id TEXT NOT NULL,
-        PRIMARY KEY(batch,note_id), FOREIGN KEY(chunk_id) REFERENCES note_embedding_chunks(id) ON DELETE CASCADE)")?;
-    let cfg = settings(db)?;
-    db.query_row(&format!("SELECT NOT EXISTS(SELECT 1 FROM semantic_rebuild b
-        JOIN note_embedding_chunks c ON c.id=b.chunk_id JOIN notes n ON n.id=b.note_id
-        WHERE b.batch=?1 AND n.id=?6 AND {CURRENT_VECTOR})"),
-        params![batch,cfg.provider,cfg.model,cfg.dimensions,cfg.chunker,id], |r| r.get(0))
+    init_stage(db)?;
+    Ok(candidate(db,batch,id,&settings(db)?)?.is_none())
+}
+
+pub(super) fn publish(db: &mut Connection, batch: &str, workspace: &str, model: &str, ids: &[String]) -> Result<(),String> {
+    let stale = "重建內容、筆記或設定已變更，整批未切換。";
+    let tx = db.transaction().map_err(|_| stale)?;
+    let cfg = settings(&tx).map_err(|_| stale)?;
+    if !cfg.enabled || cfg.model != model || cfg.chunker != CURRENT_CHUNKER { return Err(stale.into()); }
+    for id in ids {
+        let (note,chunks,vectors) = candidate(&tx,batch,id,&cfg).map_err(|_| stale)?.ok_or(stale)?;
+        if note.workspace_id != workspace { return Err(stale.into()); }
+        write_chunks(&tx,&note,&cfg,&chunks,&vectors).map_err(|_| stale)?;
+    }
+    tx.execute("DELETE FROM semantic_stage WHERE batch=?", [batch]).map_err(|_| stale)?;
+    tx.commit().map_err(|_| stale.into())
 }
 
 pub(crate) async fn run(
@@ -97,6 +135,7 @@ pub(crate) async fn run(
     use sha2::{Digest, Sha256};
     let account = services::selected(&app,workspace,"","index")?;
     let total = p.targets.len();
+    let ids = p.targets.iter().map(|(t,_)| t.note_id.clone()).collect::<Vec<_>>();
     let batch = if p.force {
         p.targets.sort_by(|a,b| a.0.note_id.cmp(&b.0.note_id));
         let revisions = p.targets.iter().map(|(t,r)| (&t.note_id,t.version,r)).collect::<Vec<_>>();
@@ -111,33 +150,25 @@ pub(crate) async fn run(
         p.targets = pending;
         Some(id)
     } else { None };
-    let finish = || -> Result<(), String> {
-        if let Some(id) = &batch {
-            store.connection.lock().map_err(|_| "資料庫忙碌")?
-                .execute("DELETE FROM semantic_rebuild WHERE batch=?", [id]).map_err(|_| "無法結束重建")?;
-        }
-        Ok(())
-    };
     let count = p.targets.len();
-    if count == 0 {
-        finish()?;
-        return Ok(json!({"changed":0}));
-    }
+    if count == 0 && !p.force { return Ok(json!({"changed":0})); }
     let key = crate::native_ai::services::key(&app,workspace,"","index").await?;
     let (service,_):(String,String)=serde_json::from_str(key.as_deref().unwrap_or("")).map_err(|_|"請先設定索引連線")?;
     embedding_destination(&service,&p.model)?;
     let estimate = if service=="openai"{"依 OpenAI API 實際用量計費".to_owned()}else{estimate(&p)};
-    let mode = if count < total {
+    let mode = if count == 0 {
+        "所有向量已暫存，僅切換本機索引，不發送請求"
+    } else if count < total {
         "接續強制重建，略過已完成項目，估價上限按原批次計算"
     } else if p.force {
         "強制重建，忽略快取"
     } else {
         "補齊缺少的向量"
     };
-    let msg = format!(
+    let msg = if count == 0 { format!("{mode} · {total} 篇，確定套用？") } else { format!(
         "{mode} · {count} 篇\n將筆記標題、路徑與內容送至 {service}\n模型 {}\n費用 {estimate}\n確定執行？",
         p.model
-    );
+    ) };
     if !crate::backup_preview::confirm_operation(window.clone(), msg, true)
         .await
         .map_err(|_| "無法確認操作")?
@@ -171,8 +202,14 @@ pub(crate) async fn run(
         .map_err(|e| format!("已處理 {i}/{count} 篇，已停止。{e}"))?;
         report(i + 1);
     }
-    finish()?;
-    Ok(json!({"changed":count}))
+    if let Some(id) = batch {
+        if services::selected(&app,workspace,"","index")? != account || services::key(&app,workspace,"","index").await? != key {
+            return Err("索引連線變更，未切換索引。".into());
+        }
+        let mut db = store.connection.lock().map_err(|_| "資料庫忙碌")?;
+        publish(&mut db,&id,workspace,&p.model,&ids)?;
+    }
+    Ok(json!({"changed":total}))
 }
 
 #[cfg(test)]

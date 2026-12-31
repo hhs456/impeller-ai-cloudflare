@@ -5,7 +5,8 @@ import type { AppController } from "../lib/useApp";
 import { invalidateNoteSnapshots } from "../lib/note-cache";
 import { useRestorePreparation } from "../lib/useRestorePreparation";
 import { Dialog } from "../ui/overlay";
-import { Button } from "../ui/primitives";
+import "./ai-services.css";
+import { Badge, Button } from "../ui/primitives";
 
 import { errors, siteLocation, loadCloudSites, type CloudSite as Connection } from "../lib/sync-settings";
 
@@ -171,35 +172,52 @@ export function ManualSync({ app, close, upload }: { upload: boolean; app: AppCo
 
   if (review && !busy) return <SyncReview upload={upload} key={review.proof} review={review} busy={busy || frozen} close={close} message={[`來源　${site?.name} · ${site ? siteLocation(site) : ""}（${site?.dataset}）`, message].filter(Boolean).join("　")}
     apply={values => void sync(values,reviewIds)} />;
-  return <Dialog eyebrow="本機資料集" title={upload ? "手動上傳" : "手動下載"} onClose={() => { if (!busy && !frozen) close(); }}
+  return <Dialog eyebrow={upload ? "選擇目的地 · 可複選" : "選擇來源 · 單選"} title={upload ? "手動上傳" : "手動下載"} onClose={() => { if (!busy && !frozen) close(); }}
     description={(upload ? "逐站確認上傳。勾選主站會先比對下載，衝突時暫停後續站。備援有更新請單選下載。" : "下載並檢查衝突，套用後重新載入。") + "按開始並確認後才會連線。可存取該站的人能讀取內容。"}
     footer={<>
       <Button disabled={busy || frozen} onClick={close}>關閉</Button>
       {upload && selected.some(s=>retry.includes(s.connectionId)) && <Button disabled={saving||busy||frozen} onClick={()=>void sync(undefined,retry)}>只重試未完成站</Button>}
       <Button variant="primary" disabled={!site || saving || busy || frozen} onClick={() => void sync()}>{failure ? "重試" : "開始"}</Button>
     </>}>
-    <div style={{ display: "grid", gap: 12 }}>
-      {upload && !busy && <p className="card-desc">每站確認一次後，會連續分批上傳本次待傳資料。可隨時要求取消，已確認的批次會保留。</p>}
-      {sites.map(s => <label key={s.connectionId} style={{ overflowWrap: "anywhere" }}>
+    <div className="manual-transfer">
+      {sites.length > 0 && <div className="card-head">
+        <strong>{upload ? "上傳目的地" : "下載來源"}</strong>
+        <span className="card-desc">{upload ? "已選 " + selected.length + " / " + sites.length : "限選一站"}</span>
+      </div>}
+      {sites.map(s => <label key={s.connectionId} className="transfer-site">
         {upload
           ? <input type="checkbox" disabled={busy || frozen || saving} checked={s.selected}
               onChange={event => void selectUpload(s, event.target.checked)} />
           : <input type="radio" name="sync-source" disabled={busy || frozen}
               checked={s.connectionId === source} onChange={() => setSource(s.connectionId)} />}
-        {upload ? "上傳至" : "下載自"}{s.primary ? "主站" : "備援"} {s.name}（{siteLocation(s)} · {s.dataset}）待傳 {s.pending} 項，上次成功 {s.config.lastSync ? new Date(s.config.lastSync).toLocaleString() : "尚無紀錄"}
+        <span className="transfer-info">
+          <span className="transfer-name"><strong>{s.name}</strong>
+            <Badge tone={s.primary ? "success" : "neutral"}>{s.primary ? "主站" : "備援"}</Badge>
+            {upload && <span className="pending-count">待傳 {s.pending} 項</span>}
+          </span>
+          <span>{s.provider === "google" ? "Google Drive" : !s.provider || s.provider === "r2" ? "Cloudflare R2" : s.provider} · {s.dataset}</span>
+          <span>{siteLocation(s)}</span>
+          <span>上次成功　{s.config.lastSync ? new Date(s.config.lastSync).toLocaleString() : "尚無紀錄"}</span>
+        </span>
       </label>)}
-      {upload && sites.length>0 && !busy && <label>維護站（獨立操作）<select value={maintenance} onChange={e=>{setMaintenance(e.target.value);setCompactToken("");setMessage("");}}>
+      {upload && !busy && sites.length > 0 && <p className="card-desc">每站確認一次後分批上傳。取消時會保留已確認的批次。</p>}
+      {upload && sites.length > 0 && !busy && <details className="transfer-maintenance" open={compactToken ? true : undefined}>
+        <summary>同步維護</summary>
+        <div className="manual-transfer">
+      {upload && sites.length>0 && !busy && <label>維護站（與上傳選擇分開）<select value={maintenance} onChange={e=>{setMaintenance(e.target.value);setCompactToken("");setMessage("");}}>
         {sites.map(s=><option key={s.connectionId} value={s.connectionId}>{s.name}</option>)}
       </select></label>}
       {upload && target && !busy && <Button variant="secondary" disabled={frozen} onClick={()=>void checkpoint()}>{target.provider==="folder"?"建立資料夾同步基準":"建立雲端同步基準"}</Button>}
       {upload && target && !busy && <Button variant="secondary" disabled={frozen} onClick={()=>void compact(compactToken)}>
         {compactToken?(personal?"確認新增壓縮副本，保留原件":"確認整併並回收舊物件"):target.provider==="folder"?"預覽資料夾同步包整併":"預覽雲端同步包整併"}</Button>}
+        </div>
+      </details>}
       {failure === "capacity" && <div>
         <Button onClick={() => { close(); app.setTagTab("files"); app.setMobilePanel("files"); window.dispatchEvent(new Event("sort-files-by-size")); }}>管理檔案</Button>
         <Button onClick={() => { close(); app.setSettingsTab("files"); app.setSettingsOpen(true); }}>調整容量上限</Button>
       </div>}
       {sites.length===0 && <p>請先從頭像選單開啟同步設定。</p>}
-      {busy ? <TransferProgress sites={sites} key={operation} id={operation} /> : <p role="status" style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{message || "等待開始"}</p>}
+      {busy ? <TransferProgress sites={sites} key={operation} id={operation} /> : message && <p role="status" className="transfer-result">{message}</p>}
     </div>
   </Dialog>;
 }

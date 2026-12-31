@@ -273,7 +273,10 @@ pub(super) async fn run_chat_stream(
             return Err("聊天請求已取消。".into());
         }
         let web_enabled = conversation["web_enabled"] == 1 && !ask_search && tavily_configured;
-        let mut catalog = if router{cached_model(app, model,&key.account)}else{Some(json!({"supportsTools":direct_tools(direct_model(model)?),"pricing":{}}))};
+        let mut catalog = cached_model(app, model, &key.account);
+        if !router && catalog.is_none() {
+            catalog = Some(json!({"supportsTools":direct_tools(direct_model(model)?),"pricing":{}}));
+        }
         if router && catalog.is_none() && (web_enabled || (ask_search && tavily_configured)) {
             use tauri::Manager;
             let cache = app.state::<ModelCatalogCache>();
@@ -543,14 +546,8 @@ pub(super) async fn stream_provider_round(
         request_body=responses_request(model,messages,tools)?;
         "https://api.openai.com/v1/responses".to_owned()
     }else{format!("{OPENROUTER_URL}/chat/completions")};
-    let response = client
-        .post(url)
-        .bearer_auth(&chat.secret)
-        .header("X-OpenRouter-Title", "Impeller AI")
-        .json(&request_body)
-        .send()
-        .await
-        .map_err(|_| "無法連線至對話服務，請重試這則訊息。".to_string())?;
+    let response = chat.send(client.post(url)
+        .header("X-OpenRouter-Title", "Impeller AI").json(&request_body)).await?;
     if !response.status().is_success() {
         let reason=match response.status().as_u16(){
             401|403=>"授權失效或權限不足，請重新登入或檢查金鑰",
@@ -600,13 +597,17 @@ pub(super) async fn stream_provider_round(
     Ok(stream)
 }
 
-fn direct_model(model:&str)->Result<&str,String>{
- model.strip_prefix("openai/").filter(|s|s.starts_with("gpt-")||s.starts_with("o3")||s.starts_with("o4")).ok_or("請選擇此帳號可用的 OpenAI 對話模型".into())
+pub(super) fn direct_text(id: &str) -> bool {
+    (id.starts_with("gpt-") || id.starts_with("o3") || id.starts_with("o4"))
+        && !["search", "audio", "realtime", "transcribe", "image", "deep-research", "tts"].iter().any(|kind| id.contains(kind))
+}
+pub(super) fn direct_model(model:&str)->Result<&str,String>{
+ model.strip_prefix("openai/").filter(|s|direct_text(s)).ok_or("請選擇此帳號可用的 OpenAI 對話模型".into())
 }
 pub(super) fn direct_tools(id: &str) -> bool {
-    ["gpt-4.1", "gpt-4o", "gpt-5", "o3", "o4-mini"].iter()
+    direct_text(id) && ["gpt-4.1", "gpt-4o", "gpt-5", "o3", "o4-mini"].iter()
         .any(|prefix| id.strip_prefix(prefix).is_some_and(|suffix| suffix.is_empty() || suffix.starts_with(['-', '.'])))
-        && !["search", "audio", "realtime", "transcribe", "image", "deep-research", "chat-latest"].iter().any(|kind| id.contains(kind))
+        && !id.contains("chat-latest")
 }
 
 pub(super) fn responses_request(model:&str,messages:&[Value],tools:&[Value])->Result<Value,String>{
@@ -699,6 +700,8 @@ fn direct_tools_replay_completed_items_and_decision() {
     assert_eq!(body["input"][2],json!({"type":"function_call_output","call_id":"c","output":"denied"}));
     assert!(completed_calls(&json!([call,call]),&mut ProviderStream::default()).is_err());
     assert!(!direct_tools("gpt-4o-search-preview"));
+    assert!(direct_model("openai/gpt-4o-search-preview").is_err());
+    assert!(direct_model("openai/gpt-image-1").is_err());
     assert!(!direct_tools("gpt-50"));
     assert!(direct_tools("gpt-5.1-mini"));
 }

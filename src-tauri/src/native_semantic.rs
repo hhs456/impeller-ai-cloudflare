@@ -448,11 +448,10 @@ async fn index_one(store:&LocalStore,workspace:&str,provider:&impl EmbeddingProv
         s.dimensions = width;
     }
     let vectors: Vec<Vec<u8>> = chunks.iter().map(|text| previous[text].iter().flat_map(|v| v.to_le_bytes()).collect()).collect();
-    write_chunks(&tx, &note, &s, &chunks, &vectors).map_err(db_error)?;
     if let Some(batch) = batch {
-        tx.execute("INSERT OR REPLACE INTO semantic_rebuild(batch,note_id,chunk_id)
-            SELECT ?1,?2,id FROM note_embedding_chunks WHERE note_id=?2 AND provider=?3 AND model_id=?4 AND chunk_index=0",
-            params![batch,note.id,s.provider,s.model]).map_err(db_error)?;
+        selection::stage(&tx,batch,&note,&s,&vectors).map_err(db_error)?;
+    } else {
+        write_chunks(&tx,&note,&s,&chunks,&vectors).map_err(db_error)?;
     }
     tx.commit().map_err(db_error)?;
     status(&db, workspace, &s).map_err(db_error)
@@ -1126,9 +1125,18 @@ mod tests {
         assert_eq!(selection::test_count(&store,&workspace,args(true)),1);
         assert!(index_one(&store,&workspace,&provider,target(1),Some((&model,"wrong")),true,None).await.is_err());
         let resume = || selection::remaining(&store.connection.lock().unwrap(), "batch", id).unwrap();
+        let live = || store.connection.lock().unwrap().query_row("SELECT id FROM note_embedding_chunks WHERE note_id=?",[id],|r|r.get::<_,String>(0)).unwrap();
+        let original = live();
         assert!(resume());
         index_one(&store,&workspace,&provider,target(1),Some((&model,&rev)),true,Some("batch")).await.unwrap();
         assert!(!resume());
+        assert_eq!(live(),original);
+        assert!(selection::publish(&mut store.connection.lock().unwrap(),"batch",&workspace,&model,&[id.clone(),"missing".into()]).is_err());
+        assert_eq!(live(),original);
+        assert!(!resume());
+        selection::publish(&mut store.connection.lock().unwrap(),"batch",&workspace,&model,std::slice::from_ref(id)).unwrap();
+        assert_ne!(live(),original);
+        assert!(resume());
         store.connection.lock().unwrap().execute("UPDATE note_embedding_chunks SET chunk_index=99 WHERE note_id=?",[id]).unwrap();
         assert!(resume());
         assert_eq!(selection::test_count(&store,&workspace,args(false)),1);

@@ -67,7 +67,8 @@ fn receive(
         }
         let text = String::from_utf8_lossy(&data);
         let code = callback(text.lines().next().unwrap_or(""), &state);
-        let _=stream.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nContent-Type: text/plain\r\n\r\nReturn to Impeller AI to check your connection.");
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+        let _ = stream.write_all(crate::login_page::response(code.is_some()).as_bytes());
         if let Some(code) = code {
             return Ok(code);
         }
@@ -138,6 +139,54 @@ fn callback_is_bound_to_attempt() {
     assert!(callback("GET /callback?code=a&state=one&code=b HTTP/1.1", "one").is_none());
 }
 
+fn audience_matches(claims: &Value, client: &str) -> bool {
+    if claims.get("azp").is_some_and(|v| v != client) {
+        return false;
+    }
+    match &claims["aud"] {
+        Value::String(aud) => aud == client,
+        Value::Array(aud) => {
+            aud.iter().all(Value::is_string)
+                && aud.iter().any(|v| v == client)
+                && (aud.len() == 1 || claims["azp"] == client)
+        }
+        _ => false,
+    }
+}
+
+#[test]
+fn identity_is_bound_to_the_registered_client() {
+    use serde_json::json;
+    for claims in [
+        json!({"aud":"a"}),
+        json!({"aud":["a"]}),
+        json!({"aud":["b","a"],"azp":"a"}),
+    ] {
+        assert!(audience_matches(&claims, "a"));
+    }
+    for claims in [
+        json!({"aud":"a","azp":"b"}),
+        json!({"aud":["b"]}),
+        json!({"aud":["a","b"]}),
+        json!({"aud":["a",null],"azp":"a"}),
+        json!({"aud":"b","azp":"a"}),
+    ] {
+        assert!(!audience_matches(&claims, "a"));
+    }
+}
+
+fn login_error(stage: &str, error: reqwest::Error) -> String {
+    // Never include the response body, OAuth parameters or request URL.
+    let reason = if let Some(status) = error.status() {
+        format!("HTTP {}", status.as_u16())
+    } else if error.is_timeout() {
+        "連線逾時".into()
+    } else {
+        "無法連線".into()
+    };
+    format!("ChatGPT {stage}失敗（{reason}），請檢查網路後重新登入。")
+}
+
 fn verify(token: &str, keys: &serde_json::Value, client: &str, nonce: &str) -> Option<String> {
     use aws_lc_rs::signature::{RsaPublicKeyComponents, RSA_PKCS1_2048_8192_SHA256};
     let (signed, sig) = token.rsplit_once('.')?;
@@ -168,7 +217,7 @@ fn verify(token: &str, keys: &serde_json::Value, client: &str, nonce: &str) -> O
         .ok()?
         .as_secs();
     if claims["iss"] != "https://auth.openai.com"
-        || claims["aud"] != client
+        || !audience_matches(&claims, client)
         || claims["nonce"] != nonce
         || claims["exp"].as_u64()? <= now
     {
@@ -226,13 +275,16 @@ pub(super) async fn plan(
         tauri::async_runtime::spawn_blocking(move || receive(listener, state, generation))
             .await
             .map_err(|_| DENIED)??;
-    let client = issued.as_deref().or(registered).ok_or(DENIED)?;
+    let client = issued
+        .as_deref()
+        .or(registered)
+        .ok_or("ChatGPT 未回傳應用程式識別碼，請重新登入。")?;
     if client.is_empty()
         || client == "dynamic_agent_client"
         || registered.is_some_and(|v| v != client)
         || GENERATION.load(Ordering::SeqCst) != generation
     {
-        return Err(DENIED.into());
+        return Err("ChatGPT 登入已取消或註冊識別碼不符，請從原連線重新登入。".into());
     }
     let http = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
@@ -258,44 +310,49 @@ pub(super) async fn plan(
         .send()
         .await
         .and_then(|r| r.error_for_status())
-        .map_err(|_| DENIED)?
+        .map_err(|e| login_error("交換授權碼", e))?
         .json::<serde_json::Value>()
         .await
-        .map_err(|_| DENIED)?;
+        .map_err(|_| "ChatGPT 交換授權碼回應格式無效。")?;
     if !data["scope"]
         .as_str()
         .unwrap_or("")
         .split_whitespace()
         .any(|v| v == "chatgpt.tokens.use.direct")
     {
-        return Err(DENIED.into());
+        return Err(
+            "ChatGPT 未授予方案使用權限。請確認所選工作區允許分享方案用量，重新登入並同意授權。"
+                .into(),
+        );
     }
     let keys = http
         .get("https://auth.openai.com/.well-known/jwks.json")
         .send()
         .await
         .and_then(|r| r.error_for_status())
-        .map_err(|_| DENIED)?
+        .map_err(|e| login_error("取得身分驗證公鑰", e))?
         .json::<serde_json::Value>()
         .await
-        .map_err(|_| DENIED)?;
+        .map_err(|_| "ChatGPT 取得身分驗證公鑰回應格式無效。")?;
     let sub = verify(
-        data["id_token"].as_str().ok_or(DENIED)?,
+        data["id_token"]
+            .as_str()
+            .ok_or("ChatGPT 未回傳身分憑證，請重新登入。")?,
         &keys,
         client,
         &nonce,
     )
-    .ok_or(DENIED)?;
+    .ok_or("ChatGPT 身分憑證驗證失敗，請確認裝置時間正確並重新登入。")?;
     if sub.is_empty()
         || registered.is_some() && old["sub"] != sub
         || GENERATION.load(Ordering::SeqCst) != generation
     {
-        return Err(DENIED.into());
+        return Err("ChatGPT 登入已取消或帳號與原連線不符，若要切換帳號請新增連線。".into());
     }
     let access = data["access_token"]
         .as_str()
         .filter(|s| !s.is_empty())
-        .ok_or(DENIED)?;
+        .ok_or("ChatGPT 未回傳存取憑證，請重新登入。")?;
     let mut session = serde_json::json!({"client":client,"sub":sub,"access":access});
     update_session(&mut session, &data, now())?;
     Ok(session.to_string())
@@ -336,12 +393,17 @@ pub(super) async fn renew(
     app: &tauri::AppHandle,
     account: &str,
     raw: &str,
+    force: bool,
 ) -> Result<String, String> {
     let mut session: Value = serde_json::from_str(raw).map_err(|_| EXPIRED)?;
     let Some(refresh) = session["refresh"].as_str() else {
-        return Ok(raw.into());
+        return if force {
+            Err(EXPIRED.into())
+        } else {
+            Ok(raw.into())
+        };
     };
-    if session["expires"].as_u64().unwrap_or_default() > now() + 90 {
+    if !force && session["expires"].as_u64().unwrap_or_default() > now() + 90 {
         return Ok(raw.into());
     }
     let form = Url::parse_with_params(
@@ -400,4 +462,61 @@ fn refresh_rotation_and_scope() {
     assert_eq!(v["refresh"], "next");
     assert!(update_session(&mut v, &json!({"access_token":"bad","scope":"openid"}), 30).is_err());
     assert_eq!(v["access"], "two");
+}
+
+fn revoke_body(session: &Value) -> Option<String> {
+    let client = session["client"]
+        .as_str()
+        .filter(|v| !v.is_empty() && *v != "dynamic_agent_client")?;
+    let token = session["refresh"].as_str().filter(|v| !v.is_empty())?;
+    let mut form = Url::parse("https://auth.openai.com/").ok()?;
+    form.query_pairs_mut()
+        .append_pair("client_id", client)
+        .append_pair("token", token)
+        .append_pair("token_type_hint", "refresh_token");
+    Some(form.query()?.to_owned())
+}
+
+pub(super) async fn revoke(raw: &str) -> bool {
+    let Some(body) = serde_json::from_str(raw)
+        .ok()
+        .as_ref()
+        .and_then(revoke_body)
+    else {
+        return false;
+    };
+    let Ok(http) = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(8))
+        .build()
+    else {
+        return false;
+    };
+    for attempt in 0..2 {
+        if attempt > 0 {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        if let Ok(response) = http
+            .post("https://auth.openai.com/api/accounts/oauth/revoke")
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .body(body.clone())
+            .send()
+            .await
+        {
+            if !response.status().is_server_error() {
+                return response.status().as_u16() == 200;
+            }
+        }
+    }
+    false
+}
+
+#[test]
+fn revoke_only_selected_refresh_token() {
+    use serde_json::json;
+    assert!(revoke_body(&json!({"client":"a","access":"x"})).is_none());
+    assert_eq!(
+        revoke_body(&json!({"client":"a","refresh":"b+c","access":"unused"})).unwrap(),
+        "client_id=a&token=b%2Bc&token_type_hint=refresh_token"
+    );
 }

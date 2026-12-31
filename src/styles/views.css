@@ -763,8 +763,26 @@
   font-size: var(--fs-2xs);
   letter-spacing: 0.02em;
 }
-.chat-foot button { display: grid; place-items: center; width: 24px; height: 24px; border-radius: var(--r-xs); color: var(--text-4); }
-.chat-foot button:hover { background: var(--surface-2); color: var(--accent); }
+.chat-foot > button:not(.usage-trigger) { display: grid; place-items: center; width: 24px; height: 24px; border-radius: var(--r-xs); color: var(--text-4); }
+.chat-foot .usage-trigger {
+  display: flex; align-items: center; gap: 6px; min-width: 0; min-height: 28px; margin-block: 4px;
+  border: 1px solid var(--line); border-radius: var(--r-sm); padding: 4px 8px;
+  background: var(--surface-inset); color: var(--text-2); cursor: pointer; font-size: var(--fs-xs);
+}
+.usage-trigger span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.usage-trigger :is(strong,svg), .chat-foot > button:last-child { flex-shrink: 0; }
+.usage-trigger strong { color: var(--accent); }
+.usage-details { display: grid; gap: var(--sp-3); }
+.usage-details dl, .usage-details dd { margin: 0; }
+.usage-totals { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: var(--sp-2); }
+.usage-totals div { background: var(--surface-inset); padding: var(--sp-3); border-radius: var(--r-sm); }
+.usage-details dt { font-size: var(--fs-xs); color: var(--text-3); }
+.usage-details dd { overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.usage-totals dd { margin-top: 4px; font-size: var(--fs-lg); }
+.usage-routes div { display: flex; justify-content: space-between; gap: var(--sp-3); padding-block: 9px; border-top: 1px solid var(--line); }
+.usage-routes dt { flex-shrink: 0; }
+.usage-routes dd { text-align: right; font-size: var(--fs-sm); }
+.chat-foot > button:hover { background: var(--surface-2); color: var(--accent); }
 
 .review-bar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-bottom: var(--sp-3); }
 .review-toggle { display: inline-flex; align-items: center; gap: 6px; margin-left: auto; color: var(--text-3); font-size: var(--fs-xs); cursor: pointer; }
@@ -1121,7 +1139,7 @@
   .chat-toolbar { padding-inline: var(--sp-3); }
   .note-chat-anchor { flex-wrap: wrap; }
   .note-chat-anchor span { width: 100%; margin-left: 0; }
-  .chat-foot { align-items: flex-start; font-size: 10px; line-height: 1.5; }
+  .chat-foot { align-items: center; font-size: 10px; line-height: 1.5; }
   .settings-hero { padding: var(--sp-4) var(--sp-3); }
   .settings-hero .segmented { width: 100%; flex-wrap: wrap; }
   .settings-hero .segmented svg { display: none; }
