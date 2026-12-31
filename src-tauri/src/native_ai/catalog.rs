@@ -73,6 +73,7 @@ pub async fn model_catalog_request(
             })
         });
         for model in &mut models {
+            model["supportsTools"] = json!(direct_tools(model["id"].as_str().unwrap()));
             model["id"] = json!(format!("openai/{}", model["id"].as_str().unwrap()));
         }
     }

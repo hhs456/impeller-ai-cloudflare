@@ -521,10 +521,10 @@ export function EditorPanel({ app, aliasManageRef, onManageAliases }: {
               icon={app.proposalBusy ? undefined : <Wand2 />}
               loading={app.proposalBusy}
               disabled={app.dirty || app.saveState !== "saved" || !app.openrouterReady}
-              title={!app.openrouterReady ? "請先在「設定」完成 OpenRouter 憑證" : app.dirty ? "請先儲存筆記" : undefined}
+              title={!app.openrouterReady ? "請先在「設定」設定對話連線" : app.dirty ? "請先儲存筆記" : undefined}
               onClick={() => void app.requestNoteProposal()}
             >
-              {app.proposalBusy ? "提案產生中" : !app.openrouterReady ? "需設定 OpenRouter" : <><Sparkles size={13} strokeWidth={2.1} aria-hidden="true" />AI 修改提案</>}
+              {app.proposalBusy ? "提案產生中" : !app.openrouterReady ? "需設定對話連線" : <><Sparkles size={13} strokeWidth={2.1} aria-hidden="true" />AI 修改提案</>}
             </Button>
           </div>
         </>

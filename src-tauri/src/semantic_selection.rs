@@ -71,6 +71,17 @@ fn plan(db: &Connection, workspace: &str, input: &Value) -> Result<Plan, String>
     })
 }
 
+pub(super) fn remaining(db: &Connection, batch: &str, id: &str) -> rusqlite::Result<bool> {
+    db.execute_batch("CREATE TABLE IF NOT EXISTS semantic_rebuild(
+        batch TEXT NOT NULL,note_id TEXT NOT NULL,chunk_id TEXT NOT NULL,
+        PRIMARY KEY(batch,note_id), FOREIGN KEY(chunk_id) REFERENCES note_embedding_chunks(id) ON DELETE CASCADE)")?;
+    let cfg = settings(db)?;
+    db.query_row(&format!("SELECT NOT EXISTS(SELECT 1 FROM semantic_rebuild b
+        JOIN note_embedding_chunks c ON c.id=b.chunk_id JOIN notes n ON n.id=b.note_id
+        WHERE b.batch=?1 AND n.id=?6 AND {CURRENT_VECTOR})"),
+        params![batch,cfg.provider,cfg.model,cfg.dimensions,cfg.chunker,id], |r| r.get(0))
+}
+
 pub(crate) async fn run(
     window: tauri::WebviewWindow,
     app: tauri::AppHandle,
@@ -78,19 +89,47 @@ pub(crate) async fn run(
     workspace: &str,
     input: Value,
 ) -> Result<Value, String> {
-    let p = {
+    let mut p = {
         let db = store.connection.lock().map_err(|_| "資料庫忙碌")?;
         plan(&db, workspace, &input)?
     };
+    use crate::native_ai::services;
+    use sha2::{Digest, Sha256};
+    let account = services::selected(&app,workspace,"","index")?;
+    let total = p.targets.len();
+    let batch = if p.force {
+        p.targets.sort_by(|a,b| a.0.note_id.cmp(&b.0.note_id));
+        let revisions = p.targets.iter().map(|(t,r)| (&t.note_id,t.version,r)).collect::<Vec<_>>();
+        let id = format!("{:x}", Sha256::digest(json!([workspace,account,p.model,CURRENT_CHUNKER,revisions]).to_string()));
+        let db = store.connection.lock().map_err(|_| "資料庫忙碌")?;
+        let mut pending = Vec::new();
+        for entry in p.targets {
+            if remaining(&db,&id,&entry.0.note_id).map_err(|_| "無法核對重建進度")? {
+                pending.push(entry);
+            }
+        }
+        p.targets = pending;
+        Some(id)
+    } else { None };
+    let finish = || -> Result<(), String> {
+        if let Some(id) = &batch {
+            store.connection.lock().map_err(|_| "資料庫忙碌")?
+                .execute("DELETE FROM semantic_rebuild WHERE batch=?", [id]).map_err(|_| "無法結束重建")?;
+        }
+        Ok(())
+    };
     let count = p.targets.len();
     if count == 0 {
+        finish()?;
         return Ok(json!({"changed":0}));
     }
     let key = crate::native_ai::services::key(&app,workspace,"","index").await?;
     let (service,_):(String,String)=serde_json::from_str(key.as_deref().unwrap_or("")).map_err(|_|"請先設定索引連線")?;
     embedding_destination(&service,&p.model)?;
     let estimate = if service=="openai"{"依 OpenAI API 實際用量計費".to_owned()}else{estimate(&p)};
-    let mode = if p.force {
+    let mode = if count < total {
+        "接續強制重建，略過已完成項目，估價上限按原批次計算"
+    } else if p.force {
         "強制重建，忽略快取"
     } else {
         "補齊缺少的向量"
@@ -116,6 +155,9 @@ pub(crate) async fn run(
     report(0);
     let provider = IndexService(key.as_deref());
     for (i, (target, rev)) in p.targets.into_iter().enumerate() {
+        if services::selected(&app,workspace,"","index")? != account || services::key(&app,workspace,"","index").await? != key {
+            return Err("索引連線已變更，請重新確認。".into());
+        }
         index_one(
             store,
             workspace,
@@ -123,11 +165,13 @@ pub(crate) async fn run(
             Some(target),
             Some((&p.model, &rev)),
             p.force,
+            batch.as_deref(),
         )
         .await
         .map_err(|e| format!("已處理 {i}/{count} 篇，已停止。{e}"))?;
         report(i + 1);
     }
+    finish()?;
     Ok(json!({"changed":count}))
 }
 
@@ -260,6 +304,7 @@ pub(super) async fn run_agent_index(
             Some(target),
             Some((&p.model, &rev)),
             false,
+            None,
         )
         .await
         {

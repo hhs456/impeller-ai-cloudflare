@@ -164,6 +164,7 @@ pub(super) async fn run_chat_stream(
     let tavily_configured=search_provider!="chatgpt" && search!="off" && (mode!="manual"||record.body["conversation"]["web_enabled"]==1) && read_credential(app.clone(),search.clone()).await?.is_some();
     cancellations.0.lock().map_err(|_|"無法設定本輪搜尋")?.search.insert(request_id.to_string(),search.clone());
     let index_key=services::key(app,workspace,"","index").await.unwrap_or(None).unwrap_or_default();
+    let index_provider=serde_json::from_str::<(String,String)>(&index_key).map(|v| v.0).unwrap_or_else(|_| "未連線".into());
     let key=services::chat(app,workspace,conversation_id).await?;
     if *SERVICE_REVISION.lock().map_err(|_|"無法驗證連線版本")?!=revision{return Err("連線已變更，請重試。".into())}
     let router=key.provider=="openrouter";
@@ -271,9 +272,8 @@ pub(super) async fn run_chat_stream(
         if *cancellation.borrow() {
             return Err("聊天請求已取消。".into());
         }
-        if ask_search && !router && tavily_configured && conversation["web_enabled"]==1 { return Err("目前對話連線無法逐次確認搜尋，請關閉對話搜尋或改選支援工具的連線。".into()); }
         let web_enabled = conversation["web_enabled"] == 1 && !ask_search && tavily_configured;
-        let mut catalog = if router{cached_model(app, model,&key.account)}else{Some(json!({"supportsTools":false,"pricing":{}}))};
+        let mut catalog = if router{cached_model(app, model,&key.account)}else{Some(json!({"supportsTools":direct_tools(direct_model(model)?),"pricing":{}}))};
         if router && catalog.is_none() && (web_enabled || (ask_search && tavily_configured)) {
             use tauri::Manager;
             let cache = app.state::<ModelCatalogCache>();
@@ -294,7 +294,7 @@ pub(super) async fn run_chat_stream(
         if web_enabled && support.is_none() {
             return Err("模型工具支援未知，請重新載入模型目錄。".into());
         }
-        messages[0]["content"] = json!(format!("{} 對話使用 {}，索引連線可用={}，搜尋服務={}。搜尋結果僅為摘要。",identity(conversation, model, support, tavily_configured),key.provider,!index_key.is_empty(),search_provider));
+        messages[0]["content"] = json!(format!("{} 對話使用 {}，索引服務={}，搜尋服務={}。搜尋結果僅為摘要。管理連線僅能引導至設定 → 供應商憑證 → AI 服務與帳號，請勿索取密鑰。未提供工具時請說明手動操作，未收到成功結果不得宣稱完成。",identity(conversation, model, support, tavily_configured),key.provider,index_provider,search_provider));
         let (web_text, web_sources_found) = tokio::select! {
             biased;
             _ = cancellation.changed() => return Err("聊天請求已取消。".into()),
@@ -362,6 +362,7 @@ pub(super) async fn run_chat_stream(
         }
         messages.extend(bounded_prompt);
         ChatContinuation {
+            chat_provider: key.provider.clone(),
             service_binding, ask_search,
             finish_after_move: false,
             conversation_id: conversation_id.to_string(),
@@ -539,7 +540,7 @@ pub(super) async fn stream_provider_round(
     }
     let direct=chat.provider!="openrouter";
     let url=if direct{
-        request_body=responses_request(model,messages)?;
+        request_body=responses_request(model,messages,tools)?;
         "https://api.openai.com/v1/responses".to_owned()
     }else{format!("{OPENROUTER_URL}/chat/completions")};
     let response = client
@@ -602,16 +603,42 @@ pub(super) async fn stream_provider_round(
 fn direct_model(model:&str)->Result<&str,String>{
  model.strip_prefix("openai/").filter(|s|s.starts_with("gpt-")||s.starts_with("o3")||s.starts_with("o4")).ok_or("請選擇此帳號可用的 OpenAI 對話模型".into())
 }
-fn responses_request(model:&str,messages:&[Value])->Result<Value,String>{
+pub(super) fn direct_tools(id: &str) -> bool {
+    ["gpt-4.1", "gpt-4o", "gpt-5", "o3", "o4-mini"].iter()
+        .any(|prefix| id.strip_prefix(prefix).is_some_and(|suffix| suffix.is_empty() || suffix.starts_with(['-', '.'])))
+        && !["search", "audio", "realtime", "transcribe", "image", "deep-research", "chat-latest"].iter().any(|kind| id.contains(kind))
+}
+
+pub(super) fn responses_request(model:&str,messages:&[Value],tools:&[Value])->Result<Value,String>{
  let mut input=Vec::new();
  for item in messages{
+ if item["role"] == "assistant" {
+     if let Some(output) = item["response_output"].as_array() {
+         input.extend(output.iter().cloned());
+         continue;
+     }
+ }
+ if item["role"] == "tool" {
+     input.push(json!({"type":"function_call_output","call_id":item["tool_call_id"],"output":item["content"]}));
+     continue;
+ }
  let role=match item["role"].as_str(){
  Some("system")=>"developer",Some("user")=>"user",Some("assistant")=>"assistant",_=>return Err("目前對話包含此連線無法處理的工具訊息".into())
  };
  let content=item["content"].as_str().ok_or("此連線目前僅支援文字對話")?;
  input.push(json!({"role":role,"content":content}));
  }
- Ok(json!({"model":direct_model(model)?,"store":false,"stream":true,"input":input}))
+ let mut body=json!({"model":direct_model(model)?,"store":false,"stream":true,"input":input});
+ if !tools.is_empty() {
+     body["include"]=json!(["reasoning.encrypted_content"]);
+     body["tools"]=Value::Array(tools.iter().map(|tool| {
+         let mut f=tool["function"].clone();
+         f["type"]=json!("function");
+         f["strict"]=json!(false);
+         f
+     }).collect());
+ }
+ Ok(body)
 }
 fn response_event(line:&str,stream:&mut ProviderStream,channel:&Channel<String>)->Result<(),String>{
  let Some(body)=line.strip_prefix("data:") else{return Ok(())};
@@ -622,6 +649,7 @@ fn response_event(line:&str,stream:&mut ProviderStream,channel:&Channel<String>)
  process_provider_line(&format!("data: {delta}"),stream,channel)?;
  }
  Some("response.completed")=>{
+ completed_calls(&event["response"]["output"],stream)?;
  let usage=&event["response"]["usage"];
  stream.usage=provider_usage(&json!({"prompt_tokens":usage["input_tokens"],"completion_tokens":usage["output_tokens"],"prompt_tokens_details":usage["input_tokens_details"]}));
  stream.done=true;
@@ -633,9 +661,44 @@ fn response_event(line:&str,stream:&mut ProviderStream,channel:&Channel<String>)
 }
 #[test]
 fn direct_payload_is_stateless(){
- let data=responses_request("openai/gpt-test",&[json!({"role":"system","content":"guide"})]).unwrap();
+ let data=responses_request("openai/gpt-test",&[json!({"role":"system","content":"guide"})],&[]).unwrap();
  assert_eq!(data["store"],false);
  assert_eq!(data["input"][0]["role"],"developer");
- assert!(responses_request("other/gpt-test",&[]).is_err());
+ assert!(responses_request("other/gpt-test",&[],&[]).is_err());
  assert!(data.get("tools").is_none());
+}
+
+pub(super) fn completed_calls(output: &Value, stream: &mut ProviderStream) -> Result<(), String> {
+    let invalid = "OpenAI 工具回覆格式無效";
+    for (i, item) in output.as_array().ok_or(invalid)?.iter().enumerate() {
+        if item["type"] != "function_call" { continue; }
+        let field = |k: &str| item[k].as_str().filter(|s| !s.is_empty()).map(str::to_owned).ok_or(invalid);
+        let id = field("call_id")?;
+        if stream.tool_calls.values().any(|c| c.id == id) || item["status"].as_str().is_some_and(|s| s != "completed") {
+            return Err(invalid.into());
+        }
+        stream.tool_calls.insert(i, ProviderToolCall { id, name: field("name")?, arguments: field("arguments")? });
+    }
+    if !stream.tool_calls.is_empty() { stream.response_output = Some(output.clone()); }
+    Ok(())
+}
+
+#[test]
+fn direct_tools_replay_completed_items_and_decision() {
+    let call=json!({"type":"function_call","call_id":"c","name":"edit_note","arguments":"{}"});
+    let output=json!([{"type":"reasoning","encrypted_content":"mock"},call]);
+    let mut stream=ProviderStream::default();
+    completed_calls(&output,&mut stream).unwrap();
+    assert_eq!(stream.tool_calls[&1].id,"c");
+    let body=responses_request("openai/gpt-5",&[
+        json!({"role":"assistant","response_output":stream.response_output}),
+        json!({"role":"tool","tool_call_id":"c","content":"denied"})
+    ], &[json!({"function":{"name":"edit_note"}})]).unwrap();
+    assert_eq!(body["tools"][0]["name"],"edit_note");
+    assert_eq!(body["input"][0],output[0]);
+    assert_eq!(body["input"][2],json!({"type":"function_call_output","call_id":"c","output":"denied"}));
+    assert!(completed_calls(&json!([call,call]),&mut ProviderStream::default()).is_err());
+    assert!(!direct_tools("gpt-4o-search-preview"));
+    assert!(!direct_tools("gpt-50"));
+    assert!(direct_tools("gpt-5.1-mini"));
 }

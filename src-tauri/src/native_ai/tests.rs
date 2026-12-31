@@ -882,14 +882,8 @@ async fn agent_note_review_round_trip() {
             round += 1;
             let mut result = ProviderStream::default();
             if round == 1 {
-                result.tool_calls.insert(
-                    0,
-                    ProviderToolCall {
-                        id: "list".into(),
-                        name: "list_workspace_notes".into(),
-                        arguments: json!({"workspaceId":home}).to_string(),
-                    },
-                );
+                completed_calls(&json!([{"type":"function_call","call_id":"list",
+                    "name":"list_workspace_notes","arguments":json!({"workspaceId":home}).to_string()}]), &mut result).unwrap();
             } else if round == 2 {
                 assert_eq!(state.messages.last().unwrap()["content"], "A.md V1");
                 let args = if name == "manual_sync" {
@@ -906,14 +900,10 @@ async fn agent_note_review_round_trip() {
                     json!({"sourceWorkspaceId":home,"targetWorkspaceId":dest,"noteIds":[note],"notePaths":["A.md"],
                         "expectedVersions":[1],"mode":if anchored {"move"} else {"copy"},"expectedConflicts":[]})
                 };
-                result.tool_calls.insert(
-                    0,
-                    ProviderToolCall {
-                        id: "write".into(),
-                        name: name.into(),
-                        arguments: args.to_string(),
-                    },
-                );
+                let request = responses_request("openai/gpt-5", &state.messages, &state.tools).unwrap();
+                assert_eq!(request["input"].as_array().unwrap().last().unwrap()["call_id"], "list");
+                completed_calls(&json!([{"type":"function_call","call_id":"write",
+                    "name":name,"arguments":args.to_string()}]), &mut result).unwrap();
             } else {
                 let content = state.messages.last().unwrap()["content"].as_str().unwrap();
                 assert!(

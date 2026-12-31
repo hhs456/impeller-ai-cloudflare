@@ -394,7 +394,9 @@ pub(crate) async fn chat(app: &AppHandle, w: &str, c: &str) -> Result<Chat, Stri
     let id = selected(app, w, c, "chat")?;
     let provider = service(app, &id)?;
     let raw = if provider == "chatgpt" {
-        vault::read(app.clone(), id.clone()).await?
+        let _guard = credentials::MUTATION.try_lock().map_err(|_| "帳號更新中，請稍後重試")?;
+        let raw = vault::read(app.clone(), id.clone()).await?.ok_or("請重新登入 ChatGPT")?;
+        Some(login::renew(app, &id, &raw).await?)
     } else {
         read_credential(app.clone(), id.clone()).await?
     }

@@ -217,12 +217,12 @@ pub(super) fn apply_tool_result(
             } else {
                 &run.model
             };
-            let mut usage_event = store.record_chat_usage(
-                &run.conversation_id,
-                model,
-                result["usage"]["call_type"].as_str().unwrap_or("chat"),
-                &usage,
-            )?;
+            let kind = result["usage"]["call_type"].as_str().unwrap_or("chat");
+            let mut usage_event = if call.name == "propose_note_edit" {
+                store.record_provider_usage(Some(&run.conversation_id), model, "proposal", &usage, &run.chat_provider)?
+            } else {
+                store.record_chat_usage(&run.conversation_id, model, kind, &usage)?
+            };
             usage_event["message_id"] = json!(run.target_message_id);
             send_event(channel, &format!("event: usage\ndata: {usage_event}\n\n"))?;
             run.usages.push(usage);

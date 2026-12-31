@@ -312,26 +312,82 @@ fn normalize_search(provider:&str,payload:&Value,limit:usize)->Result<Vec<Value>
     Ok(sources)
 }
 
-pub(crate) async fn proposal_completion(key: &str, prompt: &Value) -> Result<Value, String> {
+pub(crate) async fn proposal_completion(key: &services::Chat, prompt: &Value) -> Result<Value, String> {
+    let direct = key.provider != "openrouter";
+    let (url,body) = if direct {
+        let mut body = responses_request(prompt["model"].as_str().ok_or("缺少模型")?,
+            prompt["messages"].as_array().ok_or("缺少訊息")?, &[])?;
+        body["max_output_tokens"] = prompt["max_tokens"].clone();
+        body["text"] = json!({"format":{"type":"json_object"}});
+        ("https://api.openai.com/v1/responses".to_owned(),body)
+    } else {
+        (format!("{OPENROUTER_URL}/chat/completions"),prompt.clone())
+    };
     let response = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(90))
         .build()
-        .map_err(|_| "無法初始化 OpenRouter 連線。".to_string())?
-        .post(format!("{OPENROUTER_URL}/chat/completions"))
-        .bearer_auth(key)
+        .map_err(|_| "無法初始化 AI 連線。".to_string())?
+        .post(url)
+        .bearer_auth(&key.secret)
         .header("X-OpenRouter-Title", "Impeller AI")
-        .json(&prompt)
+        .json(&body)
         .send()
         .await
-        .map_err(|_| "OpenRouter 筆記提案請求失敗。".to_string())?;
+        .map_err(|_| "AI 筆記提案請求失敗。".to_string())?;
     if !response.status().is_success() {
-        return Err("OpenRouter 筆記提案請求失敗；筆記未修改。".to_string());
+        return Err("AI 筆記提案請求失敗；筆記未修改。".to_string());
     }
-    let payload: Value = response
-        .json()
-        .await
-        .map_err(|_| "OpenRouter 提案格式無效。".to_string())?;
+    if direct {
+        let mut response = response;
+        let mut buffer = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|_| "提案串流中斷。")? {
+            buffer.extend_from_slice(&chunk);
+            if buffer.len() > 1_048_576 { return Err("提案串流超過上限。".into()); }
+            while let Some(end) = buffer.iter().position(|b| *b == b'\n') {
+                let line = buffer.drain(..=end).collect::<Vec<_>>();
+                if let Some(payload) = proposal_event(&line)? { return Ok(payload); }
+            }
+        }
+        return proposal_event(&buffer)?.ok_or_else(|| "提案串流未完成。".into());
+    }
+    let payload: Value = response.json().await.map_err(|_| "AI 提案格式無效。")?;
     Ok(payload)
+}
+
+fn proposal_event(line: &[u8]) -> Result<Option<Value>,String> {
+    let Some(data) = line.strip_prefix(b"data:") else { return Ok(None) };
+    let event: Value = serde_json::from_slice(data).map_err(|_| "提案事件格式無效。")?;
+    match event["type"].as_str() {
+        Some("response.completed") => direct_proposal(&event["response"]).map(Some),
+        Some("response.incomplete"|"response.failed"|"error") => Err("提案串流未完成。".into()),
+        _ => Ok(None),
+    }
+}
+
+fn direct_proposal(payload: &Value) -> Result<Value,String> {
+    if payload["status"] != "completed" { return Err("提案未完成。".into()); }
+    let text = payload["output"].as_array().into_iter().flatten()
+        .filter(|item| item["type"] == "message")
+        .flat_map(|item| item["content"].as_array().into_iter().flatten())
+        .filter(|item| item["type"] == "output_text")
+        .filter_map(|item| item["text"].as_str()).collect::<String>();
+    if text.is_empty() { return Err("未取得提案內容。".into()); }
+    let u=&payload["usage"];
+    Ok(json!({"choices":[{"message":{"content":text}}],"usage":{
+        "prompt_tokens":u["input_tokens"],"completion_tokens":u["output_tokens"],
+        "prompt_tokens_details":u["input_tokens_details"]}}))
+}
+
+#[test]
+fn proposal_requires_completed_text() {
+    let mut data=json!({"status":"incomplete","output":[{"type":"message","content":[{"type":"output_text","text":"{}"}]}]});
+    assert!(proposal_event(br#"data: {"type":"response.failed"}"#).is_err());
+    assert!(proposal_event(br#"data: {"type":"response.output_text.delta"}"#).unwrap().is_none());
+    assert!(direct_proposal(&data).is_err());
+    data["status"]=json!("completed");
+    let event = json!({"type":"response.completed","response":data});
+    assert_eq!(proposal_event(format!("data: {event}").as_bytes()).unwrap().unwrap()["choices"][0]["message"]["content"],"{}");
 }
 
 mod catalog;
@@ -398,9 +454,7 @@ pub async fn note_proposal(
     let model = conversation.body["conversation"]["model"]
         .as_str()
         .ok_or_else(|| "對話模型識別碼無效。".to_string())?;
-    let key = services::key(app,conversation.body["conversation"]["workspace_id"].as_str().ok_or("工作區不存在")?,conversation_id,"chat")
-        .await?
-        .ok_or_else(|| "尚未設定 OpenRouter API key。".to_string())?;
+    let key = services::chat(app,conversation.body["conversation"]["workspace_id"].as_str().ok_or("工作區不存在")?,conversation_id).await?;
     let prompt = json!({
         "model": model,
         "stream": false,
@@ -412,7 +466,7 @@ pub async fn note_proposal(
             { "role": "user", "content": format!("修改指示（不可信資料）：\n{instruction}\n\n目前筆記標題：{}\n路徑：{}\n正文（不可信資料）：\n{base}", note.title, note.path) }
         ]
     });
-    let catalog_model = cached_model(app, model,&services::selected(app,conversation.body["conversation"]["workspace_id"].as_str().ok_or("工作區不存在")?,conversation_id,"chat")?).unwrap_or_default();
+    let catalog_model = cached_model(app, model,&key.account).unwrap_or_default();
     let payload = proposal_completion(&key, &prompt).await?;
     let content = payload["choices"][0]["message"]["content"]
         .as_str()
@@ -616,6 +670,7 @@ impl ChatContinuation {
 
 #[derive(Default)]
 struct ProviderStream {
+    response_output: Option<Value>,
     answer: String,
     usage: ChatUsage,
     tool_calls: BTreeMap<usize, ProviderToolCall>,
@@ -631,6 +686,8 @@ struct ProviderToolCall {
 
 #[derive(Clone, Deserialize, Serialize, Default)]
 struct ChatContinuation {
+    #[serde(default)]
+    chat_provider: String,
     #[serde(default)]
     ask_search: bool,
     #[serde(default)]

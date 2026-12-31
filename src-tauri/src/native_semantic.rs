@@ -211,7 +211,13 @@ fn settings(db: &Connection) -> rusqlite::Result<Settings> {
 const CURRENT_VECTOR: &str = "c.note_id = n.id AND c.workspace_id = n.workspace_id
     AND c.revision_id = n.revision_id AND c.note_version = n.version
     AND c.provider = ?2 AND c.model_id = ?3 AND c.dimensions = ?4 AND c.chunker_version = ?5
-    AND length(c.vector) = ?4 * 4";
+    AND length(c.vector) = ?4 * 4
+    AND EXISTS (SELECT 1 FROM note_embedding_chunks first_chunk
+        WHERE first_chunk.note_id=c.note_id AND first_chunk.workspace_id=c.workspace_id
+        AND first_chunk.provider=c.provider AND first_chunk.model_id=c.model_id
+        AND first_chunk.revision_id=c.revision_id AND first_chunk.note_version=c.note_version
+        AND first_chunk.chunker_version=c.chunker_version AND first_chunk.dimensions=c.dimensions
+        AND first_chunk.chunk_index=0 AND length(first_chunk.vector)=?4*4)";
 
 fn coverage(db: &Connection, workspace: &str, s: &Settings) -> rusqlite::Result<(i64, i64)> {
     db.query_row(&format!("SELECT count(*), coalesce(sum(EXISTS(SELECT 1 FROM note_embedding_chunks c WHERE {CURRENT_VECTOR})), 0)
@@ -345,10 +351,10 @@ async fn index_next(store:&LocalStore, workspace:&str, provider:&impl EmbeddingP
 async fn index_selected(
     store: &LocalStore, workspace: &str, provider: &impl EmbeddingProvider, target:Option<IndexTarget>,
 ) -> Result<Value,String> {
-    index_one(store,workspace,provider,target,None,false).await
+    index_one(store,workspace,provider,target,None,false,None).await
 }
 
-async fn index_one(store:&LocalStore,workspace:&str,provider:&impl EmbeddingProvider,target:Option<IndexTarget>,expected:Option<(&str,&str)>,force:bool)->Result<Value,String>{
+async fn index_one(store:&LocalStore,workspace:&str,provider:&impl EmbeddingProvider,target:Option<IndexTarget>,expected:Option<(&str,&str)>,force:bool,batch:Option<&str>)->Result<Value,String>{
     let _flight = store
         .semantic_index
         .try_lock()
@@ -443,6 +449,11 @@ async fn index_one(store:&LocalStore,workspace:&str,provider:&impl EmbeddingProv
     }
     let vectors: Vec<Vec<u8>> = chunks.iter().map(|text| previous[text].iter().flat_map(|v| v.to_le_bytes()).collect()).collect();
     write_chunks(&tx, &note, &s, &chunks, &vectors).map_err(db_error)?;
+    if let Some(batch) = batch {
+        tx.execute("INSERT OR REPLACE INTO semantic_rebuild(batch,note_id,chunk_id)
+            SELECT ?1,?2,id FROM note_embedding_chunks WHERE note_id=?2 AND provider=?3 AND model_id=?4 AND chunk_index=0",
+            params![batch,note.id,s.provider,s.model]).map_err(db_error)?;
+    }
     tx.commit().map_err(db_error)?;
     status(&db, workspace, &s).map_err(db_error)
 }
@@ -1113,8 +1124,16 @@ mod tests {
         let model=settings_request(&store,&workspace,None).body["model"].as_str().unwrap().to_string();
         assert_eq!(selection::test_count(&store,&workspace,args(false)),0);
         assert_eq!(selection::test_count(&store,&workspace,args(true)),1);
-        assert!(index_one(&store,&workspace,&provider,target(1),Some((&model,"wrong")),true).await.is_err());
-        index_one(&store,&workspace,&provider,target(1),Some((&model,&rev)),true).await.unwrap();
+        assert!(index_one(&store,&workspace,&provider,target(1),Some((&model,"wrong")),true,None).await.is_err());
+        let resume = || selection::remaining(&store.connection.lock().unwrap(), "batch", id).unwrap();
+        assert!(resume());
+        index_one(&store,&workspace,&provider,target(1),Some((&model,&rev)),true,Some("batch")).await.unwrap();
+        assert!(!resume());
+        store.connection.lock().unwrap().execute("UPDATE note_embedding_chunks SET chunk_index=99 WHERE note_id=?",[id]).unwrap();
+        assert!(resume());
+        assert_eq!(selection::test_count(&store,&workspace,args(false)),1);
+        store.connection.lock().unwrap().execute("UPDATE note_embedding_chunks SET chunk_index=0 WHERE note_id=?",[id]).unwrap();
+        assert!(selection::remaining(&store.connection.lock().unwrap(), "another", id).unwrap());
         assert_eq!(provider.calls.borrow().len(),2);
         assert_eq!(store.connection.lock().unwrap().query_row("SELECT DISTINCT note_id FROM note_embedding_chunks",[],|r|r.get::<_,String>(0)).unwrap(),*id);
     }

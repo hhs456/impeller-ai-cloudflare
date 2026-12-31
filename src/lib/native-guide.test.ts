@@ -123,3 +123,17 @@ it("初始化分塊清理僅提供雙平台操作指引", () => {
     expect(op?.Android).toContain("再次於原生視窗確認");
   }
 });
+
+it("兩平台的 ChatGPT 帳號管理只能引導，筆記寫入依本輪工具與授權", () => {
+  const op = nativeGuide("ChatGPT", state).operations.find(row => row.id === "settings.credentials");
+  expect(op?.mode).toBe("僅能引導");
+  for (const steps of [op?.Windows, op?.Android]) {
+    expect(steps).toContain("AI 服務與帳號");
+    expect(steps).toContain("重新登入");
+    expect(steps).toContain("方案內搜尋未開放");
+    expect(steps).toContain("請勿在對話提供密鑰");
+  }
+  expect(mode("files.move")).toBe("需確認後執行");
+  expect(mode("files.move", { availableTools: [] })).toBe("目前不可用");
+  expect(mode("files.move", { denied: ["notes"] })).toBe("目前不可用");
+});

@@ -90,13 +90,13 @@ export function AiServices({ app }: { app: AppController }) {
       {provider === "openrouter" && <Button disabled={!name.trim()} onClick={() => void run("login", { id, provider, name })}>使用 OpenRouter 登入</Button>}
       {provider === "chatgpt" && <>
         <Button disabled={!name.trim()} onClick={() => void run("login", {id, provider, name})}>使用 ChatGPT 登入</Button>
-        <small>需另行授權方案用量，授權到期請重新登入。目前僅支援文字對話，不提供工具或跟隨搜尋。可另選獨立搜尋連線。</small>
+        <small>需另行授權方案用量，取得更新授權後會在使用前自動續期，失效時請重新登入。相容模型可使用工具，方案內搜尋未開放。可另選獨立搜尋連線。</small>
       </>}
       {provider !== "chatgpt" && <div className="service-row">
         <input type="password" aria-label="API Key" autoComplete="off" value={key} placeholder="API Key" onChange={e => setKey(e.target.value)} />
         <Button disabled={!key.trim() || !name.trim()} onClick={() => { void run("save", { id, provider, name, key }); setKey(""); }}>測試並儲存 API Key</Button>
       </div>}
-      <small>{provider === "chatgpt" ? "" : provider === "openai" ? "OpenAI API 另行計費，與 ChatGPT 方案無關。對話目前僅支援文字。" : provider === "openrouter" ? "登入時請在瀏覽器確認額度上限。更新連線會替換本機憑證。" : "測試會送出一次搜尋，可能消耗額度。"}</small>
+      <small>{provider === "chatgpt" ? "" : provider === "openai" ? "OpenAI API 另行計費，與 ChatGPT 方案無關。相容模型可使用工具。" : provider === "openrouter" ? "登入時請在瀏覽器確認額度上限。更新連線會替換本機憑證。" : "測試會送出一次搜尋，可能消耗額度。"}</small>
       <h3>功能連線</h3>
       <label>適用範圍<select value={scope} onChange={e => setScope(e.target.value)}>
         <option value="">裝置預設</option>
@@ -159,6 +159,6 @@ export function ActiveServices({ workspace, conversation, refresh }: { workspace
     對話 {chat.name} · 索引 {index.name} · 搜尋設定 {web.name}
     {chat.provider === "chatgpt" && <> · 使用 ChatGPT 方案 <button type="button" onClick={() => void invoke("open_web_url", { url: "https://chatgpt.com/settings/usage" })}>管理用量</button></>}
     {chat.provider === "openai" && " · OpenAI API 另行計費"}
-    {["openai","chatgpt"].includes(chat.provider ?? "") && " · 僅文字，無代辦工具"}
+    {["openai","chatgpt"].includes(chat.provider ?? "") && " · 工具依模型支援，寫入需確認"}
   </small>;
 }

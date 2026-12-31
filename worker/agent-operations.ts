@@ -243,7 +243,7 @@ export const AGENT_OPERATION_CATALOG: AgentOperation[] = [
     intent: "管理 OpenRouter／Tavily API Key。原生版可登入 OpenRouter 或 ChatGPT、新增 OpenAI API 或 Brave、多帳號、分別指定對話、索引與搜尋連線", target: "使用者在設定頁選擇的供應商與憑證欄位",
     preconditions: "憑證是秘密資料；Agent 不讀取、不輸入、不測試、不刪除。", scope: "只由使用者直接操作憑證 UI。",
     result: "Agent 只提供導航說明，不宣稱憑證已變更。",
-    desktop: "AI 設定 → 供應商憑證。原生版在「AI 服務與帳號」輸入連線名稱，選擇使用 OpenRouter 登入或測試並儲存 API Key，再選擇適用範圍及功能。解除連線後請另至供應商撤銷金鑰。", android: "AI 設定 → 供應商憑證。原生版在「AI 服務與帳號」輸入連線名稱，選擇使用 OpenRouter 登入或測試並儲存 API Key，再選擇適用範圍及功能。解除連線後請另至供應商撤銷金鑰。"
+    desktop: "AI 設定 → 供應商憑證。原生版在「AI 服務與帳號」輸入連線名稱，選擇使用 OpenRouter 或 ChatGPT 登入或測試並儲存 API Key，再選擇適用範圍及功能。解除連線後請另至供應商撤銷金鑰。", android: "AI 設定 → 供應商憑證。原生版在「AI 服務與帳號」輸入連線名稱，選擇使用 OpenRouter 或 ChatGPT 登入或測試並儲存 API Key，再選擇適用範圍及功能。解除連線後請另至供應商撤銷金鑰。"
   },
   {
     id: "files.import", area: "匯入／匯出", action: "匯入 ZIP", mode: "confirm", status: "available", toolName: "import_notes",

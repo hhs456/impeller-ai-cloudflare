@@ -119,11 +119,12 @@ pub(super) async fn drive_agent(
             return Ok(true);
         }
         let calls = round.tool_calls.into_values().collect::<Vec<_>>();
-        let assistant_call = json!({
+        let mut assistant_call = json!({
             "role": "assistant",
             "content": if round.answer.is_empty() { Value::Null } else { json!(round.answer) },
             "tool_calls": calls.iter().map(provider_tool_json).collect::<Vec<_>>()
         });
+        if let Some(output) = round.response_output { assistant_call["response_output"] = output; }
         run.messages.push(assistant_call);
         let stop = if run.tools_stopped {
             Some((

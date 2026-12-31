@@ -33,10 +33,10 @@ const entries = [
   ["messages.inspect", "複製、推理、工具紀錄、用量與費用", "對話", "展開回答的推理或工具紀錄，歷史回答僅能讀取已保存的推理。等待生成結束後，按「重新產生」新增回答版本，用回答旁的箭頭切換版本。「編輯」或「回退」須先確認，會刪除該問題的舊回答與後續訊息，已發生的用量仍保留。訊息下方可複製原文、查看用量，底部顯示合計。未提供用量時無法確定實際費用。"],
   ["messages.approve", "本輪授權、確認與拒絕操作", "對話", "核對範圍後選允許本輪使用或本輪拒絕。寫入另展開檢視完整變更與影響，按確認並執行或拒絕操作。逾時需重新提出。"],
   ["chat.export", "匯出對話或移動對話", "對話", "對話操作 → 匯出 Markdown、匯出 JSON（原始資料）或移至其他工作區。先等待生成結束。Windows 和 Android 匯出時選擇儲存位置，取消不會存檔。移動前核對目標工作區，固定對話會連同筆記移動，先移除不相容的來源。"],
-  ["settings.vectors", "建立向量索引與暫停接續", "頂欄", "設定 → 索引管理，選工作區與模型，啟用語意搜尋後按開始建立，可暫停、接續建立或重試並接續。開關和模型跨工作區共用，會向 OpenRouter 傳送文字，可能收費。", "build_semantic_index"],
+  ["settings.vectors", "建立向量索引與暫停接續", "頂欄", "設定 → 索引管理，選工作區與模型，啟用語意搜尋後按開始建立，可暫停、接續建立或重試並接續。開關和模型跨工作區共用，會向指定索引服務傳送文字，可能收費。檔案中強制重建中斷時，重選同一批未變更的筆記及原連線與模型，再次確認才會接續。", "build_semantic_index"],
   ["history.clean", "釘選版本與清理歷程", "編輯", "筆記操作 → 修改歷程 → 預覽 → 釘選版本或取消釘選。單篇可預覽清理。工作區整理在設定 → 索引管理 → 筆記歷史版本 → 統計容量並預覽。永久移除前先備份。"],
   ["sync.vectors", "同步語意向量", "頂欄", "設定 → 同步 → 勾選同步語意向量 → 儲存同步設定，之後手動上傳或下載。服務端可讀取，取消勾選不刪除已上傳快取。"],
-  ["settings.index", "重建索引、語意向量模型與歷史保留", "頂欄", "設定 → 索引管理 → 選工作區。重建本機索引可離線。啟用語意搜尋前先設定 OpenRouter，核對模型與費用。筆記歷史版本區調整保留策略前先備份。"],
+  ["settings.index", "重建索引、語意向量模型與歷史保留", "頂欄", "設定 → 索引管理 → 選工作區。重建本機索引可離線。啟用語意搜尋前先設定索引連線，核對模型與費用。筆記歷史版本區調整保留策略前先備份。"],
   ["settings.files", "附件大小與引用限制", "頂欄", "設定 → 檔案與引用，檢查上限再儲存，超限請縮小檔案。"],
   ["settings.models", "模型目錄、預設模型、工具開關與生成偏好", "頂欄", "設定 → 模型與預設，搜尋模型、調整新對話預設。生成偏好可調整回答參數與指示，儲存後核對。目錄失敗請檢查網路。"],
   ["data.backup", "備份全部資料", "頂欄", "頭像 → 備份全部資料，選擇安全位置儲存。取消或空間不足時重新備份，請另行保存憑證。"],
@@ -56,7 +56,7 @@ const local: AgentOperation[] = entries.map(([id, action, area, steps, toolName]
   id, area, action, toolName, intent: action, target: area, mode: toolName ? (isNativeWriteTool(toolName) ? "confirm" : "agent") : "ui-guide",
   status: toolName ? "available" : "excluded", scope: "本機", result: steps,
   preconditions: toolName === "manual_sync" ? "使用者核准後，AI 只開啟手動視窗。勾選主站時先比對下載再連續分批上傳，仍須手動按開始並確認。"
-    : toolName === "build_semantic_index" ? "需筆記授權、啟用語意搜尋與 OpenRouter 憑證。逐次核對工作區、路徑、模型和費用。一次最多 500 篇，只補缺少的向量。"
+    : toolName === "build_semantic_index" ? "需筆記授權、啟用語意搜尋與有效索引連線。逐次核對工作區、路徑、模型和費用。一次最多 500 篇，只補缺少的向量。"
     : toolName === "manage_folder" || toolName === "batch_move_notes"
     ? "限目前工作區，需筆記授權，逐次核對預覽並確認。最多 20 篇，資料夾最多 50 個明確目錄。"
     : ["history.list", "history.read", "settings.status", "notes.keyword", "notes.tag", "notes.outline", "notes.section"].includes(id)
@@ -72,7 +72,7 @@ const requirements: Record<string, string> = {
   "notes.list-workspace": "僅目前工作區，需筆記授權，最多 100 篇摘要。",
   "workspaces.list": "每頁最多 50 筆，依 nextCursor 續讀，未讀完須說明清單不完整。",
   "conversations.list": "需指定工作區，最多 100 筆摘要。",
-  "chat.send": "先在設定 → 供應商憑證設定 OpenRouter，確認模型及網路。",
+  "chat.send": "先在設定 → 供應商憑證指定對話連線，確認模型及網路。",
   "files.export": "需筆記授權，收到下載提示後由使用者儲存。",
   "files.import": "先從匯入 ZIP 預覽交接，逾時重新選檔，確認路徑與衝突。",
   "files.preview-import": "先從匯入 ZIP 建立有效交接，不讀取檔案正文。"
@@ -87,7 +87,7 @@ const controls: Record<string, [string, string]> = {
   "conversations.rename": ["對話", "對話操作 → 重新命名對話。錨定對話只能編輯副標題。"],
   "conversations.anchor-subtitle": ["對話", "對話操作 → 編輯筆記對話副標題。"],
   "conversations.delete": ["對話", "對話操作 → 刪除對話，先匯出再確認。"],
-  "settings.credentials": ["頂欄", "設定 → 供應商憑證 → AI 服務與帳號。輸入連線名稱，使用 OpenRouter 登入、使用 ChatGPT 登入或自行測試並儲存 API Key。ChatGPT 需另行授權方案額度，與 OpenAI API 分開計費。兩者目前只支援文字對話，沒有代辦工具。Brave 和 Tavily 測試會消耗搜尋額度。選擇裝置、工作區或目前對話，再選功能連線。對話與索引獨立，搜尋可跟隨、指定或關閉。管理可改名或更新授權。解除後另至供應商撤銷。只能引導，請勿在對話提供密鑰。"],
+  "settings.credentials": ["頂欄", "設定 → 供應商憑證 → AI 服務與帳號。輸入連線名稱，使用 OpenRouter 登入、使用 ChatGPT 登入或自行測試並儲存 API Key。ChatGPT 需另行授權方案額度，與 OpenAI API 分開計費。相容模型可使用工具，筆記寫入需逐次確認。ChatGPT 取得更新授權後會自動續期，舊連線請重新登入。方案內搜尋未開放，可另選 Brave 或 Tavily。Brave 和 Tavily 測試會消耗搜尋額度。選擇裝置、工作區或目前對話，再選功能連線。對話與索引獨立，搜尋可跟隨、指定或關閉。管理可改名或更新授權。解除後另至供應商撤銷。帳號管理只能引導，請勿在對話提供密鑰。"],
   "preferences.update": ["頂欄", "設定 → 模型與預設或生成偏好 → 儲存偏好，既有對話另行調整。"],
   "files.export": ["檔案", "筆記 → 匯出筆記或匯出聊天，在 Windows 或 Android 的系統儲存視窗選位置，看到已儲存才算完成。"],
   "files.import": ["檔案", "筆記 → 匯入 ZIP → 選檔，核對預覽及衝突，預設略過。附件不會隨筆記匯入。"]

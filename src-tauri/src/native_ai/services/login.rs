@@ -1,4 +1,4 @@
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use reqwest::Url;
 use sha2::{Digest, Sha256};
 use std::{
@@ -115,29 +115,23 @@ pub(super) async fn authorize(window: tauri::WebviewWindow) -> Result<String, St
 }
 #[test]
 fn callback_is_bound_to_attempt() {
-    assert!(
-        callback(
-            "GET /callback?state=x&error=access_denied&code=bad HTTP/1.1",
-            "x"
-        )
-        .is_none()
-    );
-    assert!(
-        callback(
-            "GET /callback?state=x&code=ok&client_id=a&client_id=b HTTP/1.1",
-            "x"
-        )
-        .is_none()
-    );
-    assert!(
-        verify(
-            "invalid.jwt.signature",
-            &serde_json::json!({}),
-            "client",
-            "nonce"
-        )
-        .is_none()
-    );
+    assert!(callback(
+        "GET /callback?state=x&error=access_denied&code=bad HTTP/1.1",
+        "x"
+    )
+    .is_none());
+    assert!(callback(
+        "GET /callback?state=x&code=ok&client_id=a&client_id=b HTTP/1.1",
+        "x"
+    )
+    .is_none());
+    assert!(verify(
+        "invalid.jwt.signature",
+        &serde_json::json!({}),
+        "client",
+        "nonce"
+    )
+    .is_none());
     let line = "GET /callback?state=one&code=a%2Bb HTTP/1.1";
     assert_eq!(callback(line, "one").map(|v| v.0).as_deref(), Some("a+b"));
     assert!(callback(line, "two").is_none());
@@ -145,7 +139,7 @@ fn callback_is_bound_to_attempt() {
 }
 
 fn verify(token: &str, keys: &serde_json::Value, client: &str, nonce: &str) -> Option<String> {
-    use aws_lc_rs::signature::{RSA_PKCS1_2048_8192_SHA256, RsaPublicKeyComponents};
+    use aws_lc_rs::signature::{RsaPublicKeyComponents, RSA_PKCS1_2048_8192_SHA256};
     let (signed, sig) = token.rsplit_once('.')?;
     let (head, claims) = signed.split_once('.')?;
     let decode = |s: &str| URL_SAFE_NO_PAD.decode(s).ok();
@@ -302,5 +296,108 @@ pub(super) async fn plan(
         .as_str()
         .filter(|s| !s.is_empty())
         .ok_or(DENIED)?;
-    Ok(serde_json::json!({"client":client,"sub":sub,"access":access}).to_string())
+    let mut session = serde_json::json!({"client":client,"sub":sub,"access":access});
+    update_session(&mut session, &data, now())?;
+    Ok(session.to_string())
+}
+
+use serde_json::Value;
+const EXPIRED: &str = "無法更新方案授權，請在 AI 服務與帳號重新登入 ChatGPT。";
+
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn update_session(session: &mut Value, data: &Value, time: u64) -> Result<(), String> {
+    if let Some(scope) = data["scope"].as_str() {
+        if !scope
+            .split_whitespace()
+            .any(|v| v == "chatgpt.tokens.use.direct")
+        {
+            return Err(EXPIRED.into());
+        }
+    }
+    let access = data["access_token"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or(EXPIRED)?;
+    session["access"] = Value::from(access);
+    if let Some(token) = data["refresh_token"].as_str().filter(|s| !s.is_empty()) {
+        session["refresh"] = Value::from(token);
+    }
+    session["expires"] = Value::from(time.saturating_add(data["expires_in"].as_u64().unwrap_or(0)));
+    Ok(())
+}
+
+pub(super) async fn renew(
+    app: &tauri::AppHandle,
+    account: &str,
+    raw: &str,
+) -> Result<String, String> {
+    let mut session: Value = serde_json::from_str(raw).map_err(|_| EXPIRED)?;
+    let Some(refresh) = session["refresh"].as_str() else {
+        return Ok(raw.into());
+    };
+    if session["expires"].as_u64().unwrap_or_default() > now() + 90 {
+        return Ok(raw.into());
+    }
+    let form = Url::parse_with_params(
+        "https://auth.openai.com/",
+        &[
+            ("client_id", session["client"].as_str().ok_or(EXPIRED)?),
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh),
+            ("resource", "https://api.openai.com/v1"),
+        ],
+    )
+    .map_err(|_| EXPIRED)?;
+    let data = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(20))
+        .build()
+        .map_err(|_| EXPIRED)?
+        .post("https://auth.openai.com/api/accounts/oauth/token")
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .body(form.query().ok_or(EXPIRED)?.to_owned())
+        .send()
+        .await
+        .and_then(|r| r.error_for_status())
+        .map_err(|_| EXPIRED)?
+        .json::<Value>()
+        .await
+        .map_err(|_| EXPIRED)?;
+    update_session(&mut session, &data, now())?;
+    let next = session.to_string();
+    if next.len() > 32768 {
+        return Err(EXPIRED.into());
+    }
+    let (handle, slot, value) = (app.clone(), account.to_owned(), next.clone());
+    if !tauri::async_runtime::spawn_blocking(move || super::vault::replace(&handle, &slot, &value))
+        .await
+        .map_err(|_| EXPIRED)?
+    {
+        return Err(EXPIRED.into());
+    }
+    Ok(next)
+}
+
+#[test]
+fn refresh_rotation_and_scope() {
+    use serde_json::json;
+    let mut v = json!({"client":"a","refresh":"old"});
+    update_session(&mut v, &json!({"access_token":"new","expires_in":600}), 10).unwrap();
+    assert_eq!(v["expires"], 610);
+    assert_eq!(v["refresh"], "old");
+    update_session(
+        &mut v,
+        &json!({"access_token":"two","refresh_token":"next"}),
+        20,
+    )
+    .unwrap();
+    assert_eq!(v["refresh"], "next");
+    assert!(update_session(&mut v, &json!({"access_token":"bad","scope":"openid"}), 30).is_err());
+    assert_eq!(v["access"], "two");
 }

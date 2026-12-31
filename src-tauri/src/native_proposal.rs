@@ -183,9 +183,7 @@ pub(crate) async fn request(
     let cid=d.conversation.as_deref().unwrap_or("");
     let index_key=native_ai::services::key(app,workspace,"","index").await?;
     let search=native_ai::services::selected(app,workspace,cid,"search")?;
-    let key = native_ai::services::key(app,workspace,cid,"chat")
-        .await?
-        .ok_or("尚未設定 OpenRouter API key。")?;
+    let key = native_ai::services::chat(app,workspace,cid).await?;
     let catalog = native_ai::model_catalog_request(app, cache,workspace,cid).await;
     if catalog.status != 200 {
         return Ok(catalog);
@@ -196,6 +194,7 @@ pub(crate) async fn request(
     let Some(limit) = model
         .and_then(|m| m["contextLength"].as_u64())
         .filter(|v| *v > 0)
+        .or_else(|| (model.is_some() && key.provider != "openrouter").then_some(16000))
     else {
         return Ok(failure(422, "模型目錄未提供可驗證的上下文上限。"));
     };
@@ -261,7 +260,7 @@ pub(crate) async fn request(
     };
     let payload = native_ai::proposal_completion(&key, &prompt).await?;
     let usage = native_ai::proposal_usage(&payload, &prompt, &model.unwrap()["pricing"]);
-    finish(store, &d, conversation, ctx, web, &payload, usage)
+    finish(store, &d, conversation, ctx, web, &payload, usage, &key.provider)
 }
 
 fn finish(
@@ -272,12 +271,14 @@ fn finish(
     web: Vec<Value>,
     payload: &Value,
     call_usage: ChatUsage,
+    provider: &str,
 ) -> Result<ApiReply, String> {
-    let usage = store.record_chat_usage(
-        conversation["id"].as_str().ok_or("缺少對話識別碼。")?,
+    let usage = store.record_provider_usage(
+        Some(conversation["id"].as_str().ok_or("缺少對話識別碼。")?),
         &d.model,
         "proposal",
         &call_usage,
+        provider,
     )?;
     if store
         .connection
@@ -440,7 +441,7 @@ mod tests {
             d.context(&store, &p).await.unwrap(),
             vec![],
             &mock,
-            native_ai::proposal_usage(&mock, &json!({}), &Value::Null),
+            native_ai::proposal_usage(&mock, &json!({}), &Value::Null), "openrouter",
         )
         .unwrap();
         assert_eq!(result.status, 200);
@@ -475,7 +476,7 @@ mod tests {
                 ctx,
                 vec![],
                 &mock,
-                native_ai::proposal_usage(&mock, &json!({}), &Value::Null)
+                native_ai::proposal_usage(&mock, &json!({}), &Value::Null), "openrouter"
             )
             .unwrap()
             .status,
