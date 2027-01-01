@@ -1,6 +1,6 @@
-# Impeller AI
+# Impeller Pages
 
-Impeller AI 是 Hanson（TinkerPump）開發的本機優先 Markdown 筆記與 AI 對話工作區。Windows 與 Android 版將資料保存在裝置上的 SQLite 和檔案中。離線也能編輯、整理與搜尋筆記，使用 AI 或雲端同步時才需要對應的服務。
+Impeller Pages 是 Hanson（TinkerPump）開發的本機優先 Markdown 筆記與 AI 對話工作區。Windows 與 Android 版將資料保存在裝置上的 SQLite 和檔案中。離線也能編輯、整理與搜尋筆記，使用 AI 或雲端同步時才需要對應的服務。
 
 [下載預發布版](https://github.com/hhs456/impeller-ai-cloudflare/releases) · [操作指南](USER_GUIDE.md) · [架構](docs/architecture/index.md) · [MIT 授權](LICENSE) · [Ko-fi 支持開發](https://ko-fi.com/tinkerpump)
 

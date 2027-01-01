@@ -1,6 +1,6 @@
 {
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
-  "productName": "Impeller AI",
+  "productName": "Impeller Pages",
   "version": "0.4.6",
   "identifier": "com.impellerai.localfirst",
   "build": {
@@ -12,7 +12,7 @@
   "app": {
     "windows": [
       {
-        "title": "Impeller AI",
+        "title": "Impeller Pages",
         "width": 1280,
         "height": 800,
         "resizable": true,

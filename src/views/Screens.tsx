@@ -46,7 +46,7 @@ export function AuthScreen({ message }: { message?: string }) {
         <h1>無法確認 Cloudflare Access 工作階段</h1>
         <p>{message ?? "此瀏覽器可能需要重新驗證。按下方按鈕可手動前往 Access 登入；完成驗證後會返回目前頁面。"}</p>
         <Button variant="primary" size="lg" onClick={restartAccessSession}>重新登入 Cloudflare Access</Button>
-        <small className="auth-foot">Impeller AI · Private workspace · Single identity per mailbox</small>
+        <small className="auth-foot">Impeller Pages · Private workspace · Single identity per mailbox</small>
       </div>
     </main>
   );

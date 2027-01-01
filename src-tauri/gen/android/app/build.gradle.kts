@@ -14,12 +14,15 @@ val tauriProperties = Properties().apply {
     }
 }
 
+val storeIdentity = providers.environmentVariable("IMPELLER_ANDROID_STORE").orNull == "1"
+
 android {
     compileSdk = 37
     namespace = "com.impellerai.localfirst"
     defaultConfig {
         manifestPlaceholders["usesCleartextTraffic"] = "false"
-        applicationId = "com.impellerai.localfirst"
+        // Keep the Kotlin/JNI namespace stable across distribution channels.
+        applicationId = if (storeIdentity) "com.tinkerpump.impellerpages" else "com.impellerai.localfirst"
         minSdk = 24
         targetSdk = 37
         versionCode = tauriProperties.getProperty("tauri.android.versionCode", "1").toInt()

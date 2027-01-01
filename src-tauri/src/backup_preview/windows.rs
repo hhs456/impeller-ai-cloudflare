@@ -9,7 +9,7 @@ pub(super) fn confirm(owner: usize, message: String) -> Result<bool, &'static st
         MessageBoxW(
             owner as _,
             text.as_ptr(),
-            windows_sys::w!("Impeller AI — 確認操作"),
+            windows_sys::w!("Impeller Pages — 確認操作"),
             MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2,
         )
     } {
@@ -25,8 +25,8 @@ pub(super) fn notify_exit(owner: usize) {
     unsafe {
         MessageBoxW(
             owner as _,
-            windows_sys::w!("已還原全部工作區，並保留還原前的本機回復點。\n按「確定」結束程式，再從開始功能表或捷徑重新開啟 Impeller AI。重新開啟後會保持離線。"),
-            windows_sys::w!("Impeller AI 還原完成"),
+            windows_sys::w!("已還原全部工作區，並保留還原前的本機回復點。\n按「確定」結束程式，再從開始功能表或捷徑重新開啟 Impeller Pages。重新開啟後會保持離線。"),
+            windows_sys::w!("Impeller Pages 還原完成"),
             MB_OK | MB_ICONINFORMATION,
         );
     }

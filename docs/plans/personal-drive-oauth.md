@@ -47,4 +47,14 @@ $env:IMPELLER_GOOGLE_DESKTOP_SECRET = '<桌面 client_secret>'
 3. 手動上傳合成筆記、聊天、附件，再從空白裝置單選下載，比對內容與歷史。分別測取消、錯帳號、錯碼、撤銷、斷線、雙寫、回應遺失及重啟。確認兩站完整再測主備切換。維護站建立基準與壓縮副本後，核對空白裝置還原及舊端追趕。
 4. 移除連線會保留防回滾紀錄與雲端物件。另到 [Microsoft 授權管理](https://account.live.com/consent/Manage) 或 [Google 第三方連線](https://myaccount.google.com/connections) 撤銷授權，可能影響其他裝置。
 
-Windows 打包優先使用完整的 ID 與 SECRET 環境變數。未設定時，從 IMPELLER_GOOGLE_DESKTOP_JSON 指定檔案或專案上兩層的 ImpellerAI-Secrets/google-desktop.json 讀取。預設檔案不存在時維持停用。只套用 Windows Tauri 打包。
+Windows 打包優先使用完整的 ID 與 SECRET 環境變數。未設定時，從 IMPELLER_GOOGLE_DESKTOP_JSON 指定檔案或專案上兩層的 ImpellerAI-Secrets/google-desktop-pages.json 讀取。預設檔案不存在時維持停用，不自動改用舊專案。需要回復時可明確指定舊檔 google-desktop.json 後重新打包。只套用 Windows Tauri 打包。
+
+## Windows 從 Impeller AI 轉至 Impeller Pages
+
+使用預設 google-desktop-pages.json 的 Windows 打包會帶入 project_id。舊設定覆寫和 Android 不套用此桌面遷移分支。改變建置來源前須核對專案，勿任意替換 JSON。舊版與新版配對資料庫內同一端點的 marker 相符時，視為由舊目錄移入。只有能證明沿用舊配對的站點或已有新版配對的站點，才採用按專案分開的 drive-sites-<摘要>.sqlite 與本機同步端點。雲端檔案名稱沿用原協定，供 Android 辨識。舊站和新站不合併進度。
+
+1. 先備份 Windows 最新資料到應用程式外，保留舊資料目錄、舊連線與舊雲端空間。若舊資料目錄已移除而無法核對，請勿刪除本機配對紀錄。
+2. 在「同步設定」選「新增連線」，選 Google Drive，填不同的連線名稱和原資料集 ID。確認只有此 Windows 負責新站初始化，再勾選「僅首台裝置可勾選，找不到資料集時建立」，登入並儲存。若回報原標記、衝突或舊配對不可見，停止並保留完整錯誤訊息。
+3. 確認授權的帳號及新站正確後，在「手動上傳」只勾選新站，核對原生確認內容。完成後才讓另一台空白裝置配對並下載。不要用已有資料的裝置首次下載，也不要先移除或切換主站。
+
+僅以合成資料驗證。尚未驗證實際 Google 專案跨裝置配對與傳輸。

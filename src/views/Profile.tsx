@@ -191,10 +191,10 @@ export function About({ close }: { close: () => void }) {
     setError("");
     void invoke("open_web_url", { url }).catch(() => setError("無法開啟系統瀏覽器。"));
   }
-  return <Dialog title="關於 Impeller AI" onClose={close}>
+  return <Dialog title="關於 Impeller Pages" onClose={close}>
     <div className="profile-card about-card">
       <LogoMark size={60} />
-      <h2>Impeller AI</h2>
+      <h2>Impeller Pages</h2>
       <p>Version {version}</p>
       <p>Designed &amp; developed by Hanson · TinkerPump</p>
       <Button variant="ghost" onClick={() => open("https://github.com/hhs456/impeller-ai-cloudflare")}>GitHub <ExternalLink size={14} /></Button>

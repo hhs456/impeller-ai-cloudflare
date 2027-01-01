@@ -2,6 +2,6 @@ export function openRouterAttributionHeaders(referer?: string): Record<string, s
   const normalizedReferer = referer?.trim();
   return {
     ...(normalizedReferer ? { "HTTP-Referer": normalizedReferer } : {}),
-    "X-OpenRouter-Title": "Impeller AI"
+    "X-OpenRouter-Title": "Impeller Pages"
   };
 }

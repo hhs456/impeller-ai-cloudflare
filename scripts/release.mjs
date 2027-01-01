@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { openSync, closeSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join, resolve } from "node:path";
-import { check, files, notesFor, plan, read, scan, sha, verifyApk } from "./release-core.mjs";
+import { check, files, notesFor, plan, read, scan, sha, verifyApk, verifyApkMetadata } from "./release-core.mjs";
 
 process.chdir(join(import.meta.dirname, ".."));
 const repo = "hhs456/impeller-ai-cloudflare";
@@ -44,8 +44,9 @@ const align = join(tools,"zipalign.exe");
 const aapt = join(tools,"aapt.exe");
 const out = "src-tauri/target/releases";
 
-function androidEnv() {
-  for (const file of [java,jar,keystore,align,aapt,join(bin,"libclang.dll"),join(bin,"aarch64-linux-android24-clang.cmd")])
+function androidEnv(signed = false) {
+  check(env.IMPELLER_ANDROID_STORE !== "1", "現有 APK 流程僅供測試簽章，不可使用正式套件名稱");
+  for (const file of [java,jar,...(signed ? [] : [keystore]),align,aapt,join(bin,"libclang.dll"),join(bin,"aarch64-linux-android24-clang.cmd")])
     check(existsSync(file),"缺少 Android 工具或原測試金鑰：" + basename(file));
   const cc = join(bin,"aarch64-linux-android24-clang.cmd");
   const pathKey = Object.keys(env).find(k => k.toLowerCase() === "path");
@@ -58,7 +59,7 @@ function androidEnv() {
   });
 }
 
-function verify(path, target, code) {
+function verify(path, target, code, signed = false) {
   if (path.endsWith(".exe")) {
     const version = get("powershell.exe","-NoProfile","-NonInteractive","-Command",
       "(Get-Item -LiteralPath '" + resolve(path).replaceAll("'","''") + "').VersionInfo.ProductVersion");
@@ -69,19 +70,19 @@ function verify(path, target, code) {
   const entries = get(aapt,"list",path).split(/\r?\n/);
   check(entries.includes("lib/arm64-v8a/libonnxruntime.so"),"缺少 Android ONNX Runtime");
   check(entries.includes("lib/arm64-v8a/libimpeller_ai_lib.so"),"缺少 Android 原生程式庫");
-  verifyApk(get(aapt,"dump","badging",path),get(java,"-jar",jar,"verify","--print-certs",path),target,code);
+  verifyApk(get(aapt,"dump","badging",path),get(java,"-jar",jar,"verify","--print-certs",path),target,code,signed);
 }
 
-function build(mode, {target,newCode}) {
+function build(mode, {target,newCode}, signed = false) {
   mkdirSync(out,{recursive:true});
   const dir = mkdtempSync(join(out,target+"-"));
   console.log("產物目錄",dir);
-  const prefix = join(dir,"Impeller-AI_"+target);
+  const prefix = join(dir,"ImpellerPages_"+target);
   const assets = [];
   if (mode !== "android") {
     const start = Date.now();
     logged(join(dir,"windows.log"),process.execPath,cli,"build","--ci","--bundles","nsis");
-    const src = "src-tauri/target/release/bundle/nsis/Impeller AI_"+target+"_x64-setup.exe";
+    const src = "src-tauri/target/release/bundle/nsis/Impeller Pages_"+target+"_x64-setup.exe";
     check(statSync(src).mtimeMs >= start,"拒絕使用舊安裝檔");
     const exe = prefix+"_x64-setup.exe";
     copyFileSync(src,exe);
@@ -89,18 +90,23 @@ function build(mode, {target,newCode}) {
     assets.push(exe);
   }
   if (mode !== "windows") {
-    androidEnv();
+    androidEnv(signed);
+    if (signed) env.IMPELLER_ANDROID_STORE = "1";
     const start = Date.now();
     logged(join(dir,"android.log"),process.execPath,cli,"android","build","--ci","--apk","--target","aarch64");
     const src = "src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release-unsigned.apk";
     check(statSync(src).mtimeMs >= start,"拒絕使用舊 APK");
-    const apk = prefix+"_arm64-test.apk";
+    const apk = prefix+(signed ? "_arm64-signed.apk" : "_arm64-test.apk");
     const aligned = join(dir,"aligned-unsigned.apk");
     run(align,"-P","16","4",src,aligned);
-    // Android SDK default debug keystore only. Never generate or replace a key.
-    run(java,"-jar",jar,"sign","--ks",keystore,"--ks-key-alias","androiddebugkey",
-      "--ks-pass","pass:android","--key-pass","pass:android","--v4-signing-enabled","false","--out",apk,aligned);
-    verify(apk,target,newCode);
+    verifyApkMetadata(get(aapt,"dump","badging",aligned),target,newCode,signed);
+    if (signed) {
+      run("powershell.exe","-NoProfile","-NonInteractive","-File","scripts/sign-android.ps1",java,jar,aligned,apk);
+    } else {
+      run(java,"-jar",jar,"sign","--ks",keystore,"--ks-key-alias","androiddebugkey",
+        "--ks-pass","pass:android","--key-pass","pass:android","--v4-signing-enabled","false","--out",apk,aligned);
+    }
+    verify(apk,target,newCode,signed);
     assets.push(apk);
   }
   const hashes = join(dir,"SHA256SUMS.txt");
@@ -152,8 +158,13 @@ function release(mode, version, sources, stable) {
   const dirty = inspect(base,notes);
   console.log(base,"→",tag,"Android",change.code,"→",change.newCode,
     "\n說明",notes,"\nWindows x64、Android arm64、SHA256SUMS.txt → GitHub",stable ? "正式版" : "預發布版");
+  if (mode === "dry") androidEnv(true);
+  for (const ext of ["p12","dpapi"]) {
+    check(existsSync(resolve(import.meta.dirname,"../../../ImpellerAI-Secrets/android-signing/app-signing."+ext)), "缺少正式 Android 簽章檔案");
+  }
+  const oauth = desktopOAuth(env);
+  check(oauth.IMPELLER_GOOGLE_DESKTOP_ID && oauth.IMPELLER_DRIVE_PROJECT, "請確認 Pages 桌面 Google OAuth 專案設定");
   if (mode === "dry") {
-    androidEnv();
     console.log("待整理檔案",dirty,"個。僅檢查本機計畫，未改版、建置、連線或發布。");
     return;
   }
@@ -171,7 +182,7 @@ function release(mode, version, sources, stable) {
     logged(join(logs,"release.log"),process.execPath,"--test","scripts/release.test.mjs");
     logged(join(logs,"vitest.log"),process.execPath,"node_modules/vitest/vitest.mjs","run");
     logged(join(logs,"rust.log"),"cargo","test","--locked","--offline","--manifest-path","src-tauri/Cargo.toml","--lib","--","--test-threads=1");
-    built = build("all",change);
+    built = build("all",change,true);
     copyFileSync(notes,join(built.dir,"notes.md"));
     check(files.every(f=>read(f)===change.output[f]) && read(notes)===body && git("rev-parse","HEAD")===head,
       "建置期間版本、說明或 HEAD 已變更");
@@ -195,7 +206,7 @@ function release(mode, version, sources, stable) {
   const verifiedNotes = join(dir,"notes.md");
   check(read(verifiedNotes)===body,"說明檔內容已變更");
   gh("release","create",tag,...assets,"--verify-tag","--draft",...(stable ? [] : ["--prerelease"]),
-    "--title","Impeller AI "+tag,"--notes-file",verifiedNotes);
+    "--title","Impeller Pages "+tag,"--notes-file",verifiedNotes);
   const downloaded=mkdtempSync(join(dir,"verified-"));
   gh("release","download",tag,"--dir",downloaded);
   for (const file of assets) check(sha(file)===sha(join(downloaded,basename(file))),"GitHub 資產雜湊不符，保留草稿");
@@ -209,25 +220,27 @@ function release(mode, version, sources, stable) {
 }
 
 function main([mode,version,...extra]) {
+  const signed = (["all","android"].includes(mode) && version==="--signed") ||
+    (mode==="check" && extra.length===1 && extra[0]==="--signed");
   const stable = ["dry","publish"].includes(mode) && extra.length === 1 && extra[0] === "--stable";
-  check(stable || !extra.length,"多餘的參數");
+  check(stable || (signed && mode==="check") || !extra.length,"多餘的參數");
   const sources = Object.fromEntries(files.map(f=>[f,read(f)]));
   if (mode==="dry" || mode==="publish") return release(mode,version,sources,stable);
-  check((!version || mode==="check") && ["windows","android","all","check"].includes(mode),"未知的打包指令");
+  check((!version || signed || mode==="check") && ["windows","android","all","check"].includes(mode),"未知的打包指令");
   const change = plan(sources);
   if (mode==="check") {
-    androidEnv();
+    androidEnv(signed);
     const folder = version ?? change.version;
     check(folder === change.version || (folder.startsWith(change.version+"-") && /^[0-9.]+-[a-zA-Z0-9]+$/.test(folder)), "請指定目前版本的產物目錄名稱");
-    const prefix = join(out,folder,"Impeller-AI_"+change.version);
-    for (const suffix of ["_x64-setup.exe","_arm64-test.apk"]) {
+    const prefix = join(out,folder,"ImpellerPages_"+change.version);
+    for (const suffix of ["_x64-setup.exe",signed ? "_arm64-signed.apk" : "_arm64-test.apk"]) {
       const path = prefix+suffix;
-      verify(path,change.target,change.code);
+      verify(path,change.target,change.code,signed);
       console.log("核對通過",basename(path),sha(path));
     }
     return;
   }
-  build(mode,change);
+  build(mode,change,signed);
 }
 
 try { main(process.argv.slice(2)); }

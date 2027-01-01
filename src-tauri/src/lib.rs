@@ -61,6 +61,8 @@ pub fn run() {
         .plugin(tauri_plugin_keyring_store::init())
         .setup(|app| {
             let data_dir: PathBuf = app.path().app_data_dir()?;
+            #[cfg(windows)]
+            database_owner::identity::prepare(&data_dir, &app.path().app_local_data_dir()?)?;
             fs::create_dir_all(&data_dir)?;
             let Some(store) = database_owner::open(&data_dir)? else {
                 app.handle().exit(0);

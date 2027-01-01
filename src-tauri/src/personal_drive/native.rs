@@ -39,16 +39,33 @@ pub(crate) fn personal(origin: &str) -> bool {
             && k.bytes().all(|b| b.is_ascii_hexdigit())
     })
 }
-fn database(app: &tauri::AppHandle) -> Native<Connection> {
-    let db = Connection::open(
-        app.path()
-            .app_data_dir()
-            .map_err(|_| "storage")?
-            .join("drive-sites.sqlite"),
-    )
-    .map_err(|_| "storage")?;
+#[cfg(windows)]
+#[path = "project.rs"]
+mod project;
+
+fn database(app: &tauri::AppHandle, origin: &str) -> Native<Connection> {
+    let dir = app.path().app_data_dir().map_err(|_| "storage")?;
+    #[cfg(windows)]
+    if origin.starts_with("google:") {
+        if let Some(project) = option_env!("IMPELLER_DRIVE_PROJECT").filter(|p| !p.is_empty()) {
+            return project::existing(&dir, project, origin);
+        }
+    }
+    let _ = origin;
+    open_database(&dir.join("drive-sites.sqlite"))
+}
+
+fn open_database(path: &std::path::Path) -> Native<Connection> {
+    let db = Connection::open(path).map_err(|_| "storage")?;
     db.execute_batch("CREATE TABLE IF NOT EXISTS drive_accounts(endpoint TEXT PRIMARY KEY,account TEXT NOT NULL,marker TEXT)").map_err(|_|"storage")?;
     Ok(db)
+}
+fn local_endpoint(service: &str, site: &str, db: &Connection) -> Native<String> {
+    if service == "google" && db.table_exists(None, "google_project").map_err(|_| "storage")? {
+        let scope: String = db.query_row("SELECT scope FROM google_project", [], |r| r.get(0)).map_err(|_| "storage")?;
+        return Ok(format!("google:{:x}", Sha256::digest(format!("{scope}:{site}"))));
+    }
+    Ok(format!("{service}:{site}"))
 }
 fn account_for(db: &Connection, origin: &str) -> Native<String> {
     db.query_row(
@@ -63,7 +80,7 @@ pub(crate) fn forget(app: tauri::AppHandle, c: &SyncSettings) -> Native<()> {
     if cfg!(target_os = "android") && c.origin.starts_with("google:") {
         return Ok(());
     }
-    let account = account_for(&database(&app)?, &c.origin)?;
+    let account = account_for(&database(&app, &c.origin)?, &c.origin)?;
     let (b, id) = registration(c.origin.split(':').next().unwrap())?;
     app.forget(&key(b, id, &account, &c.dataset).map_err(|_| "keyCleanup")?)
         .map_err(|_| "keyCleanup")
@@ -76,7 +93,7 @@ pub(crate) fn resume_site(
     if !personal(&c.origin) {
         return Ok(None);
     }
-    let db = database(app)?;
+    let db = database(app, &c.origin)?;
     let account = account_for(&db, &c.origin)?;
     let service = c.origin.split(':').next().unwrap();
     let (b, id) = registration(service)?;
@@ -95,11 +112,8 @@ pub(crate) fn resume_site(
             app,
         )?
     };
-    if format!(
-        "{service}:{}",
-        site_id(b, &t, &c.dataset).map_err(|_| "drive")?
-    ) != c.origin
-    {
+    let site = site_id(b, &t, &c.dataset).map_err(|_| "drive")?;
+    if local_endpoint(service, &site, &db)? != c.origin {
         return Err("scope");
     }
     progress
@@ -135,7 +149,7 @@ fn pairing(
         (Some(old), Some(s)) if old != s => return Err("pair"),
         (Some(old), _) => old,
         (None, Some(s)) => s.into(),
-        (None, None) => reserve().map_err(|_| "drive")?,
+        (None, None) => reserve().map_err(|_| "driveReserve")?,
     };
     if !valid_id(&marker) {
         return Err("pair");
@@ -148,6 +162,33 @@ fn pairing(
     if !db.query_row("SELECT EXISTS(SELECT 1 FROM drive_accounts WHERE endpoint=? AND account=? AND marker=?)",rusqlite::params![endpoint,account,marker],|r|r.get::<_,bool>(0)).map_err(|_|"storage")?{return Err("pair")}
     Ok(marker)
 }
+fn check_missing_root(db: &Connection, site: &str, create: bool, code: &str) -> Native<()> {
+    // No pin table is normal before the very first pairing.
+    if db.table_exists(None, "drive_pin").map_err(|_| "storage")?
+        && db.query_row("SELECT EXISTS(SELECT 1 FROM drive_pin WHERE site=?)", [site], |r| r.get::<_, bool>(0))
+            .map_err(|_| "storage")?
+    {
+        return Err("driveRootMissing");
+    }
+    if !create || !code.is_empty() {
+        return Err("pair");
+    }
+    Ok(())
+}
+
+#[test]
+fn sync_drive_missing_root_never_recreates_known_site() {
+    let db = Connection::open_in_memory().unwrap();
+    assert_eq!(check_missing_root(&db, "old", false, ""), Err("pair"));
+    assert!(check_missing_root(&db, "first", true, "").is_ok());
+    db.execute_batch("CREATE TABLE drive_pin(site TEXT PRIMARY KEY); INSERT INTO drive_pin VALUES('old');").unwrap();
+    for create in [false, true] {
+        assert_eq!(check_missing_root(&db, "old", create, ""), Err("driveRootMissing"));
+    }
+    assert!(check_missing_root(&db, "other", true, "").is_ok());
+    assert_eq!(check_missing_root(&db, "other", true, "code"), Err("pair"));
+}
+
 pub(crate) async fn login(
     window: tauri::WebviewWindow,
     service: String,
@@ -164,7 +205,7 @@ pub(crate) async fn login(
         Some(browser(window, b, id).await?)
     };
     tauri::async_runtime::spawn_blocking(move || {
-        let db = database(&app)?;
+        let db = database(&app, prior.as_deref().unwrap_or(""))?;
         let expected = prior.as_deref().map(|s| account_for(&db, s)).transpose()?;
         let pending = PendingVault(&app, Mutex::new(None));
         let t = if let Some((request, callback)) = browser_login {
@@ -178,19 +219,29 @@ pub(crate) async fn login(
         } else {
             platform_session(&app, expected.as_deref())?
         };
-        let endpoint = format!("{service}:{}", site_id(b, &t, &ds).map_err(|_| "drive")?);
+        let site = site_id(b, &t, &ds).map_err(|_| "drive")?;
+        #[cfg(windows)]
+        let db = match option_env!("IMPELLER_DRIVE_PROJECT").filter(|p| !p.is_empty()) {
+            Some(project) if b == Backend::Google && prior.is_none() => {
+                project::select(&app.path().app_data_dir().map_err(|_| "storage")?, project, &site, db)?
+            }
+            _ => db,
+        };
+        let endpoint = local_endpoint(&service, &site, &db)?;
         if prior.as_ref().is_some_and(|s| s != &endpoint) {
             return Err("scope");
         }
         let mut marker = None;
         if b == Backend::Google {
-            let label = format!("root-{}", site_id(b, &t, &ds).map_err(|_| "drive")?);
-            let found = api::discover(&t, &label).map_err(|_| "drive")?;
+            let label = format!("root-{site}");
+            let found = api::discover(&t, &label).map_err(|_| "driveDiscovery")?;
+            #[cfg(windows)]
+            project::reject_old_root(&db, &site, found.as_deref())?;
             if !code.is_empty() && found.as_ref().is_some_and(|v| v != &code) {
                 return Err("pair");
             }
-            if found.is_none() && (!create || !code.is_empty()) {
-                return Err("pair");
+            if found.is_none() {
+                check_missing_root(&db, &site, create, &code)?;
             }
             marker = Some(pairing(
                 &db,
@@ -214,7 +265,7 @@ pub(crate) async fn login(
                 Continuity::open(db).map_err(|_| "storage")?,
             )
             .map_err(|_| "drive")?;
-        d.head(&ds).map_err(|_| "drive")?;
+        d.head(&ds).map_err(|_| "driveHistory")?;
         if let Some((key, value)) = pending.1.into_inner().map_err(|_| "driveVaultWrite")? {
             app.save(&key, &value).map_err(|_| "driveVaultWrite")?;
         }

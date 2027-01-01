@@ -473,7 +473,7 @@ pub(crate) async fn connect_drive(
         })
         .transpose()?;
     let action = if create {
-        "允許在查無資料時建立。請確定只有此裝置負責首次建立。"
+        "允許在目前授權的空間查無資料時建立。更換 Google Cloud 專案後可能會建立獨立的新站，不會合併舊站。請先備份，僅由一台裝置建立。筆記須另行手動上傳。"
     } else {
         "僅連接已有資料集。"
     };

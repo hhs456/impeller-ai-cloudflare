@@ -132,8 +132,8 @@ export function useBackupRestore(confirm: Confirm, app: AppController, dialogOpe
     }
     if (result === "unknown" || result === "restart") {
       setRestoreMessage(result === "restart"
-        ? "已還原。請完全退出並重新開啟 Impeller AI。"
-        : "無法確認還原結果，已暫停操作。請完全退出並重新開啟 Impeller AI，核對本機資料。");
+        ? "已還原。請完全退出並重新開啟 Impeller Pages。"
+        : "無法確認還原結果，已暫停操作。請完全退出並重新開啟 Impeller Pages，核對本機資料。");
       return;
     }
     setPreview(null);

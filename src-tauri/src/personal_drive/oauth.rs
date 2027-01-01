@@ -33,7 +33,7 @@ impl Login {
             || if android {
                 backend != Backend::OneDrive
                     || redirect.scheme() != "msauth"
-                    || redirect.host_str() != Some("com.impellerai.localfirst")
+                    || !matches!(redirect.host_str(), Some("com.impellerai.localfirst" | "com.tinkerpump.impellerpages"))
                     || redirect.path().len() < 2
             } else {
                 redirect.scheme() != "http"

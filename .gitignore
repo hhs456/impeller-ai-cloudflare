@@ -6,3 +6,9 @@ dist-public/
 coverage/
 *.tsbuildinfo
 *.code-workspace
+
+# Android signing material
+*.p12
+*.jks
+*.keystore
+*.dpapi

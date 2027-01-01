@@ -1,7 +1,7 @@
 [package]
 name = "impeller-ai"
 version = "0.4.6"
-description = "Impeller AI local-first application"
+description = "Impeller Pages local-first application"
 edition = "2024"
 rust-version = "1.92"
 

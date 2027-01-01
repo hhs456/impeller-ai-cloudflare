@@ -25,7 +25,7 @@ class MainActivity : TauriActivity() {
 
   override fun onNewIntent(intent: android.content.Intent) {
     if (intent.data?.scheme == "msauth") {
-      BackupPlugin.receiveDrive(intent.data)
+      BackupPlugin.receiveDrive(intent.data, packageName)
       return
     }
     super.onNewIntent(intent)

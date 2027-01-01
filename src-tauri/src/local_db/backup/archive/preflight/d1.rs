@@ -27,7 +27,7 @@ pub fn run_d1_import(input: impl Read, apply: bool) -> Result<()> {
         return Err("invalid staging snapshot".into());
     }
     let dir = PathBuf::from(std::env::var_os("APPDATA").ok_or("missing Windows profile")?)
-        .join("com.impellerai.localfirst");
+        .join("com.tinkerpump.impellerpages");
     if !dir.join("impeller.sqlite").is_file() {
         return Err("no existing Windows database".into());
     }

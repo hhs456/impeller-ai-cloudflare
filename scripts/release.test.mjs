@@ -34,3 +34,12 @@ test("blocks stale APK metadata and an unrelated certificate",()=>{
   assert.throws(()=>verifyApk(info,"", "1.10.0",8),/APK/);
   assert.throws(()=>verifyApk(info,"Signer #1 certificate SHA-256 digest: deadbeef","1.10.0",9),/簽章/);
 });
+
+test("production package and signing certificate must match the requested channel",()=>{
+  const info="package: name='com.tinkerpump.impellerpages' versionCode='9' versionName='1.10.0'\nnative-code: 'arm64-v8a'";
+  const cert="Signer #1 certificate SHA-256 digest: 7ba25e2213577238dc78b14417ca735099494b9fa487ecb7076cea2cc9d78df8";
+  verifyApk(info,cert,"1.10.0",9,true);
+  assert.throws(()=>verifyApk(info,cert,"1.10.0",9));
+  assert.throws(()=>verifyApk(info.replace("com.tinkerpump.impellerpages","com.impellerai.localfirst"),cert,"1.10.0",9,true));
+  assert.throws(()=>verifyApk(info,cert.replace("7ba2","0000"),"1.10.0",9,true));
+});

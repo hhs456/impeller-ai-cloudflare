@@ -47,14 +47,14 @@ export function Topbar({ app, backup }: { app: AppController; backup: ReturnType
 
   return (
     <header className="topbar">
-      <a className="brand" href="/" aria-label="Impeller AI 首頁" onClick={(event) => {
+      <a className="brand" href="/" aria-label="Impeller Pages 首頁" onClick={(event) => {
         if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
         event.preventDefault();
         if (app.settingsOpen && !app.workspaceId) void app.closeSettings();
         else void app.switchWorkspace("");
       }}>
         <LogoMark size={28} />
-        <span className="brand-name">Impeller AI</span>
+        <span className="brand-name">Impeller Pages</span>
       </a>
 
       <div className="topbar-space">
@@ -183,7 +183,7 @@ export function Topbar({ app, backup }: { app: AppController; backup: ReturnType
             >
               {app.theme === "dark" ? "切換為淺色主題" : "切換為深色主題"}
             </MenuItem>
-            {isNative && <MenuItem icon={<Info size={15} />} onClick={() => { close(); setPanel("about"); }}>關於 Impeller AI</MenuItem>}
+            {isNative && <MenuItem icon={<Info size={15} />} onClick={() => { close(); setPanel("about"); }}>關於 Impeller Pages</MenuItem>}
           </>}
         </Menu>
         {panel === "about" && <About close={() => setPanel(undefined)} />}

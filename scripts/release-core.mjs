@@ -66,11 +66,15 @@ export function notesFor(text, code) {
   return text;
 }
 
-export function verifyApk(badging, cert, target, code) {
-  check(badging.includes("package: name='com.impellerai.localfirst' versionCode='" + code + "' versionName='" + target + "'")
+export function verifyApkMetadata(badging, target, code, signed = false) {
+  const id = signed ? "com.tinkerpump.impellerpages" : "com.impellerai.localfirst";
+  check(badging.includes("package: name='" + id + "' versionCode='" + code + "' versionName='" + target + "'")
     && /^native-code: 'arm64-v8a'\s*$/m.test(badging), "APK 版本、應用 ID 或 ABI 不符");
-  // Public certificate fingerprint from the verified v0.3.2 test APK.
+}
+export function verifyApk(badging, cert, target, code, signed = false) {
+  verifyApkMetadata(badging, target, code, signed);
+  const expected = signed ? "7ba25e2213577238dc78b14417ca735099494b9fa487ecb7076cea2cc9d78df8" : "8bee89f143b794a6d8bf535968dc3c5bddd290ecf84b5314aa958ebb2fbf992c";
   const ids = [...cert.matchAll(/Signer #\d+ certificate SHA-256 digest: ([a-f0-9]+)/gi)];
-  check(ids.length === 1 && ids[0][1].toLowerCase() === "8bee89f143b794a6d8bf535968dc3c5bddd290ecf84b5314aa958ebb2fbf992c",
-    "APK 與原測試簽章不符");
+  check(ids.length === 1 && ids[0][1].toLowerCase() === expected,
+    "APK 與指定通路簽章不符");
 }

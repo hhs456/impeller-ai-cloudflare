@@ -1,3 +1,5 @@
+#[cfg(windows)]
+pub(crate) mod identity;
 use crate::local_db::LocalStore;
 use std::{
     fs::{File, OpenOptions, TryLockError},

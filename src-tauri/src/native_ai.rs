@@ -26,7 +26,7 @@ pub(crate) fn attribution(provider: &str) -> reqwest::header::HeaderMap {
     let mut headers = HeaderMap::new();
     if provider == "openrouter" {
         headers.insert("http-referer", HeaderValue::from_static("https://impeller-ai.tinkerpump.workers.dev"));
-        headers.insert("x-openrouter-title", HeaderValue::from_static("Impeller AI"));
+        headers.insert("x-openrouter-title", HeaderValue::from_static("Impeller Pages"));
     }
     headers
 }
@@ -35,7 +35,7 @@ pub(crate) fn attribution(provider: &str) -> reqwest::header::HeaderMap {
 fn attribution_only_for_openrouter() {
     let headers = attribution("openrouter");
     assert_eq!(headers["http-referer"], "https://impeller-ai.tinkerpump.workers.dev");
-    assert_eq!(headers["x-openrouter-title"], "Impeller AI");
+    assert_eq!(headers["x-openrouter-title"], "Impeller Pages");
     assert!(attribution("openai").is_empty() && attribution("chatgpt").is_empty());
 }
 

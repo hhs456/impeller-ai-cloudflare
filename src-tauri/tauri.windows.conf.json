@@ -1,5 +1,15 @@
 {
+  "identifier": "com.tinkerpump.impellerpages",
+  "mainBinaryName": "ImpellerPages",
   "bundle": {
+    "publisher": "TinkerPump",
+    "windows": {
+      "nsis": {
+        "installerIcon": "icons/icon.ico",
+        "uninstallerIcon": "icons/icon.ico",
+        "installerHooks": "windows/installer.nsh"
+      }
+    },
     "resources": {
       "target/ort-win-x64/onnxruntime.dll": "onnxruntime.dll",
       "target/ort-win-x64/onnxruntime_providers_shared.dll": "onnxruntime_providers_shared.dll",

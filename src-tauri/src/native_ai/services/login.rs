@@ -93,7 +93,7 @@ async fn wait_foreground(attempt:u64,foreground:impl Fn()->bool)->Result<(),Stri
     loop{
         if generation()!=attempt {return Err("已取消登入。".into());}
         if foreground(){return Ok(());}
-        if Instant::now()>=deadline{return Err("等待切回 App 逾時，請重新登入，授權後立即返回 Impeller AI。".into());}
+        if Instant::now()>=deadline{return Err("等待切回 App 逾時，請重新登入，授權後立即返回 Impeller Pages。".into());}
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
@@ -403,7 +403,7 @@ pub(super) async fn plan(
     .map_err(|_| DENIED)?;
     if registered.is_none() {
         url.query_pairs_mut()
-            .append_pair("agent_name_hint", "Impeller AI");
+            .append_pair("agent_name_hint", "Impeller Pages");
     }
     crate::open_web_url(window, url.to_string()).await?;
     let (code, issued) =

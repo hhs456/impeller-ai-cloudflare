@@ -14,7 +14,7 @@ export function WelcomeLanding({ action, workspaceSection }: { action: ReactNode
       <div className="welcome-glow" aria-hidden="true" />
       <section className="welcome-hero">
         <div className="welcome-copy">
-          <span className="welcome-badge"><LogoMark size={18} /><span>Impeller AI · 私人工作區</span></span>
+          <span className="welcome-badge"><LogoMark size={18} /><span>Impeller Pages · 私人工作區</span></span>
           <h1>
             讓想法<br />
             <span className="welcome-line"><span className="welcome-em">持續轉動</span>。</span>
