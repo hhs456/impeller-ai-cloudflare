@@ -6,12 +6,11 @@ import { bindAppActions } from "../lib/native-app-actions";
 import { useLayoutEffect, useState } from "react";
 import { ManualSync } from "./ManualSync";
 import type { useBackupRestore } from "../lib/useBackupRestore";
-import { ArrowUpFromLine, ArrowDownToLine, Archive, FileSearch, CloudOff, FolderPlus, LogIn, Moon, RefreshCw, Search, Settings, Sun } from "lucide-react";
+import { ArrowUpFromLine, ArrowDownToLine, Archive, FileSearch, CloudOff, FolderPlus, Moon, RefreshCw, Search, Settings, Sun } from "lucide-react";
 import { Badge, IconButton, Kbd } from "../ui/primitives";
 import { LogoMark } from "../ui/Logo";
 import { Menu, MenuItem, MenuLabel, MenuSeparator, Select } from "../ui/overlay";
-import { restartAccessSession } from "../lib/api";
-import { initialsOf, modKeyLabel } from "../lib/utils";
+import { modKeyLabel } from "../lib/utils";
 import type { AppController } from "../lib/useApp";
 
 export function Topbar({ app, backup }: { app: AppController; backup: ReturnType<typeof useBackupRestore> }) {
@@ -20,9 +19,7 @@ export function Topbar({ app, backup }: { app: AppController; backup: ReturnType
   const profile = useProfile();
   const [syncMode, setSyncMode] = useState<"upload" | "download" | null>(() =>
     sessionStorage.getItem("impeller.sync.summary") ? (sessionStorage.getItem("impeller.sync.retry") ? "upload" : "download") : null);
-  const isNative = import.meta.env.MODE === "native";
   useLayoutEffect(() => {
-    if (!isNative) return;
     return bindAppActions({
       theme: app.theme, toggleTheme: app.toggleTheme,
       settings: tab => {
@@ -36,7 +33,7 @@ export function Topbar({ app, backup }: { app: AppController; backup: ReturnType
         setSyncMode(mode);
       }
     });
-  }, [app, isNative, syncMode, panel, guide]);
+  }, [app, syncMode, panel, guide]);
   const workspaces = app.bootstrap?.workspaces ?? [];
   const options = workspaces.map((workspace) => ({
     value: workspace.id,
@@ -69,7 +66,7 @@ export function Topbar({ app, backup }: { app: AppController; backup: ReturnType
           emptyText="尚未建立工作區"
         />
         <IconButton label="建立工作區" icon={<FolderPlus />} size="sm" variant="secondary" onClick={() => void app.createWorkspace()} />
-        {isNative && <IconButton label="操作指南" icon={<BookOpen />} size="sm" variant="secondary" onClick={() => setGuide("")} />}
+        <IconButton label="操作指南" icon={<BookOpen />} size="sm" variant="secondary" onClick={() => setGuide("")} />
         {guide !== undefined && <Dialog title="操作指南" onClose={() => setGuide(undefined)}>
           <input type="search" aria-label="搜尋操作指南" placeholder="搜尋操作，例如備份" value={guide} onChange={e => setGuide(e.target.value)} />
           <p>以下為手動操作。AI 能否代辦取決於本輪模型、工具與授權。</p>
@@ -123,15 +120,15 @@ export function Topbar({ app, backup }: { app: AppController; backup: ReturnType
           ariaLabel="帳戶與工作區操作"
           panelClassName="profile-menu"
           triggerClassName="profile-trigger"
-          icon={isNative ? <Avatar profile={profile.value} /> : <span className="avatar">{initialsOf(app.bootstrap?.identity.email ?? "U")}</span>}
+          icon={<Avatar profile={profile.value} />}
           width={236}
         >
           {(close) => <>
-            <MenuLabel>{isNative ? "本機資料集" : "已登入"}</MenuLabel>
+            <MenuLabel>本機資料集</MenuLabel>
             <span className="menu-email">{app.bootstrap?.identity.email}</span>
-            {isNative && <MenuItem icon={<UserRound size={15} />} onClick={() => { close(); setPanel("profile"); }}>個人資料</MenuItem>}
+            {<MenuItem icon={<UserRound size={15} />} onClick={() => { close(); setPanel("profile"); }}>個人資料</MenuItem>}
             <MenuSeparator />
-            {isNative && <>
+            {<>
               <MenuItem icon={<ArrowUpFromLine size={15} />} disabled={backup.busy}
                 onClick={() => { close(); setSyncMode("upload"); }}>手動上傳</MenuItem>
               <MenuItem icon={<ArrowDownToLine size={15} />} disabled={backup.busy}
@@ -139,31 +136,25 @@ export function Topbar({ app, backup }: { app: AppController; backup: ReturnType
               <MenuItem icon={<Settings size={15} />} disabled={backup.busy}
                 onClick={() => { close(); app.setSettingsTab("sync"); app.setSettingsOpen(true); }}>同步設定 · {app.online ? "已連線" : "離線"}</MenuItem>
             </>}
-            {isNative && <MenuItem
+            {<MenuItem
               icon={<Archive size={15} strokeWidth={1.9} aria-hidden="true" />}
               disabled={backup.busy}
               onClick={() => { close(); void backup.exportBackup(); }}
             >
               {backup.busy ? "備份處理中…" : "備份全部資料"}
             </MenuItem>}
-            {isNative && <MenuItem
+            {<MenuItem
               icon={<FileSearch size={15} strokeWidth={1.9} aria-hidden="true" />}
               disabled={backup.busy}
               onClick={() => { close(); void backup.previewBackup(); }}
             >
               預覽備份檔
             </MenuItem>}
-            {!isNative && <MenuItem
-              icon={<LogIn size={15} strokeWidth={1.9} aria-hidden="true" />}
-              onClick={() => { close(); restartAccessSession(); }}
-            >
-              重新登入 Cloudflare Access
-            </MenuItem>}
             <MenuItem
               icon={<RefreshCw size={15} strokeWidth={1.9} aria-hidden="true" />}
               onClick={() => { close(); void app.refreshWorkspace(); }}
             >
-              {isNative ? "重新載入本機資料" : "同步最新資料"}
+              重新載入本機資料
             </MenuItem>
             <MenuItem
               icon={<Settings size={15} strokeWidth={1.9} aria-hidden="true" />}
@@ -183,7 +174,7 @@ export function Topbar({ app, backup }: { app: AppController; backup: ReturnType
             >
               {app.theme === "dark" ? "切換為淺色主題" : "切換為深色主題"}
             </MenuItem>
-            {isNative && <MenuItem icon={<Info size={15} />} onClick={() => { close(); setPanel("about"); }}>關於 Impeller Pages</MenuItem>}
+            {<MenuItem icon={<Info size={15} />} onClick={() => { close(); setPanel("about"); }}>關於 Impeller Pages</MenuItem>}
           </>}
         </Menu>
         {panel === "about" && <About close={() => setPanel(undefined)} />}

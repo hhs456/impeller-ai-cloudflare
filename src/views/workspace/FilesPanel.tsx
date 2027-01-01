@@ -43,7 +43,7 @@ export function FilesPanel({ app }: { app: AppController }) {
   const [reload,setReload] = useState(0);
   const folderUrl = "/api/workspaces/"+encodeURIComponent(app.workspaceId)+"/folders";
   useEffect(()=>{
-    if (import.meta.env.MODE!=="native" || !app.workspaceId || app.tagTab!=="notes") return;
+    if (!app.workspaceId || app.tagTab!=="notes") return;
     let active = true;
     void api<{folders:string[]}>(folderUrl).then(data=>{if(active)setFolderList(data.folders);})
       .catch(()=>{if(active)app.toast({tone:"warning",title:"無法讀取資料夾"});});
@@ -83,10 +83,9 @@ export function FilesPanel({ app }: { app: AppController }) {
   };
   const createFolder = async () => {
     const dir = await app.dialogs.prompt({title:"新增路徑",label:"資料夾路徑",placeholder:"工作/專案",
-      hint:import.meta.env.MODE==="native"?"使用 / 建立多層資料夾，可保留空目錄。":"下一步建立第一篇筆記。",maxLength:290});
+      hint:"使用 / 建立多層資料夾，可保留空目錄。",maxLength:290});
     const path = dir?.trim().replace(/\/+$/,"");
     if (!path) return;
-    if (import.meta.env.MODE!=="native") return app.createNote(path+"/");
     try {
       await api(folderUrl,{method:"POST",body:JSON.stringify({path})});
       setReload(n=>n+1);
@@ -101,7 +100,7 @@ export function FilesPanel({ app }: { app: AppController }) {
     try {
       if (action==="索引" && indexMode!=="local") {
         const progressId = crypto.randomUUID();
-        if (import.meta.env.MODE === "native") {
+        {
           const { listen } = await import("@tauri-apps/api/event");
           stopListening = await listen<IndexProgress>("selection-index-progress", ({payload}) => {
             if (payload.id === progressId) setProgress(payload);
@@ -156,12 +155,12 @@ export function FilesPanel({ app }: { app: AppController }) {
           <button type="button" role="tab" aria-selected={app.tagTab === "tags"} className={app.tagTab === "tags" ? "is-active" : ""}
             onClick={() => app.setTagTab("tags")}>標籤 <Badge tone="neutral">{!app.tagTargetsAvailable ? app.workspaceTags.length
               : app.tagTargetsStatus.status === "ready" ? app.tagTargets.length : "…"}</Badge></button>
-          {import.meta.env.MODE === "native" && <button type="button" role="tab" aria-selected={app.tagTab === "files"}
-            className={app.tagTab === "files" ? "is-active" : ""} onClick={() => app.setTagTab("files")}>檔案 <Badge tone="neutral">{usage?.count ?? "…"}</Badge></button>}
+          <button type="button" role="tab" aria-selected={app.tagTab === "files"}
+            className={app.tagTab === "files" ? "is-active" : ""} onClick={() => app.setTagTab("files")}>檔案 <Badge tone="neutral">{usage?.count ?? "…"}</Badge></button>
         </div>
       </div>
 
-      {app.tagTab === "files" && import.meta.env.MODE === "native" ? <AttachmentList usage={usage} key={app.workspaceId} app={app} /> : app.tagTab === "tags" ? (
+      {app.tagTab === "files" ? <AttachmentList usage={usage} key={app.workspaceId} app={app} /> : app.tagTab === "tags" ? (
         <TagPanel
           available={app.tagTargetsAvailable}
           tags={app.workspaceTags}
@@ -181,8 +180,8 @@ export function FilesPanel({ app }: { app: AppController }) {
         />
       ) : <>
       <div className="files-foot note-tools">
-        {import.meta.env.MODE==="native" && <button className="foot-action" aria-pressed={!!selection}
-          onClick={()=>setSelection(selection ? undefined : new Set())}><ListChecks size={15}/>管理</button>}
+        <button className="foot-action" aria-pressed={!!selection}
+          onClick={()=>setSelection(selection ? undefined : new Set())}><ListChecks size={15}/>管理</button>
         <button className="foot-action" onClick={()=>void createFolder()}><FolderPlus size={15}/>新增路徑</button>
         <button className="foot-action" onClick={()=>void app.createNote(roots.length===1?roots[0]+"/":"")}><Plus size={15}/>新增筆記</button>
       </div>
@@ -368,8 +367,6 @@ function TreeNode({
         </span>
         <SyncArrow marker={app.noteMarkers?.[node.note.id]} />
         {app.noteTargetIds.has(node.note.id) && <Badge tone="neutral" className="tree-note-target-badge">標籤筆記</Badge>}
-        {node.note.embedding_status === "pending" && import.meta.env.MODE !== "native" && <span className="tree-flag" title="索引重建中" />}
-        {import.meta.env.MODE !== "native" && node.note.embedding_status === "failed" && <span className="tree-flag is-failed" title="索引建立失敗，儲存筆記可重新建立索引" />}
       </button></div>
     );
   }

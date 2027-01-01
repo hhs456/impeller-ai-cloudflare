@@ -53,9 +53,9 @@ export function SearchPalette({ app }: { app: AppController }) {
     const actions: Row[] = [
       { id: "new-note", icon: <PencilLine size={15} strokeWidth={1.9} aria-hidden="true" />, label: "建立筆記", detail: "在此工作區新增 Markdown 頁", run: () => void app.createNote() },
       { id: "new-chat", icon: <MessageSquarePlus size={15} strokeWidth={1.9} aria-hidden="true" />, label: "新對話", detail: "以預設模型開始一段聊天", run: () => void app.newConversation() },
-      { id: "sync", icon: <RefreshCw size={15} strokeWidth={1.9} aria-hidden="true" />, label: import.meta.env.MODE === "native" ? "重新載入本機資料" : "同步最新資料", detail: "重新載入筆記、對話與設定", run: () => void app.refreshWorkspace() },
+      { id: "sync", icon: <RefreshCw size={15} strokeWidth={1.9} aria-hidden="true" />, label: "重新載入本機資料", detail: "重新載入筆記、對話與設定", run: () => void app.refreshWorkspace() },
       { id: "export", icon: <Download size={15} strokeWidth={1.9} aria-hidden="true" />, label: "匯出筆記 ZIP", detail: "下載此工作區全部 Markdown", run: () => void app.exportNotes() },
-      { id: "settings", icon: <Settings size={15} strokeWidth={1.9} aria-hidden="true" />, label: "開啟設定", detail: import.meta.env.MODE === "native" ? "憑證、模型、生成偏好與同步" : "憑證、模型與生成偏好", run: () => { app.setCredentialKeys({ openrouter: "", tavily: "" }); app.setSettingsTab("providers"); app.setSettingsOpen(true); } },
+      { id: "settings", icon: <Settings size={15} strokeWidth={1.9} aria-hidden="true" />, label: "開啟設定", detail: "憑證、模型、生成偏好與同步", run: () => { app.setCredentialKeys({ openrouter: "", tavily: "" }); app.setSettingsTab("providers"); app.setSettingsOpen(true); } },
       { id: "theme", icon: app.theme === "dark" ? <Sun size={15} strokeWidth={1.9} aria-hidden="true" /> : <Moon size={15} strokeWidth={1.9} aria-hidden="true" />, label: app.theme === "dark" ? "切換為淺色主題" : "切換為深色主題", run: app.toggleTheme }
     ];
     const hits: Row[] = [...related,...app.searchHits.filter(hit=>!related.some(m=>m.id===hit.id))].map((hit) => ({
@@ -118,10 +118,10 @@ export function SearchPalette({ app }: { app: AppController }) {
         </div>
         <div className="palette-list" ref={list}>
           <div className={`palette-sync-meta${app.noteSyncError ? " is-error" : ""}`} role="status" aria-live="polite">
-            <span>{import.meta.env.MODE === "native" ? "本機筆記上次載入：" : "筆記上次同步："}{lastSync}{cacheExpired ? " · 快取已過期" : ""}</span>
+            <span>本機筆記上次載入：{lastSync}{cacheExpired ? " · 快取已過期" : ""}</span>
             {app.noteSyncError && <span>重新載入失敗，顯示內容可能不是最新資料。</span>}
           </div>
-          {term && import.meta.env.MODE==="native" && <div className="palette-group">
+          {term && <div className="palette-group">
             <button type="button" disabled={semanticMessage==="本機搜尋中…"} onClick={()=>void semantic()} onKeyDown={e=>{if(e.key==="Enter")e.stopPropagation();}}>本機語意搜尋</button>
             <span role="status">{semanticMessage}</span>
           </div>}

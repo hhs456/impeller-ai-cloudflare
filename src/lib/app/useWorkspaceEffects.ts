@@ -1,5 +1,5 @@
 import { useEffect } from "react";
-import { ApiError, api, isAccessFailure } from "../api";
+import { api } from "../api";
 import { noteTagKey } from "../../../shared/note-markdown";
 import type { TagIndexStatus, TagTarget, TagTargetNotesPage, TagTargetResolution, TagTargetsPage, WorkspaceTag,
     WorkspaceTagNote } from "../types";
@@ -9,7 +9,7 @@ import { INDEX_RETRY_MS } from "./shared";
 
 export function useWorkspaceEffects(appState: Pick<ReturnType<typeof useAppState>,
     "setOnline" | "loadBootstrap" | "initialRouteResolvedRef" | "setWorkspaceId" |
-    "restoreWorkspaceView" | "historyIndexRef" | "refreshModelCatalog" | "setAccessBlocked" | "toast" |
+    "restoreWorkspaceView" | "historyIndexRef" | "refreshModelCatalog" | "setStartupFailed" | "toast" |
     "setLoading" | "workspaceId" | "setWorkspaceTags" | "setTagIndexStatus" | "workspaceIdRef" |
     "setTagLoading" | "tagNoteFingerprint" | "tagRefresh" | "setTagTargets" | "setTagTargetsStatus" |
     "setTagTargetsLoading" | "tagTargetsDisabledWorkspaceRef" | "setTagTargetsEnabled" |
@@ -22,7 +22,7 @@ export function useWorkspaceEffects(appState: Pick<ReturnType<typeof useAppState
     "setTagFilterResult" | "tagChildRecheckRef" | "setTagRefresh" | "setTagTargetNotesLoading" |
     "tagDetailRefresh">) {
   const { setOnline, loadBootstrap, initialRouteResolvedRef, setWorkspaceId, restoreWorkspaceView,
-    historyIndexRef, refreshModelCatalog, setAccessBlocked, toast, setLoading, workspaceId,
+    historyIndexRef, refreshModelCatalog, setStartupFailed, toast, setLoading, workspaceId,
     setWorkspaceTags, setTagIndexStatus, workspaceIdRef, setTagLoading, tagNoteFingerprint, tagRefresh,
     setTagTargets, setTagTargetsStatus, setTagTargetsLoading, tagTargetsDisabledWorkspaceRef,
     setTagTargetsEnabled, setTagTargetNotes, setTagTargetNotesStatus, setTagTargetNotesHasMore,
@@ -58,8 +58,8 @@ export function useWorkspaceEffects(appState: Pick<ReturnType<typeof useAppState
       })
       .catch((cause: unknown) => {
         const message = cause instanceof Error ? cause.message : "載入工作區失敗";
-        if (isAccessFailure(message) || (cause instanceof ApiError && cause.status === undefined)) setAccessBlocked(true);
-        else toast({ tone: "error", title: "載入工作區失敗", detail: message });
+        setStartupFailed(true);
+        toast({ tone: "error", title: "載入工作區失敗", detail: message });
       })
       .finally(() => setLoading(false));
     return () => {

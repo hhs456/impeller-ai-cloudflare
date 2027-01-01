@@ -3,7 +3,7 @@ import {
   formatConversationMarkdown,
   makeConversationExportFilename,
   type ConversationExportRow
-} from "../../worker/conversation-export";
+} from "../../shared/conversation-export";
 
 type ExportMessage = Record<string, unknown> & {
   id?: string;

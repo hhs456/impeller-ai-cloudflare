@@ -1,4 +1,4 @@
-import { AGENT_OPERATION_CATALOG, findAgentOperations, sanitizeAgentUIContext, type AgentOperation } from "../../worker/agent-operations";
+import { AGENT_OPERATION_CATALOG, findAgentOperations, sanitizeAgentUIContext, type AgentOperation } from "../../shared/agent-operations";
 import { nativeTools, isNativeWriteTool } from "./native-tools";
 
 const entries = [

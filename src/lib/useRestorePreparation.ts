@@ -4,7 +4,7 @@ import { restoreWork } from "./restore-work";
 import type { AppController } from "./useApp";
 
 function hasActiveWork(app: AppController) {
-  return Boolean(app.loading || app.accessBlocked || app.chatLoading || app.chatRequestOwner
+  return Boolean(app.loading || app.startupFailed || app.chatLoading || app.chatRequestOwner
     || app.importBusy || app.importPreview || app.tagImportPreview.length || app.agentImportHandoff
     || app.manualMove || app.proposalBusy || app.proposal || app.switchingVariant
     || app.loadingOlder || app.modelLoading || app.searchBusy || app.indexStatusRefreshing || app.exportingConversationIds.size

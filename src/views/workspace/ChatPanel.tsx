@@ -192,10 +192,10 @@ export function ChatPanel({ app }: { app: AppController }) {
               emptyText={app.modelLoading ? "模型目錄載入中…" : "沒有可選模型"}
             />
             )}
-            {import.meta.env.MODE === "native" && app.modelError && !app.modelLoading &&
+            {app.modelError && !app.modelLoading &&
               <div className="card-inline-error">{app.modelError}<button type="button" onClick={() => void app.refreshModelCatalog()}>重新載入</button></div>}
             {conversation && app.modelCatalog.find((model) => model.id === conversation.model)?.supportsTools === false && (
-              <small className="chat-tool-hint">此模型不支援工具呼叫。可手動提出筆記修改，啟用網路時會在提問前搜尋。{import.meta.env.MODE === "native" && "可到設定 → 操作指南離線查閱。"}</small>
+              <small className="chat-tool-hint">此模型不支援工具呼叫。可手動提出筆記修改，啟用網路時會在提問前搜尋。可到設定 → 操作指南離線查閱。</small>
             )}
           </div>
 
@@ -255,10 +255,8 @@ export function ChatPanel({ app }: { app: AppController }) {
       )}
 
       <div className="chat-foot">
-        {import.meta.env.MODE === "native" ? <ActiveServices app={app} input={totalInput} output={totalOutput} cached={totalCached} /> : <span>{app.conversationId
-          ? `${app.conversationUsage.length} 次呼叫 · ${totalInput.toLocaleString("zh-TW")} 輸入 / ${totalOutput.toLocaleString("zh-TW")} 輸出 / ${totalCached.toLocaleString("zh-TW")} 快取 tokens · ${usageSummary(app.conversationUsage)}`
-          : "AI 檢索範圍由你決定"}</span>}
-        <button type="button" onClick={() => void app.refreshWorkspace()} title={import.meta.env.MODE === "native" ? "重新載入本機資料" : "同步最新資料"} aria-label={import.meta.env.MODE === "native" ? "重新載入本機資料" : "同步最新資料"}>
+        <ActiveServices app={app} input={totalInput} output={totalOutput} cached={totalCached} />
+        <button type="button" onClick={() => void app.refreshWorkspace()} title={"重新載入本機資料"} aria-label={"重新載入本機資料"}>
           <RefreshCw size={13} strokeWidth={2} aria-hidden="true" />
         </button>
       </div>
@@ -382,7 +380,7 @@ function Composer({ app }: { app: AppController }) {
                 : app.setPreWebEnabled((value) => !value)}
             />
           )}
-          {import.meta.env.MODE === "native" && <Attachments app={app} />}
+          <Attachments app={app} />
         </div>
         <div className="composer-actions">
           {requestOwnsChat ? (

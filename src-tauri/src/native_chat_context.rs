@@ -551,7 +551,7 @@ async fn retrieve(
 }
 
 impl Context {
-    // Match worker/ai.ts fitContext. Drop low-priority excerpts before graph metadata.
+    // Drop low-priority excerpts before graph metadata.
     pub(crate) fn fit(
         &mut self,
         system: &[Value],

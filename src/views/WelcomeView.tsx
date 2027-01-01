@@ -24,9 +24,9 @@ export function WelcomeView({ app }: { app: AppController }) {
         <button type="button" className="home-create-workspace" onClick={() => void app.createWorkspace()}>
           <FolderPlus size={16} aria-hidden="true" />建立工作區
         </button>
-        {import.meta.env.MODE === "native" && <button type="button" className="home-create-workspace" onClick={() => app.setGuide("")}>
+        <button type="button" className="home-create-workspace" onClick={() => app.setGuide("")}>
           <BookOpen size={16} aria-hidden="true" />操作指南
-        </button>}
+        </button>
       </div>
     </div>
     <div className="home-workspace-grid">

@@ -30,7 +30,7 @@ export function useApp(dialogs: DialogActions) {
   // sequence without blocking bootstrap or the editor on a failed cache.
   const workspaces = appState.bootstrap?.workspaces;
   useEffect(() => {
-    if (import.meta.env.MODE !== "native" || !workspaces) return;
+    if (!workspaces) return;
     let cancelled = false;
     void (async () => {
       for (const { id } of workspaces) {
@@ -41,7 +41,7 @@ export function useApp(dialogs: DialogActions) {
     return () => { cancelled = true; };
   }, [workspaces]);
   useEffect(() => {
-    if (import.meta.env.MODE !== "native" || !appState.workspaceId) return;
+    if (!appState.workspaceId) return;
     const timer = setTimeout(() => {
       void api("/api/workspaces/" + encodeURIComponent(appState.workspaceId) + "/indexes").catch(() => {});
     }, 350);
@@ -79,7 +79,7 @@ export function useApp(dialogs: DialogActions) {
     switchingVariant, setImportPreview, setTagImportChoices, importPreview, tagImportPreview, importName,
     tagImportChoices, chatRequestOwner, setProposal, proposal, settingsDraft, setSettingsDraft,
     credentialKeys, setCredentialKeys, paletteOpen, paletteQuery, setTagDetailRefresh,
-    persistWorkspaceView, tagTab, loading, accessBlocked, theme, toggleTheme, online, conflictMessage,
+    persistWorkspaceView, tagTab, loading, startupFailed, theme, toggleTheme, online, conflictMessage,
     workspaceViewState, stageWorkspaceView, tagLoading, tagSearch, tagTargetsLoading,
     tagTargetNotesStatus, tagDraft, setTagDraft, tagNotes, draft, getDraft, setDraftSelection,
     beginDraftComposition, endDraftComposition, undoDraft, redoDraft, savedBody, version, saveError,
@@ -121,7 +121,7 @@ export function useApp(dialogs: DialogActions) {
         throw new Error("請先儲存草稿並確認目前工作區。");
       return action();
     }),
-    loading, accessBlocked, bootstrap, setBootstrap: appState.setBootstrap, theme, toggleTheme, online, conflictMessage,
+    loading, startupFailed, bootstrap, setBootstrap: appState.setBootstrap, theme, toggleTheme, online, conflictMessage,
     workspaceId, closeSettings: navigation.closeSettings, switchWorkspace, selectedWorkspace, workspaceViewState, persistWorkspaceView, stageWorkspaceView, flushWorkspaceViewState,
     noteMarkers: navigation.markers, notes, visibleNotes, noteId, selectNote, createNote, selectedNote,
     workspaceTags, tagIndexStatus, tagLoading, tagSearch, setTagSearch, tagTab, setTagTab, selectedTag, selectedTagId,

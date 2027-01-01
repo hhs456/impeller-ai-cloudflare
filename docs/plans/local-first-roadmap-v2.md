@@ -5,7 +5,7 @@
 - **Phase 2 原型** Windows 已串接備份還原，完成後退出並手動重開。Android 僅提供備份及預覽，尚未開放置換。下一步以可操作的本機回復點為目標，集中處理[平台與故障驗收缺口](../architecture/sync-backup.md#b5-放行核對)。S1 尚未開始。
 - M1～M4 正式放行，不重新驗收。M5 4C、4D、R1 及 5A 已完成。R1 提交 `9e75c8d`，5A 提交 `04c217a`，SQLite schema v12。
 - P0 已核對 5A 六檔。提交時的 Roadmap 完整保留於 [v1.0 封存](local-first-roadmap-v1.md)。
-- 本文件為主要進度依據。舊版封存含 4C～5A 驗證證據，舊順序與下一步已失效。[產品原案](../../.kilo/plans/1797739480875-local-first-product.md)及[救援計畫](../../.kilo/plans/1797761617917-recover-local-first-m4-m6.md)保留作歷史參照。未調整的產品能力及安全門檻繼續有效。舊行為基準為 `a5bfda1dec016a1909100bf71b6570e0cd16bafa`。
+- 本文件為主要進度依據。舊版封存含 4C～5A 驗證證據，舊順序與下一步已失效。產品原案（封存標籤 cloudflare-web-archive-20270102 的 .kilo/plans/1797739480875-local-first-product.md）及救援計畫（封存標籤 cloudflare-web-archive-20270102 的 .kilo/plans/1797761617917-recover-local-first-m4-m6.md）保留作歷史參照。未調整的產品能力及安全門檻繼續有效。舊行為基準為 `a5bfda1dec016a1909100bf71b6570e0cd16bafa`。
 - 接手先讀 AGENTS.md、此摘要及 Git 狀態。每次一個 checkpoint，純重構與功能分開驗證及提交。只測新增風險與直接影響，更新摘要和紀錄後回報並停止。
 - 使用合成或隔離資料。未獲明確授權不安裝相依、不用正式資料、真實外部服務或付費運算，不部署、提交、推送或執行破壞性操作。
 

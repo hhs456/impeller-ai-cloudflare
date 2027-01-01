@@ -8,7 +8,7 @@ export function useNoteMarkers(workspace: string, notes: Note[]) {
   const [markers, setMarkers] = useState<Markers>({});
   const current = useRef<Promise<Markers> | null>(null);
   useEffect(() => {
-    if (import.meta.env.MODE !== "native" || !workspace) return;
+    if (!workspace) return;
     const refresh = () => {
       const request = api<Markers>("/api/workspaces/" + encodeURIComponent(workspace) + "/note-markers")
         .catch(() => ({} as Markers));

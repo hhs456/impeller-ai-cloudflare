@@ -1,5 +1,5 @@
-import { isAgentWriteTool } from "../../worker/agent-actions";
-import { TOOL_CATALOG } from "../../worker/capabilities";
+import { isAgentWriteTool } from "../../shared/agent-actions";
+import { TOOL_CATALOG } from "../../shared/capabilities";
 
 const text = { type: "string", minLength: 1, maxLength: 500 };
 export function isNativeWriteTool(name: string) {

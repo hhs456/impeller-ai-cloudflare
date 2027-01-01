@@ -12,3 +12,8 @@ coverage/
 *.jks
 *.keystore
 *.dpapi
+
+dist-legacy/
+.kilo/
+/cloudflare-web-archive-*.zip
+/.kilo-archive-71a119b/

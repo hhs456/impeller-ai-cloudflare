@@ -1,4 +1,4 @@
-import type { SimilarNoteSearch } from "../shared/agent-note-types";
+import type { SimilarNoteSearch } from "./agent-note-types";
 
 export type AgentActionConfirmation = {
   actionId: string;

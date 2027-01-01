@@ -1,7 +1,6 @@
 import { LockKeyhole } from "lucide-react";
 import { Button, Skeleton } from "../ui/primitives";
 import { LogoMark } from "../ui/Logo";
-import { restartAccessSession } from "../lib/api";
 
 export function LoadingScreen() {
   return (
@@ -38,15 +37,14 @@ export function LoadingScreen() {
   );
 }
 
-export function AuthScreen({ message }: { message?: string }) {
+export function StartupErrorScreen() {
   return (
     <main className="center-screen">
       <div className="auth-card">
         <span className="auth-icon"><LockKeyhole size={22} strokeWidth={1.8} aria-hidden="true" /></span>
-        <h1>無法確認 Cloudflare Access 工作階段</h1>
-        <p>{message ?? "此瀏覽器可能需要重新驗證。按下方按鈕可手動前往 Access 登入；完成驗證後會返回目前頁面。"}</p>
-        <Button variant="primary" size="lg" onClick={restartAccessSession}>重新登入 Cloudflare Access</Button>
-        <small className="auth-foot">Impeller Pages · Private workspace · Single identity per mailbox</small>
+        <h1>無法載入本機工作區</h1>
+        <p>請重新載入。若問題持續，請保留本機資料並重新啟動應用程式。</p>
+        <Button variant="primary" size="lg" onClick={() => window.location.reload()}>重新載入</Button>
       </div>
     </main>
   );

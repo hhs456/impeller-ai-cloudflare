@@ -8,7 +8,7 @@ import type { NoteCacheGeneration } from "../note-cache";
 import type { useAppState } from "./useAppState";
 
 export function useNoteCache(appState: Pick<ReturnType<typeof useAppState>,
-    "setAccessBlocked" | "workspaceId" | "workspaceIdRef" | "fail" | "setNotes" | "canonicalNotesRef" |
+    "setStartupFailed" | "workspaceId" | "workspaceIdRef" | "fail" | "setNotes" | "canonicalNotesRef" |
     "setCanonicalNotes" | "activeCacheScopeRef" | "noteSyncedAtRef" | "noteIdRef" |
     "loadCompleteNotesRef" | "restoredNoteAnchorRef" | "workspaceEntryRef" | "loginGenerationRef" |
     "setConversationId" | "versionRef" | "hasDirtyDraft" | "saveInFlight" | "selectedNoteRef" |
@@ -16,7 +16,7 @@ export function useNoteCache(appState: Pick<ReturnType<typeof useAppState>,
     "setNoteSyncedAt" | "noteCacheInvalidatedRef" | "setNoteSyncError" | "pendingViewRestoreRef" |
     "noteReadsInFlightRef" | "noteRequestSequenceRef" | "invalidatedNoteWorkspacesRef" | "bootstrap" |
     "discardActiveChat">) {
-  const { setAccessBlocked, workspaceId, workspaceIdRef, fail, setNotes, canonicalNotesRef, setCanonicalNotes,
+  const { setStartupFailed, workspaceId, workspaceIdRef, fail, setNotes, canonicalNotesRef, setCanonicalNotes,
     activeCacheScopeRef, noteSyncedAtRef, noteIdRef, loadCompleteNotesRef, restoredNoteAnchorRef,
     workspaceEntryRef, loginGenerationRef, setConversationId, versionRef, hasDirtyDraft, saveInFlight,
     selectedNoteRef, setSaveState, setEditorMode, setConflictMessage, loadNote, setBootstrap,
@@ -227,7 +227,7 @@ export function useNoteCache(appState: Pick<ReturnType<typeof useAppState>,
       canonicalNotesRef.current = null;
       setCanonicalNotes(null);
       setNotes([]);
-      setAccessBlocked(true);
+      setStartupFailed(true);
       noteCacheInvalidatedRef.current = true;
       return;
     }

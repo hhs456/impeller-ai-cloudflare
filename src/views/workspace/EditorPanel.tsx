@@ -292,7 +292,7 @@ export function EditorPanel({ app, aliasManageRef, onManageAliases }: {
         ? { tone: "warning" as const, icon: <Loader2 size={13} strokeWidth={2.1} className="spin" aria-hidden="true" />, text: "儲存中" }
         : app.dirty
           ? { tone: "warning" as const, icon: <PencilLine size={13} strokeWidth={2.1} aria-hidden="true" />, text: "未儲存草稿" }
-          : { tone: "success" as const, icon: <Check size={13} strokeWidth={2.4} aria-hidden="true" />, text: import.meta.env.MODE === "native" ? "已儲存於本機" : "已同步" };
+          : { tone: "success" as const, icon: <Check size={13} strokeWidth={2.4} aria-hidden="true" />, text: "已儲存於本機" };
 
   return (
     <div className={`panel editor-panel ${note ? "note-editor-panel" : ""} ${keyboardVisible ? "keyboard-open" : ""}`}>
@@ -318,7 +318,7 @@ export function EditorPanel({ app, aliasManageRef, onManageAliases }: {
           {note && (
             <Menu ariaLabel="筆記操作" icon={<MoreHorizontal size={16} strokeWidth={2} aria-hidden="true" />} width={210}>
               {(close) => <>
-                {import.meta.env.MODE === "native" && <MenuItem icon={<History size={15} aria-hidden="true" />}
+                {<MenuItem icon={<History size={15} aria-hidden="true" />}
                   onClick={() => { close(); setHistoryId(note.id); }}>修改歷程</MenuItem>}
                 <MenuItem icon={<PencilLine size={15} strokeWidth={1.9} aria-hidden="true" />} onClick={() => { close(); void app.renameOrMoveNote(); }}>重新命名</MenuItem>
                 <MenuItem icon={<FolderInput size={15}/>} onClick={() => { close(); void app.renameOrMoveNote(true); }}>移動路徑</MenuItem>
@@ -500,14 +500,14 @@ export function EditorPanel({ app, aliasManageRef, onManageAliases }: {
             <span className="foot-meta">
               <Badge tone={note.embedding_status === "ready" ? "success" : note.embedding_status === "pending" ? "warning" : "danger"} dot>
                 {note.embedding_status === "ready" ? "已索引" : note.embedding_status === "pending"
-                  ? (import.meta.env.MODE === "native" ? "尚未建立語意索引" : "索引重建中") : "索引失敗"}
+                  ? ("尚未建立語意索引") : "索引失敗"}
               </Badge>
               <Button size="sm" variant="ghost" className="index-status-refresh" type="button"
                 icon={<RefreshCw className={app.indexStatusRefreshing ? "spin" : undefined} />}
                 loading={app.indexStatusRefreshing} disabled={app.indexStatusRefreshing}
-                title={import.meta.env.MODE === "native" ? "儲存後只建立目前筆記的語意索引，可能產生費用" : "重新查詢伺服器上的索引狀態，不會重新執行索引"}
-                onClick={() => void app.refreshNoteIndexStatus(import.meta.env.MODE === "native" ? app.saveNote : undefined)}>
-                {import.meta.env.MODE === "native" ? app.indexStatusRefreshing ? "處理中…" : "語意索引" : "更新狀態"}
+                title={"儲存後只建立目前筆記的語意索引，可能產生費用"}
+                onClick={() => void app.refreshNoteIndexStatus(app.saveNote)}>
+                {app.indexStatusRefreshing ? "處理中…" : "語意索引"}
               </Button>
             </span>
             <label className="proposal-web-toggle" title={!(app.bootstrap?.settings.credentials.tavily.available || app.bootstrap?.settings.credentials.tavily.configured) ? "請先設定搜尋連線" : "只影響下一次手動提案，不會改動對話設定"}>

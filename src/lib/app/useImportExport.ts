@@ -1,5 +1,5 @@
 import { useCallback } from "react";
-import { ApiError, api, apiResponse, downloadFile, redirectToAccess } from "../api";
+import { ApiError, api, apiResponse, downloadFile } from "../api";
 import type { AgentImportHandoff, ImportItem, ImportTagItem, Message } from "../types";
 import type { useAppState } from "./useAppState";
 import type { useNoteCache } from "./useNoteCache";
@@ -35,10 +35,6 @@ export function useImportExport(appState: Pick<ReturnType<typeof useAppState>,
       const response = await apiResponse(`/api/workspaces/${encodeURIComponent(requestedWorkspaceId)}/import/preview`, {
         method: "POST", headers: { "content-type": "application/zip" }, body: file
       });
-      if (response.status === 401 || response.type === "opaqueredirect" || response.headers.get("content-type")?.includes("text/html")) {
-        redirectToAccess();
-        throw new ApiError("Access 工作階段已過期，正在重新驗證。", response.status || undefined);
-      }
       const result = await response.json() as { items?: ImportItem[]; tags?: ImportTagItem[]; summary?: { files: number; conflicts: number; skippedUnsupported?: number }; error?: string };
       if (!response.ok || !result.items) throw new ApiError(result.error ?? "匯入預覽失敗", response.status);
       if (workspaceIdRef.current !== requestedWorkspaceId) return;

@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Conversation, Message, Note } from "./types";
 import { searchCompleteNotes } from "./note-search";
 import { useRestorePreparation } from "./useRestorePreparation";
+import { setApiTransport } from "./api";
 import { useApp } from "./useApp";
 
 vi.mock("../ui/toast", () => ({ useToast: () => toast }));
@@ -150,6 +151,7 @@ describe("useApp explicit note saves", () => {
     return null;
   }
 
+  let restoreTransport: () => void;
   beforeEach(async () => {
     vi.useFakeTimers();
     vi.clearAllMocks();
@@ -199,7 +201,7 @@ describe("useApp explicit note saves", () => {
     vi.stubGlobal("document", document);
     vi.stubGlobal("navigator", { onLine: true });
     vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
-    vi.stubGlobal("fetch", fetchMock);
+    restoreTransport = setApiTransport({ request: fetchMock });
     root = createRoot(container);
     await act(() => root.render(createElement(Harness)));
     expect(app.selectedNote?.id).toBe(first.id);
@@ -215,6 +217,7 @@ describe("useApp explicit note saves", () => {
   }
 
   afterEach(async () => {
+    restoreTransport();
     await act(() => root?.unmount());
     vi.useRealTimers();
     vi.unstubAllGlobals();
@@ -264,7 +267,8 @@ describe("useApp explicit note saves", () => {
     expect(app.draft).toBe(draft);
     expect(app.dirty).toBe(true);
     expect(dialogs.choose).not.toHaveBeenCalled();
-    expect(fetchMock).not.toHaveBeenCalled();
+    expect(mutations()).toEqual([]);
+    expect(fetchMock.mock.calls.every(([path]) => path === "/api/workspaces/workspace/indexes")).toBe(true);
   });
 
   it("opens different notes in preview and keeps the current mode during same-note sync", async () => {
@@ -384,61 +388,25 @@ describe("useApp explicit note saves", () => {
     expect(app.version).toBe(latest.version);
   });
 
-  it("checks only pending embeddings in serial batches of 50 and stops after ready", async () => {
-    const pending = Array.from({ length: 51 }, (_, index) => ({ ...first,
-      id: `pending-${String(index).padStart(2, "0")}`, path: `Pending/${index}.md`, title: `Pending ${index}`,
-      version: index + 1, embedding_status: "pending" }));
-    indexedNotes = new Map(pending.map((note) => [note.id, note]));
-    list.mockImplementation(() => Response.json({ notes: pending }));
-
-    await act(async () => { await app.refreshWorkspace(); });
-    await act(async () => { for (let i = 0; i < 30; i++) await Promise.resolve(); });
-    expect(indexStatusRequests).toHaveLength(2);
-    expect(indexStatusRequests.map((path) => new URL(`https://local${path}`).searchParams.get("ids")!.split(",").length)).toEqual([50, 1]);
-    expect(app.notes.every((note) => note.embedding_status === "ready")).toBe(true);
-
-    await act(() => vi.advanceTimersByTimeAsync(120_000));
-    expect(indexStatusRequests).toHaveLength(2);
-  });
-
-  it("pauses embedding polling in the background and confirms once on return", async () => {
+  it("keeps pending indexes local until an explicit status request", async () => {
     const pending = { ...first, embedding_status: "pending" };
     indexedNotes = new Map([[pending.id, pending]]);
     indexStatusValue = "pending";
     list.mockImplementation(() => Response.json({ notes: [pending, second] }));
     await act(async () => { await app.refreshWorkspace(); for (let i = 0; i < 12; i++) await Promise.resolve(); });
-    expect(indexStatusRequests).toHaveLength(1);
+    expect(indexStatusRequests).toHaveLength(0);
     expect(app.notes.find((note) => note.id === first.id)?.embedding_status).toBe("pending");
 
     const testDocument = browser.document as EventTarget & { visibilityState: string };
     testDocument.visibilityState = "hidden";
     await act(async () => { testDocument.dispatchEvent(new Event("visibilitychange")); await vi.advanceTimersByTimeAsync(120_000); });
-    expect(indexStatusRequests).toHaveLength(1);
-
-    indexStatusValue = "ready";
     testDocument.visibilityState = "visible";
-    await act(async () => { testDocument.dispatchEvent(new Event("visibilitychange")); for (let i = 0; i < 12; i++) await Promise.resolve(); });
-    expect(indexStatusRequests).toHaveLength(2);
-    expect(app.notes.find((note) => note.id === first.id)?.embedding_status).toBe("ready");
-    await act(() => vi.advanceTimersByTimeAsync(120_000));
-    expect(indexStatusRequests).toHaveLength(2);
-  });
-
-  it("confirms a timed-out failed index once in case background indexing finishes late", async () => {
-    const pending = { ...first, embedding_status: "pending" };
-    indexedNotes = new Map([[pending.id, pending]]);
-    indexStatusSequence = ["failed", "ready"];
-    list.mockImplementation(() => Response.json({ notes: [pending, second] }));
-
-    await act(async () => { await app.refreshWorkspace(); for (let i = 0; i < 12; i++) await Promise.resolve(); });
+    await act(async () => { testDocument.dispatchEvent(new Event("visibilitychange")); await vi.advanceTimersByTimeAsync(120_000); });
+    expect(indexStatusRequests).toEqual([]);
+    indexStatusValue = "ready";
+    await act(async () => { await app.refreshNoteIndexStatus(); });
     expect(indexStatusRequests).toHaveLength(1);
-    expect(app.notes.find((note) => note.id === first.id)?.embedding_status).toBe("pending");
-
-    await act(async () => { await vi.advanceTimersByTimeAsync(60_000); for (let i = 0; i < 12; i++) await Promise.resolve(); });
-    expect(indexStatusRequests).toHaveLength(2);
-    expect(app.notes.find((note) => note.id === first.id)?.embedding_status).toBe("ready");
-    await act(() => vi.advanceTimersByTimeAsync(120_000));
-    expect(indexStatusRequests).toHaveLength(2);
+    expect(app.notes.find(note => note.id === first.id)?.embedding_status).toBe("ready");
   });
 
   it("creates only once and clears the previous conversation on the new note", async () => {

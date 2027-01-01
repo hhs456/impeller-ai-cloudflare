@@ -8,8 +8,8 @@ export function webUrl(value?: string) {
 
 export function followWeb(event: React.MouseEvent, url?: string) {
   const href = webUrl(url);
-  if (!href || import.meta.env.MODE === "native") event.preventDefault();
-  if (href && import.meta.env.MODE === "native") {
+  event.preventDefault();
+  if (href) {
     void import("@tauri-apps/api/core").then(({ invoke }) => invoke("open_web_url", { url: href }))
       .catch(() => window.alert("無法開啟瀏覽器，請確認裝置設定。"));
   }

@@ -1,5 +1,4 @@
 import type { Note } from "./types";
-import { clearActiveNoteCaches } from "./note-cache";
 
 export type AffectedWikiLink = { id: string; path: string; target: string; title?: string;
   status?: "invalid" | "missing" | "ambiguous" | "redirected" };
@@ -11,11 +10,9 @@ export interface ApiTransport {
   request(path: string, init?: RequestInit): Promise<Response>;
 }
 
-const browserApiTransport: ApiTransport = {
-  request: (path, init) => fetch(path, init)
+let apiTransport: ApiTransport = {
+  async request() { throw new Error("本機服務尚未就緒。"); }
 };
-
-let apiTransport = browserApiTransport;
 
 export function setApiTransport(transport: ApiTransport) {
   const previous = apiTransport;
@@ -43,24 +40,6 @@ export class ApiError extends Error {
   }
 }
 
-export function redirectToAccess() {
-  const returnTo = `${window.location.pathname}${window.location.search}${window.location.hash}` || "/";
-  return clearActiveNoteCaches().catch(() => {}).finally(() => {
-    window.location.assign(`/api/auth/start?returnTo=${encodeURIComponent(returnTo)}`);
-  });
-}
-
-export function restartAccessSession() {
-  const { origin, pathname, search, hash } = window.location;
-  const logoutUrl = new URL("/cdn-cgi/access/logout", origin);
-  logoutUrl.searchParams.set("returnTo", `${origin}${pathname}${search}${hash}` || `${origin}/`);
-  return clearActiveNoteCaches().catch(() => {}).finally(() => window.location.assign(logoutUrl.toString()));
-}
-
-export function isAccessFailure(message: string) {
-  return message.includes("Access") || message.includes("401");
-}
-
 export async function api<T>(path: string, init?: RequestInit): Promise<T> {
   let response: Response;
   try {
@@ -70,12 +49,7 @@ export async function api<T>(path: string, init?: RequestInit): Promise<T> {
       headers: { ...(init?.body instanceof FormData ? {} : { "content-type": "application/json" }), ...init?.headers }
     });
   } catch {
-    throw new ApiError("無法連線到伺服器。請檢查網路連線，以及瀏覽器是否封鎖此網站的請求。");
-  }
-
-  if (response.type === "opaqueredirect") {
-    await redirectToAccess();
-    throw new ApiError("Access 工作階段已過期，正在重新驗證。");
+    throw new ApiError("無法連接本機服務，請重新開啟應用程式。");
   }
 
   if (!response.ok) {
@@ -83,14 +57,12 @@ export async function api<T>(path: string, init?: RequestInit): Promise<T> {
       error?: string; current?: Note; affectedLinks?: AffectedWikiLink[]; hasMore?: boolean;
       code?: NoteWriteErrorCode; nameConflicts?: AliasNameConflict[];
     };
-    const message = response.status === 401 ? "Access 驗證失敗，請重新登入。" : payload.error ?? `請求失敗 (${response.status})`;
-    if (response.status === 401) await clearActiveNoteCaches().catch(() => {});
+    const message = payload.error ?? `請求失敗 (${response.status})`;
     throw new ApiError(message, response.status, payload.current, payload.affectedLinks, payload.hasMore, payload.code, payload.nameConflicts);
   }
 
   if (!response.headers.get("content-type")?.includes("application/json")) {
-    await clearActiveNoteCaches().catch(() => {});
-    throw new ApiError("Access 工作階段可能已過期，請重新驗證。");
+    throw new ApiError("本機服務回傳的資料格式不正確。");
   }
 
   return response.json() as Promise<T>;
@@ -139,33 +111,14 @@ export async function saveNoteRequest(noteId: string, candidate: { body: string;
 
 export async function downloadFile(path: string, fallbackName: string) {
   const response = await apiResponse(path);
-  if (response.type === "opaqueredirect" || response.status === 401 || response.headers.get("content-type")?.includes("text/html")) {
-    await redirectToAccess();
-    throw new ApiError("Access 工作階段已過期，正在重新驗證。", response.status || undefined);
-  }
   if (!response.ok) {
     const detail = await response.json().catch(() => null);
     throw new ApiError(typeof detail?.error === "string" ? detail.error : "匯出失敗，請稍後重試。", response.status);
   }
-  if (import.meta.env.MODE === "native") {
-    const { invoke } = await import("@tauri-apps/api/core");
-    const ext = path.includes("export.zip") ? "zip" : path.includes("format=markdown") ? "md" : "json";
-    const name = (fallbackName.replace(/\.[^.]*$/, "").replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 150) || "export") + "." + ext;
-    const saved = await invoke<boolean>("save_export", new Uint8Array(await response.arrayBuffer()), { headers: { "x-export-name": name } });
-    return saved ? "已儲存匯出檔案" : "已取消匯出";
-  }
-  const blob = await response.blob();
-  const link = document.createElement("a");
-  link.href = URL.createObjectURL(blob);
-  const disposition = response.headers.get("content-disposition") ?? "";
-  const legacyName = disposition.match(/filename="([^"]+)/i)?.[1];
-  const extendedName = disposition.match(/filename\*\s*=\s*UTF-8''([^;]+)/i)?.[1]?.trim().replace(/^"|"$/g, "");
-  let decodedName: string | undefined;
-  if (extendedName) {
-    try { decodedName = decodeURIComponent(extendedName); } catch { /* Fall back to the legacy filename parameter. */ }
-  }
-  link.download = decodedName || legacyName || fallbackName;
-  link.click();
-  URL.revokeObjectURL(link.href);
-  return "已要求瀏覽器下載";
+  if (response.headers.get("content-type")?.includes("text/html")) throw new ApiError("匯出檔案格式不正確。");
+  const { invoke } = await import("@tauri-apps/api/core");
+  const ext = path.includes("export.zip") ? "zip" : path.includes("format=markdown") ? "md" : "json";
+  const name = (fallbackName.replace(/\.[^.]*$/, "").replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 150) || "export") + "." + ext;
+  const saved = await invoke<boolean>("save_export", new Uint8Array(await response.arrayBuffer()), { headers: { "x-export-name": name } });
+  return saved ? "已儲存匯出檔案" : "已取消匯出";
 }

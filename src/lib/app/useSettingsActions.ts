@@ -31,7 +31,7 @@ export function useSettingsActions(appState: Pick<ReturnType<typeof useAppState>
     setCredentialBusy(provider);
     setCredentialKeys((current) => ({ ...current, [provider]: "" }));
     try {
-      const credential = await verifyCredential(provider, key, import.meta.env.MODE === "native");
+      const credential = await verifyCredential(provider, key);
       setBootstrap((current) => current && ({
         ...current,
         settings: {
@@ -49,9 +49,7 @@ export function useSettingsActions(appState: Pick<ReturnType<typeof useAppState>
   const deleteCredential = useCallback(async (provider: Provider) => {
     const label = provider === "openrouter" ? "OpenRouter" : "Tavily";
     const ok = await dialogs.confirm({
-      title: `刪除 ${label} Key`, description: import.meta.env.MODE === "native" ? "使用這組原有金鑰的功能將停止。其他連線不受影響，請另至供應商撤銷金鑰。" : provider === "openrouter"
-        ? "刪除後聊天與筆記提案將無法生成，直到你重新輸入有效的 Key。"
-        : "刪除後所有對話的網路搜尋會一併停用。",
+      title: `刪除 ${label} Key`, description: "使用這組原有金鑰的功能將停止。其他連線不受影響，請另至供應商撤銷金鑰。",
       confirmLabel: "刪除 Key", tone: "danger"
     });
     if (!ok) return;

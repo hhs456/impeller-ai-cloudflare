@@ -1,7 +1,7 @@
 import { expect, it, vi } from "vitest";
 import JSZip from "jszip";
 import { bindAppActions } from "./native-app-actions";
-import { TOOL_CATALOG } from "../../worker/capabilities";
+import { TOOL_CATALOG } from "../../shared/capabilities";
 import { handleNativeToolCall, nativeAgentImportHandoffResponse } from "./native-agent";
 
 const { invoke, api } = vi.hoisted(() => ({ invoke: vi.fn(), api: vi.fn() }));

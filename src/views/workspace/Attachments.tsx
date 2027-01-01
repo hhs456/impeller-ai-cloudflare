@@ -18,7 +18,7 @@ const size = (n: number) => n >= 1e9 ? (n / 1e9).toFixed(2) + " GB" : n >= 1e6 ?
 export function useFileUsage(workspace: string) {
   const [result, setResult] = useState<{ workspace: string; usage: Usage }>();
   useEffect(() => {
-    if (import.meta.env.MODE !== "native" || !workspace) return;
+    if (!workspace) return;
     let revision = 0;
     const reload = () => {
       const current = ++revision;

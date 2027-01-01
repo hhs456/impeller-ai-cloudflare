@@ -64,3 +64,18 @@ npm test -- src/lib/editor-history.test.ts
 ~~~
 
 拆檔時就地更新對應連結、符號及測試。進度與未來目錄只記在 Roadmap。
+
+## Cloudflare 網頁版封存
+
+2027-01-02 在本機建立 archive/cloudflare-web 分支及 cloudflare-web-archive-20270102 標籤，均指向 71a119b0de1adce7fb74bded287a941a518c08ed。已推送至 origin 並核對兩個參照。整理前在 Windows 使用 Node.js 26.14.0、npm 11.21.3 和既有相依通過型別檢查及 PWA 建置。未驗證線上服務，封存不含正式資料或憑證。
+
+還原時使用獨立工作樹，沒有本機標籤時可改用上方提交雜湊。
+
+    git worktree add --detach ../impeller-cloudflare-web cloudflare-web-archive-20270102
+
+在新目錄依該版 README 操作。經授權後使用 npm ci 還原相依，執行 npm run build。僅以隔離的本機 D1 和合成資料測試。
+
+- main 的原生前端輸出 dist/。shared/ 下的 capabilities、agent-operations、agent-actions 共用 AI 目錄及確認規則，domain 處理筆記路徑，conversation-export 與 chat-timeline 處理對話匯出。後兩者仍引用 src/lib/types.ts 型別。原生授權與交易由 Rust 控制。
+- 保留 worker/manual-sync.ts、checkpoint.ts、history-pack.ts、storage-budget.ts、vector-cache.ts、原生舊資料匯入及公開站 worker/public-page.ts。公開站輸出 dist-public/。
+- 主線已移除舊 PWA、專用 Worker、D1 遷移檔、Cloudflare Access 登入與舊版測試。src/main.tsx 載入 native-api 後才啟動介面，本機服務未就緒時不退回瀏覽器請求。線上下架及資料清除另行決策。
+- 本機備份 cloudflare-web-archive-20270102-71a119b.zip 含 593 個已追蹤檔案，包括 .kilo/plans 的 34 份歷史計畫。已逐檔核對 Git 內容（忽略 CRLF 與 LF 差異）。ZIP 不含 Git 歷史。可解壓至空白目錄查閱舊版 README.md，或使用上方工作樹方式還原。

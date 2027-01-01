@@ -7,7 +7,7 @@ it("uses one native request and returns the masked status without reloading sett
   const request = vi.fn(async () => Response.json({ credential }));
   const restore = setApiTransport({ request });
   try {
-    expect(await verifyCredential("openrouter", "synthetic", true)).toEqual(credential);
+    expect(await verifyCredential("openrouter", "synthetic")).toEqual(credential);
     expect(request).toHaveBeenCalledTimes(1);
     expect(request).toHaveBeenCalledWith("/api/settings/credentials/openrouter/test",
       expect.objectContaining({ method: "POST", body: JSON.stringify({ key: "synthetic" }) }));

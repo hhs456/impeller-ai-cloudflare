@@ -1,7 +1,0 @@
-APP_ENV=development
-ACCESS_ALLOWED_EMAIL=you@example.com
-DEV_AUTH_EMAIL=you@example.com
-# Generate a stable 32-byte Base64 secret with: openssl rand -base64 32
-# Set the generated value as USER_SETTINGS_ENCRYPTION_KEY in your local .dev.vars.
-# USER_SETTINGS_ENCRYPTION_KEY=<paste-generated-value-here>
-# Do not reuse this key in staging or production, and never commit the generated value.

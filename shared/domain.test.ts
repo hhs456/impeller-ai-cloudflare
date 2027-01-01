@@ -1,4 +1,4 @@
-import pathCases from "../shared/note-paths.json";
+import pathCases from "./note-paths.json";
 import { describe, expect, it } from "vitest";
 import { extractTags, extractWikiLinks, findMentionedNotes, normalizeNotePath, prioritizeNoteSources, resolveProposalWebEnabled, splitIntoChunks } from "./domain";
 

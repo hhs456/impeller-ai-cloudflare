@@ -18,8 +18,4 @@ function startApp() {
   );
 }
 
-if (import.meta.env.MODE === "native") {
-  void import("./lib/native-api").then(startApp);
-} else {
-  startApp();
-}
+void import("./lib/native-api").then(startApp);

@@ -6,7 +6,7 @@ Impeller Pages 是 Hanson（TinkerPump）開發的本機優先 Markdown 筆記�
 
 ## 開始使用 Windows 或 Android 版
 
-1. 下載 Windows x64 安裝程式或 Android arm64 APK，依版本說明核對 SHA256SUMS.txt。預發布版的 Windows 安裝程式未簽章，Android 使用測試簽章。
+1. 下載 Windows x64 安裝程式或 Android arm64 APK，依版本說明核對 SHA256SUMS.txt。預發布版的 Windows 安裝程式未簽章，Android 請依版本說明區分測試與正式簽章。
 2. 在首頁建立工作區，可以直接寫筆記，或匯入 Logseq 匯出的 Markdown ZIP。從頂欄的書本圖示或首頁「你的工作區」下方的「操作指南」搜尋離線操作步驟。
 3. 如需 AI，前往「設定 → 供應商憑證 → AI 服務與帳號」。可登入 OpenRouter 或 ChatGPT，也可設定 API 金鑰。對話、語意索引和網路搜尋可分別選擇連線，實際能力依供應商與模型而定。使用服務可能產生費用，重建索引前請先確認用量。
 4. 從右上頭像選單開啟個人資料、備份或關於視窗。名稱與頭像隨偏好備份及同步，登入憑證各裝置獨立保存。關於視窗提供版本、授權清單與支持開發連結。
@@ -15,7 +15,7 @@ Impeller Pages 是 Hanson（TinkerPump）開發的本機優先 Markdown 筆記�
 
 一般使用者不需要 GitHub 帳號。作者可從「右上頭像 → 個人資料 → 開發者身分驗證」取得一次性驗證碼，在系統瀏覽器以作者帳號建立僅含該碼的 Secret Gist，10 分鐘內將網址貼回應用程式確認。請只使用自己在此裝置產生的驗證碼，勿加入個資或密鑰。有網址的人即可讀取該 Gist，完成後可刪除。
 
-原生端向 GitHub 核對 Gist 擁有者的數字 ID 和驗證碼。驗證後對話模型會收到身分說明。每台裝置只需驗證一次，結果可離線使用，無固定期限。可在同一處移除驗證。驗證結果不會同步、備份或增加操作權限。清除本機資料或還原備份後須重新驗證。網頁版登入不會取得此身分。
+原生端向 GitHub 核對 Gist 擁有者的數字 ID 和驗證碼。驗證後對話模型會收到身分說明。每台裝置只需驗證一次，結果可離線使用，無固定期限。可在同一處移除驗證。驗證結果不會同步、備份或增加操作權限。清除本機資料或還原備份後須重新驗證。
 
 ## 備份與手動同步
 
@@ -27,7 +27,14 @@ Impeller Pages 是 Hanson（TinkerPump）開發的本機優先 Markdown 筆記�
 
 使用 Node.js 22.12 以上、npm、Rust 和 Tauri 工具鏈。安裝專案相依後，執行 `npm run tauri -- dev` 啟動桌面開發版。Android 環境請參閱 [Android 說明](src-tauri/ANDROID.md)。雙平台打包、離線授權清單與測試簽章請參閱[發布流程](docs/releasing.md)。
 
-## Cloudflare 網頁版
+npm run dev 與 npm run build 預設使用原生前端。公開站使用 npm run build:public。
+
+## Cloudflare 網頁版（歷史文件）
+
+> 以下指令與部署設定僅適用於封存標籤 cloudflare-web-archive-20270102。main 的入口請見[架構索引](docs/architecture/index.md#cloudflare-網頁版封存)。
+
+<details>
+<summary>封存版本的操作與部署紀錄（不適用於目前主線）</summary>
 
 以下說明適用於獨立部署的 PWA。原生版的本機筆記功能不需要部署 Worker。
 
@@ -95,3 +102,5 @@ npx wrangler secret put USER_SETTINGS_ENCRYPTION_KEY --env staging
 預設環境仍使用另一組 `workspace-notes` D1 和 `workspace-note-embeddings` index；不要把 staging 的 ID 或加密主金鑰填到預設環境。正式環境需獨立產生另一組穩定金鑰，並以 `npx wrangler secret put USER_SETTINGS_ENCRYPTION_KEY` 設定。加密主金鑰必須在 Cloudflare 環境之外安全備份；遺失或變更會使既有供應商 Key 無法解密，使用者需重新輸入。確認當期 Workers、D1、Workers AI、Vectorize 與供應商額度／價格，費用依帳戶配額及用量而異，不保證零成本。
 
 正式部署前必須替換所有 `REPLACE_WITH_*` 範例值。部署 smoke test 應確認未帶 Access JWT 的 API 回 401、允許信箱可用，以及拒絕信箱無法讀取 API；Access 頁面保護不能取代 Worker JWT 驗證。
+
+</details>

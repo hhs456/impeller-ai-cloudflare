@@ -1,6 +1,6 @@
 import { findFrontmatter, readNoteAliasKeys } from "../../shared/note-markdown";
 import { checkWikiNoteChange, WIKI_ALIAS_LINK_ERROR, WIKI_RENAME_LINK_ERROR, WIKI_SNAPSHOT_ERRORS } from "../../shared/wiki-impact";
-import { normalizeNotePath, noteTitle } from "../../worker/domain";
+import { normalizeNotePath, noteTitle } from "../../shared/domain";
 import type { NativeWikiNote } from "./native-wiki";
 
 type Note = NativeWikiNote & { workspace_id: string; version: number };

@@ -297,7 +297,7 @@ pub(super) fn note_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> 
     )
 }
 
-// Match worker/domain.ts, including ECMAScript trim and UTF-16 segment lengths.
+// Match shared/domain.ts, including ECMAScript trim and UTF-16 segment lengths.
 pub(super) fn normalize_note_path(input: &str) -> Result<String, (u16, Value)> {
     let path = input
         .trim_matches(|c: char| c == '\u{feff}' || (c.is_whitespace() && c != '\u{85}'))

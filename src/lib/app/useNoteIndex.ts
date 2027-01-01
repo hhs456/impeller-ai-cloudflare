@@ -4,26 +4,25 @@ import { mergeEmbeddingStatuses } from "../chat-state";
 import type { Conversation } from "../types";
 import { getNoteCacheGeneration, writeNoteSnapshot } from "../note-cache";
 import type { useAppState } from "./useAppState";
-import { type Backlink, INDEX_RETRY_MS } from "./shared";
+import { type Backlink } from "./shared";
 
 export function useNoteIndex(appState: Pick<ReturnType<typeof useAppState>,
     "settingsOpen" | "dialogs" | "setSettingsTab" | "setSettingsOpen" | "openrouterReady" | "versionRef" | "hasDirtyDraft" |
-    "workspaceId" | "workspaceIdRef" | "tagRefresh" | "fail" | "setNotes" | "notesRef" |
+    "workspaceId" | "workspaceIdRef" | "fail" | "setNotes" | "notesRef" |
     "canonicalNotesRef" | "setCanonicalNotes" | "activeCacheScopeRef" | "noteSyncedAtRef" | "noteIdRef" |
-    "setIndexStatusRefreshing" | "loadCompleteNotesRef" | "hasPendingEmbeddings" | "lateEmbeddingChecks" |
+    "setIndexStatusRefreshing" | "loadCompleteNotesRef" |
     "selectedNote" | "restoredNoteAnchorRef" | "conversationIdRef" | "preferredMoveConversationId" |
     "workspaceEntryRef" | "loginGenerationRef" | "noteConversationRequestRef" | "conversations" |
     "setConversationId" | "noteId" | "notes" | "backlinkResult" | "setBacklinkResult">) {
-  const { workspaceId, workspaceIdRef, tagRefresh, fail, setNotes, notesRef, canonicalNotesRef,
+  const { workspaceId, workspaceIdRef, fail, setNotes, notesRef, canonicalNotesRef,
     setCanonicalNotes, activeCacheScopeRef, noteSyncedAtRef, noteIdRef, setIndexStatusRefreshing,
-    loadCompleteNotesRef, hasPendingEmbeddings, lateEmbeddingChecks, selectedNote, restoredNoteAnchorRef,
+    loadCompleteNotesRef, selectedNote, restoredNoteAnchorRef,
     conversationIdRef, preferredMoveConversationId, workspaceEntryRef, loginGenerationRef,
     noteConversationRequestRef, conversations, setConversationId, noteId, notes, backlinkResult,
     setBacklinkResult } = appState;
 
   const wasInSettings = useRef(false);
   useEffect(() => {
-    if (import.meta.env.MODE !== "native") return;
     if (wasInSettings.current && !appState.settingsOpen && workspaceId) {
       void loadCompleteNotesRef.current(workspaceId, true).catch(() => null);
     }
@@ -55,7 +54,7 @@ export function useNoteIndex(appState: Pick<ReturnType<typeof useAppState>,
 
     setIndexStatusRefreshing(true);
     try {
-      if (save && import.meta.env.MODE === "native") {
+      if (save) {
         const path = "/api/settings/semantic/" + encodeURIComponent(targetWorkspaceId);
         const config = await api<{ enabled: boolean; model: string }>(path);
         const current = () => targetWorkspaceId === workspaceIdRef.current && targetNoteId === noteIdRef.current;
@@ -89,60 +88,6 @@ export function useNoteIndex(appState: Pick<ReturnType<typeof useAppState>,
       setIndexStatusRefreshing(false);
     }
   }, [applyIndexStatuses, fail, appState]);
-
-  useEffect(() => {
-    if (import.meta.env.MODE === "native" || !workspaceId || !hasPendingEmbeddings || document.visibilityState !== "visible") return;
-    const targetWorkspaceId = workspaceId;
-    let active = true;
-    let timer = 0;
-    let attempt = 0;
-    const poll = async () => {
-      let retry = false;
-      let recheckLateFailure = false;
-      try {
-        const pendingNotes = (canonicalNotesRef.current ?? notesRef.current)
-          .filter((note) => note.workspace_id === targetWorkspaceId && note.embedding_status === "pending");
-        let needsFullSync = false;
-        for (let offset = 0; offset < pendingNotes.length; offset += 50) {
-          if (!active || workspaceIdRef.current !== targetWorkspaceId || document.visibilityState !== "visible") return;
-          const batch = pendingNotes.slice(offset, offset + 50);
-          const ids = batch.map((note) => note.id);
-          const query = new URLSearchParams({ ids: ids.join(",") });
-          const result = await api<{ notes: Array<{ id: string; version: number; embedding_status: string }> }>(
-            `/api/workspaces/${encodeURIComponent(targetWorkspaceId)}/notes/index-status?${query}`);
-          if (!active || workspaceIdRef.current !== targetWorkspaceId || document.visibilityState !== "visible") return;
-          const byId = new Map(result.notes.map((note) => [note.id, note]));
-          const matched: Array<{ id: string; version: number; embedding_status: string }> = [];
-          for (const note of batch) {
-            const status = byId.get(note.id);
-            if (!status || status.version !== note.version) { needsFullSync = true; continue; }
-            const statusKey = `${targetWorkspaceId}:${note.id}:${note.version}`;
-            if (status.embedding_status === "failed" && !lateEmbeddingChecks.current.has(statusKey)) {
-              lateEmbeddingChecks.current.add(statusKey);
-              recheckLateFailure = true;
-              continue;
-            }
-            lateEmbeddingChecks.current.delete(statusKey);
-            matched.push(status);
-          }
-          if (matched.length) await applyIndexStatuses(targetWorkspaceId, matched);
-        }
-        if (needsFullSync) await loadCompleteNotesRef.current(targetWorkspaceId, true);
-        retry = (canonicalNotesRef.current ?? notesRef.current).some((note) => note.workspace_id === targetWorkspaceId && note.embedding_status === "pending");
-        attempt = retry ? attempt + 1 : 0;
-      } catch {
-        retry = true;
-        attempt++;
-      }
-      if (active && retry && document.visibilityState === "visible") {
-        const delay = recheckLateFailure ? INDEX_RETRY_MS[INDEX_RETRY_MS.length - 1]!
-          : INDEX_RETRY_MS[Math.min(attempt - 1, INDEX_RETRY_MS.length - 1)]!;
-        timer = window.setTimeout(() => { if (document.visibilityState === "visible") void poll(); }, delay);
-      }
-    };
-    void poll();
-    return () => { active = false; window.clearTimeout(timer); };
-  }, [applyIndexStatuses, tagRefresh, workspaceId, hasPendingEmbeddings]);
 
   useEffect(() => {
     if (!selectedNote) return;

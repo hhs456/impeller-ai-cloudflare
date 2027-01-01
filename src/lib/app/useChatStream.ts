@@ -1,5 +1,5 @@
 import { useCallback, useRef, useState } from "react";
-import { ApiError, api, apiResponse, isAccessFailure, redirectToAccess } from "../api";
+import { ApiError, api, apiResponse } from "../api";
 import { createFrameBatcher, loadAndSelectVariant, mergeInterruptedAssistant, mergeToolEvent,
     noteConversationPayload } from "../chat-state";
 import { attachMessageUsage, isVariantCarrier, mergeConversationUsage, normalizeVariants,
@@ -12,7 +12,7 @@ import type { useNoteSaving } from "./useNoteSaving";
 import { type ActiveChatContext } from "./shared";
 
 export function useChatStream(appState: Pick<ReturnType<typeof useAppState>,
-    "loadBootstrap" | "setAccessBlocked" | "toast" | "workspaceId" | "workspaceIdRef" | "fail" |
+    "loadBootstrap" | "toast" | "workspaceId" | "workspaceIdRef" | "fail" |
     "activeCacheScopeRef" | "noteIdRef" | "selectedNote" | "conversationIdRef" | "loginGenerationRef" |
     "conversations" | "setConversationId" | "conversationHistoryRequest" | "setChatError" |
     "setMessages" | "setConversationUsage" | "setConversationPage" | "setMessagesReadyConversationId" |
@@ -27,7 +27,7 @@ export function useChatStream(appState: Pick<ReturnType<typeof useAppState>,
     "invalidateNotes" | "loadCompleteNotes">,
   noteSaving: Pick<ReturnType<typeof useNoteSaving>,
     "requireSaved">) {
-  const { loadBootstrap, setAccessBlocked, toast, workspaceId, workspaceIdRef, fail, activeCacheScopeRef,
+  const { loadBootstrap, toast, workspaceId, workspaceIdRef, fail, activeCacheScopeRef,
     noteIdRef, selectedNote, conversationIdRef, loginGenerationRef, conversations, setConversationId,
     conversationHistoryRequest, setChatError, setMessages, setConversationUsage, setConversationPage,
     setMessagesReadyConversationId, setReasoningState, mergeLoadedChatMessages, messages, chatLoading,
@@ -230,13 +230,11 @@ export function useChatStream(appState: Pick<ReturnType<typeof useAppState>,
         signal: controller.signal
       });
       if (!response.ok || !response.body) {
-        if (response.status === 401 || response.type === "opaqueredirect") redirectToAccess();
         const payload = await response.json().catch(() => ({})) as { error?: string };
         throw new ApiError(payload.error ?? "AI 回覆失敗", response.status);
       }
       if (!response.headers.get("content-type")?.includes("text/event-stream")) {
-        redirectToAccess();
-        throw new ApiError("Access 工作階段可能已過期，請重新驗證。");
+        throw new ApiError("AI 回覆的串流格式不正確。");
       }
 
       const reader = response.body.getReader();
@@ -515,11 +513,9 @@ export function useChatStream(appState: Pick<ReturnType<typeof useAppState>,
           return current.filter((message) => message.id !== optimisticAssistantId);
         });
       }
-      if (isActiveRequest && cause instanceof TypeError && navigator.onLine) { redirectToAccess(); return; }
       const message = aborted ? "已停止產生回覆。原始訊息仍保留。" : cause instanceof Error ? cause.message : "AI 回覆失敗";
       if (isActiveRequest && identityValid && conversationIdRef.current === targetConversation.id) {
-        if (isAccessFailure(message)) setAccessBlocked(true);
-        else setChatError(message);
+        setChatError(message);
       }
     } finally {
       streamBatch?.cancel();

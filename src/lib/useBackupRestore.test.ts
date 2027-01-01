@@ -6,10 +6,6 @@ const invoke = vi.hoisted(() => vi.fn());
 vi.mock("@tauri-apps/api/core", () => ({ invoke }));
 
 it("keeps preview native-only and treats picker cancellation as empty", async () => {
-  vi.stubEnv("MODE", "production");
-  expect(await requestPreview()).toBeNull();
-  expect(invoke).not.toHaveBeenCalled();
-  vi.stubEnv("MODE", "native");
   invoke.mockResolvedValueOnce(null);
   expect(await requestPreview()).toBeNull();
   expect(invoke.mock.calls).toEqual([["preview_backup"]]);
@@ -33,17 +29,12 @@ it("never returns a preview after failed validation", async () => {
 });
 
 beforeEach(() => {
-  vi.stubEnv("MODE", "native");
   invoke.mockReset();
 });
 afterEach(() => { vi.unstubAllEnvs(); });
 
-it("does not prompt on web or invoke before confirmation", async () => {
+it("does not invoke backup before confirmation", async () => {
   const confirm = vi.fn().mockResolvedValue(false);
-  vi.stubEnv("MODE", "production");
-  expect(await requestBackup(confirm)).toBeNull();
-  expect(confirm).not.toHaveBeenCalled();
-  vi.stubEnv("MODE", "native");
   expect(await requestBackup(confirm)).toBeNull();
   expect(confirm).toHaveBeenCalledWith(expect.objectContaining({
     description: expect.stringContaining("所有工作區"),

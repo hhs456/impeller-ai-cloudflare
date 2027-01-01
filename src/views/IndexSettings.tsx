@@ -85,7 +85,6 @@ function WorkspaceIndexes({ workspace, workspaces, select, credentialReady, sect
   const local = status?.model.startsWith("builtin/") ?? false;
   const ready = local ? files?.ready : credentialReady;
   useEffect(()=>{
-    if(import.meta.env.MODE!=="native") return;
     let active=true;
     let timer:number|undefined;
     const load=()=>void api<ModelFiles>(modelPath).then(value=>{
@@ -113,7 +112,7 @@ function WorkspaceIndexes({ workspace, workspaces, select, credentialReady, sect
   useEffect(() => {
     let active = true;
     stop.current = false;
-    if (import.meta.env.MODE === "native") {
+    {
       void api<{id?:string; name?:string}>(path + "/connection").then(info => {
         if (active && info.id && info.name) setConnection({id:info.id,name:info.name});
       }, e => { if (active) setError(e.message); });
@@ -205,7 +204,7 @@ function WorkspaceIndexes({ workspace, workspaces, select, credentialReady, sect
         {status && <>
           <EmbeddingModelPicker localModel={files?.ready ? files.id : undefined} connection={connection} key={status.model} status={status} disabled={busy} onDraft={model => {setDraftModel(model); setCandidate(undefined);}}
             apply={model => void update(false, model)} />
-          {import.meta.env.MODE === "native" && draftModel && draftModel !== status.model && <>
+          {draftModel && draftModel !== status.model && <>
             <p className="card-desc">{draftModel===files?.id?"在本機逐篇建立，不產生 API 費用。":"用工作區的索引連線傳送片段，可能產生費用。"}原模型保持選用，完成後按「套用模型」切換所有工作區。</p>
             <Button disabled={busy || rebuilding || !status.enabled || (draftModel===files?.id ? !files.ready : !credentialReady)}
               onClick={() => void prepare()}>預先建立所選模型索引</Button>
@@ -218,7 +217,7 @@ function WorkspaceIndexes({ workspace, workspaces, select, credentialReady, sect
           <progress aria-label="向量索引進度" value={status.indexed} max={status.total || 1} style={{ width: "100%" }} />
           <p className="card-desc" aria-live="polite">已完成 {status.indexed} / {status.total}　待處理 {Math.max(0,status.total-status.indexed-Number(failed))}　本次失敗 {Number(failed)}</p>
         </>}
-        {import.meta.env.MODE === "native" && status && <Inventory key={id} path={path} status={status}
+        {status && <Inventory key={id} path={path} status={status}
           busy={busy || rebuilding} setBusy={setBusy} refresh={setStatus} />}
         {!ready && <p className="card-desc">{local?"請先下載或離線匯入本機模型。":"請先設定索引連線或選用本機 E5。"}</p>}
         {error && <p role="alert">{error}</p>}

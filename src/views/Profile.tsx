@@ -56,7 +56,7 @@ export function ProfileProvider({ dataset, children }: { dataset: string; childr
     let active = true;
     setLoaded(undefined);
     setError("");
-    if (import.meta.env.MODE === "native" && dataset) {
+    if (dataset) {
       invoke<Profile>("local_profile", { dataset }).then(value => {
         if (active) setLoaded({ dataset, value });
       }).catch(() => { if (active) setError("無法讀取個人資料，請重新開啟應用程式。"); });

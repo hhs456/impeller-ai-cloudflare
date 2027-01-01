@@ -16,5 +16,5 @@
     "noUnusedParameters": true,
     "types": ["@cloudflare/workers-types"]
   },
-  "include": ["worker", "vite.config.ts", "vitest.config.ts"]
+  "include": ["worker", "shared", "vite.public.config.ts", "vite.config.ts", "vitest.config.ts"]
 }

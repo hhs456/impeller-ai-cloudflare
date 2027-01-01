@@ -8,8 +8,8 @@ import {
   isExplicitAgentNoteIntent,
   isExplicitNoteAnchorIntent,
   type AgentActionConfirmation
-} from "../../worker/agent-actions";
-import { CAPABILITY_CATALOG, getToolCapability, TOOL_CATALOG, validateToolArguments } from "../../worker/capabilities";
+} from "../../shared/agent-actions";
+import { CAPABILITY_CATALOG, getToolCapability, TOOL_CATALOG, validateToolArguments } from "../../shared/capabilities";
 import { classifyImportArchivePath, inspectZipCentralDirectory, parseTagPageMarkdown } from "../../shared/zip-import-rules";
 import { nativeGuide, type GuideState } from "./native-guide";
 import { apiResponse } from "./api";

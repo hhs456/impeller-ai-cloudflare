@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { api, isAccessFailure } from "../api";
+import { api } from "../api";
 import { mergeChatTransientMessage } from "../chat-messages";
 import { applyTheme, readTheme } from "../theme";
 import { EditorHistory } from "../editor-history";
@@ -22,7 +22,7 @@ export function useAppState(dialogs: DialogActions) {
   const toast = useToast();
   const [bootstrap, setBootstrap] = useState<Bootstrap | null>(null);
   const [loading, setLoading] = useState(true);
-  const [accessBlocked, setAccessBlocked] = useState(false);
+  const [startupFailed, setStartupFailed] = useState(false);
   const [conflictMessage, setConflictMessage] = useState("");
 
   const [workspaceId, setWorkspaceIdState] = useState("");
@@ -145,7 +145,6 @@ export function useAppState(dialogs: DialogActions) {
   notesRef.current = notes;
   const canonicalNotesRef = useRef<Note[] | null>(null);
   const noteSyncedAtRef = useRef(0);
-  const lateEmbeddingChecks = useRef(new Set<string>());
   const noteCacheInvalidatedRef = useRef(true);
   const invalidatedNoteWorkspacesRef = useRef(new Set<string>());
   const workspaceEntryRef = useRef(0);
@@ -203,7 +202,6 @@ export function useAppState(dialogs: DialogActions) {
   const dirty = Boolean(noteId && draft !== savedBody);
   const tagDirty = Boolean(selectedTagId && tagDraft !== tagSavedDescription);
   const openrouterReady = Boolean((bootstrap?.settings.credentials.openrouter.available || bootstrap?.settings.credentials.openrouter.configured));
-  const hasPendingEmbeddings = notes.some((note) => note.embedding_status === "pending");
 
   const setProposalWebEnabled = useCallback((enabled: boolean) => {
     proposalWebEnabledRef.current = enabled;
@@ -456,8 +454,7 @@ export function useAppState(dialogs: DialogActions) {
 
   const fail = useCallback((cause: unknown, fallback: string) => {
     const message = cause instanceof Error ? cause.message : fallback;
-    if (isAccessFailure(message)) setAccessBlocked(true);
-    else toast({ tone: "error", title: fallback, detail: message });
+    toast({ tone: "error", title: fallback, detail: message });
     return message;
   }, [toast]);
 
@@ -508,9 +505,9 @@ export function useAppState(dialogs: DialogActions) {
     setModelLoading(true);
     setModelError("");
     try {
-      const result = await api<{ models: ModelInfo[] }>("/api/settings/models", import.meta.env.MODE === "native" ? {
+      const result = await api<{ models: ModelInfo[] }>("/api/settings/models", {
         method: "POST", body: JSON.stringify({ workspace: workspaceIdRef.current, conversation: conversationIdRef.current })
-      } : undefined);
+      });
       if (generation !== catalogGeneration.current) return;
       setModelCatalog(result.models);
     } catch (cause) {
@@ -529,7 +526,7 @@ export function useAppState(dialogs: DialogActions) {
   const toggleTheme = useCallback(() => setTheme((current) => (current === "dark" ? "light" : "dark")), []);
 
   return { setOnline, loadBootstrap, initialRouteResolvedRef, setWorkspaceId, restoreWorkspaceView,
-    historyIndexRef, refreshModelCatalog, setAccessBlocked, toast, setLoading, workspaceId,
+    historyIndexRef, refreshModelCatalog, setStartupFailed, toast, setLoading, workspaceId,
     setWorkspaceTags, setTagIndexStatus, workspaceIdRef, setTagLoading, tagNoteFingerprint, tagRefresh,
     setTagTargets, setTagTargetsStatus, setTagTargetsLoading, tagTargetsDisabledWorkspaceRef,
     setTagTargetsEnabled, setTagTargetNotes, setTagTargetNotesStatus, setTagTargetNotesHasMore,
@@ -540,7 +537,7 @@ export function useAppState(dialogs: DialogActions) {
     tagIndexStatus, query, setTagFilterResult, tagChildRecheckRef, setTagRefresh,
     setTagTargetNotesLoading, tagDetailRefresh, setNotes, notesRef, canonicalNotesRef, setCanonicalNotes,
     activeCacheScopeRef, noteSyncedAtRef, noteIdRef, setIndexStatusRefreshing, loadCompleteNotesRef,
-    hasPendingEmbeddings, lateEmbeddingChecks, selectedNote, restoredNoteAnchorRef, conversationIdRef,
+    selectedNote, restoredNoteAnchorRef, conversationIdRef,
     preferredMoveConversationId, workspaceEntryRef, loginGenerationRef, noteConversationRequestRef,
     conversations, setConversationId, noteId, notes, backlinkResult, setBacklinkResult,
     conversationHistoryRequest, setLoadingOlder, setChatError, conversationId, setMessages,
@@ -570,7 +567,7 @@ export function useAppState(dialogs: DialogActions) {
     settingsDraft, setSettingsBusy, setSettingsDraft, credentialKeys, setCredentialBusy,
     setCredentialKeys, setModelCatalog, setModelError, paletteOpen, setSearchHits, paletteQuery,
     setSearchBusy, canonicalNotes, setTagDetailRefresh, tagFilterResult, tagTargetNotes,
-    persistWorkspaceView, tagTab, loading, accessBlocked, theme, toggleTheme, online, conflictMessage,
+    persistWorkspaceView, tagTab, loading, startupFailed, theme, toggleTheme, online, conflictMessage,
     workspaceViewState, stageWorkspaceView, tagLoading, tagSearch, tagTargetsLoading,
     tagTargetNotesStatus, tagDraft, setTagDraft, tagNotes, draft, getDraft, setDraftSelection,
     beginDraftComposition, endDraftComposition, undoDraft, redoDraft, savedBody, version, saveError,

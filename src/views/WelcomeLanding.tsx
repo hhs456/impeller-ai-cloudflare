@@ -21,7 +21,7 @@ export function WelcomeLanding({ action, workspaceSection }: { action: ReactNode
           </h1>
           <p>
             以 Markdown 保存專案知識，讓筆記與 AI 對話在同一個迴路裡推進。
-            {import.meta.env.MODE === "native" ? "資料保存在本機，離線也能編輯與搜尋筆記。" : "內容私有、跨裝置同步，附件與語意搜尋留給你之後再決定。"}
+            資料保存在本機，離線也能編輯與搜尋筆記。
           </p>
           {action}
         </div>
@@ -65,7 +65,7 @@ export function WelcomeLanding({ action, workspaceSection }: { action: ReactNode
       </section>
 
       <footer className="welcome-footer">
-        <span>{import.meta.env.MODE === "native" ? "本機工作區 · SQLite" : "Cloudflare Workers · D1 · OpenRouter"}</span>
+        <span>本機工作區 · SQLite</span>
         <span>Markdown first</span>
       </footer>
     </main>

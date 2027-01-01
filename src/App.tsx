@@ -6,7 +6,7 @@ import { useDialogs } from "./lib/useDialogs";
 import { restoreDraftBlockers } from "./lib/restore-drafts";
 import { useBackupRestore } from "./lib/useBackupRestore";
 import { useApp } from "./lib/useApp";
-import { AuthScreen, LoadingScreen } from "./views/Screens";
+import { StartupErrorScreen, LoadingScreen } from "./views/Screens";
 import { SearchPalette } from "./views/SearchPalette";
 import { BackupPreview } from "./views/BackupPreview";
 import { Topbar } from "./views/Topbar";
@@ -38,9 +38,7 @@ function OfflineBar({ app }: { app: AppController }) {
   return (
     <div className="offline-bar" role="status">
       <CloudOff size={14} strokeWidth={2} aria-hidden="true" />
-      <span>{import.meta.env.MODE === "native"
-        ? "目前無網路連線。本機已儲存資料仍可讀寫；AI 與網路工具等需連線功能暫不可用。"
-        : "目前無網路連線。這個工作區不提供離線讀取或編輯，恢復連線後請到右上角同步最新資料。"}</span>
+      <span>目前無網路連線。本機已儲存資料仍可讀寫；AI 與網路工具等需連線功能暫不可用。</span>
     </div>
   );
 }
@@ -51,7 +49,7 @@ function Shell() {
   const backup = useBackupRestore(dialogs.confirm, app, Boolean(dialogs.request));
 
   if (app.loading) return <LoadingScreen />;
-  if (app.accessBlocked) return <AuthScreen />;
+  if (app.startupFailed) return <StartupErrorScreen />;
 
   const screen = app.settingsOpen
     ? <Suspense fallback={<SettingsFallback />}><SettingsView app={app} /></Suspense>

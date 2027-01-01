@@ -20,7 +20,6 @@ function failureDetail(code: unknown) {
 }
 
 export async function requestBackup(confirm: Confirm): Promise<ToastInput | null> {
-  if (import.meta.env.MODE !== "native") return null;
   const accepted = await confirm({
     title: "備份全部資料",
     description: "包含所有工作區已儲存的筆記、對話與歷史紀錄，不含未儲存的草稿或系統保管的 API 金鑰。",
@@ -55,7 +54,6 @@ type Summary = {
 };
 
 export async function requestPreview() {
-  if (import.meta.env.MODE !== "native") return null;
   const { invoke } = await import("@tauri-apps/api/core");
   const summary = await invoke<Summary | null>("preview_backup");
   if (!summary) return null;

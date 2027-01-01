@@ -1,4 +1,4 @@
-import { normalizeNotePath } from "../worker/domain";
+import { normalizeNotePath } from "./domain";
 import { isMap, isScalar, isSeq, parseDocument, visit } from "yaml";
 import { noteTagKey } from "./note-markdown";
 
