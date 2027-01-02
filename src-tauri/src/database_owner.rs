@@ -110,6 +110,29 @@ mod tests {
     }
 
     #[test]
+    fn future_schema_is_rejected_without_rewriting_the_database() {
+        let dir = env::temp_dir().join(format!("impeller-future-{}", Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("impeller.sqlite");
+        for mode in ["delete", "wal"] {
+            let db = rusqlite::Connection::open(&path).unwrap();
+            db.pragma_update(None, "journal_mode", mode).unwrap();
+            db.execute_batch("CREATE TABLE IF NOT EXISTS future_data(value);
+                              INSERT INTO future_data VALUES(42);
+                              PRAGMA user_version = 2147483647;")
+                .unwrap();
+            drop(db);
+            let original = fs::read(&path).unwrap();
+            assert!(open(&dir).is_err());
+            assert!(Owner::acquire(&dir).unwrap().is_some());
+            assert!(fs::read(&path).unwrap() == original, "changed {mode} database");
+        }
+        fs::remove_file(path).unwrap();
+        fs::remove_file(dir.join("impeller.sqlite.lock")).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
     fn lock_open_error_never_creates_database() {
         let dir = env::temp_dir().join(format!("impeller-b5-lock-{}", Uuid::new_v4()));
         let lock = dir.join("impeller.sqlite.lock");

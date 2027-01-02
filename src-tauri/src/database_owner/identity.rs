@@ -14,6 +14,86 @@ fn entry(path: &Path) -> Result<Option<fs::Metadata>> {
     }
 }
 
+// These identities belong to the two sideload probes, not a Store reservation.
+const PRIVATE_PROBE: &str = "TinkerPump.ImpellerPages.Probe_gm0wymdzv7h7j";
+const SHARED_PROBE: &str = "TinkerPump.ImpellerPages.SharedProbe_gm0wymdzv7h7j";
+
+fn private_data(local: &Path, family: &str) -> Result<bool> {
+    if !family.eq_ignore_ascii_case(SHARED_PROBE) {
+        return Ok(false);
+    }
+    let root = local.parent().ok_or("無法確認本機資料位置")?;
+    let roaming = [
+        "impeller.sqlite",
+        "impeller.sqlite-wal",
+        "impeller.sqlite-journal",
+        "restore.pending",
+        "files",
+        "recovery",
+        "drive-sites.sqlite",
+    ];
+    let ai = [
+        "ai-services.sqlite",
+        "ai-services.sqlite-wal",
+        "ai-services.sqlite-journal",
+    ];
+    for package in [PRIVATE_PROBE, SHARED_PROBE] {
+        'folder: for (folder, markers) in [("Roaming", &roaming[..]), ("Local", &ai[..])] {
+            let mut dir = root.to_owned();
+            for component in ["Packages", package, "LocalCache", folder, CURRENT] {
+                dir.push(component);
+                if entry(&dir)?.is_none() {
+                    continue 'folder;
+                }
+            }
+            for name in markers {
+                if entry(&dir.join(name))?.is_some() {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+pub(crate) fn prepare_windows(target: &Path, local: &Path) -> Result<bool> {
+    use windows_sys::Win32::{
+        Foundation::{APPMODEL_ERROR_NO_PACKAGE, ERROR_SUCCESS},
+        Storage::Packaging::Appx::GetCurrentPackageFamilyName,
+        UI::WindowsAndMessaging::{MB_ICONWARNING, MB_OK, MessageBoxW},
+    };
+    let mut name = [0u16; 256];
+    let mut size = name.len() as u32;
+    // Windows returns the UTF-16 character count including the terminator.
+    match unsafe { GetCurrentPackageFamilyName(&mut size, name.as_mut_ptr()) } {
+        APPMODEL_ERROR_NO_PACKAGE => return prepare(target, local, false).map(|_| true),
+        ERROR_SUCCESS if (2..=name.len() as u32).contains(&size) => {}
+        code => return Err(io::Error::from_raw_os_error(code as i32).into()),
+    }
+    let family = String::from_utf16(&name[..size as usize - 1])?;
+    let message = match private_data(local, &family) {
+        Ok(false) => {
+            return prepare(target, local, family.eq_ignore_ascii_case(SHARED_PROBE)).map(|_| true);
+        }
+        Ok(true) => windows_sys::w!(
+            "偵測到 MSIX 私有資料，已停止開啟共用資料庫。請保留原安裝，分別從原版匯出備份並核對內容。AI 連線與裝置憑證不在備份內。請勿解除安裝、重設或直接覆蓋資料。"
+        ),
+        Err(_) => windows_sys::w!(
+            "無法確認 MSIX 私有資料是否存在。請確認資料夾權限與備份，暫勿移除或重設應用程式。"
+        ),
+    };
+    // Both strings are static and remain valid for the entire modal call.
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            message,
+            windows_sys::w!("Impeller Pages 資料保護"),
+            MB_OK | MB_ICONWARNING,
+        );
+    }
+    Ok(false)
+}
+
 fn copy_tree(from: &Path, to: &Path, depth: usize) -> Result<()> {
     let m = entry(from)?.ok_or("遷移期間來源消失")?;
     if m.is_dir() && depth < 8 {
@@ -59,7 +139,7 @@ fn database(old: &Path, stage: &Path, name: &str) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn prepare(target: &Path, local: &Path) -> Result<()> {
+fn prepare(target: &Path, local: &Path, shared: bool) -> Result<()> {
     if target.file_name() != Some(CURRENT.as_ref()) || local.file_name() != Some(CURRENT.as_ref()) {
         return Err("非預期的應用程式資料路徑".into());
     }
@@ -75,7 +155,7 @@ pub(crate) fn prepare(target: &Path, local: &Path) -> Result<()> {
             }
             return Ok(());
         }
-        if entry(&old)?.is_some() {
+        if entry(&old)?.is_some() && (!shared || fs::read_dir(target)?.next().is_some()) {
             return Err("新版資料目錄已存在但缺少主庫，請先確認備份".into());
         }
     }
@@ -89,8 +169,23 @@ pub(crate) fn prepare(target: &Path, local: &Path) -> Result<()> {
     {
         return Err("舊版資料尚未就緒，請先以舊版檢查還原狀態".into());
     }
-    // Unique sibling staging keeps interrupted copies invisible to the next launch.
-    let stage = target.with_file_name(format!("{CURRENT}.migration-{}", uuid::Uuid::new_v4()));
+    // Windows may pre-create the excluded directory. A sibling would be redirected
+    // into LocalCache. Keep staging on the same volume and publish the DB last.
+    let _target_owner = if shared {
+        fs::create_dir_all(target)?;
+        if fs::read_dir(target)?.next().is_some() {
+            return Err("目標目錄已有資料，停止遷移".into());
+        }
+        Some(super::Owner::acquire(target)?.ok_or("新版資料庫使用中")?)
+    } else {
+        None
+    };
+    let staging_name = format!("{CURRENT}.migration-{}", uuid::Uuid::new_v4());
+    let stage = if shared {
+        target.join(staging_name)
+    } else {
+        target.with_file_name(staging_name)
+    };
     fs::create_dir(&stage)?;
     let result = (|| -> Result<()> {
         database(&old, &stage, "impeller.sqlite")?;
@@ -117,7 +212,26 @@ pub(crate) fn prepare(target: &Path, local: &Path) -> Result<()> {
                 publish?;
             }
         }
-        fs::rename(&stage, target)?;
+        if shared {
+            // Never replace files. An incomplete publication leaves a nonempty
+            // directory without a main DB, so the next launch stops for review.
+            for item in fs::read_dir(&stage)? {
+                let item = item?;
+                if item.file_name() != "impeller.sqlite" {
+                    crate::local_db::move_without_replace(
+                        &item.path(),
+                        &target.join(item.file_name()),
+                    )?;
+                }
+            }
+            crate::local_db::move_without_replace(
+                &stage.join("impeller.sqlite"),
+                &target.join("impeller.sqlite"),
+            )?;
+            let _ = fs::remove_dir(&stage);
+        } else {
+            fs::rename(&stage, target)?;
+        }
         Ok(())
     })();
     if result.is_err() {
@@ -148,6 +262,96 @@ mod tests {
     }
 
     #[test]
+    fn shared_probe_accepts_only_empty_precreated_targets() {
+        run(|old, new, local| {
+            let original = fs::read(old.join("impeller.sqlite")).unwrap();
+            fs::create_dir_all(new).unwrap();
+            assert!(prepare(new, local, false).is_err());
+            fs::create_dir(old.join("files")).unwrap();
+            fs::write(old.join("files/item"), b"attachment").unwrap();
+            prepare(new, local, true).unwrap();
+            assert_eq!(fs::read(new.join("files/item")).unwrap(), b"attachment");
+            assert_eq!(fs::read(old.join("impeller.sqlite")).unwrap(), original);
+            prepare(new, local, true).unwrap();
+            assert!(super::super::Owner::acquire(new).unwrap().is_some());
+        });
+        run(|_, new, local| {
+            fs::create_dir_all(new).unwrap();
+            fs::write(new.join("files"), b"existing").unwrap();
+            assert!(prepare(new, local, true).is_err());
+            assert_eq!(fs::read(new.join("files")).unwrap(), b"existing");
+            assert!(!new.join("impeller.sqlite").exists());
+        });
+    }
+    #[test]
+    fn private_ai_metadata_blocks_only_the_shared_probe() {
+        run(|_, target, local| {
+            for family in [PRIVATE_PROBE, SHARED_PROBE] {
+                let dir = local
+                    .parent()
+                    .unwrap()
+                    .join("Packages")
+                    .join(family)
+                    .join("LocalCache/Local")
+                    .join(CURRENT);
+                fs::create_dir_all(&dir).unwrap();
+                assert!(!private_data(local, SHARED_PROBE).unwrap());
+                for suffix in ["", "-wal", "-journal"] {
+                    let path = dir.join(format!("ai-services.sqlite{suffix}"));
+                    fs::write(&path, b"private-account").unwrap();
+                    assert!(private_data(local, SHARED_PROBE).unwrap());
+                    assert!(!private_data(local, PRIVATE_PROBE).unwrap());
+                    assert_eq!(fs::read(&path).unwrap(), b"private-account");
+                    fs::remove_file(path).unwrap();
+                }
+            }
+            assert!(!target.exists());
+            assert!(!local.exists());
+        });
+    }
+    #[test]
+    fn shared_probe_checks_private_data_without_touching_either_database() {
+        run(|_, target, local| {
+            assert!(!private_data(local, SHARED_PROBE).unwrap());
+            for family in [PRIVATE_PROBE, SHARED_PROBE] {
+                let private = local
+                    .parent()
+                    .unwrap()
+                    .join("Packages")
+                    .join(family)
+                    .join("LocalCache/Roaming")
+                    .join(CURRENT);
+                fs::create_dir_all(&private).unwrap();
+                fs::write(private.join("window-size.json"), b"{}").unwrap();
+                assert!(!private_data(local, SHARED_PROBE).unwrap());
+                for marker in ["restore.pending", "impeller.sqlite-wal", "impeller.sqlite"] {
+                    let path = private.join(marker);
+                    fs::write(&path, b"private").unwrap();
+                    assert!(private_data(local, SHARED_PROBE).unwrap());
+                    assert!(!private_data(local, PRIVATE_PROBE).unwrap());
+                    assert_eq!(fs::read(&path).unwrap(), b"private");
+                    fs::remove_file(path).unwrap();
+                }
+            }
+            assert!(!target.exists());
+            fs::create_dir_all(target).unwrap();
+            let live = target.join("impeller.sqlite");
+            fs::write(&live, b"shared").unwrap();
+            let files = local
+                .parent()
+                .unwrap()
+                .join("Packages")
+                .join(PRIVATE_PROBE)
+                .join("LocalCache/Roaming")
+                .join(CURRENT)
+                .join("files");
+            fs::create_dir(&files).unwrap();
+            assert!(private_data(local, SHARED_PROBE).unwrap());
+            assert_eq!(fs::read(live).unwrap(), b"shared");
+        });
+    }
+
+    #[test]
     fn preserves_original_and_never_overwrites_new_data() {
         run(|old, new, local| {
             let src = old.join("impeller.sqlite");
@@ -157,7 +361,7 @@ mod tests {
             fs::copy(&src, old.join("drive-sites.sqlite")).unwrap();
             fs::create_dir_all(local.with_file_name(OLD)).unwrap();
             fs::copy(&src, local.with_file_name(OLD).join("ai-services.sqlite")).unwrap();
-            prepare(new, local).unwrap();
+            prepare(new, local, false).unwrap();
             assert_eq!(fs::read(new.join("files/test")).unwrap(), b"data");
             for path in [
                 new.join("impeller.sqlite"),
@@ -172,7 +376,7 @@ mod tests {
                 );
             }
             fs::write(new.join("files/test"), b"new").unwrap();
-            prepare(new, local).unwrap();
+            prepare(new, local, false).unwrap();
             assert_eq!(fs::read(new.join("files/test")).unwrap(), b"new");
             assert_eq!(fs::read(src).unwrap(), original);
         });
@@ -182,13 +386,13 @@ mod tests {
     fn refuses_busy_pending_and_corrupt_sources() {
         run(|old, new, local| {
             let lock = super::super::Owner::acquire(old).unwrap().unwrap();
-            assert!(prepare(new, local).is_err());
+            assert!(prepare(new, local, false).is_err());
             drop(lock);
             fs::write(old.join("restore.pending"), b"x").unwrap();
-            assert!(prepare(new, local).is_err());
+            assert!(prepare(new, local, false).is_err());
             fs::remove_file(old.join("restore.pending")).unwrap();
             fs::write(old.join("impeller.sqlite"), b"broken").unwrap();
-            assert!(prepare(new, local).is_err());
+            assert!(prepare(new, local, false).is_err());
             assert!(!new.exists());
             assert_eq!(fs::read(old.join("impeller.sqlite")).unwrap(), b"broken");
         });
@@ -198,9 +402,9 @@ mod tests {
     fn current_recovery_takes_priority_over_old_profile() {
         run(|_, new, local| {
             fs::create_dir(new).unwrap();
-            assert!(prepare(new, local).is_err());
+            assert!(prepare(new, local, false).is_err());
             fs::write(new.join("restore.pending"), b"pending").unwrap();
-            prepare(new, local).unwrap();
+            prepare(new, local, false).unwrap();
             assert!(!new.join("impeller.sqlite").exists());
         });
     }
@@ -211,7 +415,7 @@ mod tests {
             let db = Connection::open(old.join("impeller.sqlite")).unwrap();
             db.execute_batch("PRAGMA journal_mode=WAL; UPDATE notes SET id=99")
                 .unwrap();
-            prepare(new, local).unwrap();
+            prepare(new, local, false).unwrap();
             let copy = Connection::open(new.join("impeller.sqlite")).unwrap();
             assert_eq!(
                 copy.query_row("SELECT id FROM notes", [], |r| r.get::<_, i32>(0))

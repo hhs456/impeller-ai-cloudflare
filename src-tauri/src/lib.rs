@@ -62,7 +62,13 @@ pub fn run() {
         .setup(|app| {
             let data_dir: PathBuf = app.path().app_data_dir()?;
             #[cfg(windows)]
-            database_owner::identity::prepare(&data_dir, &app.path().app_local_data_dir()?)?;
+            {
+                let local = app.path().app_local_data_dir()?;
+                if !database_owner::identity::prepare_windows(&data_dir, &local)? {
+                    app.handle().exit(0);
+                    return Ok(());
+                }
+            }
             fs::create_dir_all(&data_dir)?;
             let Some(store) = database_owner::open(&data_dir)? else {
                 app.handle().exit(0);

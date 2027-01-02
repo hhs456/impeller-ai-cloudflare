@@ -738,3 +738,8 @@ fn transfer_site(
 
 #[cfg(test)]
 mod cloud_tests;
+
+#[cfg(all(test, windows))]
+pub(crate) fn sandbox_key(dataset: &str) -> String {
+    account("https://sandbox.invalid", dataset)
+}

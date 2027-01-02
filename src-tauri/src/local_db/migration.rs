@@ -1,11 +1,16 @@
 use super::{new_id, sync_outbox::portable_message};
 use rusqlite::{Connection, OptionalExtension, params};
 
-pub(super) fn migrate(connection: &Connection) -> Result<(), rusqlite::Error> {
+pub(super) fn supported_version(connection: &Connection) -> Result<i64, rusqlite::Error> {
     let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
     if version > 12 {
         return Err(rusqlite::Error::InvalidQuery);
     }
+    Ok(version)
+}
+
+pub(super) fn migrate(connection: &Connection) -> Result<(), rusqlite::Error> {
+    let version = supported_version(connection)?;
     if version == 12 {
         let tx=connection.unchecked_transaction()?;
         if !tx.table_exists(None,"history_meta")? {

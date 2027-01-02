@@ -539,3 +539,6 @@ impl Chat {
         retry.bearer_auth(updated).send().await.map_err(|_| offline.into())
     }
 }
+
+#[cfg(all(test, windows))]
+mod sandbox;

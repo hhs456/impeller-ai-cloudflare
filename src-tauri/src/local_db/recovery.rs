@@ -171,7 +171,7 @@ fn move_file(temp: &Path, point: &Path, replace: bool) -> io::Result<()> {
 }
 
 #[cfg(windows)]
-fn move_file(temp: &Path, point: &Path, replace: bool) -> io::Result<()> {
+pub(super) fn move_file(temp: &Path, point: &Path, replace: bool) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::{
         MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,

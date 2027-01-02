@@ -397,3 +397,8 @@ impl<T: Transport> Provider for Drive<T> {
         Ok(Commit::Accepted { cursor: id.into() })
     }
 }
+
+#[cfg(all(test, windows))]
+pub(crate) fn sandbox_key(dataset: &str) -> String {
+    credentials::key(Backend::Google, "sandbox-client", "sandbox-account", dataset).unwrap()
+}

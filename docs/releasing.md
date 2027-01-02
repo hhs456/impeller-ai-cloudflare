@@ -7,6 +7,7 @@
 | 指令 | 結果 |
 | --- | --- |
 | `npm run package:windows` | Windows x64 NSIS 測試安裝程式 |
+| `npm run package:msix` | [Windows x64 未簽章隔離測試包](plans/msix-probe.md)，不納入發布 |
 | `npm run package:android` | Android arm64 APK，對齊後簽章 |
 | `npm run package:all` | 同一版本的雙平台產物 |
 | `npm run release:test` | 以合成資料測試版本、說明、敏感字串及 APK 檢查 |

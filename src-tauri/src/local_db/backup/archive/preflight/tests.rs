@@ -4,6 +4,7 @@ use std::io::Write;
 
 #[cfg(windows)]
 mod process_restart;
+mod dual;
 
 fn fixture() -> Vec<u8> {
     let db = Connection::open_in_memory().unwrap();

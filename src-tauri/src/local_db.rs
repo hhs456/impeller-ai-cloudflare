@@ -22,6 +22,10 @@ mod batch_notes;
 mod folders;
 #[allow(dead_code)] // B5 replacement coordinator will consume this entry point.
 mod recovery;
+#[cfg(windows)]
+pub(crate) fn move_without_replace(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    recovery::move_file(from, to, false)
+}
 mod search;
 pub(crate) mod retrieval;
 mod settings;
@@ -162,6 +166,8 @@ impl LocalStore {
 
     pub fn open(path: &Path) -> Result<Self, rusqlite::Error> {
         let connection = Connection::open(path)?;
+        // Switching journal mode can rewrite a database owned by a newer build.
+        migration::supported_version(&connection)?;
         configure(&connection)?;
         migrate(&connection)?;
         Ok(Self {

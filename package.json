@@ -7,6 +7,7 @@
     "node": ">=22.12.0"
   },
   "scripts": {
+    "package:msix": "node scripts/msix.mjs",
     "package:windows": "node scripts/release.mjs windows",
     "package:android": "node scripts/release.mjs android",
     "package:all": "node scripts/release.mjs all",
