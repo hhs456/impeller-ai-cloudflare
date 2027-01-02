@@ -190,7 +190,11 @@ function release(mode, version, sources, stable) {
   }
   check(!dirty,"請先整理並提交功能變更，發布只會提交版本與說明");
   const head = git("rev-parse","HEAD");
-  scan(git("log","-p","--no-ext-diff","--no-textconv","--format=%B",base+"..HEAD"));
+  // Check every commit, including additions reverted before release. Deleted
+  // lines and context can contain fixtures already present in the base tag.
+  scan(git("log","--format=%B",base+"..HEAD"));
+  scan(git("log","-p","-U0","--no-ext-diff","--no-textconv","--format=",base+"..HEAD")
+    .split("\n").filter(line=>line.startsWith("+")).join("\n"));
   checkOrigin(tag,head);
   run("git","diff","--check",base,"--");
   mkdirSync(out,{recursive:true});
