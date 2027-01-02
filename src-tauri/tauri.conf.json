@@ -1,7 +1,7 @@
 {
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
   "productName": "Impeller Pages",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "identifier": "com.impellerai.localfirst",
   "build": {
     "frontendDist": "../dist",
@@ -34,7 +34,7 @@
       "icons/icon.ico"
     ],
     "android": {
-      "versionCode": 1025,
+      "versionCode": 1026,
       "debugApplicationIdSuffix": ".debug"
     }
   }
