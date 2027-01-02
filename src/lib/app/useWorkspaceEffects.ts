@@ -5,6 +5,7 @@ import type { TagIndexStatus, TagTarget, TagTargetNotesPage, TagTargetResolution
     WorkspaceTagNote } from "../types";
 import { historyWorkspaceIndex, parseWorkspacePath, writeWorkspacePath } from "../workspace-route";
 import type { useAppState } from "./useAppState";
+import { retryAndroidStartup } from "./retryAndroidStartup";
 import { INDEX_RETRY_MS } from "./shared";
 
 export function useWorkspaceEffects(appState: Pick<ReturnType<typeof useAppState>,
@@ -37,6 +38,7 @@ export function useWorkspaceEffects(appState: Pick<ReturnType<typeof useAppState
     const updateOnline = () => setOnline(navigator.onLine);
     window.addEventListener("online", updateOnline);
     window.addEventListener("offline", updateOnline);
+    let reloading = false;
     void loadBootstrap()
       .then((data) => {
         if (!initialRouteResolvedRef.current) {
@@ -57,11 +59,13 @@ export function useWorkspaceEffects(appState: Pick<ReturnType<typeof useAppState
         if ((data.settings.credentials.openrouter.available || data.settings.credentials.openrouter.configured)) void refreshModelCatalog();
       })
       .catch((cause: unknown) => {
+        reloading = !initialRouteResolvedRef.current && retryAndroidStartup();
+        if (reloading) return;
         const message = cause instanceof Error ? cause.message : "載入工作區失敗";
         setStartupFailed(true);
         toast({ tone: "error", title: "載入工作區失敗", detail: message });
       })
-      .finally(() => setLoading(false));
+      .finally(() => { if (!reloading) setLoading(false); });
     return () => {
       window.removeEventListener("online", updateOnline);
       window.removeEventListener("offline", updateOnline);

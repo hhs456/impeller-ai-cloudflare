@@ -14,12 +14,83 @@ fn entry(path: &Path) -> Result<Option<fs::Metadata>> {
     }
 }
 
-// These identities belong to the two sideload probes, not a Store reservation.
+// Sideloaded packages only. Store identity requires separate verification.
+const PERSONAL: &str = "TinkerPump.ImpellerPages_1rc1yv2gqyg3j";
+fn shared_family(family: &str) -> bool {
+    family.eq_ignore_ascii_case(PERSONAL) || family.eq_ignore_ascii_case(SHARED_PROBE)
+}
 const PRIVATE_PROBE: &str = "TinkerPump.ImpellerPages.Probe_gm0wymdzv7h7j";
 const SHARED_PROBE: &str = "TinkerPump.ImpellerPages.SharedProbe_gm0wymdzv7h7j";
 
+fn process_sid() -> Result<String> {
+    use windows_sys::Win32::{
+        Foundation::LocalFree,
+        Security::{
+            Authorization::ConvertSidToStringSidA, GetTokenInformation, TOKEN_USER, TokenUser,
+        },
+    };
+    // GetCurrentProcessToken() pseudo-handle. The aligned buffer holds TOKEN_USER and its SID.
+    let mut buffer = [0usize; 32];
+    let mut size = 0;
+    let mut ptr = std::ptr::null_mut();
+    unsafe {
+        if GetTokenInformation(
+            -4isize as _,
+            TokenUser,
+            buffer.as_mut_ptr().cast(),
+            std::mem::size_of_val(&buffer) as u32,
+            &mut size,
+        ) == 0
+        {
+            return Err(io::Error::last_os_error().into());
+        }
+        let user = &*buffer.as_ptr().cast::<TOKEN_USER>();
+        if ConvertSidToStringSidA(user.User.Sid, &mut ptr) == 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        let sid = std::ffi::CStr::from_ptr(ptr.cast()).to_owned();
+        LocalFree(ptr.cast());
+        Ok(sid.into_string()?)
+    }
+}
+
+fn wp_cache(path: &Path, sid: &str, package: &str) -> bool {
+    let Some(raw) = path.to_str() else {
+        return false;
+    };
+    let raw = raw.strip_prefix(r"\\?\").unwrap_or(raw);
+    let Some(rest) = raw.get(1..) else {
+        return false;
+    };
+    raw.as_bytes()[0].is_ascii_alphabetic()
+        && rest.eq_ignore_ascii_case(&format!(
+            r":\WpSystem\{sid}\AppData\Local\Packages\{package}\LocalCache"
+        ))
+}
+
+// Windows can relocate LocalCache to a different app volume. Only allow the
+// current user's exact package cache, and check both link and final destination.
+fn cache_exists(path: &Path, package: &str) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.file_attributes() & 0x410 == 0x410 => {
+            let sid = process_sid()?;
+            if !wp_cache(&fs::read_link(path)?, &sid, package)
+                || !wp_cache(&fs::canonicalize(path)?, &sid, package)
+                || !fs::metadata(path)?.is_dir()
+            {
+                return Err("無法確認 MSIX 快取目錄".into());
+            }
+            Ok(true)
+        }
+        Ok(m) if m.file_attributes() & 0x400 == 0 && m.is_dir() => Ok(true),
+        Ok(_) => Err("非預期的 MSIX 快取目錄".into()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
 fn private_data(local: &Path, family: &str) -> Result<bool> {
-    if !family.eq_ignore_ascii_case(SHARED_PROBE) {
+    if !shared_family(family) {
         return Ok(false);
     }
     let root = local.parent().ok_or("無法確認本機資料位置")?;
@@ -37,12 +108,17 @@ fn private_data(local: &Path, family: &str) -> Result<bool> {
         "ai-services.sqlite-wal",
         "ai-services.sqlite-journal",
     ];
-    for package in [PRIVATE_PROBE, SHARED_PROBE] {
+    for package in [PRIVATE_PROBE, SHARED_PROBE, PERSONAL] {
         'folder: for (folder, markers) in [("Roaming", &roaming[..]), ("Local", &ai[..])] {
             let mut dir = root.to_owned();
             for component in ["Packages", package, "LocalCache", folder, CURRENT] {
                 dir.push(component);
-                if entry(&dir)?.is_none() {
+                let exists = if component == "LocalCache" {
+                    cache_exists(&dir, package)?
+                } else {
+                    entry(&dir)?.is_some()
+                };
+                if !exists {
                     continue 'folder;
                 }
             }
@@ -73,7 +149,7 @@ pub(crate) fn prepare_windows(target: &Path, local: &Path) -> Result<bool> {
     let family = String::from_utf16(&name[..size as usize - 1])?;
     let message = match private_data(local, &family) {
         Ok(false) => {
-            return prepare(target, local, family.eq_ignore_ascii_case(SHARED_PROBE)).map(|_| true);
+            return prepare(target, local, shared_family(&family)).map(|_| true);
         }
         Ok(true) => windows_sys::w!(
             "偵測到 MSIX 私有資料，已停止開啟共用資料庫。請保留原安裝，分別從原版匯出備份並核對內容。AI 連線與裝置憑證不在備份內。請勿解除安裝、重設或直接覆蓋資料。"
@@ -242,6 +318,18 @@ fn prepare(target: &Path, local: &Path, shared: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn relocated_cache_is_scoped_to_user_and_package() {
+        let sid = process_sid().unwrap();
+        assert!(sid.starts_with("S-1-"));
+        let dest = format!(r"D:\WpSystem\{sid}\AppData\Local\Packages\{PERSONAL}\LocalCache");
+        assert!(wp_cache(Path::new(&dest), &sid, PERSONAL));
+        assert!(wp_cache(Path::new(&format!(r"\\?\{dest}")), &sid, PERSONAL));
+        assert!(!wp_cache(Path::new(&dest), "S-1-0-0", PERSONAL));
+        assert!(!wp_cache(Path::new(&dest), &sid, PRIVATE_PROBE));
+        assert!(!wp_cache(&Path::new(&dest).join("other"), &sid, PERSONAL));
+    }
+
     struct Profile(std::path::PathBuf);
     impl Drop for Profile {
         fn drop(&mut self) {
@@ -284,9 +372,9 @@ mod tests {
         });
     }
     #[test]
-    fn private_ai_metadata_blocks_only_the_shared_probe() {
+    fn private_ai_metadata_blocks_shared_packages() {
         run(|_, target, local| {
-            for family in [PRIVATE_PROBE, SHARED_PROBE] {
+            for family in [PRIVATE_PROBE, SHARED_PROBE, PERSONAL] {
                 let dir = local
                     .parent()
                     .unwrap()
@@ -300,6 +388,7 @@ mod tests {
                     let path = dir.join(format!("ai-services.sqlite{suffix}"));
                     fs::write(&path, b"private-account").unwrap();
                     assert!(private_data(local, SHARED_PROBE).unwrap());
+                    assert!(private_data(local, PERSONAL).unwrap());
                     assert!(!private_data(local, PRIVATE_PROBE).unwrap());
                     assert_eq!(fs::read(&path).unwrap(), b"private-account");
                     fs::remove_file(path).unwrap();
@@ -313,7 +402,7 @@ mod tests {
     fn shared_probe_checks_private_data_without_touching_either_database() {
         run(|_, target, local| {
             assert!(!private_data(local, SHARED_PROBE).unwrap());
-            for family in [PRIVATE_PROBE, SHARED_PROBE] {
+            for family in [PRIVATE_PROBE, SHARED_PROBE, PERSONAL] {
                 let private = local
                     .parent()
                     .unwrap()
@@ -328,6 +417,7 @@ mod tests {
                     let path = private.join(marker);
                     fs::write(&path, b"private").unwrap();
                     assert!(private_data(local, SHARED_PROBE).unwrap());
+                    assert!(private_data(local, PERSONAL).unwrap());
                     assert!(!private_data(local, PRIVATE_PROBE).unwrap());
                     assert_eq!(fs::read(&path).unwrap(), b"private");
                     fs::remove_file(path).unwrap();

@@ -260,8 +260,35 @@ public class ProbeDialog {
 
 try {
  $order=Get-Content C:\ProbeInput\order.txt
- if($order -notin 'NsisFirst','MsixFirst','DualGuard','Legacy' -or (Test-Path $base) -or (Test-Path $ns) -or (Get-AppxPackage *Impeller*) -or (Get-Process ImpellerPages -ErrorAction SilentlyContinue)){throw 'Fresh Sandbox required'}
+ if($order -notin 'NsisFirst','MsixFirst','DualGuard','Legacy','Personal' -or (Test-Path $base) -or (Test-Path $ns) -or (Get-AppxPackage *Impeller*) -or (Get-Process ImpellerPages -ErrorAction SilentlyContinue)){throw 'Fresh Sandbox required'}
  Report $order
+ if($order -eq 'Personal'){
+  $name='TinkerPump.ImpellerPages'
+  Install-Nsis
+  Launch Nsis
+  Close-Owner (Check-Owner Nsis)
+  Seed-Fixture
+  Check-Data
+  if($env:USERNAME -ne 'WDAGUtilityAccount' -or $PSScriptRoot -ne 'C:\ProbeInput'){throw 'Sandbox only'}
+  if((Get-FileHash C:\ProbeInput\publisher.cer).Hash -ne '0153327BDC8AE98686A85C6840F35B690A66450CB22AF70B7DC4EEAE8F9897B2'){throw 'Unexpected publisher'}
+  Import-Certificate -FilePath C:\ProbeInput\publisher.cer -CertStoreLocation Cert:\LocalMachine\TrustedPeople | Out-Null
+  $pkg="$env:TEMP\pages.msix"
+  Copy-Item C:\ProbeInput\pages.msix $pkg
+  & C:\ProbeInput\signtool.exe verify /pa $pkg *> "$env:TEMP\verify.txt"
+  if($LASTEXITCODE){throw "Signature failed $(Get-Content "$env:TEMP\verify.txt" -Raw)"}
+  Report 'MSIX signature OK'
+  Add-AppxPackage -Path $pkg
+  $app=Get-AppxPackage $name
+  if($app.PackageFamilyName -ne 'TinkerPump.ImpellerPages_1rc1yv2gqyg3j' -or $app.Status -ne 'Ok'){throw 'Unexpected package identity'}
+  Launch Msix
+  Close-Owner (Check-Owner Msix)
+  Check-Data
+  foreach($file in 'Roaming\com.tinkerpump.impellerpages\impeller.sqlite','Local\com.tinkerpump.impellerpages\ai-services.sqlite'){
+   if(Test-Path "$env:LOCALAPPDATA\Packages\$($app.PackageFamilyName)\LocalCache\$file"){throw 'Unexpected private database'}
+  }
+  Report 'PASS: personal MSIX opened NSIS data, fixture and integrity OK'
+  return
+ }
  if($order -eq 'Legacy'){Test-LegacyMigration; return}
  if($order -eq 'DualGuard'){Test-PrivateDataGuard; return}
  $first,$second=if($order -eq 'MsixFirst'){'Msix','Nsis'}else{'Nsis','Msix'}

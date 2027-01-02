@@ -3,6 +3,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use tauri::Manager;
 use tauri_plugin_keyring_store::KeyringExt;
 use uuid::Uuid;
+mod device;
 mod login;
 mod vault;
 const ERROR: &str = "無法讀取或儲存本機 AI 連線。";
@@ -216,6 +217,51 @@ pub(crate) async fn request(
     reply
 }
 
+async fn disconnect(
+    approval: Result<bool, &'static str>,
+    remote: impl Future<Output = Option<bool>>,
+    local: impl Future<Output = Result<(), String>>,
+) -> Result<Option<bool>, String> {
+    if !approval.map_err(|_| "無法開啟原生確認，未解除連線。")? {
+        return Err("已取消解除".into());
+    }
+    let revoked = remote.await;
+    local.await.map_err(|_| removal_failure(revoked))?;
+    Ok(revoked)
+}
+
+#[tokio::test]
+async fn disconnect_requires_approval_and_preserves_remote_result() {
+    for decision in [Ok(false), Err("busy")] {
+        assert!(disconnect(decision, async { panic!("revoke") }, async { panic!("delete") }).await.is_err());
+    }
+    for result in [Some(true), Some(false), None] {
+        let mut credential = Some("synthetic");
+        let outcome = disconnect(Ok(true), async { result }, async {
+            credential.take();
+            Ok(())
+        }).await.unwrap();
+        assert_eq!(outcome, result);
+        assert!(credential.is_none());
+        let error = disconnect(Ok(true), async { result }, async { Err("synthetic".into()) }).await.unwrap_err();
+        assert!(error.contains("本機解除未完成") && !error.contains("synthetic"));
+        assert!(error.contains(match result {
+            Some(true) => "已撤銷此 ChatGPT",
+            Some(false) => "未確認遠端撤銷",
+            None => "未撤銷遠端授權",
+        }));
+    }
+}
+
+fn removal_failure(revoked: Option<bool>) -> String {
+    let remote = match revoked {
+        Some(true) => "已撤銷此 ChatGPT 登入授權。",
+        Some(false) => "未確認遠端撤銷，請到 ChatGPT 設定解除應用程式授權。",
+        None => "未撤銷遠端授權，如有金鑰請另至供應商撤銷。",
+    };
+    format!("本機解除未完成，請檢查系統憑證庫後重試。{remote}")
+}
+
 async fn execute(
     app: &AppHandle,
     window: tauri::WebviewWindow,
@@ -232,6 +278,9 @@ async fn execute(
             status: 200,
             body: json!({}),
         });
+    }
+    if matches!(op, "deviceStatus" | "clearSite" | "clearDevice") {
+        return device::request(app, window, op, id, cache).await;
     }
     if op == "active" {
         let db = db(app)?;
@@ -279,27 +328,30 @@ async fn execute(
         )?,
         "remove" if id.starts_with("ai.") => {
             let service = provider(&db, id)?;
-            if !crate::backup_preview::confirm_operation(
-                window,
-                if service == "chatgpt" { "解除此 ChatGPT 連線並嘗試撤銷此登入授權？即使撤銷失敗也會清除本機憑證。".into() } else { "解除此裝置上的 AI 連線？使用此連線的功能將停止，供應商端授權須另行撤銷。".into() },
-                false,
-            )
-            .await
-            .map_err(|_| ERROR)?
-            {
-                return Err("已取消解除".into());
-            }
-            if service == "chatgpt" {
-                revoked = Some(match vault::read(app.clone(),id.into()).await {
+            let name: String = db.query_row("SELECT name FROM accounts WHERE id=?1", [id], |r| r.get(0))
+                .map_err(|_| ERROR)?;
+            let prompt = credentials::removal_prompt(&service, &name, service == "chatgpt");
+            let approval = crate::backup_preview::confirm_operation(window, prompt, false).await;
+            let remote = async {
+                if service != "chatgpt" {
+                    return None;
+                }
+                Some(match vault::read(app.clone(), id.into()).await {
                     Ok(Some(raw)) => login::revoke(&raw).await,
                     _ => false,
-                });
-                vault::clear(app, id).await?
-            }
-            credentials::delete_credential(app.clone(), id.into()).await?;
-            // Retain dangling selections so removal cannot silently charge a different account.
+                })
+            };
+            let local = async {
+                cache.clear();
+                if service == "chatgpt" {
+                    vault::clear(app, id).await?;
+                }
+                credentials::delete_credential(app.clone(), id.into()).await
+            };
+            revoked = disconnect(approval, remote, local).await?;
+            // Keep selections so removal cannot silently charge another account.
             db.execute("DELETE FROM accounts WHERE id=?1", [id])
-                .map_err(|_| ERROR)?;
+                .map_err(|_| removal_failure(revoked))?;
         }
         "save" | "login" | "rename" => {
             let name = get("name").trim();

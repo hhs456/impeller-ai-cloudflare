@@ -54,6 +54,20 @@ export function plan(sources, next) {
   return { version, target, code, newCode, output: Object.fromEntries(files.map((f,i) => [f,output[i]])) };
 }
 
+export const msixRevision = version => version === "0.5.0" ? "1" : "0";
+
+export function sharedManifest(template, personal) {
+  const name = personal ? "TinkerPump.ImpellerPages" : "TinkerPump.ImpellerPages.SharedProbe";
+  const publisher = personal ? "CN=TinkerPump Impeller Pages" : "CN=TinkerPump Impeller Pages Probe";
+  const display = personal ? "Impeller Pages" : "Impeller Pages (Shared DB Probe)";
+  const result = template.replace("@NAME@", name).replace("@PUBLISHER@", publisher)
+    .replaceAll("@DISPLAY@", display)
+    .replace("@DESCRIPTION@", personal ? display : "Isolated MSIX testing only");
+  check(result.includes('Name="'+name+'" Publisher="'+publisher+'"') &&
+    (!personal || !/probe|testing only/i.test(result)), "MSIX 身分不符");
+  return result;
+}
+
 export function scan(text) {
   check(!/-----BEGIN (?:\w+ )?PRIVATE KEY-----|(?:github_pat_|gh[pousr]_|sk-or-v1-|tvly-(?:dev|prod)-)[\w-]{24,}|AKIA[A-Z0-9]{16}|(?:authorization:\s*bearer|(?:api[_-]?key|password|secret|token)\s*[:=])\s*["']?[a-z0-9_./+=-]{24,}/i.test(text),
     "疑似包含敏感資訊，未輸出內容，請檢查變更及發布說明");

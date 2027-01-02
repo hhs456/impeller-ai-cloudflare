@@ -159,7 +159,7 @@ async fn local_api_request(
         return native_ai::services::request(&app,window,body,&model_cache).await;
     }
     if path == "/api/settings/credentials" || path.starts_with("/api/settings/credentials/") {
-        return Ok(native_ai::credential_request(&app, &path, &method, body, &model_cache).await);
+        return Ok(native_ai::credential_request(&app, window, &path, &method, body, &model_cache).await);
     }
     if path == "/api/settings/embedding-models" && method == "POST" {
         return Ok(local_db::semantic::models::catalog(&store, true).await);

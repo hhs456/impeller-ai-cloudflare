@@ -1,3 +1,4 @@
+import { isTauri } from "@tauri-apps/api/core";
 import { useCallback } from "react";
 import { verifyCredential } from "../verify-credential";
 import { api } from "../api";
@@ -48,7 +49,7 @@ export function useSettingsActions(appState: Pick<ReturnType<typeof useAppState>
 
   const deleteCredential = useCallback(async (provider: Provider) => {
     const label = provider === "openrouter" ? "OpenRouter" : "Tavily";
-    const ok = await dialogs.confirm({
+    const ok = isTauri() || await dialogs.confirm({
       title: `刪除 ${label} Key`, description: "使用這組原有金鑰的功能將停止。其他連線不受影響，請另至供應商撤銷金鑰。",
       confirmLabel: "刪除 Key", tone: "danger"
     });
@@ -60,7 +61,7 @@ export function useSettingsActions(appState: Pick<ReturnType<typeof useAppState>
       setBootstrap((current) => (current ? { ...current, settings: result } : current));
       if (provider === "openrouter") { setModelCatalog([]); setModelError(""); if (result.credentials.openrouter.available) void refreshModelCatalog(); }
       if (provider === "tavily" && !result.credentials.tavily.available) setSettingsDraft((current) => (current ? { ...current, webEnabled: false } : current));
-      toast({ tone: "success", title: `${label} Key 已刪除` });
+      toast({ tone: "success", title: `已刪除本機 ${label} Key，請另至供應商撤銷。` });
     } catch (cause) { void fail(cause, "刪除 Key 失敗"); }
     finally { setCredentialBusy(""); }
   }, [dialogs, fail, toast, refreshModelCatalog]);

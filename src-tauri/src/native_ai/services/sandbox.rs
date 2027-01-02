@@ -42,7 +42,7 @@ fn sandbox_credentials() {
     let handle = app.handle();
     let ring = handle.keyring();
     assert_eq!(ring.store.service(), "com.tinkerpump.impellerpages");
-    let meta = db(handle).unwrap();
+    let mut meta = db(handle).unwrap();
     let mut lines = vec![format!("{phase} identity OK")];
     let dataset = "sandbox-dataset";
     let keys = [
@@ -105,6 +105,10 @@ fn sandbox_credentials() {
         crate::manual_sync::sandbox_key("other"),
     ] {
         assert!(ring.store.get_password(&other).unwrap().is_none());
+    }
+    device::sandbox_cleanup(handle, phase, &mut meta);
+    if matches!(phase, "package-read" | "after-msix" | "after-nsis") {
+        lines.push("isolated cleanup OK".into());
     }
     let path = handle
         .path()

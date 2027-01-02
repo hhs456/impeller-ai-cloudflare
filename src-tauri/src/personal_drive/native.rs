@@ -75,15 +75,23 @@ fn account_for(db: &Connection, origin: &str) -> Native<String> {
     )
     .map_err(|_| "driveAccountRecord")
 }
-pub(crate) fn forget(app: tauri::AppHandle, c: &SyncSettings) -> Native<()> {
-    // Google Play services owns Android grants. Removal is local only.
-    if cfg!(target_os = "android") && c.origin.starts_with("google:") {
-        return Ok(());
+pub(crate) fn credential_slot(app: &tauri::AppHandle, c: &SyncSettings) -> Native<Option<String>> {
+    if !personal(&c.origin) {
+        return Err("scope");
     }
-    let account = account_for(&database(&app, &c.origin)?, &c.origin)?;
-    let (b, id) = registration(c.origin.split(':').next().unwrap())?;
-    app.forget(&key(b, id, &account, &c.dataset).map_err(|_| "keyCleanup")?)
-        .map_err(|_| "keyCleanup")
+    if cfg!(target_os = "android") && c.origin.starts_with("google:") {
+        return Ok(None);
+    }
+    let account = account_for(&database(app, &c.origin)?, &c.origin)?;
+    let (b, id) = registration(c.origin.split(':').next().ok_or("scope")?)?;
+    key(b, id, &account, &c.dataset).map(Some).map_err(|_| "keyCleanup")
+}
+
+pub(crate) fn forget(app: tauri::AppHandle, c: &SyncSettings) -> Native<()> {
+    if let Some(slot) = credential_slot(&app, c)? {
+        app.forget(&slot).map_err(|_| "keyCleanup")?;
+    }
+    Ok(())
 }
 pub(crate) fn resume_site(
     app: &tauri::AppHandle,

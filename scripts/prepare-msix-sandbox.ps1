@@ -1,10 +1,16 @@
-param([ValidateSet('Baseline','MsixFirst','NsisFirst','DualGuard','Legacy')][string]$Order='Baseline', [switch]$BackupRoundTrip, [switch]$Credentials, [switch]$PreviousPages)
+param([ValidateSet('Baseline','MsixFirst','NsisFirst','DualGuard','Legacy')][string]$Order='Baseline', [switch]$BackupRoundTrip, [switch]$Credentials, [switch]$PreviousPages, [string]$PersonalRelease)
 $ErrorActionPreference = 'Stop'
 $root = Join-Path $PSScriptRoot '..\src-tauri\target\msix'
 $sdk = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin\10.0.26100.0\x64'
 $run = New-Item -ItemType Directory -Path (Join-Path $root ('sandbox-' + [guid]::NewGuid().ToString('N')))
 $source = New-Item -ItemType Directory -Path (Join-Path $run.FullName 'Input')
 $result = New-Item -ItemType Directory -Path (Join-Path $run.FullName 'Results')
+if ($PersonalRelease) {
+    if ($Order -ne 'Baseline' -or $PreviousPages -or $Credentials -or $BackupRoundTrip) { throw 'Use PersonalRelease alone' }
+    & node (Join-Path $PSScriptRoot 'release.mjs') check $PersonalRelease --windows | Out-Host
+    if ($LASTEXITCODE) { throw 'Windows asset check failed' }
+    $Order = 'NsisFirst'
+}
 if ($PreviousPages -and $Order -notin 'MsixFirst','NsisFirst') { throw 'PreviousPages requires MsixFirst or NsisFirst' }
 $packages = $root
 $versions = '0.5.0.0','0.5.0.1'
@@ -15,6 +21,13 @@ if ($Order -ne 'Baseline') {
     if ($Order -eq 'DualGuard') { $versions = '0.5.0.0','0.5.0.5' }
     $guest = 'msix-shared-guest.ps1'
     $setup = Join-Path $root '..\release\bundle\nsis\Impeller Pages_0.5.0_x64-setup.exe'
+    if ($PersonalRelease) {
+        $versions = @()
+        $version = (Get-Content (Join-Path $PSScriptRoot '..\package.json') -Raw | ConvertFrom-Json).version
+        $prefix = Join-Path $root "..\releases\$PersonalRelease\ImpellerPages_$version"
+        Copy-Item -LiteralPath ($prefix+'_x64.msix') -Destination (Join-Path $source.FullName 'pages.msix')
+        Copy-Item -LiteralPath ($prefix+'_publisher.cer') -Destination (Join-Path $source.FullName 'publisher.cer')
+    }
     if ($Order -eq 'Legacy') {
         $setup = Join-Path $root '..\release\bundle\nsis\Impeller AI_0.4.6_x64-setup.exe'
         if ((Get-FileHash $setup).Hash -ne '4B9F2C3BD5C3FD0B120B3FAB93D26CAB8602A9193CF2B7A84F9A34BFBD0AD3CE') {
@@ -28,7 +41,8 @@ if ($Order -ne 'Baseline') {
         }
     }
     Copy-Item $setup (Join-Path $source.FullName 'setup.exe')
-    Set-Content (Join-Path $source.FullName 'order.txt') $Order -Encoding ASCII
+    $scenario = if ($PersonalRelease) { 'Personal' } else { $Order }
+    Set-Content (Join-Path $source.FullName 'order.txt') $scenario -Encoding ASCII
 }
 if ($BackupRoundTrip -or $Credentials) {
     if ($Credentials -and $Order -notin 'MsixFirst','NsisFirst') { throw 'Credentials requires MsixFirst or NsisFirst' }

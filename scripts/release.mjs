@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { openSync, closeSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join, resolve } from "node:path";
-import { check, files, notesFor, plan, read, scan, sha, verifyApk, verifyApkMetadata } from "./release-core.mjs";
+import { msixRevision, check, files, notesFor, plan, read, scan, sha, verifyApk, verifyApkMetadata } from "./release-core.mjs";
 
 process.chdir(join(import.meta.dirname, ".."));
 const repo = "hhs456/impeller-ai-cloudflare";
@@ -26,7 +26,7 @@ const gh = (...args) => get("gh",...args,"--repo",repo);
 function logged(log,cmd,...args) {
   const fd = openSync(log,"w");
   try {
-    const childEnv = cmd === process.execPath && args[0] === cli && args[1] === "build" ? desktopOAuth(env) : env;
+    const childEnv = cmd === process.execPath && (args[0] === "scripts/msix.mjs" || (args[0] === cli && args[1] === "build")) ? desktopOAuth(env) : env;
     execFileSync(cmd,args,{...options,env:childEnv,stdio:["ignore",fd,fd]});
     console.log("通過",log);
   } catch {
@@ -59,11 +59,19 @@ function androidEnv(signed = false) {
   });
 }
 
+function msix(action, ...args) {
+  run("powershell.exe","-NoProfile","-NonInteractive","-File","scripts/windows-signing.ps1",action,...args);
+}
+
 function verify(path, target, code, signed = false) {
   if (path.endsWith(".exe")) {
     const version = get("powershell.exe","-NoProfile","-NonInteractive","-Command",
       "(Get-Item -LiteralPath '" + resolve(path).replaceAll("'","''") + "').VersionInfo.ProductVersion");
     check(version === target, "Windows 安裝檔版本不符");
+    return;
+  }
+  if (path.endsWith(".msix")) {
+    msix("Verify",path,`${target}.${msixRevision(target)}`,path.replace(/_x64\.msix$/, "_publisher.cer"));
     return;
   }
   get(align,"-c","-P","16","4",path);
@@ -79,7 +87,19 @@ function build(mode, {target,newCode}, signed = false) {
   console.log("產物目錄",dir);
   const prefix = join(dir,"ImpellerPages_"+target);
   const assets = [];
-  if (mode !== "android") {
+  if (mode === "msix") {
+    msix("Check");
+    const pkg = prefix+"_x64.msix";
+    const cert = prefix+"_publisher.cer";
+    env.IMPELLER_MSIX_OUTPUT = pkg;
+    try {
+      logged(join(dir,"windows.log"),process.execPath,"scripts/msix.mjs","--personal",target);
+    } finally {
+      delete env.IMPELLER_MSIX_OUTPUT;
+    }
+    msix("Sign",pkg,`${target}.${msixRevision(target)}`,cert);
+    assets.push(pkg,cert);
+  } else if (mode !== "android") {
     const start = Date.now();
     logged(join(dir,"windows.log"),process.execPath,cli,"build","--ci","--bundles","nsis");
     const src = "src-tauri/target/release/bundle/nsis/Impeller Pages_"+target+"_x64-setup.exe";
@@ -89,7 +109,7 @@ function build(mode, {target,newCode}, signed = false) {
     verify(exe,target,newCode);
     assets.push(exe);
   }
-  if (mode !== "windows") {
+  if (mode === "android" || mode === "all") {
     androidEnv(signed);
     if (signed) env.IMPELLER_ANDROID_STORE = "1";
     const start = Date.now();
@@ -120,7 +140,7 @@ function inspect(base, notes) {
   const changed = git("diff","--name-only",base,"--").split("\n");
   const untracked = git("ls-files","-z","--others","--exclude-standard").split("\0").filter(Boolean);
   for (const path of [...changed,...untracked]) {
-    check(!/(^|\/)(\.env|\.dev\.vars|credentials\.json|keystore\.properties)(\.|$)|\.(pem|pfx|jks|keystore|key|p12)$/i.test(path)
+    check(!/(^|\/)(\.env|\.dev\.vars|credentials\.json|keystore\.properties)(\.|$)|\.(pem|pfx|dpapi|jks|keystore|key|p12)$/i.test(path)
       || path.endsWith(".example"),"包含敏感檔名，請先檢查");
   }
   for (const file of untracked) {
@@ -157,7 +177,7 @@ function release(mode, version, sources, stable) {
   const body = notesFor(read(notes),change.newCode);
   const dirty = inspect(base,notes);
   console.log(base,"→",tag,"Android",change.code,"→",change.newCode,
-    "\n說明",notes,"\nWindows x64、Android arm64、SHA256SUMS.txt → GitHub",stable ? "正式版" : "預發布版");
+    "\n說明",notes,"\nWindows x64 NSIS、Android arm64、SHA256SUMS.txt → GitHub",stable ? "正式版" : "預發布版");
   if (mode === "dry") androidEnv(true);
   for (const ext of ["p12","dpapi"]) {
     check(existsSync(resolve(import.meta.dirname,"../../../ImpellerAI-Secrets/android-signing/app-signing."+ext)), "缺少正式 Android 簽章檔案");
@@ -222,20 +242,25 @@ function release(mode, version, sources, stable) {
 function main([mode,version,...extra]) {
   const signed = (["all","android"].includes(mode) && version==="--signed") ||
     (mode==="check" && extra.length===1 && extra[0]==="--signed");
+  const windowsOnly = mode==="check" && extra.length===1 && extra[0]==="--windows";
   const stable = ["dry","publish"].includes(mode) && extra.length === 1 && extra[0] === "--stable";
-  check(stable || (signed && mode==="check") || !extra.length,"多餘的參數");
+  check(stable || windowsOnly || (signed && mode==="check") || !extra.length,"多餘的參數");
   const sources = Object.fromEntries(files.map(f=>[f,read(f)]));
   if (mode==="dry" || mode==="publish") return release(mode,version,sources,stable);
-  check((!version || signed || mode==="check") && ["windows","android","all","check"].includes(mode),"未知的打包指令");
+  check((!version || signed || mode==="check") && ["windows","msix","android","all","check"].includes(mode),"未知的打包指令");
   const change = plan(sources);
   if (mode==="check") {
-    androidEnv(signed);
+    if (!windowsOnly) androidEnv(signed);
     const folder = version ?? change.version;
     check(folder === change.version || (folder.startsWith(change.version+"-") && /^[0-9.]+-[a-zA-Z0-9]+$/.test(folder)), "請指定目前版本的產物目錄名稱");
     const prefix = join(out,folder,"ImpellerPages_"+change.version);
-    for (const suffix of ["_x64-setup.exe",signed ? "_arm64-signed.apk" : "_arm64-test.apk"]) {
+    const sums = read(join(out,folder,"SHA256SUMS.txt")).trimEnd().split(/\r?\n/);
+    const suffixes = windowsOnly && existsSync(prefix+"_x64.msix") ? ["_x64.msix","_publisher.cer"] : ["_x64-setup.exe"];
+    if (!windowsOnly) suffixes.push(signed ? "_arm64-signed.apk" : "_arm64-test.apk");
+    for (const suffix of suffixes) {
       const path = prefix+suffix;
-      verify(path,change.target,change.code,signed);
+      check(sums.includes(sha(path)+"  "+basename(path)), "產物雜湊不符");
+      if (!suffix.endsWith(".cer")) verify(path,change.target,change.code,signed);
       console.log("核對通過",basename(path),sha(path));
     }
     return;

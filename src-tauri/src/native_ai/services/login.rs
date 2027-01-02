@@ -79,7 +79,13 @@ async fn exchange_recovers_dns_but_does_not_replay_rejected_codes() {
     });
     let request = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(3))
         .dns_resolver(dns.clone()).build().unwrap().post("http://login.invalid/token").body("code=secret");
-    let error = exchange(request, generation(), "ChatGPT", true).await.unwrap_err();
+    // The standalone Android test binary has no Activity to signal onResume.
+    #[cfg(target_os = "android")]
+    let previous = crate::android_tls::RESUMED.swap(true, Ordering::AcqRel);
+    let result = exchange(request, generation(), "ChatGPT", true).await;
+    #[cfg(target_os = "android")]
+    crate::android_tls::RESUMED.store(previous, Ordering::Release);
+    let error = result.unwrap_err();
     assert_eq!(dns.0.load(Ordering::SeqCst), 2);
     assert!(error.contains("HTTP 400") && !error.contains("secret"));
     let listener = server.join().unwrap();

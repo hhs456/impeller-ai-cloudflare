@@ -1,4 +1,7 @@
 import { ChevronUp, ExternalLink, ChartColumn } from "lucide-react";
+import { DeviceAccess } from "./DeviceAccess";
+import { api } from "../lib/api";
+import type { SettingsPayload } from "../lib/types";
 import { Dialog } from "../ui/overlay";
 import { usageSummary } from "../lib/usage-summary";
 import { invoke } from "@tauri-apps/api/core";
@@ -73,7 +76,7 @@ export function AiServices({ app }: { app: AppController }) {
       }
       setMessage(result.revoked === true ? "已解除連線並撤銷此 ChatGPT 登入授權。"
         : result.revoked === false ? "已清除本機連線，未確認遠端撤銷。請到 ChatGPT 設定解除應用程式授權。"
-        : op === "remove" ? "已從裝置解除，請另至供應商撤銷金鑰。" : login ? "已登入並儲存。請在「功能連線」指定對話帳號，再選擇模型。" : "已儲存。下次請求使用新設定。");
+        : op === "remove" ? "已解除本機連線，未撤銷遠端授權。如有金鑰，請另至供應商撤銷。" : login ? "已登入並儲存。請在「功能連線」指定對話帳號，再選擇模型。" : "已儲存。下次請求使用新設定。");
     } catch (error) {
       setMessage(error instanceof Error ? error.message : typeof error === "string" ? error : "無法完成操作，請確認連線與授權。");
     } finally {
@@ -92,7 +95,7 @@ export function AiServices({ app }: { app: AppController }) {
           {!editing && <Button variant="primary" onClick={() => { reset(); setMessage(""); setEditing(true); }}>新增連線</Button>}
         </header>
         {!editing ? <>
-          <p className="card-desc">登入狀態和 API Key 不會隨筆記同步。換裝置時，請重新登入或輸入金鑰。</p>
+          <p className="card-desc">「已設定」表示本機有憑證紀錄，未確認授權是否有效。登入狀態和 API Key 不會隨筆記同步。換裝置時，請重新登入或輸入金鑰。</p>
           {data.accounts.filter(([account,,,,ready]) => account.startsWith("ai.") || ready).map(([account,service,label,auth,ready]) =>
             <div className="account-row" key={account}>
               <div><strong>{label}</strong><p className="card-desc">{service === "ollama" ? "Ollama" : service === "compatible" ? "OpenAI 相容服務" : service === "chatgpt" ? "ChatGPT" : service === "openai" ? "OpenAI API" : service === "openrouter" ? "OpenRouter" : service === "brave" ? "Brave Search" : "Tavily"} · {["ollama","compatible"].includes(service) ? "自訂端點" : auth === "login" ? "登入" : "API Key"}</p></div>
@@ -186,6 +189,15 @@ export function AiServices({ app }: { app: AppController }) {
       <details><summary>資料用途與費用</summary><p className="card-desc">對話與索引分別傳送聊天內容與筆記片段。切換帳號不重建索引。OpenAI API 索引僅支援 OpenAI 的 text-embedding-3-small、3-large 和 ada-002，沿用相同模型的向量。搜尋依對話開關及本輪授權，OpenRouter 搜尋會將查詢交給 GPT-4o mini 與 Exa，OpenAI API 搜尋使用 GPT-4.1 mini，可能另收模型及搜尋費。ChatGPT 方案內搜尋未開放，請另選搜尋服務。</p></details>
       </section>
     </fieldset>}
+    {!editing && <DeviceAccess disabled={!!busy || !!app.credentialBusy} setBusy={setBusy} reload={async () => {
+      setMessage("");
+      setData(undefined);
+      app.setCredentialKeys({ openrouter: "", tavily: "" });
+      window.dispatchEvent(new Event("ai-services-changed"));
+      const settings = await api<SettingsPayload>("/api/settings");
+      app.setBootstrap(old => old ? { ...old, settings } : old);
+      setData(await request({}));
+    }} />}
 
   </div>;
 }

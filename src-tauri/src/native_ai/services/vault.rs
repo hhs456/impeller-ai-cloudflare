@@ -31,13 +31,52 @@ pub(super) async fn read(app: AppHandle, account: String) -> Result<Option<Strin
 }
 pub(super) async fn clear(app: &AppHandle, account: &str) -> Result<(), String> {
     if let Some(raw) = read_credential(app.clone(), account.into()).await? {
-        let (id, count) = parts(&raw)?;
-        for n in 0..count {
-            credentials::delete_credential(app.clone(), slot(account, id, n)).await?;
-        }
+        clear_parts(account, &raw, |key| {
+            credentials::delete_credential(app.clone(), key)
+        })
+        .await?;
     }
     Ok(())
 }
+async fn clear_parts<F: Future<Output = Result<(), String>>>(
+    account: &str,
+    manifest: &str,
+    mut delete: impl FnMut(String) -> F,
+) -> Result<(), String> {
+    // Keep the manifest until every fragment is gone. The OS adapter treats
+    // missing entries as success, so interrupted cleanup can resume.
+    let (id, count) = parts(manifest)?;
+    for n in 0..count {
+        delete(slot(account, id, n)).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn device_fragment_retry() {
+    let id = Uuid::new_v4();
+    let manifest = format!("{id}:3");
+    let mut slots = (0..3).map(|n| slot("ai.test", id, n)).collect::<Vec<_>>();
+    let result = clear_parts("ai.test", &manifest, |key| {
+        std::future::ready(if key == slot("ai.test", id, 1) {
+            Err("locked".into())
+        } else {
+            slots.retain(|s| s != &key);
+            Ok(())
+        })
+    })
+    .await;
+    assert!(result.is_err());
+    assert_eq!(slots.len(), 2);
+    clear_parts("ai.test", &manifest, |key| {
+        slots.retain(|s| s != &key);
+        std::future::ready(Ok(()))
+    })
+    .await
+    .unwrap();
+    assert!(slots.is_empty());
+}
+
 pub(super) fn replace(app: &AppHandle, account: &str, secret: &str) -> bool {
     let ring = app.keyring();
     let Ok(old) = ring.store.get_password(account) else {

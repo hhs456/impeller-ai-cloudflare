@@ -1,6 +1,21 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { files, plan, notesFor, scan, verifyApk } from "./release-core.mjs";
+import { readFileSync } from "node:fs";
+import { files, sharedManifest, plan, notesFor, scan, verifyApk } from "./release-core.mjs";
+
+test("keeps sideload identity separate from the shared probe and preserves both data paths", () => {
+  const template = readFileSync(new URL("../src-tauri/windows/AppxManifest.shared.xml",import.meta.url),"utf8");
+  const app = sharedManifest(template,true);
+  assert.match(app, /Name="TinkerPump\.ImpellerPages" Publisher="CN=TinkerPump Impeller Pages"/);
+  assert.doesNotMatch(app,/Probe|@(?!VERSION@)[A-Z]+@/);
+  assert.match(app,/MinVersion="10\.0\.22000\.0"/);
+  for (const folder of ["LocalAppData","RoamingAppData"]) {
+    assert.ok(app.includes("$(KnownFolder:"+folder+")\\com.tinkerpump.impellerpages"));
+  }
+  const probe = sharedManifest(template,false);
+  assert.match(probe,/ImpellerPages\.SharedProbe/);
+  assert.throws(()=>sharedManifest(probe,true));
+});
 
 const sources = Object.fromEntries(files.map((f,i) => [f,[
   '{\n  "version": "1.9.9"\n}',

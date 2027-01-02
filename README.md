@@ -6,7 +6,7 @@ Impeller Pages 是 Hanson（TinkerPump）開發的本機優先 Markdown 筆記�
 
 ## 開始使用 Windows 或 Android 版
 
-1. 下載 Windows x64 安裝程式或 Android arm64 APK，依版本說明核對 SHA256SUMS.txt。預發布版的 Windows 安裝程式未簽章，Android 請依版本說明區分測試與正式簽章。
+1. 下載 Windows x64 安裝程式或 Android arm64 APK，依版本說明核對 SHA256SUMS.txt。Windows 預設提供未簽章 NSIS 安裝程式，不必安裝憑證。選用的自簽 MSIX 僅供自用，請參閱[憑證與轉換說明](docs/releasing.md#首次安裝與-nsis-轉換)。Android 請依版本說明區分測試與正式簽章。
 2. 在首頁建立工作區，可以直接寫筆記，或匯入 Logseq 匯出的 Markdown ZIP。從頂欄的書本圖示或首頁「你的工作區」下方的「操作指南」搜尋離線操作步驟。
 3. 如需 AI，前往「設定 → 供應商憑證 → AI 服務與帳號」。可登入 OpenRouter 或 ChatGPT，也可設定 API 金鑰。對話、語意索引和網路搜尋可分別選擇連線，實際能力依供應商與模型而定。使用服務可能產生費用，重建索引前請先確認用量。
 4. 從右上頭像選單開啟個人資料、備份或關於視窗。名稱與頭像隨偏好備份及同步，登入憑證各裝置獨立保存。關於視窗提供版本、授權清單與支持開發連結。

@@ -2,11 +2,13 @@
 
 只在全新離線 Windows Sandbox 或可回復快照的隔離 VM 安裝。停用個人帳戶同步，僅映射唯讀測試輸入與空白結果目錄。Probe 套件身分獨立，原生程式仍使用 com.tinkerpump.impellerpages，啟動時也可能讀取 com.impellerai.localfirst。不可假定 Windows 會隔離資料。禁止在有正式資料的帳戶試開、重設或解除安裝。
 
+本文件保留第 2.5 階段測試紀錄。自用版可選用 [Windows 自簽 MSIX](../releasing.md)，下列 Probe 指令僅供隔離測試。
+
 ## 本機建置
 
 沿用 [Windows 建置環境](../releasing.md)，另需 Windows SDK x64 MakeAppx 與 scripts/prepare-ort.ps1 對應的本機 NuGet 快取。使用乾淨工作區，不放金鑰或含秘密的 Vite 環境檔。勿並行建置 NSIS 和 MSIX。
 
-- 執行 `npm run package:msix` 產生修訂號 0，再以 `npm run package:msix -- 1` 產生升級樣本。第四段限 0 至 65535，只供側載測試，產品版本不變。相同程式的修訂號測試只涵蓋封裝更新，資料庫升級另需跨版本樣本。
+- 執行 `npm run package:msix:probe` 產生修訂號 0，再以 `npm run package:msix:probe -- 1` 產生升級樣本。第四段限 0 至 65535，只供側載測試，產品版本不變。相同程式的修訂號測試只涵蓋封裝更新，資料庫升級另需跨版本樣本。
 - 每次輸出至 src-tauri/target/msix/ 下的新目錄。只採用成功結束且有 verification.json 的未簽章包。該檔記錄工具、套件及九個來源檔的 SHA-256。建置不讀取 desktopOAuth 的外部設定，Google 登入只做模擬。
 - NSIS 繼續使用 `npm run package:windows`。package:all 和發布流程不包含 Probe。
 
@@ -63,7 +65,7 @@
 
 決策為每位 Windows 使用者一份資料正本。正式 NSIS 維持 %APPDATA%\com.tinkerpump.impellerpages。獨立技術驗證身分 TinkerPump.ImpellerPages.SharedProbe 使用 Windows 11 [指定目錄排除虛擬化](https://learn.microsoft.com/en-us/windows/msix/desktop/flexible-virtualization)，0.5.0.2 至 0.5.0.3 只排除上述 Roaming 目錄，主庫、附件、鎖、復原資料及同目錄偏好會一起共用。0.5.0.4 的 LocalAppData 規則見下方收尾紀錄。須另驗證 unvirtualizedResources 商店審核，Windows 10 不適用此測試包。
 
-1. 執行 `npm run package:msix -- 5 --shared`，輸出至 src-tauri/target/msix/shared。保留原始 Probe 與 NSIS 指令。使用目前的 0.5.0 NSIS 安裝包，兩版都只在離線沙箱安裝。
+1. 執行 `npm run package:msix:probe -- 5 --shared`，輸出至 src-tauri/target/msix/shared。保留原始 Probe 與 NSIS 指令。使用目前的 0.5.0 NSIS 安裝包，兩版都只在離線沙箱安裝。
 2. 執行 `powershell.exe -NoProfile -File scripts/prepare-msix-sandbox.ps1 -Order MsixFirst`，在乾淨沙箱開啟輸出的 Verify.wsb。檢查 Results/status.txt，結束沙箱後以 NsisFirst 重跑。這兩種模式會在沙箱建立合成資料，並自動解除安裝兩個測試版。省略 Order 沿用原始 Probe 的覆蓋更新測試。
 3. 判讀時以實際路徑與獨占開檔結果為準。應始終使用同一主庫及鎖檔，沒有套件專屬主庫。每次程式關閉核對 SQLite 完整性、外鍵、合成筆記與對話、附件雜湊。兩版依序解除安裝後確認主檔雜湊與資料保留。
 
@@ -119,7 +121,7 @@ DualGuard 實測通過。舊 Probe 0.5.0.0 建立私有庫後，SharedProbe 0.5.
 
 ### 兩種跨版順序
 
-在專案根目錄使用 `npm run package:msix -- 5 --shared`。下列兩條指令分別產生 Verify.wsb，逐輪使用全新離線沙箱。需要保留對應雜湊的舊安裝包。核對每輪 Results/status.txt。
+在專案根目錄使用 `npm run package:msix:probe -- 5 --shared`。下列兩條指令分別產生 Verify.wsb，逐輪使用全新離線沙箱。需要保留對應雜湊的舊安裝包。核對每輪 Results/status.txt。
 
 ```powershell
 powershell.exe -NoProfile -File scripts/prepare-msix-sandbox.ps1 -Order MsixFirst -Credentials -PreviousPages

@@ -1,13 +1,14 @@
 # Windows 本機打包與 GitHub 預發布
 
-使用現有的 Node.js、npm、Rust、Tauri、NSIS 與 Git。Android 依 [原生庫說明](../src-tauri/ANDROID.md) 設定 JAVA_HOME、ANDROID_HOME 及 NDK_HOME，使用 Android build-tools 36.0.0 和既有 ~/.android/debug.keystore。預設流程使用 Android SDK 測試簽章，核對 v0.3.2 公開憑證指紋，不建立新金鑰。Cargo 使用離線模式，Gradle、Tauri 仍需已有建置工具和快取。
+使用現有的 Node.js、npm、Rust、Tauri、Windows SDK 的 MakeAppx 與 SignTool、Git。Android 依 [原生庫說明](../src-tauri/ANDROID.md) 設定 JAVA_HOME、ANDROID_HOME 及 NDK_HOME，使用 Android build-tools 36.0.0 和既有 ~/.android/debug.keystore。預設流程使用 Android SDK 測試簽章，核對 v0.3.2 公開憑證指紋，不建立新金鑰。Cargo 使用離線模式，Gradle、Tauri 仍需已有建置工具和快取。
 
 ## 常用指令
 
 | 指令 | 結果 |
 | --- | --- |
-| `npm run package:windows` | Windows x64 NSIS 測試安裝程式 |
-| `npm run package:msix` | [Windows x64 未簽章隔離測試包](plans/msix-probe.md)，不納入發布 |
+| `npm run package:windows` | Windows x64 未簽章 NSIS |
+| `npm run package:msix` | Windows 11 x64 自用 MSIX 與公開 CER |
+| `npm run package:msix:probe` | [Windows x64 未簽章隔離測試包](plans/msix-probe.md)，不納入發布 |
 | `npm run package:android` | Android arm64 APK，對齊後簽章 |
 | `npm run package:all` | 同一版本的雙平台產物 |
 | `npm run release:test` | 以合成資料測試版本、說明、敏感字串及 APK 檢查 |
@@ -17,14 +18,32 @@
 
 正式版須另有明確授權，使用 npm run release:dry -- 0.4.0 --stable 預檢後，以 npm run release -- 0.4.0 --stable 發布並標記為最新版本。省略 --stable 時仍為預發布。
 
-以上版本為範例。打包沿用目前版號，結果放在 src-tauri/target/releases/版本-隨機碼/，包含 SHA256SUMS.txt 和建置日誌。Windows 安裝程式未簽章。預設 Android 測試版使用名稱結尾為 arm64-test.apk 的成品，明確選用正式簽章時只使用 arm64-signed.apk。不要上傳日誌、未簽章 APK 或整個目錄。
+以上版本為範例。打包沿用目前版號，結果放在 src-tauri/target/releases/版本-隨機碼/，包含 SHA256SUMS.txt 和建置日誌。GitHub 與 package:all 使用 NSIS。只有 package:msix 產生自簽 MSIX 及公開 CER。單獨核對 Windows 可執行 `npm run release:check -- 版本-隨機碼 --windows`。預設 Android 測試版使用名稱結尾為 arm64-test.apk 的成品，明確選用正式簽章時只使用 arm64-signed.apk。不要上傳日誌、未簽章 APK 或整個目錄。
+
+## Windows 選用自簽 MSIX
+
+只支援 Windows 11 x64。套件名稱 `TinkerPump.ImpellerPages`，發行者 `CN=TinkerPump Impeller Pages`，套件版本為產品版本加上第四段 0。正式更新需提高產品版號。同版號重打包只在隔離環境測試，不要靠解除安裝或重設來覆蓋。未加入自動更新，商店身分另行決定。
+
+### 首次安裝與 NSIS 轉換
+
+1. 先儲存草稿，從頭像 → 備份全部資料，存到應用程式外。結束 NSIS 版。保留原安裝到新程式的工作區、附件與連線核對完成。
+2. 核對 MSIX 與 CER 的 SHA-256。必須透過獨立可信來源核對公開憑證，不能僅依賴同一下載位置的校驗檔。現用 CER 的 SHA-256 為 `0153327BDC8AE98686A85C6840F35B690A66450CB22AF70B7DC4EEAE8F9897B2`，可用 `Get-FileHash -Algorithm SHA256` 核對。
+3. 只有在確認發行者可信時，才由管理員安裝公開 CER。選「本機電腦」→「將所有憑證放入以下的存放區」→「受信任的人」（TrustedPeople）。此信任影響整台電腦，不要選根憑證授權單位。開啟 MSIX 安裝。日後沿用同一憑證不必重匯。打包腳本不會替主機匯入信任。
+4. MSIX 和 NSIS 是兩個安裝，共用同一使用者的主庫、附件、AI 設定和系統憑證，WebView 資料各自獨立。若出現私有資料警告，保留原安裝並分別備份，不直接覆蓋。解除安裝不等於登出。
+
+### 簽章與復原
+
+- 使用目前 Windows 使用者的個人憑證庫。日常只需執行打包指令。首次建立全新發行者才執行 `powershell.exe -NoProfile -File scripts/windows-signing.ps1 Init`。既有發行者缺少檔案時先復原，不自動換證。現用憑證於 2032-01-02 到期，未使用線上時間戳，屆期前須規劃換證與重新信任。
+- 專案外的 `ImpellerAI-Secrets/windows-signing` 存放公開 CER、加密 PFX 與帳戶綁定的 DPAPI 密碼。執行 `powershell.exe -NoProfile -File scripts/windows-signing.ps1 Check` 核對備份可解密及憑證是否相符。只發行 CER，不散布 PFX 或 DPAPI 檔案。
+- 跨機前在原帳戶執行 `powershell.exe -NoProfile -File scripts/windows-signing.ps1 Backup -BackupPath E:\ImpellerPages.pfx`，改成自己的離線磁碟新檔名，互動輸入獨立密碼並保存到密碼管理器。單獨複製 DPAPI 檔案無法跨機復原。新機需匯入原 PFX 至目前使用者個人憑證庫、重建當地加密備份並核對公開指紋。不要在聊天中提供密碼。
+- 建置前核對 SDK、簽章身分與備份。封裝時解包核對檔案雜湊，簽署後檢查套件身分、CMS 簽章與公開憑證。主機未信任時仍可建置。安裝信任與套件完整性另以乾淨沙箱驗證。
 
 ## 發布順序
 
 1. 查 Git 狀態與最近的版本標籤。由 Codex 依實際差異撰寫 docs/releases/版本.md，使用繁體中文，包含「## 本版更新」、「## 安裝注意事項」及正確的 versionCode。只列已完成的使用者功能，說明費用、限制、簽章與未驗證項目。可參考 [0.3.3 草稿](releases/0.3.3.md)。不呼叫額外模型。
-2. 先執行 dry，人工核對將推送的提交、說明及敏感資訊。掃描僅供輔助。功能變更須先獲授權並提交，發布命令僅納入版本檔與本版說明。確認 main、origin、gh 登入與寫入權限。不要輸出、保存或提交任何憑證。
+2. 先執行 dry，人工核對將推送的提交、說明及敏感資訊。掃描僅供輔助。功能變更須先獲授權並提交，發布命令僅納入版本檔與本版說明。確認 main、origin、gh 登入與寫入權限。不要輸出或提交私鑰、密碼及授權資料。
 3. 正式執行會更新 npm、Cargo、兩份 lockfile 與 Tauri 版本，Android versionCode 加一。跑腳本測試、Vitest、Rust 單執行緒測試及雙平台建置。核對安裝檔版本、APK 應用 ID、ABI、原生庫、對齊及簽章。
-4. 建立版本提交與標籤，一次推送 main 及標籤到 hhs456/impeller-ai-cloudflare。以說明原文和兩個成品、校驗檔建立草稿。下載比對雜湊並核對說明後才公開為預發布版。Android APK 由正式金鑰簽署。Windows 程式碼簽章、Cloudflare 部署及 GitHub Actions 另行處理。
+4. 建立版本提交與標籤，一次推送 main 及標籤到 hhs456/impeller-ai-cloudflare。以說明原文和 NSIS、APK、校驗檔建立草稿。下載比對雜湊並核對說明後才公開為預發布版。Android APK 由正式金鑰簽署。Windows NSIS 未簽章，Cloudflare 部署及 GitHub Actions 另行處理。
 
 ## 中斷處理
 
@@ -66,7 +85,7 @@ Windows 打包預設從儲存庫上兩層的 ImpellerAI-Secrets/google-desktop-p
 
 ### 本機正式簽章驗收
 
-- 使用 npm run package:all -- --signed 或 npm run package:android -- --signed。不要另外設定 IMPELLER_ANDROID_STORE。發布預檢及發布要求使用預設 Pages 桌面 OAuth JSON，並檢查正式簽章檔案存在。此選項只改 Android 通路，Windows NSIS 仍未簽章。
+- 使用 npm run package:all -- --signed 或 npm run package:android -- --signed。不要另外設定 IMPELLER_ANDROID_STORE。發布預檢及發布要求使用預設 Pages 桌面 OAuth JSON，並檢查正式簽章檔案存在。此選項只改 Android 通路，雙平台打包的 Windows 產物為 NSIS。
 - 由建置腳本設定正式 applicationId，先核對 ARM64、套件名稱及版本，再由 scripts/sign-android.ps1 使用儲存庫上兩層 ImpellerAI-Secrets/android-signing 的 app-signing.p12 與同名 .dpapi。僅原 Windows 帳戶可使用此密碼檔。缺少正式金鑰或解密失敗時不退回測試簽章。
 - 雙平台成品可用 npm run release:check -- <產物子目錄> --signed 重新驗證。APK 簽章須符合上列 app-signing 公開憑證。僅安裝 arm64-signed.apk，不要散布 aligned-unsigned.apk 或日誌。
 - Android 正式版與舊測試版分開儲存。先從舊版備份到外部位置，在新版預覽後還原，確認資料完整再登入。先確認 Google Drive 專案與遠端資料集，避免誤上傳。

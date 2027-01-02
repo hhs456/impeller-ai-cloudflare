@@ -3,6 +3,17 @@ import { expect, it } from "vitest";
 import { nativeTools as TOOL_CATALOG } from "./native-tools";
 import { availability, lookupNative, nativeCatalog, nativeGuide } from "./native-guide";
 
+it("解除連線僅能引導，無工具也能查閱", () => {
+  expect(mode("settings.msix", { availableTools: [] })).toBe("僅能引導");
+  expect(lookupNative("MSIX").some(op => op.id === "settings.msix")).toBe(true);
+  expect(mode("settings.device-access")).toBe("僅能引導");
+  expect(mode("settings.device-access", { availableTools: [] })).toBe("僅能引導");
+  expect(lookupNative("清除全部本機授權").some(op => op.id === "settings.device-access")).toBe(true);
+  expect(mode("settings.disconnect")).toBe("僅能引導");
+  expect(mode("settings.disconnect", { availableTools: [] })).toBe("僅能引導");
+  expect(lookupNative("解除連線").some(op => op.id === "settings.disconnect")).toBe(true);
+});
+
 const state = { availableTools: Object.keys(TOOL_CATALOG), conversation: { workspace_id: "demo", notes_enabled: 1 } };
 const mode = (id: string, overrides = {}) => availability(nativeCatalog.find(op => op.id === id)!, { ...state, ...overrides });
 

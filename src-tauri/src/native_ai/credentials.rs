@@ -78,8 +78,23 @@ pub(super) async fn delete_credential(app: AppHandle, account: String) -> Result
         .map_err(|_| "無法從作業系統安全儲存區刪除憑證。".to_string())
 }
 
+pub(super) fn removal_prompt(provider: &str, name: &str, chatgpt: bool) -> String {
+    let scope = if cfg!(windows) {
+        "同一 Windows 使用者共用此授權的其他安裝也會受影響。"
+    } else {
+        "僅清除此安裝的本機連線。"
+    };
+    let remote = if chatgpt {
+        "將嘗試撤銷此 ChatGPT 登入。即使撤銷失敗也會清除本機憑證。"
+    } else {
+        "不會撤銷遠端授權。如有金鑰，請另至供應商撤銷。"
+    };
+    format!("解除 {provider}「{name}」？\n{scope}使用此連線的功能將停止。保留筆記與附件。\n{remote}")
+}
+
 pub async fn credential_request(
     app: &AppHandle,
+    window: tauri::WebviewWindow,
     path: &str,
     method: &str,
     body: Option<String>,
@@ -155,6 +170,12 @@ pub async fn credential_request(
     }
 
     if method == "DELETE" && !is_test {
+        let prompt = removal_prompt(provider, "原有金鑰", false);
+        match crate::backup_preview::confirm_operation(window, prompt, false).await {
+            Ok(true) => (),
+            Ok(false) => return failure(409, "已取消刪除金鑰。"),
+            Err(_) => return failure(503, "無法開啟原生確認，未刪除金鑰。"),
+        }
         let pending_account = format!("{provider}.pending");
         for account in [&pending_account, &active_account] {
             if let Err(message) = delete_credential(app.clone(), account.clone()).await {

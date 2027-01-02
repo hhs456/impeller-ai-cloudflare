@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 #[path = "native.rs"]
 mod native;
-pub(crate) use native::{Site, forget, login, options, personal, resume_site};
+pub(crate) use native::{Site, credential_slot, forget, login, options, personal, resume_site};
 struct Login {
     backend: Backend,
     client: String,

@@ -49,7 +49,7 @@ fn status(error: Error) -> &'static str {
 }
 
 pub(crate) mod settings;
-static ACTIVE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+pub(crate) static ACTIVE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn validate_dataset(dataset: &str) -> Result<(), &'static str> {
     if !(1..=100).contains(&dataset.len())
@@ -83,7 +83,7 @@ fn validate(origin: &str, dataset: &str, token: &str) -> Result<reqwest::Url, &'
     Ok(url)
 }
 
-fn account(origin: &str, dataset: &str) -> String {
+pub(crate) fn account(origin: &str, dataset: &str) -> String {
     format!("sync.{:x}", Sha256::digest(format!("{origin}/{dataset}")))
 }
 

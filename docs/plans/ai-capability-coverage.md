@@ -41,6 +41,9 @@ ui.theme | 切換主題 | 頂欄切換 | 頭像選單切換 | 無對應目錄 | 
 settings.open | 開啟設定分頁 | 頂欄設定 | 頂欄設定 | 無對應目錄 | open_settings · 可直接執行 | 不讀取密鑰、不儲存 | Topbar、模擬介面
 notes.sync-markers | 筆記同步箭頭 | 左側檔案 → 筆記 | 底部檔案 → 筆記 | 無對應目錄 | 手動 · 僅能引導 | 設定同步後顯示 ↑ 待上傳、↓ 下載後未讀 | FilesPanel
 notes.index-status | 筆記索引標示 | 左側檔案 → 筆記 | 底部檔案 → 筆記 | 無對應目錄 | 手動 · 僅能引導 | 黃點待建、紅點失敗 | FilesPanel
+settings.msix | 自簽 MSIX 安裝與升級 | 備份後關閉舊版，核對 CER 並開啟 MSIX | 不適用，使用 APK | 無對應目錄 | 手動 · 僅能引導 | Windows 11 x64，原 NSIS 資料共用 | docs/releasing.md、native-guide
+settings.device-access | 裝置與授權 | 供應商憑證 → 裝置與授權 | 供應商憑證 → 裝置與授權 | 無對應目錄 | 手動 · 僅能引導 | 共用安裝受影響，Android Google 授權由平台管理 | DeviceAccess、services/device
+settings.disconnect | 解除連線與刪除金鑰 | 我的帳號 → 管理 → 解除連線或刪除金鑰 | 我的帳號 → 管理 → 解除連線或刪除金鑰 | 無對應目錄 | 手動 · 僅能引導 | 原生確認，Windows 共用授權受影響 | AiServices、credentials、services
 settings.custom-ai | Ollama 與相容服務 | 供應商憑證 → 新增連線 | 供應商憑證 → 新增連線 | 無對應目錄 | 手動 · 僅能引導 | Android 連電腦請用區網位址 | AiServices、端點測試
 settings.local-embedding | 本機 E5 | 索引管理 → 語意搜尋 → 離線匯入或下載模型 | 索引管理 → 語意搜尋 → 離線匯入或下載模型 | 無對應目錄 | 手動 · 僅能引導 | 原生確認及檔案校驗 | IndexSettings、檔案測試
 settings.inventory | 本機向量 | 索引管理 → 語意搜尋 → 本機已儲存的向量 | 索引管理 → 語意搜尋 → 本機已儲存的向量 | 無對應目錄 | 手動 · 僅能引導 | 需確認清除範圍 | IndexSettings、SQLite
